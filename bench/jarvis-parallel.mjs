@@ -218,7 +218,7 @@ try {
   await Promise.allSettled([agentA.close(), agentB.close(), agentC.close()]);
   for (const wid of createdWindowIds) {
     try {
-      execSync(`osascript -e 'tell application "TextEdit" to close (first window whose id is ${wid}) saving no'`);
+      execSync(`osascript -e 'tell application "TextEdit" to close window id ${wid} saving no'`);
     } catch {}
   }
 }

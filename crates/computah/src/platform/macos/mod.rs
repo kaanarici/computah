@@ -364,7 +364,12 @@ impl SurfaceDriver for MacOsDriver {
         if let Some(target_pid) = pid {
             ax::classify_offscreen_windows(target_pid, &mut windows);
         }
-        windows.sort_by(|a, b| b.on_screen.cmp(&a.on_screen).then(b.focused.cmp(&a.focused)));
+        windows.sort_by(|a, b| {
+            b.on_screen
+                .cmp(&a.on_screen)
+                .then((b.layer == 0).cmp(&(a.layer == 0)))
+                .then(b.focused.cmp(&a.focused))
+        });
         Ok(windows)
     }
 

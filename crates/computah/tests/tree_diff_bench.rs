@@ -166,6 +166,11 @@ fn query_projection_keeps_ancestors_and_caps_descendants_at_eight() {
     assert!(fallback.markdown.contains("[4] button \"Compose\""));
     assert!(fallback.markdown.contains("[2] toolbar \"Main Toolbar\""));
     assert!(fallback.markdown.contains("[1] window \"Workspace Inbox\""));
+
+    // macOS `AX`-prefixed role queries (e.g. `AXButton`, `AXRow`) match normalized rendered lines.
+    let ax_role = project_query(&tree, "AXButton", 32_768);
+    assert_eq!(ax_role.matched_nodes, 1);
+    assert!(ax_role.markdown.contains("[4] button \"Compose\""));
 }
 
 #[test]

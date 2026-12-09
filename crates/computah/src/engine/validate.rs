@@ -191,7 +191,7 @@ fn resolve_target<'a>(
             {
                 return Err(LeaseViolation::new(
                     RefusalCode::TitleBarClick,
-                    "coordinate targets the window traffic-light controls, which would close or steal focus",
+                    "coordinate targets the window traffic-light controls in background mode; click the AX close button ref, press Escape, or call foreground() first",
                 ));
             }
             out.point = Some(mapped);

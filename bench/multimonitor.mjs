@@ -146,11 +146,13 @@ try {
   const fullClickDisplays = (parsed.stops || []).filter((s) => s.clicked);
   const hasRetina = fullClickDisplays.some((s) => s.scale >= 2);
   const hasExternalNeg = fullClickDisplays.some((s) => s.landed.x < 0 || s.landed.y < 0);
+  const strictCursor = process.env.BENCH_STRICT_CURSOR === '1';
   const payload = {
-    passed: !watched.focusStole && hasRetina && hasExternalNeg,
+    passed: !watched.focusStole && (!strictCursor || !watched.cursorMoved) && hasRetina && hasExternalNeg,
     ms,
     focusStole: watched.focusStole,
     cursorMoved: watched.cursorMoved,
+    strictCursor,
     samples: watched.samples,
     hasRetina,
     hasExternalNeg,

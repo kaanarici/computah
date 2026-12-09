@@ -145,11 +145,20 @@ export function startMacWitness() {
   };
 }
 
-export function startNativeClient(binary = NATIVE_BIN) {
+export function startNativeClient(binary = NATIVE_BIN, timeoutMs = 30_000) {
   const proc = spawn(binary, [], { stdio: ['pipe', 'pipe', 'pipe'] });
   let buf = '';
   let seq = 0;
   const pending = new Map();
+  const rejectAll = (err) => {
+    for (const entry of pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+    pending.clear();
+  };
+  proc.on('error', (err) => rejectAll(err));
+  proc.on('exit', (code, signal) => rejectAll(new Error(`native helper exited (code=${code}, signal=${signal})`)));
   proc.stdout.on('data', (chunk) => {
     buf += chunk.toString('utf8');
     let nl;
@@ -159,7 +168,8 @@ export function startNativeClient(binary = NATIVE_BIN) {
       if (!line) continue;
       const msg = JSON.parse(line);
       if (msg.request_id && pending.has(msg.request_id)) {
-        const { resolve, t0 } = pending.get(msg.request_id);
+        const { resolve, t0, timer } = pending.get(msg.request_id);
+        clearTimeout(timer);
         pending.delete(msg.request_id);
         resolve({ msg, ms: performance.now() - t0 });
       }
@@ -167,9 +177,13 @@ export function startNativeClient(binary = NATIVE_BIN) {
   });
   return {
     call(method, params = {}) {
-      return new Promise((resolve) => {
+      return new Promise((resolve, reject) => {
         const id = String(++seq);
-        pending.set(id, { resolve, t0: performance.now() });
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`native RPC "${method}" timed out after ${timeoutMs} ms`));
+        }, timeoutMs);
+        pending.set(id, { resolve, reject, t0: performance.now(), timer });
         proc.stdin.write(JSON.stringify({ request_id: id, method, params }) + '\n');
       });
     },
@@ -179,11 +193,20 @@ export function startNativeClient(binary = NATIVE_BIN) {
   };
 }
 
-export function startMcpClient(extraArgs = []) {
+export function startMcpClient(extraArgs = [], timeoutMs = 30_000) {
   const proc = spawn(process.execPath, [MCP_CLI, ...extraArgs], { stdio: ['pipe', 'pipe', 'pipe'] });
   let buf = '';
   let seq = 0;
   const pending = new Map();
+  const rejectAll = (err) => {
+    for (const entry of pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+    pending.clear();
+  };
+  proc.on('error', (err) => rejectAll(err));
+  proc.on('exit', (code, signal) => rejectAll(new Error(`MCP server exited (code=${code}, signal=${signal})`)));
   proc.stdout.on('data', (chunk) => {
     buf += chunk.toString('utf8');
     let nl;
@@ -193,16 +216,21 @@ export function startMcpClient(extraArgs = []) {
       if (!line) continue;
       const msg = JSON.parse(line);
       if (msg.id !== undefined && pending.has(msg.id)) {
-        const { resolve, t0 } = pending.get(msg.id);
+        const { resolve, t0, timer } = pending.get(msg.id);
+        clearTimeout(timer);
         pending.delete(msg.id);
         resolve({ msg, ms: performance.now() - t0 });
       }
     }
   });
   const rpc = (method, params = {}) =>
-    new Promise((resolve) => {
+    new Promise((resolve, reject) => {
       const id = ++seq;
-      pending.set(id, { resolve, t0: performance.now() });
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`MCP RPC "${method}" timed out after ${timeoutMs} ms`));
+      }, timeoutMs);
+      pending.set(id, { resolve, reject, t0: performance.now(), timer });
       proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
     });
   return {

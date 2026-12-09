@@ -548,19 +548,32 @@ pub fn project_query(tree: &AxTree, query: &str, max_chars: usize) -> QueryProje
     }
 
     let q_lower = trimmed.to_ascii_lowercase();
+    let q_no_ax = q_lower
+        .split_whitespace()
+        .map(|tok| tok.strip_prefix("ax").filter(|rest| rest.len() >= 3).unwrap_or(tok))
+        .collect::<Vec<_>>()
+        .join(" ");
     let formatted_lines: Vec<String> = tree.nodes.iter().map(format_node_line).collect();
     let index_by_id: HashMap<u32, usize> = tree.nodes.iter().enumerate().map(|(idx, node)| (node.id, idx)).collect();
 
-    // Pass 1: exact case-insensitive substring match.
+    // Pass 1: exact case-insensitive substring match (also tolerating macOS `AX` role prefixes
+    // such as `AXTextField` against normalized `textfield` rendered lines).
     let mut matched: Vec<usize> = formatted_lines
         .iter()
         .enumerate()
-        .filter_map(|(idx, line)| if line.to_ascii_lowercase().contains(&q_lower) { Some(idx) } else { None })
+        .filter_map(|(idx, line)| {
+            let lower = line.to_ascii_lowercase();
+            if lower.contains(&q_lower) || (q_no_ax != q_lower && lower.contains(&q_no_ax)) {
+                Some(idx)
+            } else {
+                None
+            }
+        })
         .collect();
 
     // Pass 2: fallback to matching any query word of >= 3 characters.
     if matched.is_empty() {
-        let words: Vec<String> = q_lower
+        let words: Vec<String> = q_no_ax
             .split(|c: char| !c.is_alphanumeric())
             .filter(|w| w.chars().count() >= 3)
             .map(ToString::to_string)

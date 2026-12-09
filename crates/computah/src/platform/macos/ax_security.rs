@@ -491,6 +491,72 @@ pub(super) fn check_live_element(el: AXUIElementRef, mode: DeliveryMode) -> Resu
     }
 }
 
+fn roles_match_ax(live_role: &str, expected_role: &str) -> bool {
+    let norm = |r: &str| {
+        let lower = r.trim().to_ascii_lowercase();
+        lower.strip_prefix("ax").unwrap_or(&lower).to_string()
+    };
+    !live_role.trim().is_empty() && norm(live_role) == norm(expected_role)
+}
+
+fn live_label_matches_expected(el: AXUIElementRef, expected_label: &str) -> bool {
+    let want = expected_label.trim();
+    if want.is_empty() {
+        return true;
+    }
+    let want_lower = want.to_ascii_lowercase();
+    let want_prefix: String = want_lower.chars().take(24).collect();
+    for attr in ["AXTitle", "AXDescription", "AXHelp", "AXValue"] {
+        if let Ok(Some(raw)) = copy_ax_raw(el, attr)
+            && let Some(val) = cf_string_to_rust(raw.as_ptr())
+        {
+            let got = val.trim().to_ascii_lowercase();
+            if !got.is_empty()
+                && (got == want_lower
+                    || got.contains(&want_lower)
+                    || want_lower.contains(&got)
+                    || (want_prefix.len() >= 8 && got.contains(&want_prefix)))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Safely rebind an invalidated (`kAXErrorInvalidUIElement` / `-25202`) element handle in dynamic
+/// web/Electron lists by hit-testing the snapshot's verified in-window center and verifying PID,
+/// window ownership, live security policy, role, and label before returning the fresh `CfRef`.
+pub(super) fn rebind_stale_ax_element(
+    pid: u32,
+    expected_window_id: u64,
+    pt: (f64, f64),
+    expected_role: &str,
+    expected_label: &str,
+    mode: DeliveryMode,
+) -> Option<(CfRef, String)> {
+    let pid_i32 = i32::try_from(pid).ok()?;
+    let deadline = Instant::now() + Duration::from_millis(300);
+    // SAFETY: Creates an owned AX application handle for `pid`.
+    let app_el = CfRef::from_owned(unsafe { AXUIElementCreateApplication(pid_i32) })?;
+    let hit = timed_point_hit(&app_el, pt, deadline).ok().flatten()?;
+    let mut cur = hit;
+    for _ in 0..5 {
+        if ax_element_pid_checked(cur.as_ptr()).ok() != Some(pid) {
+            return None;
+        }
+        if element_window_id(cur.as_ptr()) == Some(expected_window_id)
+            && let Ok(live_role) = check_live_element_probe(cur.as_ptr(), mode)
+            && roles_match_ax(&live_role, expected_role)
+            && live_label_matches_expected(cur.as_ptr(), expected_label)
+        {
+            return Some((cur, live_role));
+        }
+        cur = copy_ax_parent_strict(cur.as_ptr(), deadline).ok().flatten()?;
+    }
+    None
+}
+
 fn map_special_virtual_key(vk: i64) -> Option<&'static str> {
     Some(match vk {
         0x07 => "x",

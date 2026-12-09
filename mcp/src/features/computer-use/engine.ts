@@ -446,7 +446,15 @@ export function createComputerEngine(
     Effect.runPromise(
       Effect.gen(function* () {
         const p = yield* decodeParams(input);
-        const { app, steps } = yield* planCall({ reads: rt.reads, isForegroundForApp: (id) => isForegroundForApp(rt, id), resolveApp: (n, inst) => resolveApp(rt, n, inst) }, p);
+        const { app, steps } = yield* planCall(
+          {
+            reads: rt.reads,
+            isForegroundForApp: (id) => isForegroundForApp(rt, id),
+            ...(rt.activeForeground ? { activeForegroundApp: rt.activeForeground.bundleId } : {}),
+            resolveApp: (n, inst) => resolveApp(rt, n, inst),
+          },
+          p,
+        );
 
         if (p.action === 'stop') {
           rt.appsCache = undefined;

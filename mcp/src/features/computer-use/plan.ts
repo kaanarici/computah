@@ -32,6 +32,7 @@ export type Planned = {
 export type PlanContext = {
   readonly reads: ReadonlyMap<string, Read>;
   readonly isForegroundForApp: (appId: string) => boolean;
+  readonly activeForegroundApp?: string;
   readonly resolveApp: (name: string | undefined, installed: boolean) => Effect.Effect<AppInfo, Refusal>;
 };
 
@@ -251,7 +252,7 @@ function planSingleStep(
       s.action === 'set_frame' ||
       (POINT_VERBS.has(s.action) && s.point !== undefined)
     ) {
-      const targetName = s.app ?? fallbackAppName;
+      const targetName = s.app ?? fallbackAppName ?? ctx.activeForegroundApp;
       if (!app) {
         if (!targetName) return yield* fail('invalid', { message: `${s.action} without ref needs app` });
         app = yield* ctx.resolveApp(targetName, false);

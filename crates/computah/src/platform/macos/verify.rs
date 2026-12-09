@@ -496,7 +496,20 @@ fn window_matches_or_overlays(pid: u32, leased_window_id: u64, candidate_wid: u6
     }
     let above = u32::try_from(leased_window_id).ok().map(query_above_window_records).unwrap_or_default();
     let sheets = attached_sheet_window_ids(pid, leased_window_id);
-    is_same_pid_foreground_target(pid, leased_window_id, Some((pid, candidate_wid)), &above, &sheets)
+    if is_same_pid_foreground_target(pid, leased_window_id, Some((pid, candidate_wid)), &above, &sheets) {
+        return true;
+    }
+    // Also allow same-PID auxiliary/popup/dialog windows stacked directly above and overlapping
+    // the leased window (e.g., LibreOffice Name Box/Find dialogs or GTK3 popups at layer 0),
+    // while keeping non-overlapping sibling document windows strictly isolated.
+    if let Ok(Some(leased_win)) = find_nonnegative_layer_window_by_id(pid, leased_window_id)
+        && above
+            .iter()
+            .any(|w| u64::from(w.window_id) == candidate_wid && w.owner_pid == pid && w.layer >= 0 && w.bounds.intersects(&leased_win.bounds))
+    {
+        return true;
+    }
+    false
 }
 
 /// Verify window-level keyboard ownership when an app exposes no `AXFocusedUIElement` (or an

@@ -19,7 +19,7 @@ use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode};
 
 use super::ax::{
     check_live_element, check_live_point_target, copy_ax_bool_or_int, copy_ax_string, read_checked_state,
-    read_element_bounds, set_ax_timeout_secs,
+    read_element_bounds, rebind_stale_ax_element, set_ax_timeout_secs,
 };
 use super::ax_actions::{
     action_definitely_unrun, classify_scroll_readback, is_element_in_modal, perform_ax_action_with_readback,
@@ -185,17 +185,42 @@ pub(super) fn dispatch_action(
         return eff;
     }
     let mode = ctx.delivery_mode;
+    let pid = ctx.lease.app.pid;
+    let window_id = ctx.snapshot.window_id;
+    let win_bounds = ctx.snapshot.window_bounds;
+
     // Reset any tiny leftover timeout from the observe walk (as low as 1 ms) to a clean 0.25 s read
     // timeout before dispatch-time live security checks, and capture the verified live primary role.
+    // If a dynamic web/Electron list invalidated the retained handle (`StaleElement` / `-25202`),
+    // safely rebind once via verified live hit-test at the snapshot center before failing closed.
+    let mut rebound_primary: Option<CfRef> = None;
     let live_primary_role = if let Some(el) = ax_element {
         set_ax_timeout_secs(el.as_ptr(), 0.25);
         match check_live_element(el.as_ptr(), mode) {
             Ok(role) => Some(role),
+            Err(eff) if eff.refusal_code() == Some(RefusalCode::StaleElement) => {
+                if let (Some(pt), Some(summary)) = (ctx.resolved_point, ctx.resolved_element)
+                    && let Some((fresh, role)) = rebind_stale_ax_element(
+                        pid,
+                        window_id,
+                        pt,
+                        &summary.role,
+                        &summary.label,
+                        mode,
+                    )
+                {
+                    rebound_primary = Some(fresh);
+                    Some(role)
+                } else {
+                    return eff;
+                }
+            }
             Err(eff) => return eff,
         }
     } else {
         None
     };
+    let ax_element = rebound_primary.as_ref().or(ax_element);
     if let Some(el) = secondary_ax_element {
         set_ax_timeout_secs(el.as_ptr(), 0.25);
         if let Err(eff) = check_live_element(el.as_ptr(), mode) {
@@ -203,9 +228,6 @@ pub(super) fn dispatch_action(
         }
     }
 
-    let pid = ctx.lease.app.pid;
-    let window_id = ctx.snapshot.window_id;
-    let win_bounds = ctx.snapshot.window_bounds;
     let point = |p, el| resolve_point_or_live_bounds(p, el, win_bounds);
 
     match ctx.kind {

@@ -260,6 +260,9 @@ pub(super) fn list_displays() -> Result<Vec<DisplayInfo>, DriverError> {
 }
 
 /// List live macOS standard (layer 0) windows via `CGWindowListCopyWindowInfo`.
+/// List live macOS standard windows (`layer == 0`) plus onscreen floating/modal panels
+/// (`1..=20`, e.g. `NSFloatingWindowLevel` / `NSModalPanelWindowLevel`, >= 48x48 pt) via
+/// `CGWindowListCopyWindowInfo`.
 pub(super) fn list_windows(filter_pid: Option<u32>) -> Result<Vec<WindowInfo>, DriverError> {
     let options = K_CG_WINDOW_LIST_OPTION_ALL | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS;
     // SAFETY: CGWindowListCopyWindowInfo returns an owned (+1) CFArrayRef of dictionaries.
@@ -275,13 +278,19 @@ pub(super) fn list_windows(filter_pid: Option<u32>) -> Result<Vec<WindowInfo>, D
         let count = CFArrayGetCount(arr.as_ptr());
         for i in 0..count {
             let dict = CFArrayGetValueAtIndex(arr.as_ptr(), i);
-            if let Some(win) = parse_window_dict(dict, filter_pid, |layer| layer == 0) {
+            if let Some(win) = parse_window_dict(dict, filter_pid, |layer| (0..=20).contains(&layer))
+                && (win.layer == 0 || (win.on_screen && win.bounds.width >= 48.0 && win.bounds.height >= 48.0))
+            {
                 out.push(win);
             }
         }
     }
-    if let Some(first_on_screen) = out.iter_mut().find(|w| w.on_screen) {
-        first_on_screen.focused = true;
+    if let Some(idx) = out
+        .iter()
+        .position(|w| w.on_screen && w.layer == 0)
+        .or_else(|| out.iter().position(|w| w.on_screen))
+    {
+        out[idx].focused = true;
     }
     Ok(out)
 }
