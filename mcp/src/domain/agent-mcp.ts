@@ -283,20 +283,34 @@ async function streamMjpegPreview(
         if (decoded) {
           idleStreak = 0;
           const header = `--${boundary}\r\nContent-Type: ${decoded.mimeType}\r\nContent-Length: ${decoded.bytes.length}\r\n\r\n`;
-          res.write(header);
-          res.write(decoded.bytes);
-          res.write('\r\n');
+          const chunk = Buffer.concat([Buffer.from(header, 'utf8'), decoded.bytes, Buffer.from('\r\n', 'utf8')]);
+          if (!res.write(chunk) && !closed && !isClosing() && !res.writableEnded && !res.destroyed) {
+            await new Promise<void>((resolve) => {
+              const finish = () => {
+                res.off('drain', finish);
+                req.off('close', finish);
+                res.off('close', finish);
+                resolve();
+              };
+              res.once('drain', finish);
+              req.once('close', finish);
+              res.once('close', finish);
+            });
+          }
         }
       } else {
         idleStreak = Math.min(idleStreak + 1, 4);
       }
+      if (closed || isClosing() || res.writableEnded || res.destroyed) break;
       const delayMs = idleStreak > 0 ? Math.min(1000, baseDelayMs * (idleStreak + 1)) : baseDelayMs;
       await new Promise<void>((resolve) => {
-        const t = setTimeout(resolve, delayMs);
         const stop = () => {
           clearTimeout(t);
+          req.off('close', stop);
+          res.off('close', stop);
           resolve();
         };
+        const t = setTimeout(stop, delayMs);
         req.once('close', stop);
         res.once('close', stop);
       });

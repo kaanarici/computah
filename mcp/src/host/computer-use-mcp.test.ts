@@ -72,20 +72,30 @@ test('matchesAllowedApp enforces exact cross-OS app scoping and never matches Wa
 });
 
 test('parseCliArgs parses repeatable --app, --transport, --helper, --print-manifest, --doctor, and COMPUTAH_ALLOWED_APPS', () => {
-  assert.deepEqual(parseCliArgs(['--app', 'SampleApp', '--app', 'SheetPad', '--helper', '/opt/computah']), {
-    transport: 'stdio',
-    allowedApps: ['SampleApp', 'SheetPad'],
-    helperPath: '/opt/computah',
-    printManifest: false,
-    doctor: false,
-  });
-  assert.deepEqual(parseCliArgs(['--http', '--print-manifest', '--doctor']), {
-    transport: 'http',
-    printManifest: true,
-    doctor: true,
-  });
-  assert.throws(() => parseCliArgs(['--unknown-flag']), /Unknown argument/);
-  assert.throws(() => parseCliArgs(['--transport', 'ws']), /Invalid --transport/);
+  const envKeys = ['COMPUTAH_ALLOWED_APPS', 'COMPUTAH_DENIED_APPS', 'COMPUTAH_HELPER_BIN', 'COMPUTAH_SCRUB_CARDS'];
+  const saved = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+  for (const k of envKeys) delete process.env[k];
+  try {
+    assert.deepEqual(parseCliArgs(['--app', 'SampleApp', '--app', 'SheetPad', '--helper', '/opt/computah']), {
+      transport: 'stdio',
+      allowedApps: ['SampleApp', 'SheetPad'],
+      helperPath: '/opt/computah',
+      printManifest: false,
+      doctor: false,
+    });
+    assert.deepEqual(parseCliArgs(['--http', '--print-manifest', '--doctor']), {
+      transport: 'http',
+      printManifest: true,
+      doctor: true,
+    });
+    assert.throws(() => parseCliArgs(['--unknown-flag']), /Unknown argument/);
+    assert.throws(() => parseCliArgs(['--transport', 'ws']), /Invalid --transport/);
+  } finally {
+    for (const k of envKeys) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  }
 });
 
 const MCP_INPUT_LIMIT = 16 * 1024 * 1024;
@@ -1307,6 +1317,10 @@ test('HTTP GET /preview/stream requires Bearer auth, streams multipart JPEG, for
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
+          let resolveSecondCall!: () => void;
+          const secondCallDone = new Promise<void>((r) => {
+            resolveSecondCall = r;
+          });
           const addr = yield* server.serveHttp({
             previewFrame: async (req) => {
               calls += 1;
@@ -1314,6 +1328,7 @@ test('HTTP GET /preview/stream requires Bearer auth, streams multipart JPEG, for
               if (calls === 1) {
                 return { dataUrl: 'data:image/jpeg;base64,/9j/4AAQ', frameHash: 'h1', unchanged: false };
               }
+              if (calls === 2) resolveSecondCall();
               return { frameHash: 'h1', unchanged: true };
             },
           });
@@ -1338,16 +1353,21 @@ test('HTTP GET /preview/stream requires Bearer auth, streams multipart JPEG, for
           const text = Buffer.from(firstChunk.value ?? []).toString('latin1');
           assert.ok(text.includes('--computah-frame'));
           assert.ok(text.includes('Content-Type: image/jpeg'));
-          // Wait briefly for one dedup poll then abort and verify polling halts.
-          yield* Effect.promise(() => new Promise((r) => setTimeout(r, 260)));
+          // Deterministically wait for the 2nd dedup poll before aborting so dedup is always verified.
+          yield* Effect.promise(() =>
+            Promise.race([
+              secondCallDone,
+              new Promise<void>((_, rej) => setTimeout(() => rej(new Error('timed out waiting for 2nd preview poll')), 2000)),
+            ]),
+          );
           ac.abort();
           yield* Effect.promise(() => reader.cancel().catch(() => undefined));
           const callsAtClose = calls;
           yield* Effect.promise(() => new Promise((r) => setTimeout(r, 300)));
-          assert.ok(calls >= 1);
+          assert.ok(calls >= 2);
           assert.ok(calls - callsAtClose <= 1, `expected polling to halt on disconnect (before=${callsAtClose}, after=${calls})`);
           assert.equal(seenHashes[0], undefined);
-          if (seenHashes.length > 1) assert.equal(seenHashes[1], 'h1');
+          assert.equal(seenHashes[1], 'h1');
         }),
       ),
     );
@@ -1364,13 +1384,19 @@ test('findInstalledLinuxApp (.desktop scan) and findInstalledWindowsApp (.exe/AU
       '[Desktop Entry]\nType=Application\nName=Firefox Web Browser\nExec=/usr/bin/firefox %u\nStartupWMClass=firefox\n',
     );
     writeFileSync(
+      join(dir, 'libreoffice-calc.desktop'),
+      '[Desktop Entry]\nType=Application\nName=LibreOffice Calc\nExec=libreoffice --calc %U\n',
+    );
+    writeFileSync(
       join(dir, 'hidden-tool.desktop'),
       '[Desktop Entry]\nType=Application\nName=Hidden Tool\nExec=/usr/bin/hidden\nNoDisplay=true\n',
     );
     const ff = await findInstalledLinuxApp('Firefox Web Browser', [dir]);
-    assert.deepEqual(ff, { id: 'firefox', name: 'Firefox Web Browser', signer: 'unverified', running: false });
-    const ffByClass = await findInstalledLinuxApp('org.mozilla.firefox', [dir]);
-    assert.equal(ffByClass?.id, 'firefox');
+    assert.deepEqual(ff, { id: 'org.mozilla.firefox', name: 'Firefox Web Browser', signer: 'unverified', running: false });
+    const ffByExec = await findInstalledLinuxApp('firefox', [dir]);
+    assert.equal(ffByExec?.id, 'org.mozilla.firefox');
+    const calc = await findInstalledLinuxApp('LibreOffice Calc', [dir]);
+    assert.deepEqual(calc, { id: 'libreoffice-calc', name: 'LibreOffice Calc', signer: 'unverified', running: false });
     const hidden = await findInstalledLinuxApp('Hidden Tool', [dir]);
     assert.equal(hidden, undefined);
 

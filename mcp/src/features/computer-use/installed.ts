@@ -227,8 +227,9 @@ export function parseDesktopEntry(
     .split(/\s+/)[0]
     ?.replace(/^["']|["']$/g, '');
   const execBase = firstToken ? basename(firstToken) : '';
-  const id = execBase || stem;
-  const aliases = [id, stem, name, wmClass].filter((s) => s.length > 0);
+  // Native Linux launcher resolves `<app_id>.desktop`, so the canonical ID is the `.desktop` stem.
+  const id = stem || execBase;
+  const aliases = [id, execBase, name, wmClass].filter((s) => s.length > 0);
   return { id, name, aliases };
 }
 

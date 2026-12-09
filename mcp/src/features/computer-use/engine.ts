@@ -412,6 +412,7 @@ export type ComputerEngineOptions = {
 export type ComputerEngine = {
   readonly parameters: typeof COMPUTER_TOOL_PARAMETERS;
   readonly execute: (input: Json, callId: string) => Promise<ToolResult>;
+  readonly isScreenshotPaused: () => boolean;
   readonly close: () => Promise<void>;
 };
 
@@ -791,6 +792,7 @@ export function createComputerEngine(
   return {
     parameters: COMPUTER_TOOL_PARAMETERS,
     execute,
+    isScreenshotPaused: () => rt.scrubber.isScreenshotPaused(),
     close: async () => {
       if (rt.activeForeground) {
         await rt.supervisor?.endForeground().catch(() => undefined);

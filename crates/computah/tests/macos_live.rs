@@ -72,7 +72,6 @@ fn live_macos_self_test_snake_case_disclaim_and_nonzero_cli_exit() -> Result<(),
 
     let spoofed = Command::new(bin_path())
         .env("COMPUTAH_DISCLAIMED", "1")
-        .env("COMPUTAH_DISCLAIMED", "1")
         .arg("--self-test")
         .output()
         .map_err(|e| format!("failed to run spoofed --self-test: {e}"))?;

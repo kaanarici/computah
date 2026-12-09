@@ -41,10 +41,23 @@ function summarizeMs(values) {
   };
 }
 
-// Create two clean scratch TextEdit windows without activating TextEdit.
-execSync(
-  `osascript -e 'tell application "TextEdit" to make new document with properties {text:"jarvis-init-A"}' -e 'tell application "TextEdit" to make new document with properties {text:"jarvis-init-B"}'`,
-);
+// Create two clean scratch TextEdit windows tagged with a unique per-run marker so cleanup
+// ONLY ever closes the two documents created by this run (never touching user documents).
+const RUN_TAG = `computah-bench-${process.pid}-${Date.now()}`;
+const createdWindowIds = execSync(
+  `osascript -e 'tell application "TextEdit"
+    set d1 to make new document with properties {text:"${RUN_TAG}-A"}
+    set w1 to id of front window
+    set d2 to make new document with properties {text:"${RUN_TAG}-B"}
+    set w2 to id of front window
+    return (w1 as text) & "," & (w2 as text)
+  end tell'`,
+  { encoding: 'utf8' },
+)
+  .trim()
+  .split(',')
+  .map((s) => Number(s.trim()))
+  .filter((n) => Number.isFinite(n) && n > 0);
 await new Promise((r) => setTimeout(r, 400));
 
 const [agentA, agentB, agentC] = await Promise.all([
@@ -203,9 +216,9 @@ try {
 } finally {
   if (witness) witness.close();
   await Promise.allSettled([agentA.close(), agentB.close(), agentC.close()]);
-  try {
-    execSync(
-      `osascript -e 'tell application "TextEdit" to close (every document whose name starts with "Untitled") saving no'`,
-    );
-  } catch {}
+  for (const wid of createdWindowIds) {
+    try {
+      execSync(`osascript -e 'tell application "TextEdit" to close (first window whose id is ${wid}) saving no'`);
+    } catch {}
+  }
 }

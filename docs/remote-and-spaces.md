@@ -66,7 +66,7 @@ curl -H "Authorization: Bearer $(cat ~/.computah-token)" \
 ## Isolated Agent Desktops Today
 
 - **Linux:** Launch an isolated `Xvfb :99 -screen 0 1920x1080x24 -ac +extension Composite +extension RANDR` display with `DISPLAY=:99`. `computah` automatically detects Xvfb and pins launched apps to X11 (`GDK_BACKEND=x11`, `QT_QPA_PLATFORM=xcb`, `ELECTRON_OZONE_PLATFORM_HINT=x11`, unsetting `WAYLAND_DISPLAY`) so they never escape onto a host Wayland desktop.
-- **macOS:** Point agents at a secondary physical display via `setFrame({ displayId })`, OR create an opt-in session-owned virtual display via `CGVirtualDisplay` (automatically un-mirrored, placed to the right of existing monitors, and torn down cleanly on `removeDisplay()` or exit):
+- **macOS:** Point agents at a secondary physical display via `setFrame({ displayId })`, OR create an opt-in session-owned virtual display via `CGVirtualDisplay` (placed by macOS in extended display space — automatically un-mirrored and placed to the right of existing monitors if mirroring was active — and torn down cleanly on `removeDisplay()`, client disconnect, or exit):
   ```js
   const space = await computer.createDisplay({ width: 1920, height: 1080, hiDpi: true });
   await app.setFrame({ displayId: space.id, width: 1400, height: 900 });

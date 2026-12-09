@@ -17,7 +17,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::driver::DriverError;
-use crate::protocol::{DisplayInfo, Rect};
+use crate::protocol::DisplayInfo;
 
 use super::capture::list_displays;
 use super::cf_helpers::cf_string;
@@ -127,27 +127,17 @@ impl VirtualDisplayRegistry {
                 .and_then(|all| all.into_iter().find(|d| d.display_id == display_id));
         }
 
-        if let Ok(mut guard) = self.displays.lock() {
-            guard.insert(display_id, OwnedVirtualDisplay { _handle: handle });
-        }
-
         if let Some(found) = published {
+            if let Ok(mut guard) = self.displays.lock() {
+                guard.insert(display_id, OwnedVirtualDisplay { _handle: handle });
+            }
             return Ok(found);
         }
 
-        let bounds = Rect {
-            x: f64::from(origin_x),
-            y: f64::from(origin_y),
-            width: f64::from(logical_w),
-            height: f64::from(logical_h),
-        };
-        Ok(DisplayInfo {
-            display_id,
-            bounds,
-            visible_bounds: bounds,
-            scale: f64::from(scale),
-            is_main: false,
-        })
+        drop(handle);
+        Err(DriverError::new(format!(
+            "virtual display {display_id} was not published by WindowServer within 1500 ms"
+        )))
     }
 
     pub(super) fn remove(&self, display_id: u32) -> bool {
@@ -320,6 +310,7 @@ fn create_cg_virtual_display(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::Rect;
 
     #[test]
     fn virtual_display_clamps_dimensions_and_places_right_of_existing_monitors() {

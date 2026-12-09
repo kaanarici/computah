@@ -462,6 +462,9 @@ export async function createComputerMcpServer(options: ComputerMcpOptions = {}):
           : ownedSupervisor
             ? {
                 previewFrame: async (req) => {
+                  if (engine.isScreenshotPaused()) {
+                    throw new Error('Screenshots are paused because a payment card number was recently observed.');
+                  }
                   const apps = await ownedSupervisor!.request('apps');
                   const list = Array.isArray(apps) ? apps : [];
                   const match = list.find((a) => {

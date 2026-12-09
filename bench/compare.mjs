@@ -44,12 +44,16 @@ if (base.suite === 'primitives' && cand.suite === 'primitives') {
       regressed = true;
       continue;
     }
-    const passDrop = bw.passed && !cw.passed;
+    const failed = !cw.passed;
     const slow = cw.passed && bw.ms > 0 && cw.ms / bw.ms > threshold && cw.ms - bw.ms > 50;
-    if (passDrop || slow) regressed = true;
+    if (failed || slow) regressed = true;
     console.log(
-      `${bw.name.padEnd(28)}  ${bw.passed ? 'PASS' : 'FAIL'} ${String(bw.ms).padStart(6)}ms   ${cw.passed ? 'PASS' : 'FAIL'} ${String(cw.ms).padStart(6)}ms   ${passDrop ? 'FAIL' : slow ? 'SLOW' : 'OK'}`,
+      `${bw.name.padEnd(28)}  ${bw.passed ? 'PASS' : 'FAIL'} ${String(bw.ms).padStart(6)}ms   ${cw.passed ? 'PASS' : 'FAIL'} ${String(cw.ms).padStart(6)}ms   ${failed ? 'FAIL' : slow ? 'SLOW' : 'OK'}`,
     );
+  }
+  if (cand.allPassed === false) {
+    console.log('FAIL: candidate workflow suite reported allPassed=false');
+    regressed = true;
   }
 } else {
   process.stderr.write(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import json
 import os
 import queue
@@ -105,6 +106,9 @@ class ComputahClient:
         self._proc = proc
         q: queue.Queue[str | None] = queue.Queue()
         self._stdout_queue = q
+        self._stderr_chunks: collections.deque[str] = collections.deque()
+        self._stderr_bytes = 0
+        self._stderr_lock = threading.Lock()
 
         def _pump_stdout(stream: Any, out_q: queue.Queue[str | None]) -> None:
             try:
@@ -115,9 +119,27 @@ class ComputahClient:
             finally:
                 out_q.put(None)
 
+        def _pump_stderr(stream: Any) -> None:
+            try:
+                while True:
+                    chunk = stream.read(4096)
+                    if not chunk:
+                        break
+                    with self._stderr_lock:
+                        self._stderr_chunks.append(chunk)
+                        self._stderr_bytes += len(chunk)
+                        while self._stderr_bytes > 4096 and len(self._stderr_chunks) > 1:
+                            dropped = self._stderr_chunks.popleft()
+                            self._stderr_bytes -= len(dropped)
+            except Exception:
+                pass
+
         if proc.stdout is not None:
             t = threading.Thread(target=_pump_stdout, args=(proc.stdout, q), daemon=True)
             t.start()
+        if proc.stderr is not None:
+            te = threading.Thread(target=_pump_stderr, args=(proc.stderr,), daemon=True)
+            te.start()
 
         self._protocol_verified = False
         if self._verify_protocol:
@@ -166,12 +188,8 @@ class ComputahClient:
                     code="timeout",
                 ) from None
             if raw is None or not raw:
-                stderr_tail = ""
-                if proc.stderr is not None:
-                    try:
-                        stderr_tail = proc.stderr.read(4096).strip()
-                    except OSError:
-                        pass
+                with self._stderr_lock:
+                    stderr_tail = "".join(self._stderr_chunks)[-4096:].strip()
                 self._kill_locked()
                 msg = f"computah helper closed stdout during {method}"
                 if stderr_tail:
@@ -342,19 +360,35 @@ class ComputahClient:
         self._proc = None
         if proc is None:
             return
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        # Terminate/kill and reap the child BEFORE closing stdout/stderr so background reader
+        # threads hit EOF immediately instead of blocking `stream.close()` in CPython.
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        for stream in (proc.stdout, proc.stderr):
             if stream is not None:
                 try:
                     stream.close()
                 except OSError:
                     pass
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=1.5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=1.0)
 
     def close(self) -> None:
         with self._lock:

@@ -826,12 +826,15 @@ fn resolve_and_verify_executable(program: &str) -> Result<String, DriverError> {
 }
 
 fn desktop_search_dirs(home_dir: Option<&Path>) -> Vec<PathBuf> {
-    let mut dirs = Vec::with_capacity(4);
+    let mut dirs = Vec::with_capacity(6);
     if let Some(home) = home_dir {
         dirs.push(home.join(".local/share/applications"));
+        dirs.push(home.join(".local/share/flatpak/exports/share/applications"));
     }
     dirs.push(PathBuf::from("/usr/local/share/applications"));
     dirs.push(PathBuf::from("/usr/share/applications"));
+    dirs.push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
+    dirs.push(PathBuf::from("/var/lib/snapd/desktop/applications"));
     dirs
 }
 

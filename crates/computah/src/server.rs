@@ -634,6 +634,48 @@ impl NdjsonServer {
                                 }
                                 break;
                             }
+                            // Enforce per-connection resource isolation on shared Unix socket daemons:
+                            // a client may only operate on leases and virtual displays it owns.
+                            if matches!(
+                                method,
+                                "observe" | "act" | "preview" | "keepalive" | "stop" | "foreground" | "end_foreground" | "windows"
+                            ) && let Some(req_lid) = env.params.get("lease_id").and_then(Value::as_str)
+                                && !owned_leases.lock().ok().is_some_and(|g| g.contains(req_lid))
+                            {
+                                let frame = encode_err_frame(
+                                    &env.request_id,
+                                    ProtocolError {
+                                        code: "lease_not_owned".to_string(),
+                                        message: format!("lease \"{req_lid}\" does not belong to this daemon connection"),
+                                        refusal: Some(crate::receipt::RefusalCode::LeaseRevoked),
+                                    },
+                                );
+                                if write_lock.lock().ok().is_none_or(|mut w| write_encoded_line(&mut *w, &frame).is_err()) {
+                                    break;
+                                }
+                                continue;
+                            }
+                            if method == "remove_display"
+                                && let Some(req_did) = env
+                                    .params
+                                    .get("display_id")
+                                    .and_then(Value::as_u64)
+                                    .and_then(|id| u32::try_from(id).ok())
+                                && !owned_displays.lock().ok().is_some_and(|g| g.contains(&req_did))
+                            {
+                                let frame = encode_err_frame(
+                                    &env.request_id,
+                                    ProtocolError {
+                                        code: "display_not_owned".to_string(),
+                                        message: format!("virtual display {req_did} does not belong to this daemon connection"),
+                                        refusal: Some(crate::receipt::RefusalCode::InvalidAction),
+                                    },
+                                );
+                                if write_lock.lock().ok().is_none_or(|mut w| write_encoded_line(&mut *w, &frame).is_err()) {
+                                    break;
+                                }
+                                continue;
+                            }
                             let track_start = method == "start";
                             let track_create_display = method == "create_display";
                             let track_stop_id = (method == "stop")
@@ -2022,6 +2064,41 @@ mod tests {
         assert_eq!(start_a["ok"], true);
         assert_eq!(start_b["ok"], true);
         let lease_b = start_b["result"]["lease_id"].as_str().ok_or("missing lease_b")?.to_string();
+
+        // Client A must NOT be allowed to observe or stop Client B's lease, or remove an unowned display.
+        let cross_stop = rpc(
+            &mut client_a,
+            &mut reader_a,
+            &serde_json::json!({
+                "request_id": "a-hijack-stop",
+                "method": "stop",
+                "params": { "lease_id": lease_b }
+            })
+            .to_string(),
+        )?;
+        assert_eq!(cross_stop["ok"], false);
+        assert_eq!(cross_stop["error"]["code"], "lease_not_owned");
+
+        let cross_obs = rpc(
+            &mut client_a,
+            &mut reader_a,
+            &serde_json::json!({
+                "request_id": "a-hijack-obs",
+                "method": "observe",
+                "params": { "lease_id": lease_b, "include_screenshot": false }
+            })
+            .to_string(),
+        )?;
+        assert_eq!(cross_obs["ok"], false);
+        assert_eq!(cross_obs["error"]["code"], "lease_not_owned");
+
+        let cross_disp = rpc(
+            &mut client_a,
+            &mut reader_a,
+            r#"{"request_id":"a-hijack-disp","method":"remove_display","params":{"display_id":999}}"#,
+        )?;
+        assert_eq!(cross_disp["ok"], false);
+        assert_eq!(cross_disp["error"]["code"], "display_not_owned");
 
         // Client A shuts down -> daemon stays alive and Client B's lease stays active!
         let shut_a = rpc(&mut client_a, &mut reader_a, r#"{"request_id":"a2","method":"shutdown","params":{}}"#)?;

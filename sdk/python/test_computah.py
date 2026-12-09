@@ -2,6 +2,7 @@ import os
 import stat
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -43,17 +44,40 @@ class TestComputahPythonSdk(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "protocol_mismatch")
 
             slow_stub = Path(td) / "slow_stub.py"
+            pid_file = Path(td) / "slow.pid"
             slow_stub.write_text(
                 f"#!{sys.executable}\n"
-                "import sys, time\n"
+                "import os, sys, time\n"
+                f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
                 "sys.stdin.readline()\n"
-                "time.sleep(5)\n"
+                "time.sleep(30)\n"
             )
             slow_stub.chmod(slow_stub.stat().st_mode | stat.S_IXUSR)
+            t0 = time.monotonic()
             with self.assertRaises(ComputahError) as ctx:
                 client = ComputahClient(slow_stub, timeout=0.25, verify_protocol=False)
                 client.status()
+            elapsed = time.monotonic() - t0
             self.assertEqual(ctx.exception.code, "timeout")
+            self.assertLess(elapsed, 2.0, f"timeout took {elapsed:.2f}s (possible close/read hang)")
+            if pid_file.exists():
+                child_pid = int(pid_file.read_text().strip())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pid, 0)
+
+            chatty_stub = Path(td) / "chatty_stub.py"
+            chatty_stub.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                "req = json.loads(sys.stdin.readline())\n"
+                "sys.stderr.write('X' * (128 * 1024))\n"
+                "sys.stderr.flush()\n"
+                "print(json.dumps({'type':'result','request_id':req['request_id'],'ok':True,'result':{'ok':True,'protocol_version':1}}), flush=True)\n"
+            )
+            chatty_stub.chmod(chatty_stub.stat().st_mode | stat.S_IXUSR)
+            with ComputahClient(chatty_stub, timeout=2.0, verify_protocol=False) as chatty:
+                res = chatty.status()
+                self.assertTrue(res["ok"])
 
 
 if __name__ == "__main__":

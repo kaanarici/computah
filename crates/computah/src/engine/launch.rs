@@ -17,12 +17,14 @@ const LAUNCH_WAIT: Duration = Duration::from_secs(12);
 const LAUNCH_POLL: Duration = Duration::from_millis(150);
 
 /// Launchable cross-OS app identifier shape: reverse-DNS bundle ID (`com.apple.TextEdit`),
+/// Linux freedesktop `.desktop` stem (`org.mozilla.firefox`, `firefox`, `libreoffice-calc`),
 /// Windows executable name (`notepad.exe`), or Windows AUMID (`Microsoft.WindowsNotepad_8wekyb3d8bbwe!App`).
 /// Rejects leading flags (`-`), whitespace, path traversal, and shell metacharacters.
 fn is_launchable_bundle_id(id: &str) -> bool {
+    let dot_ok = cfg!(target_os = "linux") || id.contains('.');
     !id.is_empty()
         && id.len() <= 255
-        && id.contains('.')
+        && dot_ok
         && !id.contains("..")
         && id.starts_with(|c: char| c.is_ascii_alphanumeric())
         && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '!'))
