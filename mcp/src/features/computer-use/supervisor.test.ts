@@ -1855,3 +1855,162 @@ test('helperEnv forwards OS display/accessibility vars on Linux and Windows whil
   assert.equal(mac.DISPLAY, undefined);
   assert.equal(mac.OPENAI_API_KEY, undefined);
 });
+
+test('supervisor recovers stale lease after app relaunch on windows/observe/foreground and fails closed on act', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'lumen-sup-relaunch-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const script = join(dir, 'helper.cjs');
+  writeFileSync(
+    script,
+    `
+      const rl = require('node:readline').createInterface({ input: process.stdin });
+      const seen = [];
+      let leaseSeq = 0;
+      let liveLease = null;
+      rl.on('line', (line) => {
+        const { request_id, method, params } = JSON.parse(line);
+        seen.push({ method, params });
+        const stale = () =>
+          process.stdout.write(
+            JSON.stringify({
+              type: 'result',
+              request_id,
+              ok: false,
+              error: { code: 'app_identity_changed', message: 'target process exited or relaunched' },
+            }) + '\\n',
+          );
+        if (method === 'start') {
+          liveLease = 'lease-' + (++leaseSeq);
+          process.stdout.write(
+            JSON.stringify({
+              type: 'result',
+              request_id,
+              ok: true,
+              result: { lease_id: liveLease, generation: leaseSeq, window_id: 100 + leaseSeq },
+            }) + '\\n',
+          );
+          return;
+        }
+        if (method === 'health') {
+          if (params.simulate_relaunch) liveLease = 'expired';
+          process.stdout.write(JSON.stringify({ type: 'result', request_id, ok: true, result: { seen } }) + '\\n');
+          return;
+        }
+        if ((method === 'windows' || method === 'observe' || method === 'foreground') && params.lease_id !== liveLease) {
+          stale();
+          return;
+        }
+        if (method === 'act' && params.lease_id !== liveLease) {
+          process.stdout.write(
+            JSON.stringify({
+              type: 'result',
+              request_id,
+              ok: true,
+              result: {
+                effect: 'refused',
+                code: 'app_identity_changed',
+                reason: 'application code identity changed since lease started',
+                elapsed_ms: 1,
+              },
+            }) + '\\n',
+          );
+          return;
+        }
+        let result = { ok: true };
+        if (method === 'windows') {
+          result = [
+            {
+              window_id: 100 + leaseSeq,
+              title: 'Lumen #' + leaseSeq,
+              bounds: { x: 120, y: 60, width: 1440, height: 900 },
+              focused: true,
+              selectable: true,
+              minimized: false,
+            },
+          ];
+        } else if (method === 'observe') {
+          result = {
+            lease_id: params.lease_id,
+            generation: leaseSeq,
+            snapshot_id: 'snap-' + leaseSeq,
+            window_id: 100 + leaseSeq,
+            title: 'Lumen #' + leaseSeq,
+            bounds: { x: 120, y: 60, width: 1440, height: 900 },
+            scale_x: 1,
+            scale_y: 1,
+            output_mode: 'full',
+            elements: [],
+          };
+        } else if (method === 'foreground') {
+          result = { lease_id: params.lease_id, foreground_id: 'fg-' + params.lease_id };
+        }
+        process.stdout.write(JSON.stringify({ type: 'result', request_id, ok: true, result }) + '\\n');
+        if (method === 'shutdown') process.exit(0);
+      });
+    `,
+  );
+  const supervisor = new HelperSupervisor({ command: process.execPath, args: [script] });
+  t.after(() => supervisor.close());
+  const sessionKey = 'conv:1:lumen-89f788f667d230f0';
+
+  // 1. Initial observe binds lease-1.
+  const obs1 = (await supervisor.observe({
+    targetApp: 'lumen-89f788f667d230f0',
+    sessionKey,
+    ensureLease: true,
+  })) as { lease_id: string; title: string };
+  assert.equal(obs1.lease_id, 'lease-1');
+  assert.equal(obs1.title, 'Lumen #1');
+
+  // 2. App relaunches: windows() must invalidate lease-1, start lease-2, and return new window.
+  await supervisor.request('health', { simulate_relaunch: true });
+  const wins = await supervisor.windows({ targetApp: 'lumen-89f788f667d230f0', sessionKey });
+  assert.equal(wins.length, 1);
+  assert.equal(wins[0]?.title, 'Lumen #2');
+
+  // 3. App relaunches again: observe() must recover with lease-3 and disable_diffing=true.
+  await supervisor.request('health', { simulate_relaunch: true });
+  const obs3 = (await supervisor.observe({
+    targetApp: 'lumen-89f788f667d230f0',
+    sessionKey,
+    ensureLease: true,
+  })) as { lease_id: string; title: string };
+  assert.equal(obs3.lease_id, 'lease-3');
+  assert.equal(obs3.title, 'Lumen #3');
+
+  // 4. App relaunches again: beginForeground() must recover with lease-4.
+  await supervisor.request('health', { simulate_relaunch: true });
+  const fg = await supervisor.beginForeground({
+    targetApp: 'lumen-89f788f667d230f0',
+    sessionKey,
+    action: 'focus',
+  });
+  assert.equal(fg.active, true);
+
+  // 5. App relaunches again: act() MUST fail closed without retrying, and clear stale lease so next observe() attaches cleanly.
+  await supervisor.request('health', { simulate_relaunch: true });
+  const actReceipt = await supervisor.act({
+    targetApp: 'lumen-89f788f667d230f0',
+    sessionKey,
+    params: { snapshot_id: 'snap-3', kind: { action: 'click', target: { kind: 'point', x: 10, y: 10 } } },
+  });
+  assert.equal(actReceipt.effect, 'refused');
+  assert.equal(actReceipt.code, 'app_identity_changed');
+  assert.equal(supervisor.activeLeases().length, 0);
+
+  const obs5 = (await supervisor.observe({
+    targetApp: 'lumen-89f788f667d230f0',
+    sessionKey,
+    ensureLease: true,
+  })) as { lease_id: string; title: string };
+  assert.equal(obs5.lease_id, 'lease-5');
+  assert.equal(obs5.title, 'Lumen #5');
+
+  const health = (await supervisor.request('health', {})) as {
+    seen: { method: string; params: Record<string, Json> }[];
+  };
+  const actCalls = health.seen.filter((s) => s.method === 'act');
+  assert.equal(actCalls.length, 1, 'act must never auto-retry on app_identity_changed');
+  const retryObs3 = health.seen.find((s) => s.method === 'observe' && s.params.lease_id === 'lease-3');
+  assert.equal(retryObs3?.params.disable_diffing, true);
+});

@@ -64,6 +64,12 @@ pub enum CaptureBackendPreference {
     CgWindowListOnly,
 }
 
+fn is_selectable_cg_window(title: &str, on_screen: bool, alpha: f64, bounds: Rect) -> bool {
+    let is_hidden_menubar_strip = title.is_empty() && !on_screen && bounds.height <= 44.0;
+    let is_hidden_backing_tile = title.is_empty() && !on_screen && bounds.width <= 64.0 && bounds.height <= 64.0;
+    !is_hidden_menubar_strip && !is_hidden_backing_tile && alpha > 0.01 && bounds.width >= 32.0 && bounds.height >= 32.0
+}
+
 fn parse_window_dict(
     dict: CFTypeRef,
     filter_pid: Option<u32>,
@@ -93,8 +99,7 @@ fn parse_window_dict(
         cf_string_to_rust(cf_dict_get(dict, "kCGWindowName")).map(|t| plain_label(&t, 120)).unwrap_or_default();
     let on_screen = cf_bool(cf_dict_get(dict, "kCGWindowIsOnscreen")).unwrap_or(false);
     let alpha = cf_number_f64(cf_dict_get(dict, "kCGWindowAlpha")).unwrap_or(1.0);
-    let is_hidden_menubar_strip = title.is_empty() && !on_screen && bounds.height <= 44.0;
-    let selectable = !is_hidden_menubar_strip && alpha > 0.01 && bounds.width >= 32.0 && bounds.height >= 32.0;
+    let selectable = is_selectable_cg_window(&title, on_screen, alpha, bounds);
 
     Some(WindowInfo {
         window_id,
@@ -977,5 +982,19 @@ mod tests {
         assert!(!is_sheet_candidate_bounds(Rect { x: 236.0, y: 176.0, width: 66.0, height: 20.0 }));
         assert!(!is_sheet_candidate_bounds(Rect { x: 0.0, y: 0.0, width: 1800.0, height: 39.0 }));
         assert!(is_sheet_candidate_bounds(Rect { x: 200.0, y: 100.0, width: 360.0, height: 180.0 }));
+    }
+
+    #[test]
+    fn selectable_cg_window_filters_hidden_menubar_strips_and_backing_tiles() {
+        use super::is_selectable_cg_window;
+        // Hidden menubar strip (height <= 44, untitled, off-screen)
+        assert!(!is_selectable_cg_window("", false, 1.0, Rect { x: 0.0, y: 0.0, width: 1800.0, height: 39.0 }));
+        // Hidden 64x64 AppKit/Metal backing tile (untitled, off-screen)
+        assert!(!is_selectable_cg_window("", false, 1.0, Rect { x: 0.0, y: 669.0, width: 64.0, height: 64.0 }));
+        // Real minimized user window (larger than 64x64 or titled)
+        assert!(is_selectable_cg_window("", false, 1.0, Rect { x: 0.0, y: 0.0, width: 1440.0, height: 900.0 }));
+        assert!(is_selectable_cg_window("Lumen", false, 1.0, Rect { x: 0.0, y: 0.0, width: 64.0, height: 64.0 }));
+        // Real visible window
+        assert!(is_selectable_cg_window("Lumen", true, 1.0, Rect { x: 120.0, y: 60.0, width: 1440.0, height: 900.0 }));
     }
 }

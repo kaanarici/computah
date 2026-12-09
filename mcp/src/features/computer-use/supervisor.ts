@@ -1001,11 +1001,34 @@ export class HelperSupervisor {
     return stopped;
   }
 
+  async #invalidateStaleLeaseLocked(lease: ActiveLease, sessionKey: string, targetApp: string): Promise<void> {
+    if (this.#leases.get(lease.leaseId) === lease) {
+      this.#leases.delete(lease.leaseId);
+    }
+    if (this.#foregroundLeaseId === lease.leaseId) {
+      this.#setForeground(null);
+    }
+    const prefix = `${sessionKey}\u0000${normalizeAppId(targetApp)}\u0000`;
+    for (const key of this.#lastFullObserveAt.keys()) {
+      if (key.startsWith(prefix)) this.#lastFullObserveAt.delete(key);
+    }
+    if (this.running) {
+      await this.#sendRaw('stop', { lease_id: lease.leaseId }).catch(() => undefined);
+    }
+  }
+
   async windows(options: LeaseOptions): Promise<readonly AppWindow[]> {
     return this.#sessionMutex(options.sessionKey).run(async () => {
       this.#assertNotUserStopped(options.runId, options.targetApp);
-      const lease = (await this.#authorizedLeaseLocked(options, true))!;
-      return parseHelperWindows(await this.#sendRaw('windows', { lease_id: lease.leaseId }));
+      let lease = (await this.#authorizedLeaseLocked(options, true))!;
+      try {
+        return parseHelperWindows(await this.#sendRaw('windows', { lease_id: lease.leaseId }));
+      } catch (error) {
+        if (!(error instanceof DriverError) || error.code !== 'app_identity_changed') throw error;
+        await this.#invalidateStaleLeaseLocked(lease, options.sessionKey, options.targetApp);
+        lease = await this.#startLeaseLocked(options);
+        return parseHelperWindows(await this.#sendRaw('windows', { lease_id: lease.leaseId }));
+      }
     });
   }
 
@@ -1028,33 +1051,44 @@ export class HelperSupervisor {
     this.#assertNotUserStopped(options.runId, options.targetApp);
     return this.#sessionMutex(options.sessionKey).run(async () => {
       this.#assertNotUserStopped(options.runId, options.targetApp);
-      const lease = await this.#authorizedLeaseLocked(
-        {
-          ...options,
-          ...(options.conversationId !== undefined ? { conversation: options.conversationId } : {}),
-        },
-        options.ensureLease === true,
-      );
+      const leaseOpts: LeaseOptions = {
+        ...options,
+        ...(options.conversationId !== undefined ? { conversation: options.conversationId } : {}),
+      };
+      let lease = await this.#authorizedLeaseLocked(leaseOpts, options.ensureLease === true);
       this.#usedAppSession = true;
       const surface = options.surface ?? 'window';
       const obsKey = observeBaselineKey(options.sessionKey, options.targetApp, surface, options.windowId);
       const lastFull = this.#lastFullObserveAt.get(obsKey);
       const evictedByCompaction = options.clearedBefore !== undefined && (lastFull ?? 0) < options.clearedBefore;
-      const disableDiffing = options.disableDiffing === true || evictedByCompaction;
+      let disableDiffing = options.disableDiffing === true || evictedByCompaction;
       // The helper answers a full tree when diffing is off or it has no baseline yet; a query answers a projection.
-      const full = options.query === undefined && (disableDiffing || lastFull === undefined);
-      const reply = await this.#sendRaw('observe', {
-        ...(lease ? { lease_id: lease.leaseId, permission_fingerprint: lease.permissionFingerprint } : {}),
-        ...(lease?.generation !== undefined ? { generation: lease.generation } : {}),
-        target_app: options.targetApp,
-        surface,
-        ...(options.windowId !== undefined ? { window_id: options.windowId } : {}),
-        ...(options.query !== undefined ? { query: options.query } : {}),
-        ...(options.recordBaseline === false ? { skip_diff_baseline: true } : {}),
-        ...(disableDiffing ? { disable_diffing: true } : {}),
-        ...(options.whole ? { whole: true } : {}),
-        ...(options.includeScreenshot ? { include_screenshot: true } : {}),
-      });
+      let full = options.query === undefined && (disableDiffing || lastFull === undefined);
+      const sendObserve = (active: ActiveLease | undefined, forceFull: boolean) =>
+        this.#sendRaw('observe', {
+          ...(active ? { lease_id: active.leaseId, permission_fingerprint: active.permissionFingerprint } : {}),
+          ...(active?.generation !== undefined ? { generation: active.generation } : {}),
+          target_app: options.targetApp,
+          surface,
+          ...(options.windowId !== undefined ? { window_id: options.windowId } : {}),
+          ...(options.query !== undefined ? { query: options.query } : {}),
+          ...(options.recordBaseline === false ? { skip_diff_baseline: true } : {}),
+          ...(forceFull ? { disable_diffing: true } : {}),
+          ...(options.whole ? { whole: true } : {}),
+          ...(options.includeScreenshot ? { include_screenshot: true } : {}),
+        });
+      let reply: Json;
+      try {
+        reply = await sendObserve(lease, disableDiffing);
+      } catch (error) {
+        if (!(error instanceof DriverError) || error.code !== 'app_identity_changed' || !lease) throw error;
+        await this.#invalidateStaleLeaseLocked(lease, options.sessionKey, options.targetApp);
+        if (options.ensureLease !== true) throw error;
+        lease = await this.#startLeaseLocked(leaseOpts);
+        disableDiffing = true;
+        full = options.query === undefined;
+        reply = await sendObserve(lease, true);
+      }
       if (
         options.windowId !== undefined &&
         surface === 'window' &&
@@ -1134,6 +1168,10 @@ export class HelperSupervisor {
           ...(lease ? { permission_fingerprint: lease.permissionFingerprint } : {}),
         });
       } catch (error) {
+        if (error instanceof DriverError && error.code === 'app_identity_changed' && lease) {
+          await this.#invalidateStaleLeaseLocked(lease, options.sessionKey, options.targetApp);
+          throw error;
+        }
         if (!(error instanceof DriverError) || error.code !== 'action_delivery_unknown') throw error;
         return {
           effect: 'unverifiable',
@@ -1148,6 +1186,9 @@ export class HelperSupervisor {
           deliveryUncertain: true,
           summary: `Input may have taken effect, but the reply was invalid. ${validated.reason}`,
         };
+      }
+      if (validated.receipt.effect === 'refused' && validated.receipt.code === 'app_identity_changed' && lease) {
+        await this.#invalidateStaleLeaseLocked(lease, options.sessionKey, options.targetApp);
       }
       return validated.receipt;
     });
@@ -1210,7 +1251,7 @@ export class HelperSupervisor {
     this.#assertNotUserStopped(options.runId, appId);
     return this.#sessionMutex(options.sessionKey).run(async () => {
       this.#assertNotUserStopped(options.runId, appId);
-      const lease = (await this.#authorizedLeaseLocked(options, true))!;
+      let lease = (await this.#authorizedLeaseLocked(options, true))!;
       this.#assertNotUserStopped(options.runId, appId);
       this.#usedAppSession = true;
       if (
@@ -1222,14 +1263,24 @@ export class HelperSupervisor {
       ) {
         await this.endForeground();
       }
-      const reply = await this.#sendRaw('foreground', {
-        lease_id: lease.leaseId,
-        reason: options.action ?? 'foreground action',
-        target_app: appId,
-        ...(options.bundleId !== undefined ? { bundle_id: options.bundleId } : {}),
-        ...(options.conversation !== undefined ? { conversation: options.conversation } : {}),
-        ...(options.action !== undefined ? { action: options.action } : {}),
-      });
+      const sendForeground = (active: ActiveLease) =>
+        this.#sendRaw('foreground', {
+          lease_id: active.leaseId,
+          reason: options.action ?? 'foreground action',
+          target_app: appId,
+          ...(options.bundleId !== undefined ? { bundle_id: options.bundleId } : {}),
+          ...(options.conversation !== undefined ? { conversation: options.conversation } : {}),
+          ...(options.action !== undefined ? { action: options.action } : {}),
+        });
+      let reply: Json;
+      try {
+        reply = await sendForeground(lease);
+      } catch (error) {
+        if (!(error instanceof DriverError) || error.code !== 'app_identity_changed') throw error;
+        await this.#invalidateStaleLeaseLocked(lease, options.sessionKey, options.targetApp);
+        lease = await this.#startLeaseLocked(options);
+        reply = await sendForeground(lease);
+      }
       if (this.#leases.get(lease.leaseId) !== lease)
         throw new DriverError({
           code: 'lease_revoked',

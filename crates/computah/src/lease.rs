@@ -16,7 +16,9 @@ use crate::receipt::RefusalCode;
 use crate::tree::RenderedTree;
 
 /// Tolerance (logical points) before a window bounds drift triggers `WindowMoved`.
-pub const WINDOW_MOVED_TOLERANCE_PT: f64 = 1.0;
+/// Allows 1–2 pt OS chrome/shadow border settling (e.g. macOS Tahoe AX vs CG frame delta) while
+/// still failing closed on real window moves or resizes.
+pub const WINDOW_MOVED_TOLERANCE_PT: f64 = 2.5;
 /// Maximum retained snapshots per `(lease_id, window_id)` so sequential actions/screenshots stay valid.
 pub const MAX_RETAINED_SNAPSHOTS_PER_WINDOW: usize = 24;
 /// Upper bound on total retained snapshots per lease across windows/surfaces.

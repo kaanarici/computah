@@ -10,8 +10,8 @@ use computah::lease::{MemoryJournal, NonReplayableJournal};
 use computah::{
     ActRequest, ActionKind, ActionTarget, ComputerEngine, DeliveryMode, ElementTarget, EndForegroundRequest,
     ForegroundRequest, HealthReport, KeepaliveRequest, MouseButton, NdjsonServer, ObserveRequest, ObserveResponse,
-    PROTOCOL_VERSION, RefusalCode, ServerMessage, ShutdownResponse, StartRequest, SurfaceDriver, TreeOutputMode,
-    WindowOperation,
+    ObserveSurface, PROTOCOL_VERSION, PreviewRequest, RefusalCode, ServerMessage, ShutdownResponse, StartRequest,
+    SurfaceDriver, TreeOutputMode, WindowOperation, WindowsRequest,
 };
 
 use common::{HarnessDriver, start_and_observe};
@@ -155,6 +155,46 @@ fn security_guards_block_apps_passwords_secure_input_lock_chords_and_titlebar() 
     });
     assert_eq!(r_id.effect.refusal_code(), Some(RefusalCode::AppIdentityChanged));
     assert_eq!(driver.dispatched(), 0);
+
+    // Exited/relaunched target process must also fail closed on windows/observe/preview/foreground
+    // with AppIdentityChanged rather than returning an empty window list or surface_identity_unproven.
+    let err_win = engine
+        .list_windows(&WindowsRequest { lease_id: Some(lease_id.clone()), app_id: None, pid: None })
+        .err()
+        .ok_or("expected list_windows refusal when target pid exited/changed")?;
+    assert_eq!(err_win.refusal, Some(RefusalCode::AppIdentityChanged));
+    let err_obs = engine
+        .observe(&ObserveRequest {
+            lease_id: lease_id.clone(),
+            generation: None,
+            permission_fingerprint: Some("fp-v1".to_string()),
+            window_id: None,
+            surface: ObserveSurface::Window,
+            query: None,
+            max_chars: None,
+            whole: false,
+            include_screenshot: false,
+            disable_diffing: false,
+            skip_diff_baseline: false,
+        })
+        .err()
+        .ok_or("expected observe refusal when target pid exited/changed")?;
+    assert_eq!(err_obs.refusal, Some(RefusalCode::AppIdentityChanged));
+    let err_prev = engine
+        .preview(&PreviewRequest { lease_id: lease_id.clone(), window_id: None, max_side: None })
+        .err()
+        .ok_or("expected preview refusal when target pid exited/changed")?;
+    assert_eq!(err_prev.refusal, Some(RefusalCode::AppIdentityChanged));
+    let err_fg = engine
+        .foreground(&ForegroundRequest {
+            lease_id: lease_id.clone(),
+            reason: "stale pid".to_string(),
+            max_duration_ms: None,
+        })
+        .err()
+        .ok_or("expected foreground refusal when target pid exited/changed")?;
+    assert_eq!(err_fg.refusal, Some(RefusalCode::AppIdentityChanged));
+    assert_eq!(driver.foreground_entries.load(Ordering::SeqCst), 0);
 
     driver.identity_valid.store(true, Ordering::SeqCst);
     let fg = engine

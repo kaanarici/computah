@@ -202,16 +202,18 @@ impl ComputerEngine {
             }
             Some(pid)
         } else if let Some(lease_id) = &req.lease_id {
-            let guard = self.lock_leases()?;
-            Some(
+            let app = {
+                let guard = self.lock_leases()?;
                 guard
                     .get_lease(lease_id)
                     .ok_or_else(|| {
                         DriverError::refused(RefusalCode::LeaseRevoked, format!("lease {lease_id} not found"))
                     })?
                     .app
-                    .pid,
-            )
+                    .clone()
+            };
+            self.verify_lease_app_identity(&app)?;
+            Some(app.pid)
         } else if let Some(app_id) = &req.app_id {
             all_apps
                 .iter()
@@ -371,6 +373,13 @@ impl ComputerEngine {
         self.inner.check_expired_foreground_now();
         let max_duration_ms =
             req.max_duration_ms.unwrap_or(DEFAULT_FOREGROUND_DURATION_MS).clamp(50, MAX_FOREGROUND_DURATION_MS);
+        let precheck_app = self
+            .lock_leases()?
+            .get_lease(&req.lease_id)
+            .map(|l| l.app.clone());
+        if let Some(app) = precheck_app {
+            self.verify_lease_app_identity(&app)?;
+        }
         let (acquisition, target_pid, target_window_id) = {
             let mut guard = self.lock_leases()?;
             let acq = guard
@@ -499,6 +508,7 @@ impl ComputerEngine {
                 "screen is locked; cannot preview desktop window",
             ));
         }
+        self.verify_lease_app_identity(&lease.app)?;
         let window_id = match req.window_id {
             Some(id) => id,
             None => match lease.window_id {
@@ -554,6 +564,7 @@ impl ComputerEngine {
                 "screen is locked; cannot observe desktop window",
             ));
         }
+        self.verify_lease_app_identity(&lease.app)?;
 
         let max_chars = resolve_char_budget(req.whole, req.max_chars);
         // RAII guard ensures native snapshot handles are released on ANY error OR panic unwind
@@ -809,6 +820,15 @@ impl ComputerEngine {
     #[must_use]
     pub fn is_poisoned(&self) -> bool {
         self.inner.leases.is_poisoned()
+    }
+
+    fn verify_lease_app_identity(&self, app: &AppInfo) -> Result<(), DriverError> {
+        self.inner.driver.verify_app_identity(app).map_err(|code| {
+            DriverError::refused(
+                code,
+                format!("application {} (pid {}) exited or changed identity since lease started", app.app_id, app.pid),
+            )
+        })
     }
 
     fn lock_leases(&self) -> Result<MutexGuard<'_, LeaseManager>, DriverError> {
