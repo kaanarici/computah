@@ -435,15 +435,17 @@ pub(super) fn try_insert_text(
     if call::<bool>(conn, o, "org.a11y.atspi.EditableText", "InsertText", &(caret, text, byte_len)) != Some(true) {
         return None;
     }
-    let observed = read_text(conn, o)?;
-    if observed.contains(text) && before.as_deref() != Some(observed.as_str()) {
-        return Some(ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
-            element_id,
-            observed_value: observed,
-            expected_value: None,
-        }));
+    // InsertText already mutated the target; never fall back to XTest (which would double-type).
+    match read_text(conn, o) {
+        Some(observed) if observed.contains(text) && before.as_deref() != Some(observed.as_str()) => {
+            Some(ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                element_id,
+                observed_value: observed,
+                expected_value: None,
+            }))
+        }
+        _ => Some(ActionEffect::unverifiable("AT-SPI2 InsertText succeeded; read-back inconclusive")),
     }
-    None
 }
 
 fn find_atspi_option_child(
@@ -516,11 +518,21 @@ pub(super) fn select_option(
     match do_action(conn, &option, 0, fence) {
         Err(eff) => eff,
         Ok(false) => ActionEffect::suspected_noop(format!("AT-SPI2 DoAction on option \"{label}\" returned false")),
-        Ok(true) => ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
-            element_id,
-            observed_value: label,
-            expected_value: Some(value.to_string()),
-        }),
+        Ok(true) => {
+            let parent_text = read_text(conn, o).or_else(|| atspi::name(conn, o));
+            let opt_selected = atspi::states(conn, &option).is_some_and(|st| st.has(state::SELECTED));
+            if opt_selected || parent_text.as_deref().is_some_and(|t| t.trim().eq_ignore_ascii_case(&label)) {
+                ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                    element_id,
+                    observed_value: label,
+                    expected_value: Some(value.to_string()),
+                })
+            } else {
+                ActionEffect::unverifiable(format!(
+                    "AT-SPI2 DoAction on option \"{label}\" succeeded; selected state read-back unavailable"
+                ))
+            }
+        }
     }
 }
 

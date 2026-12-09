@@ -23,18 +23,14 @@ async function measureBg(name, fn, n = iterations) {
   let metricFocusSteals = 0;
   let metricCursorMoves = 0;
   for (let i = 0; i < n; i++) {
-    const before = await witness.snapshot();
-    const ms = await fn();
-    const after = await witness.snapshot();
-    if (before && after) {
-      if (before.pid !== after.pid) {
-        focusSteals++;
-        metricFocusSteals++;
-      }
-      if (Math.hypot(before.x - after.x, before.y - after.y) > 2) {
-        cursorMoves++;
-        metricCursorMoves++;
-      }
+    const { value: ms, focusStole, cursorMoved } = await witness.watch(fn);
+    if (focusStole) {
+      focusSteals++;
+      metricFocusSteals++;
+    }
+    if (cursorMoved) {
+      cursorMoves++;
+      metricCursorMoves++;
     }
     samples.push(ms);
   }

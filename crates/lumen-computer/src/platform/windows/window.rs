@@ -5,12 +5,12 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GA_ROOT, GUITHREADINFO, GW_OWNER, GetAncestor, GetClassNameW, GetForegroundWindow,
-    GetGUIThreadInfo, GetWindow, GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible,
-    SW_HIDE, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, WindowFromPoint,
+    BringWindowToTop, FindWindowExW, GA_ROOT, GUITHREADINFO, GW_OWNER, GetAncestor, GetClassNameW,
+    GetForegroundWindow, GetGUIThreadInfo, GetWindow, GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow,
+    IsIconic, IsWindowVisible, SW_HIDE, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS,
+    SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, WindowFromPoint,
 };
-use windows::core::BOOL;
+use windows::core::{BOOL, w};
 
 use crate::driver::{ActionContext, DriverError};
 use crate::lease::WINDOW_MOVED_TOLERANCE_PT;
@@ -60,6 +60,39 @@ pub(super) fn owned_by(hwnd: HWND, pid: u32) -> bool {
     thread != 0 && pid != 0 && owner == pid
 }
 
+/// For UWP / WinUI apps hosted inside `ApplicationFrameHost.exe` (`ApplicationFrameWindow`),
+/// returns the PID of the direct hosted `Windows.UI.Core.CoreWindow` child whose root ancestor
+/// is `hwnd`. Returns `None` for normal Win32 windows.
+pub(super) fn uwp_core_window_pid(hwnd: HWND) -> Option<u32> {
+    let mut cls = [0u16; 64];
+    // SAFETY: Read-only Win32 class query into stack buffer.
+    let len = unsafe { GetClassNameW(hwnd, &mut cls) } as usize;
+    if len == 0 || String::from_utf16_lossy(&cls[..len]) != "ApplicationFrameWindow" {
+        return None;
+    }
+    // SAFETY: Read-only child window lookup for the verified ApplicationFrameWindow HWND.
+    let core = unsafe { FindWindowExW(Some(hwnd), None, w!("Windows.UI.Core.CoreWindow"), None) }.ok()?;
+    if core.0.is_null() {
+        return None;
+    }
+    // SAFETY: Verifies the child CoreWindow's root ancestor is this exact frame HWND.
+    if unsafe { GetAncestor(core, GA_ROOT) } != hwnd {
+        return None;
+    }
+    let mut core_pid = 0u32;
+    // SAFETY: Read-only PID query on the verified CoreWindow child HWND.
+    let thread = unsafe { GetWindowThreadProcessId(core, Some(&mut core_pid)) };
+    (thread != 0 && core_pid != 0).then_some(core_pid)
+}
+
+pub(super) fn pid_matches(observed_pid: u32, frame_pid: u32, core_pid: Option<u32>) -> bool {
+    observed_pid != 0 && (observed_pid == frame_pid || core_pid == Some(observed_pid))
+}
+
+fn owned_by_frame_or_core(hwnd: HWND, frame_pid: u32, core_pid: Option<u32>) -> bool {
+    owned_by(hwnd, frame_pid) || core_pid.is_some_and(|cp| owned_by(hwnd, cp))
+}
+
 pub(super) fn verified_hwnd(id: u64, pid: u32) -> Result<HWND, DriverError> {
     let hwnd = HWND(usize::try_from(id).map_or(std::ptr::null_mut(), |v| v as *mut c_void));
     if owned_by(hwnd, pid) {
@@ -89,8 +122,9 @@ pub(super) fn bounds(hwnd: HWND) -> Option<Rect> {
 pub(super) fn hit_is_in_window(hwnd: HWND, pid: u32, point: POINT) -> bool {
     // SAFETY: Performs read-only hit-test and root-window query.
     let hit = unsafe { WindowFromPoint(point) };
+    let core_pid = uwp_core_window_pid(hwnd);
     // SAFETY: GetAncestor accepts a window handle from WindowFromPoint.
-    owned_by(hit, pid) && unsafe { GetAncestor(hit, GA_ROOT) == hwnd }
+    owned_by_frame_or_core(hit, pid, core_pid) && unsafe { GetAncestor(hit, GA_ROOT) == hwnd }
 }
 
 /// Foreground pointer hit check accepting either `hwnd` itself or a same-PID owned popup/dialog/menu
@@ -98,7 +132,8 @@ pub(super) fn hit_is_in_window(hwnd: HWND, pid: u32, point: POINT) -> bool {
 pub(super) fn hit_is_in_window_or_owned_popup(hwnd: HWND, pid: u32, point: POINT) -> bool {
     // SAFETY: Performs read-only hit-test and root-window query.
     let hit = unsafe { WindowFromPoint(point) };
-    if !owned_by(hit, pid) {
+    let core_pid = uwp_core_window_pid(hwnd);
+    if !owned_by_frame_or_core(hit, pid, core_pid) {
         return false;
     }
     // SAFETY: GetAncestor accepts a window handle from WindowFromPoint.

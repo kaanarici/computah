@@ -21,7 +21,7 @@ use super::contract::{
     BinaryState, CycleGuard, WindowElementIdTable, is_disconnected_hresult, refused_windows_chord, set_binary_state,
 };
 use super::runtime_id;
-use super::window::{owned_by, owns_popup, rect_from_raw};
+use super::window::{owned_by, owns_popup, pid_matches, rect_from_raw, uwp_core_window_pid};
 
 struct Apartment {
     should_uninit: bool,
@@ -226,17 +226,19 @@ const ANCESTOR_LIMIT: usize = 256;
 const FALLBACK_RESOLVE_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub(super) fn belongs_to_window(uia: &IUIAutomation, el: &IUIAutomationElement, hwnd: HWND, pid: u32) -> bool {
+    let core_pid = uwp_core_window_pid(hwnd);
     // SAFETY: Reads only current UIA/Win32 metadata. Refuses foreign PID or native child ancestry.
     unsafe {
         let Ok(walker) = uia.RawViewWalker() else { return false };
         let mut cur = el.clone();
         for _ in 0..=ANCESTOR_LIMIT {
-            if cur.CurrentProcessId().ok().map(|v| v as u32) != Some(pid) {
+            if !cur.CurrentProcessId().ok().is_some_and(|v| pid_matches(v as u32, pid, core_pid)) {
                 return false;
             }
             let Ok(native) = cur.CurrentNativeWindowHandle() else { return false };
             if !native.0.is_null() {
-                return owned_by(native, pid) && GetAncestor(native, GA_ROOT) == hwnd;
+                return (owned_by(native, pid) || core_pid.is_some_and(|cp| owned_by(native, cp)))
+                    && GetAncestor(native, GA_ROOT) == hwnd;
             }
             let Ok(parent) = walker.GetParentElement(&cur) else { return false };
             cur = parent;
@@ -251,10 +253,12 @@ pub(super) struct WindowRoot<'a> {
     root: IUIAutomationElement,
     walker: IUIAutomationTreeWalker,
     pid: u32,
+    core_pid: Option<u32>,
 }
 
 impl<'a> WindowRoot<'a> {
     pub(super) fn new(uia: &'a IUIAutomation, hwnd: HWND, pid: u32) -> Result<Self, ActionEffect> {
+        let core_pid = uwp_core_window_pid(hwnd);
         // SAFETY: Read-only UIA queries for the verified native HWND.
         unsafe {
             let root = uia.ElementFromHandle(hwnd).map_err(|err| {
@@ -267,7 +271,7 @@ impl<'a> WindowRoot<'a> {
                 return Err(refuse("cannot prove UIA window root ownership"));
             }
             let walker = uia.RawViewWalker().map_err(|_| refuse("cannot read raw UIA ancestors"))?;
-            Ok(Self { uia, hwnd, root, walker, pid })
+            Ok(Self { uia, hwnd, root, walker, pid, core_pid })
         }
     }
 
@@ -288,7 +292,8 @@ impl<'a> WindowRoot<'a> {
             let mut current = el.clone();
             let mut matched = expected.is_none();
             for _ in 0..=ANCESTOR_LIMIT {
-                if u32::try_from(current.CurrentProcessId().map_err(|_| outside())?).ok() != Some(self.pid) {
+                let cur_pid = u32::try_from(current.CurrentProcessId().map_err(|_| outside())?).map_err(|_| outside())?;
+                if !pid_matches(cur_pid, self.pid, self.core_pid) {
                     return Err(outside());
                 }
                 safe_control(&current, mode)?;
@@ -390,6 +395,7 @@ fn find_by_runtime_id_bounded_walk(
         let root = uia.ElementFromHandleBuildCache(hwnd, &request).ok()?;
         (request, root)
     };
+    let core_pid = uwp_core_window_pid(hwnd);
     let mut visited = CycleGuard::default();
     let mut remaining = WINDOWS_UIA_CACHE_SPEC.max_nodes;
     let mut level: Vec<(IUIAutomationElement, usize, bool)> = vec![(root, 0, true)];
@@ -401,7 +407,11 @@ fn find_by_runtime_id_bounded_walk(
             }
             remaining -= 1;
             // SAFETY: ProcessId was included in the minimal cache request.
-            if unsafe { el.CachedProcessId() }.ok().and_then(|id| u32::try_from(id).ok()) != Some(pid) {
+            if !unsafe { el.CachedProcessId() }
+                .ok()
+                .and_then(|id| u32::try_from(id).ok())
+                .is_some_and(|p| pid_matches(p, pid, core_pid))
+            {
                 continue;
             }
             let rid = runtime_id::cached(&el);
@@ -776,6 +786,7 @@ pub(super) struct TreeWalk<'a> {
     id_table: &'a mut WindowElementIdTable,
     cycle: CycleGuard,
     pid: u32,
+    core_pid: Option<u32>,
     deadline: Instant,
     pub(super) nodes: Vec<AxNode>,
     pub(super) metas: HashMap<u32, CachedWinElement>,
@@ -788,6 +799,7 @@ impl<'a> TreeWalk<'a> {
         cache: &'a IUIAutomationCacheRequest,
         id_table: &'a mut WindowElementIdTable,
         pid: u32,
+        core_pid: Option<u32>,
         deadline: Instant,
     ) -> Self {
         Self {
@@ -795,6 +807,7 @@ impl<'a> TreeWalk<'a> {
             id_table,
             cycle: CycleGuard::default(),
             pid,
+            core_pid,
             deadline,
             nodes: Vec::new(),
             metas: HashMap::new(),
@@ -837,7 +850,7 @@ impl<'a> TreeWalk<'a> {
         }
         // SAFETY: Reads only element data prefetched by the bounded cache request.
         let (emitted, protected, control_type) = unsafe {
-            if el.CachedProcessId().ok().map(|v| v as u32) != Some(self.pid) {
+            if !el.CachedProcessId().ok().is_some_and(|v| pid_matches(v as u32, self.pid, self.core_pid)) {
                 self.complete = false;
                 return;
             }

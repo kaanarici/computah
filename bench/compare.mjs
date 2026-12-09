@@ -18,7 +18,11 @@ if (base.suite === 'primitives' && cand.suite === 'primitives') {
   console.log(`---------------------------------------------------------------------------`);
   for (const [name, b] of Object.entries(base.metrics ?? {})) {
     const c = cand.metrics?.[name];
-    if (!c) continue;
+    if (!c) {
+      console.log(`${name.padEnd(28)}  ${String(b.p50).padStart(9)} ms       MISSING   -----   REGRESSION`);
+      regressed = true;
+      continue;
+    }
     const ratio = b.p50 > 0 ? c.p50 / b.p50 : 1;
     const slow = ratio > threshold && c.p50 - b.p50 > 2.0;
     if (slow) regressed = true;
@@ -35,7 +39,11 @@ if (base.suite === 'primitives' && cand.suite === 'primitives') {
   console.log(`-------------------------------------------------------------------`);
   for (const bw of base.workflows ?? []) {
     const cw = (cand.workflows ?? []).find((w) => w.name === bw.name);
-    if (!cw) continue;
+    if (!cw) {
+      console.log(`${bw.name.padEnd(28)}  ${bw.passed ? 'PASS' : 'FAIL'} ${String(bw.ms).padStart(6)}ms   MISSING         FAIL`);
+      regressed = true;
+      continue;
+    }
     const passDrop = bw.passed && !cw.passed;
     const slow = cw.passed && bw.ms > 0 && cw.ms / bw.ms > threshold && cw.ms - bw.ms > 50;
     if (passDrop || slow) regressed = true;

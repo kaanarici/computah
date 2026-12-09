@@ -49,16 +49,16 @@ test('matchesAllowedApp enforces exact cross-OS app scoping and never matches Wa
   assert.equal(matchesAllowedApp({ id: 'com.example.sampleapp', name: 'SampleApp' }, ['SampleApp']), true);
   assert.equal(matchesAllowedApp({ id: 'SampleApp.exe', name: 'SampleApp' }, ['SampleApp']), true);
   assert.equal(matchesAllowedApp({ id: 'com.example.watcher', name: 'WatcherApp' }, ['SampleApp']), false);
-  assert.equal(matchesAllowedApp({ id: 'com.example.watcher', name: 'User activity' }, ['SampleApp']), false);
+  assert.equal(matchesAllowedApp({ id: 'com.example.watcher', name: 'BackgroundMonitor' }, ['SampleApp']), false);
   assert.equal(matchesAllowedApp({ id: 'sheetpad.bin', name: 'SheetPad' }, ['electron', 'sheetpad.bin']), true);
   assert.equal(
-    matchesAllowedApp({ id: 'chrome.exe', name: 'Google Chrome for Testing' }, ['electron', 'chrome']),
+    matchesAllowedApp({ id: 'chrome.exe', name: 'Chromium Browser' }, ['electron', 'chrome']),
     true,
   );
   assert.equal(
-    matchesAllowedApp({ id: 'com.google.chrome.for.testing', name: 'Google Chrome for Testing' }, [
-      'Rillwatch Cases',
-      'Google Chrome for Testing',
+    matchesAllowedApp({ id: 'org.chromium.browser', name: 'Chromium Browser' }, [
+      'CaseTracker',
+      'Chromium Browser',
     ]),
     true,
   );
@@ -499,7 +499,7 @@ test('MCP computer-use adapter: serveStdio exposes only repl, forwards screensho
 });
 
 test('computer-use-mcp-cli.ts --print-manifest emits exact deterministic manifest matching live initialize + tools/list', async () => {
-  const cliPath = new URL('./computer-use-mcp-cli.ts', import.meta.url).pathname;
+  const cliPath = fileURLToPath(new URL('./computer-use-mcp-cli.ts', import.meta.url));
   const { stdout } = await execFileAsync(process.execPath, [cliPath, '--print-manifest'], {
     env: { ...process.env, LUMEN_NOTIFY_SILENT: '1' },
   });
@@ -1063,18 +1063,18 @@ test('REPL exposes structured readNodes/find, preserves store() writes when a la
       kind: 'memory',
       permissions: () => Effect.succeed({ accessibility: 'granted', screen: 'granted' }),
       apps: () => Effect.succeed([app]),
-      windows: () => Effect.succeed([{ id: 12, title: 'Plan.ods', focused: true, minimized: false }]),
+      windows: () => Effect.succeed([{ id: 12, title: 'Budget.csv', focused: true, minimized: false }]),
       open: () => Effect.void,
       read: (_app, _surface, meta) =>
         Effect.succeed({
-          title: 'Plan.ods',
+          title: 'Budget.csv',
           windowId: meta?.windowId ?? 12,
           nodes: [
             {
               id: '1',
               role: 'AXTextField',
-              label: 'Name Box',
-              value: 'A1',
+              label: 'Search Field',
+              value: 'Q1',
               depth: 0,
               flags: ['settable'],
               verbs: ['click', 'type'],
@@ -1107,7 +1107,7 @@ test('REPL exposes structured readNodes/find, preserves store() writes when a la
   const structured = await runRepl(`
     const calc = computer.getApp("SheetPad");
     const data = await calc.readNodes({ windowId: 12 });
-    const boxes = await calc.find({ role: "AXTextField", label: "Name Box" }, { windowId: 12 });
+    const boxes = await calc.find({ role: "AXTextField", label: "Search Field" }, { windowId: 12 });
     const head = (await computer.read("SheetPad", { windowId: 12 })).slice(0, 8);
     const fg = await calc.foreground({ windowId: 12 });
     return {
@@ -1116,7 +1116,7 @@ test('REPL exposes structured readNodes/find, preserves store() writes when a la
       foundRef: boxes[0]?.ref,
       foundVerbs: boxes[0]?.verbs,
       head,
-      fgHasWindow: fg.includes("Plan.ods") && fg.includes("Name Box"),
+      fgHasWindow: fg.includes("Budget.csv") && fg.includes("Search Field"),
     };
   `);
   assert.equal(structured.isError, false, structured.text);
@@ -1129,7 +1129,7 @@ test('REPL exposes structured readNodes/find, preserves store() writes when a la
     fgHasWindow: boolean;
   };
   assert.equal(parsed.windowId, 12);
-  assert.equal(parsed.firstNode.value, 'A1');
+  assert.equal(parsed.firstNode.value, 'Q1');
   assert.equal(parsed.firstNode.bounds?.width, 80);
   assert.match(parsed.foundRef, /^@[0-9a-f]+:e1$/);
   assert.deepEqual(parsed.foundVerbs, ['click', 'type']);
@@ -1138,7 +1138,7 @@ test('REPL exposes structured readNodes/find, preserves store() writes when a la
 
   // 2. store() writes survive a later throw in the same repl call!
   const threw = await runRepl(`
-    store("checkpoint", { sheet: "Controls", done: true });
+    store("checkpoint", { tab: "Summary", done: true });
     throw new Error("simulated step failure");
   `);
   assert.equal(threw.isError, true);
@@ -1146,5 +1146,5 @@ test('REPL exposes structured readNodes/find, preserves store() writes when a la
 
   const recovered = await runRepl(`return load("checkpoint");`);
   assert.equal(recovered.isError, false, recovered.text);
-  assert.deepEqual(JSON.parse(recovered.text), { sheet: 'Controls', done: true });
+  assert.deepEqual(JSON.parse(recovered.text), { tab: 'Summary', done: true });
 });

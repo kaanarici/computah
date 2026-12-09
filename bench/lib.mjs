@@ -26,18 +26,23 @@ export function summarize(samples) {
   };
 }
 
-/** Persistent low-overhead macOS witness checking frontmost app PID/name + pointer coordinates. */
+/** Persistent low-overhead macOS witness checking frontmost app PID/name + pointer coordinates.
+ *  Supports both point `snapshot()` and continuous 50 Hz `watch(fn)` to catch transient focus flickers. */
 export function startMacWitness() {
   if (process.platform !== 'darwin') {
     return {
       async snapshot() {
         return null;
       },
+      async watch(fn) {
+        const value = await fn();
+        return { value, focusStole: false, cursorMoved: false, samples: 0 };
+      },
       close() {},
     };
   }
   const py = [
-    'import sys, json, ctypes, ctypes.util',
+    'import sys, json, time, threading, ctypes',
     'from ctypes import c_void_p, c_double, Structure',
     'class CGPoint(Structure): _fields_ = [("x", c_double), ("y", c_double)]',
     'cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")',
@@ -58,7 +63,7 @@ export function startMacWitness() {
     'sel_pid = objc.sel_registerName(b"processIdentifier")',
     'sel_bid = objc.sel_registerName(b"bundleIdentifier")',
     'sel_utf8 = objc.sel_registerName(b"UTF8String")',
-    'for _ in sys.stdin:',
+    'def sample():',
     '    ev = cg.CGEventCreate(None)',
     '    pt = cg.CGEventGetLocation(ev) if ev else CGPoint(0, 0)',
     '    if ev: cf.CFRelease(ev)',
@@ -67,8 +72,38 @@ export function startMacWitness() {
     '    pid = msg_int(app, sel_pid) if app else -1',
     '    bid_ns = msg(app, sel_bid) if app else None',
     '    bid = msg_cstr(bid_ns, sel_utf8).decode("utf-8", "replace") if bid_ns else ""',
-    '    sys.stdout.write(json.dumps({"pid": pid, "bundleId": bid, "x": round(pt.x, 1), "y": round(pt.y, 1)}) + "\\n")',
-    '    sys.stdout.flush()',
+    '    return {"pid": pid, "bundleId": bid, "x": round(pt.x, 1), "y": round(pt.y, 1)}',
+    'stop_ev = threading.Event()',
+    'worker = None',
+    'state = {"base": None, "focusStole": False, "cursorMoved": False, "samples": 0}',
+    'def loop():',
+    '    base = state["base"]',
+    '    while not stop_ev.is_set():',
+    '        s = sample()',
+    '        state["samples"] += 1',
+    '        if base and s["pid"] != base["pid"]: state["focusStole"] = True',
+    '        if base and ((s["x"] - base["x"])**2 + (s["y"] - base["y"])**2) > 4.0: state["cursorMoved"] = True',
+    '        stop_ev.wait(0.02)',
+    'for raw in sys.stdin:',
+    '    cmd = raw.strip()',
+    '    if cmd == "start":',
+    '        stop_ev.clear()',
+    '        base = sample()',
+    '        state = {"base": base, "focusStole": False, "cursorMoved": False, "samples": 1}',
+    '        worker = threading.Thread(target=loop, daemon=True)',
+    '        worker.start()',
+    '        sys.stdout.write(json.dumps(base) + "\\n"); sys.stdout.flush()',
+    '    elif cmd == "stop":',
+    '        stop_ev.set()',
+    '        if worker: worker.join(timeout=1.0)',
+    '        end = sample()',
+    '        base = state["base"]',
+    '        state["samples"] += 1',
+    '        if base and end["pid"] != base["pid"]: state["focusStole"] = True',
+    '        if base and ((end["x"] - base["x"])**2 + (end["y"] - base["y"])**2) > 4.0: state["cursorMoved"] = True',
+    '        sys.stdout.write(json.dumps({"focusStole": state["focusStole"], "cursorMoved": state["cursorMoved"], "samples": state["samples"]}) + "\\n"); sys.stdout.flush()',
+    '    else:',
+    '        sys.stdout.write(json.dumps(sample()) + "\\n"); sys.stdout.flush()',
   ].join('\n');
 
   const proc = spawn('python3', ['-c', py], { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -84,12 +119,25 @@ export function startMacWitness() {
       if (next) next.resolve(JSON.parse(line));
     }
   });
+  const send = (cmd) =>
+    new Promise((resolve, reject) => {
+      waiters.push({ resolve, reject });
+      proc.stdin.write(`${cmd}\n`);
+    });
   return {
     snapshot() {
-      return new Promise((resolve, reject) => {
-        waiters.push({ resolve, reject });
-        proc.stdin.write('\n');
-      });
+      return send('snap');
+    },
+    async watch(fn) {
+      await send('start');
+      try {
+        const value = await fn();
+        const stats = await send('stop');
+        return { value, ...stats };
+      } catch (err) {
+        await send('stop').catch(() => {});
+        throw err;
+      }
     },
     close() {
       proc.kill();

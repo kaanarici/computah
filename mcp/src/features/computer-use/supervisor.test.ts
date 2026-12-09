@@ -472,7 +472,10 @@ test('P2-11: O(n) chunked Buffer NDJSON framing handles multi-MiB frames and spl
   assert.ok(reply.data.endsWith('🎉'));
 });
 
-test('P2-9: stageHelperBundle verifies codesign + Team ID BEFORE xattr, guards with exclusive lock, swaps symlink atomically, and surfaces rollback errors', async (t) => {
+test(
+  'P2-9: stageHelperBundle verifies codesign + Team ID BEFORE xattr, guards with exclusive lock, swaps symlink atomically, and surfaces rollback errors',
+  { skip: process.platform === 'win32' },
+  async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'lumen-stage-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const sourceBundle = join(dir, 'src.app');

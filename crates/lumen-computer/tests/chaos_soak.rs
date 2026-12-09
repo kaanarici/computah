@@ -971,8 +971,10 @@ struct Standalone {
 
 impl Standalone {
     fn spawn(home: &Path, args: &[&str]) -> Self {
+        #[allow(clippy::disallowed_methods, reason = "optional cross-compiled test binary override")]
+        let bin = std::env::var("LUMEN_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_lumen-computer").to_string());
         let mut child = check(
-            Command::new(env!("CARGO_BIN_EXE_lumen-computer"))
+            Command::new(bin)
                 .args(args)
                 .env_clear()
                 .env("HOME", home)

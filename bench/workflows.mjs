@@ -14,26 +14,30 @@ const mcp = startMcpClient(['--all-apps']);
 const strictCursor = args.includes('--strict-cursor');
 
 async function runWorkflow(name, fn) {
-  const before = await witness.snapshot();
   const t0 = performance.now();
   let passed = false;
   let detail = '';
+  let focusStole = false;
+  let cursorMoved = false;
+  let witnessSamples = 0;
   try {
-    detail = await fn();
+    const watched = await witness.watch(fn);
+    detail = watched.value;
+    focusStole = watched.focusStole;
+    cursorMoved = watched.cursorMoved;
+    witnessSamples = watched.samples;
     passed = true;
   } catch (err) {
     detail = err instanceof Error ? err.message : String(err);
   }
   const ms = Number((performance.now() - t0).toFixed(1));
-  const after = await witness.snapshot();
-  const focusStole = Boolean(before && after && before.pid !== after.pid);
-  const cursorMoved = Boolean(before && after && Math.hypot(before.x - after.x, before.y - after.y) > 2);
   return {
     name,
     passed: passed && !focusStole && (!strictCursor || !cursorMoved),
     ms,
     focusStole,
     cursorMoved,
+    witnessSamples,
     detail,
   };
 }

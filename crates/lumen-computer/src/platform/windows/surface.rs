@@ -20,7 +20,7 @@ use super::uia::{
     CachedWinElement, TreeWalk, WindowRoot, belongs_to_window, cached_children,
     element_from_handle_build_cache_resilient, is_disconnected_error, reset_uia, uia_with_cache,
 };
-use super::window::{self, owns_popup, verified_hwnd};
+use super::window::{self, owns_popup, pid_matches, uwp_core_window_pid, verified_hwnd};
 
 fn unproven(message: impl Into<String>) -> DriverError {
     DriverError::refused(RefusalCode::SurfaceIdentityUnproven, message)
@@ -29,6 +29,7 @@ fn unproven(message: impl Into<String>) -> DriverError {
 struct Search<'a> {
     surface: ObserveSurface,
     pid: u32,
+    core_pid: Option<u32>,
     focused_id: Option<&'a [i32]>,
     deadline: Instant,
     remaining: usize,
@@ -39,7 +40,7 @@ impl Search<'_> {
     fn matches(&self, el: &IUIAutomationElement, is_popup_root: bool, captionless: bool) -> bool {
         // SAFETY: All queried properties/patterns are included in the request.
         unsafe {
-            if el.CachedProcessId().ok().map(|id| id as u32) != Some(self.pid)
+            if !el.CachedProcessId().ok().is_some_and(|id| pid_matches(id as u32, self.pid, self.core_pid))
                 || !el.CachedIsOffscreen().is_ok_and(|offscreen| !offscreen.as_bool())
             {
                 return false;
@@ -208,9 +209,11 @@ pub(super) fn observe(
     } else {
         None
     };
+    let base_core_pid = uwp_core_window_pid(base_hwnd);
     let mut search = Search {
         surface,
         pid,
+        core_pid: base_core_pid,
         deadline,
         remaining: WINDOWS_UIA_CACHE_SPEC.max_nodes,
         focused_id: focused.as_ref().map(|(_, id)| id.as_slice()),
@@ -270,8 +273,9 @@ pub(super) fn observe(
     }
     let table_key = (pid, win.window_id);
     let mut id_table = take_id_table(table_key);
+    let core_pid = uwp_core_window_pid(hwnd);
     let (nodes, metas, used_ids, complete) = {
-        let mut walk = TreeWalk::new(&cache, &mut id_table, pid, deadline);
+        let mut walk = TreeWalk::new(&cache, &mut id_table, pid, core_pid, deadline);
         if walk.visit(&el, None, 0, &mut path, root_children_cached).is_none() {
             put_id_table(table_key, id_table);
             return Err(unproven("UIA root could not be pinned to the selected window"));

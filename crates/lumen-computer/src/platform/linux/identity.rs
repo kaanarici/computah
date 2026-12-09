@@ -932,20 +932,20 @@ mod tests {
             201,
             Some("/opt/electron/electron".into()),
             Some("electron".into()),
-            Some("Copperfield Mail".into()),
-            Some("Copperfield Mail".into()),
+            Some("MailClient".into()),
+            Some("MailClient".into()),
             false,
         );
         let chat = resolve_app_info(
             202,
             Some("/opt/electron/electron".into()),
             Some("electron".into()),
-            Some("Signal Quay Chat".into()),
-            Some("Signal Quay Chat".into()),
+            Some("TeamChat".into()),
+            Some("TeamChat".into()),
             false,
         );
-        assert_eq!(mail.app_id, "Copperfield Mail");
-        assert_eq!(chat.app_id, "Signal Quay Chat");
+        assert_eq!(mail.app_id, "MailClient");
+        assert_eq!(chat.app_id, "TeamChat");
     }
 
     #[test]
