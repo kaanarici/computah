@@ -1,0 +1,1110 @@
+//! Windows 10 1903+ / Windows 11 HWND, UI Automation and native input driver.
+
+#![allow(unsafe_code, reason = "isolated Windows Win32/UIA COM FFI")]
+
+mod capture;
+mod clipboard;
+mod contract;
+mod desktop;
+mod input;
+mod runtime_id;
+mod surface;
+mod uia;
+mod window;
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::thread::{self, JoinHandle};
+
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+use windows::Win32::System::Threading::{
+    GetCurrentThreadId, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, EnumWindows, GW_OWNER, GetForegroundWindow, GetMessageW, GetWindow, GetWindowTextW,
+    GetWindowThreadProcessId, HC_ACTION, HHOOK, IsIconic, IsWindowVisible, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
+    PM_NOREMOVE, PeekMessageW, PostQuitMessage, PostThreadMessageW, SetForegroundWindow, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN,
+};
+use windows::core::{BOOL, HRESULT, PCWSTR, PWSTR};
+
+use crate::driver::{ActionContext, DriverError, RevocationFence, SurfaceDriver};
+use crate::lease::WINDOW_MOVED_TOLERANCE_PT;
+use crate::platform::StartupEnv;
+use crate::platform::foreground_lease::{CrossAgentForegroundLease, ForegroundLeaseConfig};
+use crate::platform::planner::{WindowsDispatchPlan, WindowsTargetMeta, plan_windows_action};
+use crate::policy::plain_label;
+use crate::protocol::{
+    ActionKind, AppInfo, CapturedImage, DeliveryMode, DisplayInfo, ElementSummary, MouseButton, ObserveSurface,
+    PermissionStatus, PlatformCapabilities, Rect, WindowInfo, WindowOperation,
+};
+use crate::receipt::{ActionEffect, RefusalCode};
+use crate::tree::AxTree;
+
+use self::contract::WindowElementIdTable;
+use self::uia::{CachedWinElement, UiaOp};
+
+type EscapeCallback = Arc<dyn Fn(String) + Send + Sync>;
+type EscapeLatch = Arc<Mutex<Option<String>>>;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetModuleHandleW(name: PCWSTR) -> HINSTANCE;
+}
+
+struct EscapeHookState {
+    foreground_id: String,
+    triggered: AtomicBool,
+    active_fence: Mutex<Option<Weak<AtomicBool>>>,
+    escaped: EscapeLatch,
+}
+
+impl EscapeHookState {
+    fn trip_fence_nonblocking(&self) {
+        if let Ok(mut guard) = self.active_fence.try_lock()
+            && let Some(weak) = guard.take()
+            && let Some(flag) = weak.upgrade()
+        {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    fn trip_fence_blocking(&self) {
+        if let Ok(mut guard) = self.active_fence.lock()
+            && let Some(weak) = guard.take()
+            && let Some(flag) = weak.upgrade()
+        {
+            flag.store(true, Ordering::Release);
+        }
+    }
+}
+
+thread_local! {
+    static ACTIVE_ESCAPE_STATE: RefCell<Option<Arc<EscapeHookState>>> = const { RefCell::new(None) };
+}
+
+struct EscapeTlsGuard;
+
+impl Drop for EscapeTlsGuard {
+    fn drop(&mut self) {
+        ACTIVE_ESCAPE_STATE.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+struct HookGuard(HHOOK);
+
+impl Drop for HookGuard {
+    fn drop(&mut self) {
+        // SAFETY: Unhooks the WH_KEYBOARD_LL installed on this thread.
+        drop(unsafe { UnhookWindowsHookEx(self.0) });
+    }
+}
+
+extern "system" fn ll_keyboard_proc(n_code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    drop(catch_unwind(AssertUnwindSafe(|| {
+        let msg = wparam.0 as u32;
+        if n_code == HC_ACTION as i32 && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && lparam.0 != 0 {
+            // SAFETY: For HC_ACTION in WH_KEYBOARD_LL, lparam points to a valid KBDLLHOOKSTRUCT.
+            let info = unsafe { *(lparam.0 as *const KBDLLHOOKSTRUCT) };
+            // Only physical human Escape aborts; ignore synthetic injected Escape keys.
+            if !info.flags.contains(LLKHF_INJECTED) && info.vkCode == u32::from(VK_ESCAPE.0) {
+                ACTIVE_ESCAPE_STATE.with(|slot| {
+                    if let Ok(guard) = slot.try_borrow()
+                        && let Some(state) = guard.as_ref()
+                        && !state.triggered.swap(true, Ordering::AcqRel)
+                    {
+                        state.trip_fence_nonblocking();
+                        if let Ok(mut latch) = state.escaped.try_lock() {
+                            *latch = Some(state.foreground_id.clone());
+                        }
+                        // SAFETY: Wakes this thread's GetMessageW loop so it unhooks and runs escape_cb off-hook.
+                        unsafe { PostQuitMessage(0) };
+                    }
+                });
+            }
+        }
+    })));
+    // Never block Escape or any other key.
+    // SAFETY: Standard low-level hook chaining.
+    unsafe { CallNextHookEx(None, n_code, wparam, lparam) }
+}
+
+struct EscapeMonitor {
+    state: Arc<EscapeHookState>,
+    thread_id: u32,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl EscapeMonitor {
+    fn start(
+        foreground_id: &str,
+        escaped: EscapeLatch,
+        on_escape: Option<EscapeCallback>,
+    ) -> Result<Self, DriverError> {
+        let state = Arc::new(EscapeHookState {
+            foreground_id: foreground_id.to_string(),
+            triggered: AtomicBool::new(false),
+            active_fence: Mutex::new(None),
+            escaped,
+        });
+        let thread_state = Arc::clone(&state);
+        let (tx, rx) = mpsc::sync_channel::<Result<u32, String>>(1);
+        let handle = thread::Builder::new()
+            .name("computah-win-escape-hook".to_string())
+            .spawn(move || {
+                // Force creation of this thread's message queue before signaling ready.
+                let mut msg = MSG::default();
+                // SAFETY: Initializes the calling thread's Win32 message queue.
+                let _queued = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE) };
+
+                ACTIVE_ESCAPE_STATE.with(|slot| {
+                    *slot.borrow_mut() = Some(Arc::clone(&thread_state));
+                });
+                let _tls_guard = EscapeTlsGuard;
+
+                // SAFETY: Obtains the current module handle (or null) and installs WH_KEYBOARD_LL on this thread.
+                let hook = unsafe {
+                    let module = GetModuleHandleW(PCWSTR::null());
+                    let module_opt = (!module.0.is_null()).then_some(module);
+                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), module_opt, 0)
+                };
+                let hook = match hook {
+                    Ok(h) => h,
+                    Err(err) => {
+                        drop(tx.send(Err(format!("SetWindowsHookExW(WH_KEYBOARD_LL) failed: {err}"))));
+                        return;
+                    }
+                };
+                let hook_guard = HookGuard(hook);
+                // SAFETY: Returns this thread's Win32 ID for PostThreadMessageW(WM_QUIT).
+                let tid = unsafe { GetCurrentThreadId() };
+                if tx.send(Ok(tid)).is_err() {
+                    return;
+                }
+
+                // SAFETY: Standard Win32 message loop pumping WH_KEYBOARD_LL callbacks until WM_QUIT.
+                while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {}
+
+                // Unhook before notifying escape_cb so the hook is never left active.
+                drop(hook_guard);
+                drop(_tls_guard);
+
+                if thread_state.triggered.load(Ordering::Acquire) {
+                    thread_state.trip_fence_blocking();
+                    if let Ok(mut latch) = thread_state.escaped.lock() {
+                        *latch = Some(thread_state.foreground_id.clone());
+                    }
+                    if let Some(cb) = on_escape {
+                        let fg_id = thread_state.foreground_id.clone();
+                        // Run callback on a fresh thread so `leave_foreground` can join cleanly without deadlock.
+                        drop(thread::Builder::new().name("computah-win-escape-cb".to_string()).spawn(move || cb(fg_id)));
+                    }
+                }
+            })
+            .map_err(|err| DriverError::new(format!("failed to spawn Windows Escape monitor thread: {err}")))?;
+
+        match rx.recv() {
+            Ok(Ok(thread_id)) => Ok(Self { state, thread_id, thread: Some(handle) }),
+            Ok(Err(message)) => {
+                drop(handle.join());
+                Err(DriverError::refused(RefusalCode::BackgroundUnavailable, message))
+            }
+            Err(_) => {
+                drop(handle.join());
+                Err(DriverError::new("Windows Escape monitor thread exited before installing hook"))
+            }
+        }
+    }
+
+    fn attach_fence(&self, fence: &RevocationFence) {
+        if self.state.triggered.load(Ordering::Acquire) {
+            fence.revoke();
+            return;
+        }
+        if let Ok(mut guard) = self.state.active_fence.lock() {
+            *guard = Some(fence.downgrade());
+        }
+        if self.state.triggered.load(Ordering::Acquire) {
+            fence.revoke();
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(handle) = self.thread.take() {
+            // SAFETY: Signals the dedicated Escape hook thread to exit its GetMessageW pump.
+            drop(unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) });
+            if thread::current().id() != handle.thread().id() {
+                drop(handle.join());
+            }
+        }
+    }
+}
+
+impl Drop for EscapeMonitor {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct ForegroundReservation {
+    id: String,
+    generation: u64,
+    prior: Option<(u64, u32)>,
+    activated: Option<(u64, u32)>,
+    escape_monitor: EscapeMonitor,
+    _cross_agent: CrossAgentForegroundLease,
+}
+
+#[derive(Default)]
+struct ForegroundSlot {
+    generation: u64,
+    active: Option<ForegroundReservation>,
+    retired: VecDeque<String>,
+}
+
+impl ForegroundSlot {
+    fn retire(&mut self, foreground_id: &str) -> Option<ForegroundReservation> {
+        if !self.retired.iter().any(|id| id == foreground_id) {
+            if self.retired.len() >= 64 {
+                self.retired.pop_front();
+            }
+            self.retired.push_back(foreground_id.to_string());
+        }
+        if self.active.as_ref().is_some_and(|r| r.id == foreground_id) { self.active.take() } else { None }
+    }
+}
+
+struct RetainedWinSnapshot {
+    pid: u32,
+    window_id: u64,
+    elements: HashMap<u32, CachedWinElement>,
+}
+
+const MAX_WINDOWS_ID_TABLES: usize = 64;
+
+#[derive(Default)]
+struct WinIdTableStore {
+    unlease_epochs: HashMap<u32, u64>,
+    tables: HashMap<(u32, u64), WindowElementIdTable>,
+}
+
+impl WinIdTableStore {
+    fn epoch(&self, pid: u32) -> u64 {
+        self.unlease_epochs.get(&pid).copied().unwrap_or(0)
+    }
+
+    fn take(&mut self, key: (u32, u64)) -> (u64, WindowElementIdTable) {
+        let epoch = self.epoch(key.0);
+        let table = self.tables.remove(&key).unwrap_or_default();
+        (epoch, table)
+    }
+
+    fn put_if_live(&mut self, key: (u32, u64), start_epoch: u64, table: WindowElementIdTable) {
+        if self.epoch(key.0) != start_epoch {
+            return;
+        }
+        if self.tables.len() >= MAX_WINDOWS_ID_TABLES
+            && !self.tables.contains_key(&key)
+            && let Some(evict_key) = self.tables.keys().next().copied()
+        {
+            self.tables.remove(&evict_key);
+        }
+        self.tables.insert(key, table);
+    }
+
+    fn on_app_unleased(&mut self, pid: u32) {
+        let entry = self.unlease_epochs.entry(pid).or_insert(0);
+        *entry = entry.saturating_add(1);
+        self.tables.retain(|&(p, _), _| p != pid);
+    }
+}
+
+pub struct WindowsDriver {
+    foreground_lease_cfg: ForegroundLeaseConfig,
+    foreground: Mutex<ForegroundSlot>,
+    escaped: EscapeLatch,
+    escape_callback: Mutex<Option<EscapeCallback>>,
+    element_metas: Mutex<HashMap<String, RetainedWinSnapshot>>,
+    element_id_tables: Mutex<WinIdTableStore>,
+}
+
+impl WindowsDriver {
+    #[must_use]
+    pub fn new(env: &StartupEnv) -> Self {
+        Self {
+            foreground_lease_cfg: env.foreground_lease_config(),
+            foreground: Mutex::new(ForegroundSlot::default()),
+            escaped: Arc::default(),
+            escape_callback: Mutex::new(None),
+            element_metas: Mutex::new(HashMap::new()),
+            element_id_tables: Mutex::new(WinIdTableStore::default()),
+        }
+    }
+}
+
+impl Drop for WindowsDriver {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.foreground.lock()
+            && let Some(mut reservation) = guard.active.take()
+        {
+            reservation.escape_monitor.stop();
+        }
+    }
+}
+
+fn as_effect(err: DriverError) -> ActionEffect {
+    ActionEffect::refused(err.refusal.unwrap_or(RefusalCode::BackgroundUnavailable), err.message)
+}
+
+#[repr(C)]
+struct OsVersion {
+    size: u32,
+    major: u32,
+    minor: u32,
+    build: u32,
+    platform: u32,
+    service_pack: [u16; 128],
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn RtlGetVersion(version: *mut OsVersion) -> i32;
+}
+
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmGetWindowAttribute(hwnd: HWND, attribute: u32, value: *mut u32, size: u32) -> HRESULT;
+}
+
+#[link(name = "shcore")]
+unsafe extern "system" {
+    fn GetDpiForMonitor(hmonitor: HMONITOR, dpi_type: u32, dpi_x: *mut u32, dpi_y: *mut u32) -> HRESULT;
+}
+
+fn os_version() -> Option<OsVersion> {
+    let mut version = OsVersion {
+        size: size_of::<OsVersion>() as u32,
+        major: 0,
+        minor: 0,
+        build: 0,
+        platform: 0,
+        service_pack: [0; 128],
+    };
+    // SAFETY: The stack output uses the OSVERSIONINFOW C layout and declares its size.
+    (unsafe { RtlGetVersion(&mut version) } == 0).then_some(version)
+}
+
+fn is_cloaked(hwnd: HWND) -> bool {
+    const DWMWA_CLOAKED: u32 = 14;
+    let mut cloaked = 0;
+    // SAFETY: DWMWA_CLOAKED writes one DWORD to the writable buffer.
+    let result = unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked, size_of::<u32>() as u32) };
+    result.is_ok() && cloaked != 0
+}
+
+fn query_process_identity(pid: u32) -> Option<(String, u64)> {
+    if pid == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; 32_768];
+    let mut len = buf.len() as u32;
+    // SAFETY: Both queries use the same owned process handle and writable buffers. Close it after both.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let path = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
+        let times = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
+        drop(CloseHandle(handle));
+        if path.is_err() || times.is_err() || len == 0 {
+            return None;
+        }
+        let creation = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+        let path = String::from_utf16(buf.get(..len as usize)?).ok()?;
+        Some((path, creation))
+    }
+}
+
+impl SurfaceDriver for WindowsDriver {
+    fn platform_name(&self) -> &'static str {
+        "windows"
+    }
+
+    fn minimum_os(&self) -> &'static str {
+        contract::MIN_WINDOWS_OS_VERSION
+    }
+
+    fn supported_os(&self) -> bool {
+        os_version().is_some_and(|v| contract::is_supported_windows_build(v.major, v.build))
+    }
+
+    fn capabilities(&self) -> PlatformCapabilities {
+        PlatformCapabilities {
+            platform: "windows".to_string(),
+            os_version: os_version()
+                .map_or_else(|| "unknown".to_string(), |v| format!("{}.{}.{}", v.major, v.minor, v.build)),
+            background_semantic_ax: true,
+            background_input_routing: true,
+            foreground_input_lock: false,
+            occlusion_proof_capture: true,
+            human_activity_yield: false,
+            binary_signature_pinning: false,
+            self_disclaim_available: false,
+            optional_spi_focus_preserve: false,
+            optional_spi_window_location: false,
+        }
+    }
+
+    fn permissions(&self) -> PermissionStatus {
+        PermissionStatus {
+            accessibility_trusted: true,
+            screen_recording_trusted: true,
+            input_monitoring_trusted: false,
+            screen_locked: desktop::screen_locked(),
+            secure_input_active: false,
+            responsible_self: true,
+        }
+    }
+
+    fn list_apps(&self) -> Result<Vec<AppInfo>, DriverError> {
+        let windows = self.list_windows(None)?;
+        let mut by_key: HashMap<(u32, Option<String>), AppInfo> = HashMap::new();
+        for win in windows {
+            let identity = query_process_identity(win.pid);
+            let exe_stem = identity
+                .as_ref()
+                .and_then(|(path, _)| Path::new(path).file_stem())
+                .and_then(|n| n.to_str())
+                .map(ToString::to_string);
+            // UWP / WinUI apps share a single `ApplicationFrameHost.exe` process; expose each
+            // titled window under its own display name while keeping the host PID/identity intact.
+            let uwp_title = exe_stem
+                .as_deref()
+                .filter(|s| s.eq_ignore_ascii_case("ApplicationFrameHost"))
+                .and_then(|_| (!win.title.is_empty()).then(|| win.title.clone()));
+            let key = (win.pid, uwp_title.clone());
+            let entry = by_key.entry(key).or_insert_with(|| {
+                let code_identity = identity.as_ref().map(|(path, creation)| format!("{path}@{creation}"));
+                let exe_path = identity.map(|(path, _)| path);
+                let exe_file = exe_path
+                    .as_deref()
+                    .and_then(|p| Path::new(p).file_name())
+                    .and_then(|n| n.to_str())
+                    .map(ToString::to_string);
+                let app_id = if let Some(ref title) = uwp_title {
+                    format!("uwp:{}", title.to_ascii_lowercase().replace(' ', "-"))
+                } else {
+                    exe_file.unwrap_or_else(|| format!("pid-{}", win.pid))
+                };
+                let name = uwp_title
+                    .or_else(|| exe_stem.filter(|s| !s.is_empty()))
+                    .or_else(|| (!win.title.is_empty()).then(|| win.title.clone()))
+                    .unwrap_or_else(|| format!("process-{}", win.pid));
+                AppInfo {
+                    app_id,
+                    name,
+                    pid: win.pid,
+                    bundle_path: exe_path,
+                    code_identity,
+                    active: win.focused,
+                    hidden: win.minimized,
+                }
+            });
+            entry.active |= win.focused;
+            entry.hidden &= win.minimized;
+        }
+        let mut apps: Vec<AppInfo> = by_key.into_values().collect();
+        apps.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(apps)
+    }
+
+    fn list_displays(&self) -> Result<Vec<DisplayInfo>, DriverError> {
+        const MONITORINFOF_PRIMARY: u32 = 1;
+        let _physical_pixels = window::PhysicalPixels::enter()?;
+        struct DisplayEnumCtx {
+            next_id: u32,
+            out: Vec<DisplayInfo>,
+        }
+        extern "system" fn monitor_proc(hmon: HMONITOR, _hdc: HDC, _rect: *mut RECT, lparam: LPARAM) -> BOOL {
+            catch_unwind(AssertUnwindSafe(|| {
+                // SAFETY: `lparam` points to stack-owned `DisplayEnumCtx` alive during `EnumDisplayMonitors`.
+                let ctx = unsafe { &mut *(lparam.0 as *mut DisplayEnumCtx) };
+                let mut info = MONITORINFO {
+                    cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(0),
+                    ..Default::default()
+                };
+                // SAFETY: Pure Win32 monitor query on enumerated `hmon`.
+                if unsafe { GetMonitorInfoW(hmon, &raw mut info).as_bool() } {
+                    let r = info.rcMonitor;
+                    let w = info.rcWork;
+                    let mut dpi_x: u32 = 0;
+                    let mut dpi_y: u32 = 0;
+                    // SAFETY: MDT_EFFECTIVE_DPI (0) writes effective X/Y DPI for the enumerated monitor.
+                    let scale = if unsafe { GetDpiForMonitor(hmon, 0, &mut dpi_x, &mut dpi_y) }.is_ok() && dpi_x > 0 {
+                        f64::from(dpi_x) / 96.0
+                    } else {
+                        1.0
+                    };
+                    ctx.next_id = ctx.next_id.saturating_add(1);
+                    ctx.out.push(DisplayInfo {
+                        display_id: ctx.next_id,
+                        bounds: Rect {
+                            x: f64::from(r.left),
+                            y: f64::from(r.top),
+                            width: f64::from(r.right - r.left),
+                            height: f64::from(r.bottom - r.top),
+                        },
+                        visible_bounds: Rect {
+                            x: f64::from(w.left),
+                            y: f64::from(w.top),
+                            width: f64::from(w.right - w.left),
+                            height: f64::from(w.bottom - w.top),
+                        },
+                        scale,
+                        is_main: (info.dwFlags & MONITORINFOF_PRIMARY) != 0,
+                    });
+                }
+                BOOL(1)
+            }))
+            .unwrap_or(BOOL(0))
+        }
+        let mut ctx = DisplayEnumCtx { next_id: 0, out: Vec::new() };
+        // SAFETY: `EnumDisplayMonitors` synchronously invokes `monitor_proc` with stack-pinned `&mut ctx`.
+        let _ok = unsafe { EnumDisplayMonitors(None, None, Some(monitor_proc), LPARAM((&raw mut ctx) as isize)).as_bool() };
+        ctx.out.sort_by(|a, b| b.is_main.cmp(&a.is_main).then(a.display_id.cmp(&b.display_id)));
+        Ok(ctx.out)
+    }
+
+    fn list_windows(&self, filter_pid: Option<u32>) -> Result<Vec<WindowInfo>, DriverError> {
+        let _physical_pixels = window::PhysicalPixels::enter()?;
+        struct EnumCtx {
+            filter_pid: Option<u32>,
+            fg_hwnd: isize,
+            out: Vec<WindowInfo>,
+        }
+
+        extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            catch_unwind(AssertUnwindSafe(|| visit_window(hwnd, lparam))).unwrap_or(BOOL(0))
+        }
+
+        fn visit_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            // SAFETY: `lparam` points to stack-owned `EnumCtx` alive for duration of `EnumWindows`.
+            let ctx = unsafe { &mut *(lparam.0 as *mut EnumCtx) };
+            // SAFETY: Pure Win32 window queries on enumerated HWND.
+            unsafe {
+                if !IsWindowVisible(hwnd).as_bool() || is_cloaked(hwnd) {
+                    return BOOL(1);
+                }
+                let mut pid: u32 = 0;
+                if GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0 || pid == 0 {
+                    return BOOL(1);
+                }
+                if let Some(want) = ctx.filter_pid
+                    && pid != want
+                {
+                    return BOOL(1);
+                }
+                let Some(bounds) = window::bounds(hwnd) else { return BOOL(1) };
+                let mut title_buf = [0u16; 241];
+                let copied = GetWindowTextW(hwnd, &mut title_buf) as usize;
+                let title = title_buf
+                    .get(..copied)
+                    .map_or_else(String::new, |text| plain_label(&String::from_utf16_lossy(text), 120));
+                let minimized = IsIconic(hwnd).as_bool();
+                let raw_hwnd = hwnd.0 as isize;
+                let owned = GetWindow(hwnd, GW_OWNER).is_ok();
+                ctx.out.push(WindowInfo {
+                    window_id: hwnd.0 as usize as u64,
+                    pid,
+                    title,
+                    bounds,
+                    focused: raw_hwnd == ctx.fg_hwnd,
+                    selectable: !minimized,
+                    minimized,
+                    off_space: false,
+                    on_screen: !minimized,
+                    layer: i32::from(owned),
+                });
+            }
+            BOOL(1)
+        }
+
+        // SAFETY: GetForegroundWindow takes no pointers.
+        let fg_hwnd = unsafe { GetForegroundWindow().0 as isize };
+        let mut ctx = EnumCtx { filter_pid, fg_hwnd, out: Vec::new() };
+        // SAFETY: `enum_proc` receives valid pointer to `ctx` for synchronous EnumWindows call.
+        unsafe { EnumWindows(Some(enum_proc), LPARAM((&raw mut ctx) as isize)) }
+            .map_err(|err| DriverError::new(format!("EnumWindows failed: {err}")))?;
+        Ok(ctx.out)
+    }
+
+    fn window_bounds(&self, pid: u32, window_id: u64) -> Result<Option<Rect>, DriverError> {
+        let _physical_pixels = window::PhysicalPixels::enter()?;
+        Ok(window::verified_hwnd(window_id, pid).ok().and_then(window::bounds))
+    }
+
+    fn verify_app_identity(&self, app: &AppInfo) -> Result<(), RefusalCode> {
+        let (path, creation) = query_process_identity(app.pid).ok_or(RefusalCode::AppIdentityChanged)?;
+        if app.bundle_path.as_deref() == Some(&path)
+            && app.code_identity.as_deref() == Some(format!("{path}@{creation}").as_str())
+        {
+            Ok(())
+        } else {
+            Err(RefusalCode::AppIdentityChanged)
+        }
+    }
+
+    fn human_interacted_since(&self, _pid: u32, _window_id: u64, _since_epoch_ms: u64) -> bool {
+        false
+    }
+
+    fn observe_tree(
+        &self,
+        pid: u32,
+        window_id: Option<u64>,
+        whole: bool,
+        max_chars: usize,
+        snapshot_slot: &str,
+    ) -> Result<AxTree, DriverError> {
+        self.observe_surface_tree(
+            pid,
+            window_id,
+            window_id.is_some(),
+            ObserveSurface::Window,
+            whole,
+            max_chars,
+            snapshot_slot,
+        )
+    }
+
+    fn observe_surface_tree(
+        &self,
+        pid: u32,
+        window_id: Option<u64>,
+        _explicit_window: bool,
+        surface: ObserveSurface,
+        whole: bool,
+        _max_chars: usize,
+        snapshot_slot: &str,
+    ) -> Result<AxTree, DriverError> {
+        desktop::require_unlocked()?;
+        let _physical_pixels = window::PhysicalPixels::enter()?;
+        let start_epoch = std::cell::Cell::new(0u64);
+        let (tree, metas) = surface::observe(
+            pid,
+            window_id,
+            surface,
+            whole,
+            self.list_windows(Some(pid))?,
+            |key| {
+                let (epoch, table) = self
+                    .element_id_tables
+                    .lock()
+                    .ok()
+                    .map(|mut store| store.take(key))
+                    .unwrap_or_else(|| (0, WindowElementIdTable::default()));
+                start_epoch.set(epoch);
+                table
+            },
+            |(p, wid)| {
+                let mut ids = HashSet::new();
+                if let Ok(snaps) = self.element_metas.lock() {
+                    for snap in snaps.values() {
+                        if snap.pid == p && snap.window_id == wid {
+                            ids.extend(snap.elements.keys().copied());
+                        }
+                    }
+                }
+                ids
+            },
+            |key, table| {
+                if let Ok(mut store) = self.element_id_tables.lock() {
+                    store.put_if_live(key, start_epoch.get(), table);
+                }
+            },
+        )?;
+        self.element_metas
+            .lock()
+            .map_err(|_| DriverError::new("Windows snapshot lock poisoned"))?
+            .insert(snapshot_slot.to_string(), RetainedWinSnapshot { pid, window_id: tree.window_id, elements: metas });
+        Ok(tree)
+    }
+
+    fn capture_window(&self, pid: u32, window_id: u64, max_side: u32) -> Result<CapturedImage, DriverError> {
+        capture::capture(pid, window_id, max_side)
+    }
+
+    fn preflight_action(&self, ctx: &ActionContext<'_>) -> Result<(), DriverError> {
+        desktop::require_unlocked()?;
+        if let ActionKind::PressKey { chord, .. } = ctx.kind
+            && let Some(reason) = contract::refused_windows_chord(chord, ctx.delivery_mode)
+        {
+            return Err(DriverError::refused(RefusalCode::BlockedKeyChord, reason));
+        }
+        if ctx.delivery_mode == DeliveryMode::Background {
+            match ctx.kind {
+                ActionKind::Paste { .. } | ActionKind::TypeText { .. } => {
+                    return Err(DriverError::refused(
+                        RefusalCode::UnsupportedPlatform,
+                        "Windows text entry is foreground-only",
+                    ));
+                }
+                ActionKind::PressKey { .. }
+                | ActionKind::Drag { .. }
+                | ActionKind::Hover { .. }
+                | ActionKind::WindowOp { operation: WindowOperation::Raise | WindowOperation::Restore } => {
+                    return Err(DriverError::refused(
+                        RefusalCode::BackgroundUnavailable,
+                        "action requires Windows foreground delivery",
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn perform_action(&self, ctx: &ActionContext<'_>) -> ActionEffect {
+        // Attach the foreground fence to our active Escape monitor so a physical Escape press
+        // revokes the in-flight action immediately. Fail closed if no matching reservation is live.
+        if let Some(fg_id) = ctx.fence.foreground_id() {
+            let attached = self.foreground.lock().ok().is_some_and(|slot| match slot.active.as_ref() {
+                Some(res) if res.id == fg_id => {
+                    res.escape_monitor.attach_fence(ctx.fence);
+                    true
+                }
+                _ => false,
+            });
+            if !attached {
+                ctx.fence.revoke();
+            }
+        }
+        self.act(ctx).unwrap_or_else(|effect| effect)
+    }
+
+    fn enter_foreground(&self, foreground_id: &str, _reason: &str) -> Result<(), DriverError> {
+        let cross_agent = CrossAgentForegroundLease::acquire_with_config(&self.foreground_lease_cfg, foreground_id)?;
+        // SAFETY: Gets the previous foreground HWND and its PID for conditional restoration.
+        let prior = unsafe {
+            let hwnd = GetForegroundWindow();
+            let mut pid = 0;
+            (GetWindowThreadProcessId(hwnd, Some(&mut pid)) != 0).then_some((hwnd.0 as usize as u64, pid))
+        };
+        let on_escape = self.escape_callback.lock().ok().and_then(|g| g.clone());
+        let escape_monitor = EscapeMonitor::start(foreground_id, Arc::clone(&self.escaped), on_escape)?;
+        let mut reservation = ForegroundReservation {
+            id: foreground_id.to_string(),
+            generation: 0,
+            prior,
+            activated: None,
+            escape_monitor,
+            _cross_agent: cross_agent,
+        };
+        let outcome = match self.foreground.lock() {
+            Ok(mut slot) => {
+                if slot.retired.iter().any(|id| id == foreground_id) {
+                    Err(reservation)
+                } else {
+                    slot.generation = slot.generation.saturating_add(1);
+                    reservation.generation = slot.generation;
+                    Ok(slot.active.replace(reservation))
+                }
+            }
+            Err(_) => Err(reservation),
+        };
+        match outcome {
+            Err(mut stale_self) => {
+                stale_self.escape_monitor.stop();
+                Err(DriverError::refused(
+                    RefusalCode::LeaseRevoked,
+                    format!("foreground reservation {foreground_id} was already retired before hook install"),
+                ))
+            }
+            Ok(replaced) => {
+                if let Some(mut stale) = replaced {
+                    stale.escape_monitor.stop();
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn activate_foreground_app(&self, foreground_id: &str, pid: u32, window_id: Option<u64>) {
+        let is_live = || {
+            self.foreground.lock().ok().is_some_and(|slot| slot.active.as_ref().is_some_and(|r| r.id == foreground_id))
+        };
+        if !is_live() {
+            return;
+        }
+        let target_hwnd = match window_id {
+            Some(wid) => window::verified_hwnd(wid, pid).ok(),
+            None => self.list_windows(Some(pid)).ok().and_then(|windows| {
+                let best = windows
+                    .iter()
+                    .filter(|w| w.layer == 0)
+                    .max_by_key(|w| (w.selectable, w.focused))
+                    .or_else(|| windows.first())?;
+                window::verified_hwnd(best.window_id, pid).ok()
+            }),
+        };
+        let Some(hwnd) = target_hwnd else {
+            return;
+        };
+        if window::activate_hwnd(hwnd, pid, is_live)
+            && let Ok(mut slot) = self.foreground.lock()
+            && let Some(reservation) = slot.active.as_mut().filter(|r| r.id == foreground_id)
+        {
+            reservation.activated = Some((hwnd.0 as usize as u64, pid));
+        }
+    }
+
+    fn leave_foreground(&self, foreground_id: &str) {
+        let owned = self.foreground.lock().ok().and_then(|mut slot| slot.retire(foreground_id));
+        if let Some(mut reservation) = owned {
+            reservation.escape_monitor.stop();
+            // Do not steal focus from a newer foreground reservation that activated while the old
+            // monitor thread was joining.
+            let superseded = self
+                .foreground
+                .lock()
+                .ok()
+                .is_none_or(|slot| slot.active.is_some() || slot.generation != reservation.generation);
+            if !superseded
+                && let (Some((prior_id, prior_pid)), Some((active_id, active_pid))) =
+                    (reservation.prior, reservation.activated)
+                && prior_id != active_id
+                && let Ok(active) = window::verified_hwnd(active_id, active_pid)
+                && let Ok(prior) = window::verified_hwnd(prior_id, prior_pid)
+                && window::is_foreground_for(active, active_pid)
+            {
+                // SAFETY: Restore only if no newer reservation took over and foreground is still on `active`.
+                let _activated = unsafe { SetForegroundWindow(prior) };
+            }
+        }
+    }
+
+    fn set_escape_callback(&self, callback: EscapeCallback) {
+        if let Ok(mut guard) = self.escape_callback.lock() {
+            *guard = Some(callback);
+        }
+    }
+
+    fn take_escape_triggered(&self) -> Option<String> {
+        self.escaped.lock().ok().and_then(|mut latch| latch.take())
+    }
+
+    fn on_app_unleased(&self, pid: u32) {
+        if let Ok(mut store) = self.element_id_tables.lock() {
+            store.on_app_unleased(pid);
+        }
+        if let Ok(mut snaps) = self.element_metas.lock() {
+            snaps.retain(|_, snap| snap.pid != pid);
+        }
+    }
+
+    fn inherit_snapshot_handles(&self, from_slot: &str, to_slot: &str) {
+        if let Ok(mut guard) = self.element_metas.lock() {
+            let copied = guard.get(from_slot).map(|src| (src.pid, src.window_id, src.elements.clone()));
+            if let Some((pid, window_id, items)) = copied
+                && !items.is_empty()
+            {
+                let dst = guard.entry(to_slot.to_string()).or_insert_with(|| RetainedWinSnapshot {
+                    pid,
+                    window_id,
+                    elements: HashMap::new(),
+                });
+                for (id, el) in items {
+                    dst.elements.entry(id).or_insert(el);
+                }
+            }
+        }
+    }
+
+    fn release_snapshot(&self, snapshot_slot: &str) {
+        if let Ok(mut guard) = self.element_metas.lock() {
+            guard.remove(snapshot_slot);
+        }
+    }
+}
+
+impl WindowsDriver {
+    fn act(&self, ctx: &ActionContext<'_>) -> Result<ActionEffect, ActionEffect> {
+        ctx.fence.check()?;
+        self.preflight_action(ctx).map_err(as_effect)?;
+        let _physical_pixels = window::PhysicalPixels::enter().map_err(as_effect)?;
+        let pid = ctx.lease.app.pid;
+        let id = ctx.snapshot.window_id;
+        let hwnd = window::verified_hwnd(id, pid).map_err(as_effect)?;
+        if window::bounds(hwnd).is_none_or(|b| b.moved_beyond(&ctx.snapshot.window_bounds, WINDOW_MOVED_TOLERANCE_PT)) {
+            return Err(ActionEffect::refused(RefusalCode::WindowMoved, "HWND moved after observation"));
+        }
+        let activated = || {
+            if let Some(foreground_id) = ctx.fence.foreground_id()
+                && let Ok(mut slot) = self.foreground.lock()
+                && let Some(reservation) = slot.active.as_mut().filter(|r| r.id == foreground_id)
+            {
+                reservation.activated = Some((id, pid));
+            }
+        };
+        if let ActionKind::WindowOp { operation } = ctx.kind {
+            let result = window::perform(hwnd, ctx, operation);
+            if matches!(operation, WindowOperation::Raise | WindowOperation::Restore)
+                && window::is_foreground_for(hwnd, pid)
+            {
+                activated();
+            }
+            return Ok(result);
+        }
+        // SAFETY: Reads current visibility and minimized state for the verified HWND.
+        if unsafe { IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() } {
+            return Err(ActionEffect::refused(RefusalCode::BackgroundUnavailable, "HWND is hidden or minimized"));
+        }
+        let cache = |summary: Option<&ElementSummary>| -> Result<Option<CachedWinElement>, ActionEffect> {
+            let Some(summary) = summary else { return Ok(None) };
+            let result = self.element_metas.lock().ok().and_then(|metas| {
+                metas
+                    .get(&ctx.snapshot.snapshot_id)
+                    .and_then(|snapshot| snapshot.elements.get(&summary.element_id))
+                    .cloned()
+            });
+            result.map(Some).ok_or_else(|| {
+                ActionEffect::refused(
+                    RefusalCode::StaleElement,
+                    "target UIA identity was not retained for this snapshot",
+                )
+            })
+        };
+        let primary = cache(ctx.resolved_element)?;
+        let secondary = cache(ctx.secondary_element)?;
+        let mut uia = uia::cached_uia().map_err(as_effect)?;
+        // Verify persistent COM/UIA connectivity before resolving or mutating; transparently reconnect once on disconnect.
+        let _root_probe = uia::element_from_handle_resilient(&mut uia, hwnd).map_err(|_| {
+            ActionEffect::refused(RefusalCode::BackgroundUnavailable, "cannot resolve the UIA window root")
+        })?;
+        let uia = &uia;
+
+        let dispatch = |op: UiaOp<'_>, element_id: u32| -> Result<ActionEffect, ActionEffect> {
+            let element = uia::resolve_target(uia, hwnd, pid, primary.as_ref())?;
+            let root = uia::WindowRoot::new(uia, hwnd, pid)?;
+            Ok(uia::dispatch(&root, &element, element_id, op, ctx.delivery_mode, ctx.fence))
+        };
+
+        // Stateful or explicitly named semantic actions do not map to keyboard/mouse input.
+        match ctx.kind {
+            ActionKind::SetChecked { target, checked } => return dispatch(UiaOp::Check(*checked), target.element_id),
+            ActionKind::SetExpanded { target, expanded } => {
+                return dispatch(UiaOp::Expand(*expanded), target.element_id);
+            }
+            ActionKind::SelectText { target, text, prefix, suffix, mode } => {
+                return dispatch(
+                    UiaOp::SelectText {
+                        text,
+                        prefix: prefix.as_deref(),
+                        suffix: suffix.as_deref(),
+                        mode: *mode,
+                    },
+                    target.element_id,
+                );
+            }
+            ActionKind::SetValue { target, value } => return dispatch(UiaOp::SetValue(value), target.element_id),
+            ActionKind::SelectOption { target, value } => {
+                if primary.as_ref().is_some_and(|p| p.supports_value) {
+                    return dispatch(UiaOp::SetValue(value), target.element_id);
+                }
+                return Err(ActionEffect::refused(
+                    RefusalCode::BackgroundUnavailable,
+                    "target exposes no UIA ValuePattern for select_option; click to open options and pick directly",
+                ));
+            }
+            ActionKind::SecondaryAction { target, action_name } => match action_name.as_str() {
+                "select" => return dispatch(UiaOp::Select, target.element_id),
+                "invoke" => return dispatch(UiaOp::Invoke, target.element_id),
+                _ => return Err(ActionEffect::refused(RefusalCode::InvalidAction, "unknown Windows UIA action")),
+            },
+            ActionKind::Click { button: MouseButton::Left, click_count: 1, modifiers, .. }
+                if ctx.delivery_mode == DeliveryMode::Background && modifiers.is_empty() =>
+            {
+                if let (Some(el), Some(p)) = (ctx.resolved_element, &primary)
+                    && p.supports_select
+                    && !p.supports_toggle
+                    && !p.supports_invoke
+                {
+                    return dispatch(UiaOp::Select, el.element_id);
+                }
+            }
+            _ => {}
+        }
+
+        let mut meta = WindowsTargetMeta {
+            pid,
+            hwnd: id,
+            window_bounds: ctx.snapshot.window_bounds,
+            is_minimized: false,
+            is_occluded: true,
+            is_uwp_or_winui3: true,
+            is_password: primary.as_ref().is_some_and(|c| c.is_password),
+            element_id: ctx.resolved_element.map(|e| e.element_id),
+            supports_invoke: primary.as_ref().is_some_and(|c| c.supports_invoke),
+            supports_value: primary.as_ref().is_some_and(|c| c.supports_value),
+            supports_toggle: primary.as_ref().is_some_and(|c| c.supports_toggle),
+            supports_scroll: primary.as_ref().is_some_and(|c| c.supports_scroll),
+        };
+        let plan =
+            |meta: &WindowsTargetMeta| plan_windows_action(meta, ctx.delivery_mode, ctx.kind, ctx.resolved_point);
+        let mut planned = plan(&meta);
+        if matches!(planned, WindowsDispatchPlan::Refuse { code: RefusalCode::BackgroundUnavailable, .. })
+            && ctx.delivery_mode == DeliveryMode::Background
+            && matches!(ctx.kind, ActionKind::Click {
+                button: MouseButton::Left, click_count: 1, modifiers, ..
+            } if modifiers.is_empty())
+            && let Ok(point) = input::screen_point(ctx.resolved_point, ctx.snapshot.window_bounds)
+            && input::legacy_click_target(hwnd, ctx, uia, point)
+        {
+            meta.is_occluded = false;
+            meta.is_uwp_or_winui3 = false;
+            planned = plan(&meta);
+        }
+        let resolve = |cached: Option<&CachedWinElement>| {
+            cached.map(|el| uia::resolve_target(uia, hwnd, pid, Some(el))).transpose()
+        };
+        match planned {
+            WindowsDispatchPlan::Refuse { code, reason } => Err(ActionEffect::refused(code, reason)),
+            WindowsDispatchPlan::BackgroundUiaInvoke { element_id, .. } => dispatch(UiaOp::Invoke, element_id),
+            WindowsDispatchPlan::BackgroundUiaToggle { element_id, .. } => dispatch(UiaOp::Toggle, element_id),
+            WindowsDispatchPlan::BackgroundUiaScroll { element_id, .. } => {
+                let ActionKind::Scroll { direction, amount, .. } = ctx.kind else {
+                    return Err(ActionEffect::refused(RefusalCode::InvalidAction, "unexpected UIA scroll plan"));
+                };
+                dispatch(UiaOp::Scroll(*direction, *amount), element_id)
+            }
+            WindowsDispatchPlan::ForegroundSendInput { .. } => Ok(input::foreground(
+                hwnd,
+                ctx,
+                uia,
+                resolve(primary.as_ref())?.as_ref(),
+                resolve(secondary.as_ref())?.as_ref(),
+                activated,
+            )),
+            WindowsDispatchPlan::BackgroundWin32PostMessage {
+                button: MouseButton::Left,
+                click_count: 1,
+                modifiers,
+                ..
+            } if modifiers.is_empty() => {
+                Ok(input::background_click(hwnd, ctx, uia, resolve(primary.as_ref())?.as_ref()))
+            }
+            _ => Err(ActionEffect::refused(RefusalCode::InvalidAction, "unexpected Windows input routing plan")),
+        }
+    }
+}

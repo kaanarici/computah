@@ -1,0 +1,147 @@
+import { Schema } from 'effect';
+import { normalizeToolSchema, type JsonSchema } from '../../contracts/json.ts';
+import { readWindowId } from './protocol.ts';
+
+export const VERBS = [
+  'click',
+  'hover',
+  'drag',
+  'type',
+  'paste',
+  'press',
+  'select',
+  'select_text',
+  'check',
+  'scroll',
+  'secondary_action',
+  'expand',
+  'collapse',
+  'set_frame',
+] as const;
+
+const PointSchema = Schema.Struct({ x: Schema.Finite, y: Schema.Finite });
+const RectSchema = Schema.Struct({
+  x: Schema.Finite,
+  y: Schema.Finite,
+  width: Schema.Finite,
+  height: Schema.Finite,
+});
+const SelectionModeSchema = Schema.Literals(['select', 'before', 'after']);
+const ModifiersSchema = Schema.Array(Schema.Literals(['ctrl', 'alt', 'shift', 'cmd'])).check(Schema.isMaxLength(4));
+const ExpectationText = Schema.String.check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(300),
+  Schema.makeFilter((s) => s.trim().length > 0),
+);
+const SettleMs = Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 3000 })));
+
+export const Expectation = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal('text'),
+    text: ExpectationText,
+    state: Schema.optionalKey(Schema.Literals(['present', 'absent'])),
+    timeoutMs: SettleMs,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal('checked'),
+    label: ExpectationText,
+    checked: Schema.Boolean,
+    timeoutMs: SettleMs,
+  }),
+]).annotate({
+  description:
+    'Verify a single action in the same window using its readback. Text can be present or absent. Checked needs a unique exact label. Optional settle timeout in ms (750 default, 0 means read once).',
+});
+
+export const StepArgs = Schema.Struct({
+  action: Schema.Literals(VERBS),
+  ref: Schema.optionalKey(Schema.String),
+  app: Schema.optionalKey(Schema.String),
+  text: Schema.optionalKey(Schema.String),
+  key: Schema.optionalKey(Schema.String),
+  value: Schema.optionalKey(Schema.String),
+  checked: Schema.optionalKey(Schema.Boolean),
+  direction: Schema.optionalKey(Schema.Literals(['up', 'down', 'left', 'right'])),
+  amount: Schema.optionalKey(Schema.Finite),
+  button: Schema.optionalKey(Schema.Literals(['left', 'right', 'middle'])),
+  clicks: Schema.optionalKey(Schema.Literals([1, 2, 3])),
+  modifiers: Schema.optionalKey(ModifiersSchema),
+  mode: Schema.optionalKey(Schema.Literals(['value', 'keys'])),
+  selectionMode: Schema.optionalKey(SelectionModeSchema),
+  prefix: Schema.optionalKey(Schema.String),
+  suffix: Schema.optionalKey(Schema.String),
+  bounds: Schema.optionalKey(RectSchema),
+  actionName: Schema.optionalKey(Schema.String),
+  point: Schema.optionalKey(PointSchema),
+  toRef: Schema.optionalKey(Schema.String),
+  toPoint: Schema.optionalKey(PointSchema),
+});
+
+export const Params = Schema.Struct({
+  action: Schema.Literals([
+    'displays',
+    'apps',
+    'open',
+    'windows',
+    'read',
+    ...VERBS,
+    'batch',
+    'wait',
+    'screenshot',
+    'foreground',
+    'end_foreground',
+    'stop',
+  ]),
+  app: Schema.optionalKey(Schema.String),
+  surface: Schema.optionalKey(Schema.Literals(['window', 'focused', 'menubar', 'menu', 'sheet', 'popover', 'alert'])),
+  disableDiffing: Schema.optionalKey(Schema.Boolean),
+  whole: Schema.optionalKey(Schema.Boolean),
+  windowId: Schema.optionalKey(
+    Schema.Union([Schema.Int, Schema.String])
+      .check(Schema.makeFilter((id) => readWindowId(id) !== undefined))
+      .annotate({
+        description:
+          'ID from windows. Selects a read, screenshot or wait target. On an action it only cross-checks the window of the ref or screenshot.',
+      }),
+  ),
+  query: Schema.optionalKey(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(300))),
+  ref: Schema.optionalKey(Schema.String),
+  text: Schema.optionalKey(Schema.String),
+  key: Schema.optionalKey(Schema.String),
+  value: Schema.optionalKey(Schema.String),
+  checked: Schema.optionalKey(Schema.Boolean),
+  direction: Schema.optionalKey(Schema.Literals(['up', 'down', 'left', 'right'])),
+  amount: Schema.optionalKey(Schema.Finite),
+  button: Schema.optionalKey(Schema.Literals(['left', 'right', 'middle'])),
+  clicks: Schema.optionalKey(Schema.Literals([1, 2, 3])),
+  modifiers: Schema.optionalKey(ModifiersSchema),
+  mode: Schema.optionalKey(Schema.Literals(['value', 'keys'])),
+  selectionMode: Schema.optionalKey(SelectionModeSchema),
+  prefix: Schema.optionalKey(Schema.String),
+  suffix: Schema.optionalKey(Schema.String),
+  bounds: Schema.optionalKey(RectSchema),
+  actionName: Schema.optionalKey(Schema.String),
+  point: Schema.optionalKey(PointSchema),
+  toRef: Schema.optionalKey(Schema.String),
+  toPoint: Schema.optionalKey(PointSchema),
+  steps: Schema.optionalKey(Schema.Array(StepArgs).check(Schema.isMaxLength(10))),
+  readback: Schema.optionalKey(
+    Schema.Literals(['none', 'diff', 'full']).annotate({
+      description:
+        "Post-action observation for a verb or batch. Defaults to diff when available. 'none' skips clean readback only. Pauses, failures and expect still read.",
+    }),
+  ),
+  expect: Schema.optionalKey(Expectation),
+  state: Schema.optionalKey(Schema.Literals(['present', 'absent'])),
+  timeoutMs: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 10_000 }))),
+});
+
+export type Params = typeof Params.Type;
+export type StepArgs = typeof StepArgs.Type;
+export type Expectation = typeof Expectation.Type;
+
+export const COMPUTER_TOOL_PARAMETERS: JsonSchema = normalizeToolSchema(
+  Schema.toStandardJSONSchemaV1(Params)['~standard'].jsonSchema.input({
+    target: 'draft-2020-12',
+  }) as unknown as JsonSchema,
+);

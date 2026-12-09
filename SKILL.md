@@ -1,0 +1,39 @@
+---
+name: computah
+description: The native computer use driver. Fast, cross-platform, background-first desktop and browser automation on macOS, Windows, and Linux via MCP `repl` or the `computah` CLI. Use when inspecting, clicking, typing, scrolling, moving windows across monitors, or automating native apps and browsers without stealing focus.
+---
+
+# computah
+
+The native computer use driver. Fast. Cross-platform. Built in Rust. Control native apps and browsers (Chrome, Safari, Arc, Edge, Firefox, Electron) in the background by default, without moving the user's cursor or stealing focus.
+
+## Core loop (MCP `repl`)
+
+One QuickJS `repl` tool exposes a single global: `computer`. Batch reads and actions into short async scripts.
+
+1. **Discover**: `await computer.listDisplays()`, `await computer.listApps()`, `const app = computer.getApp("Google Chrome")`.
+2. **Inspect**: `await app.listWindows()`, `const { nodes } = await app.readNodes()` (or `await app.read({ query: "search" })` / `await app.read({ surface: "menubar" })`).
+3. **Act in background**: `await app.click(el)`, `await app.type(input, "text")`, `await app.selectText(editor, "old", { prefix, suffix })` then `await app.type(editor, "new")`, `await app.scroll(el, "down", 5)`, `await app.setFrame({ x, y, width, height })`.
+4. **Verify**: read back the changed state or call `await app.screenshot()` (window-scoped and occlusion-proof).
+5. **Release**: always call `await computer.stop(appName)` when done.
+
+## Background first, foreground only when needed
+
+- Stay in background mode for clicks, typing, scrolling, menus, window moves, and screenshots.
+- Call `await app.foreground()` **only** when a control genuinely requires live focus (hover menus, custom canvas drags, clipboard shortcuts, or apps that ignore background key events). If another agent holds foreground, retry once after `foreground_busy` and release promptly with `computer.stop()`.
+- When an app is already running with 0 windows (common on macOS), `await app.open()` returns its `menubar` — click `File -> New` / `File -> New Window` in the background.
+
+## Direct CLI (without MCP)
+
+```bash
+computah --self-test
+computah displays
+computah apps
+computah windows --json '{"pid":1234}'
+```
+
+For multi-step sessions over stdio NDJSON, spawn `computah` with no arguments and send `{"request_id":"1","method":"...","params":{}}` lines.
+
+## Safety floor
+
+Never try to bypass refused actions. Password managers, OS authentication/lock/UAC prompts, password/OTP/CVV fields, OS lock/logout/switcher chords, and background clipboard shortcuts are refused by the native driver.

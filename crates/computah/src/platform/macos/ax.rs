@@ -1,0 +1,1460 @@
+//! Fast batched macOS 15+ Accessibility perception engine.
+//!
+//! Techniques:
+//! - Single-IPC batched reads via `AXUIElementCopyMultipleAttributeValues` (without pulling giant `AXValue` buffers!)
+//! - Chromium/Electron-only AX activation (`AXEnhancedUserInterface` + `AXManualAccessibility`), reverted on `stop`
+//! - Deduplicated `AXUIElementsForSearchPredicate` for web areas (`CFHash` + `CFEqual` visited set)
+//! - `AXVisibleCharacterRange` + `AXStringForRange` for oversized text buffers
+//! - Hard budgets: `0.1 s` app timeout, `10–150 ms` per-call adaptive clamp,
+//!   `1.5 s` walk deadline (`3.0 s` whole), `1,500`-node cap, exact `_AXUIElementGetWindow` (no fallback substitution).
+
+#![allow(unsafe_code, reason = "isolated macOS Accessibility framework FFI")]
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::ptr;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use crate::driver::DriverError;
+use crate::policy::{is_menu_role, is_password_node, is_sensitive_field_label, is_text_input_role, plain_label};
+use crate::protocol::{ObserveSurface, Rect, WindowInfo};
+use crate::receipt::RefusalCode;
+use crate::tree::{AxFlags, AxNode, AxTree, MAX_LABEL_CHARS};
+
+use super::surface::{SurfaceContext, resolve_surface_root};
+
+use super::ax_filters::{
+    CheckedState, apply_deadline_timeout, batch_bool, batch_i64, batch_i64_checked, batch_optional_label_checked,
+    batch_ref, batch_string_checked, cf_array_to_ax_elements, choose_label, copy_ax_checked_state,
+    copy_ax_element_array_paged, copy_ax_ui_element, extract_batch_children, is_hidden_spinner, is_sharing_indicator,
+    read_secondary_actions, should_read_secondary_actions,
+};
+pub(super) use super::ax_filters::{
+    copy_ax_bool_or_int, copy_ax_checked_state as read_checked_state, copy_ax_element, copy_ax_f64, copy_ax_string,
+    is_attr_settable, read_element_bounds, set_ax_timeout_secs,
+};
+pub(super) use super::ax_security::{check_live_element, check_live_point_target};
+use super::ax_security::{is_blocked_menubar_labels, select_menu_shortcut};
+use super::capture::{find_nonnegative_layer_window_by_id, list_windows as list_cg_windows};
+use super::cf_helpers::{
+    ax_create_range, ax_value_point, ax_value_range, ax_value_size, ax_window_id, bundle_root_from_exec,
+    cf_array_from_refs, cf_number_from_i32, cf_string, cf_string_to_rust, process_path, process_start_time,
+};
+use super::ffi::{
+    AXUIElementCopyAttributeValue, AXUIElementCopyMultipleAttributeValues, AXUIElementCopyParameterizedAttributeValue,
+    AXUIElementCreateApplication, AXUIElementRef, AXUIElementSetAttributeValue, AXUIElementSetMessagingTimeout,
+    CFDictionaryCreate, CFEqual, CFHash, CFRange, CFTypeRef, CfRef, K_AX_ERROR_SUCCESS, kCFBooleanFalse,
+    kCFBooleanTrue, kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks,
+};
+
+pub const APP_MESSAGING_TIMEOUT_SECS: f32 = 0.25;
+pub const PER_CALL_MIN_TIMEOUT_SECS: f32 = 0.01;
+pub const PER_CALL_MAX_TIMEOUT_SECS: f32 = 0.25;
+pub const DEFAULT_WALK_DEADLINE_SECS: f64 = 2.5;
+pub const WHOLE_WALK_DEADLINE_SECS: f64 = 4.0;
+pub const MAX_WALK_NODES: usize = 1_500;
+pub const MAX_WALK_DEPTH: usize = 48;
+pub const LONG_TEXT_THRESHOLD: i64 = 4_096;
+pub const MAX_WEB_PREDICATE_RESULTS: i32 = 2_500;
+const MAX_PERSISTENT_IDS_PER_WINDOW: usize = 1_500;
+const HARD_MAX_PERSISTENT_IDS_PER_WINDOW: usize = MAX_PERSISTENT_IDS_PER_WINDOW * 2;
+
+struct IdTableEntry {
+    element: CfRef,
+    id: u32,
+    last_seen: u64,
+}
+
+/// Persistent cross-read `(AXUIElementRef -> u32)` identity table per `(pid, window_id)` so
+/// unchanged elements retain stable `[N]` IDs and element tokens across consecutive `read()` and
+/// `screenshot()` walks (enabling compact ID-keyed tree diffs and surviving refs).
+pub(super) struct WindowElementIdTable {
+    next_id: u32,
+    access_seq: u64,
+    by_hash: HashMap<usize, Vec<IdTableEntry>>,
+    total_entries: usize,
+}
+
+impl Default for WindowElementIdTable {
+    fn default() -> Self {
+        Self { next_id: 1, access_seq: 0, by_hash: HashMap::new(), total_entries: 0 }
+    }
+}
+
+impl WindowElementIdTable {
+    fn id_for(&mut self, el: &CfRef, used_in_walk: &mut HashSet<u32>) -> u32 {
+        // SAFETY: `el` is a live `AXUIElementRef` supporting `CFHash` and `CFEqual`.
+        let hash = unsafe { CFHash(el.as_ptr()) };
+        if let Some(bucket) = self.by_hash.get_mut(&hash) {
+            for entry in bucket.iter_mut() {
+                // SAFETY: Both `entry.element` and `el` are live CF objects.
+                if unsafe { CFEqual(entry.element.as_ptr(), el.as_ptr()) != 0 } && used_in_walk.insert(entry.id) {
+                    self.access_seq = self.access_seq.saturating_add(1);
+                    entry.last_seen = self.access_seq;
+                    return entry.id;
+                }
+            }
+        }
+        let mut id = self.next_id;
+        while id == 0 || !used_in_walk.insert(id) {
+            id = id.wrapping_add(1).max(1);
+        }
+        self.next_id = id.wrapping_add(1).max(1);
+        self.access_seq = self.access_seq.saturating_add(1);
+        let last_seen = self.access_seq;
+        self.by_hash.entry(hash).or_default().push(IdTableEntry { element: el.clone(), id, last_seen });
+        self.total_entries = self.total_entries.saturating_add(1);
+        id
+    }
+
+    fn prune_after_walk(&mut self, live_ids: &HashSet<u32>, retained_ids: &HashSet<u32>, complete_window_walk: bool) {
+        if complete_window_walk && self.total_entries > MAX_PERSISTENT_IDS_PER_WINDOW {
+            self.retain_active(live_ids, retained_ids);
+        }
+        if self.total_entries > HARD_MAX_PERSISTENT_IDS_PER_WINDOW {
+            self.evict_lru_to_cap(HARD_MAX_PERSISTENT_IDS_PER_WINDOW, live_ids, retained_ids);
+        }
+    }
+
+    fn retain_active(&mut self, live_ids: &HashSet<u32>, retained_ids: &HashSet<u32>) {
+        let mut kept = 0usize;
+        self.by_hash.retain(|_, bucket| {
+            bucket.retain(|entry| live_ids.contains(&entry.id) || retained_ids.contains(&entry.id));
+            kept += bucket.len();
+            !bucket.is_empty()
+        });
+        self.total_entries = kept;
+    }
+
+    /// Evict least-recently-used (`last_seen` ascending) entries until `total_entries <= max_entries`,
+    /// preserving `live_ids` from the walk that just finished and `retained_ids` still referenced
+    /// by retained snapshots before evicting older unvisited entries.
+    fn evict_lru_to_cap(&mut self, max_entries: usize, live_ids: &HashSet<u32>, retained_ids: &HashSet<u32>) {
+        if self.total_entries <= max_entries {
+            return;
+        }
+        let mut excess = self.total_entries - max_entries;
+        let mut evict_ids = HashSet::with_capacity(excess);
+
+        let mut unreferenced: Vec<(u64, u32)> = Vec::new();
+        for bucket in self.by_hash.values() {
+            for entry in bucket {
+                if !live_ids.contains(&entry.id) && !retained_ids.contains(&entry.id) {
+                    unreferenced.push((entry.last_seen, entry.id));
+                }
+            }
+        }
+        unreferenced.sort_unstable_by_key(|&(last_seen, id)| (last_seen, id));
+        for &(_, id) in unreferenced.iter().take(excess) {
+            evict_ids.insert(id);
+        }
+        excess = excess.saturating_sub(evict_ids.len());
+
+        // Only if retained snapshots alone exceed the hard cap, evict oldest non-live retained entries.
+        if excess > 0 {
+            let mut old_retained: Vec<(u64, u32)> = Vec::new();
+            for bucket in self.by_hash.values() {
+                for entry in bucket {
+                    if !live_ids.contains(&entry.id) && retained_ids.contains(&entry.id) {
+                        old_retained.push((entry.last_seen, entry.id));
+                    }
+                }
+            }
+            old_retained.sort_unstable_by_key(|&(last_seen, id)| (last_seen, id));
+            for &(_, id) in old_retained.iter().take(excess) {
+                evict_ids.insert(id);
+            }
+        }
+
+        if evict_ids.is_empty() {
+            return;
+        }
+        let mut kept = 0usize;
+        self.by_hash.retain(|_, bucket| {
+            bucket.retain(|entry| !evict_ids.contains(&entry.id));
+            kept += bucket.len();
+            !bucket.is_empty()
+        });
+        self.total_entries = kept;
+    }
+}
+
+/// Base non-geometry batched attributes (intentionally omitting `AXValue` so multi-megabyte text
+/// buffers are never pulled over AX IPC before `AXNumberOfCharacters`/`AXVisibleCharacterRange`,
+/// and omitting rare role-specific attributes like `AXVisibleChildren`/`AXVisibleRows`/`AXExpanded`/
+/// `AXPlaceholderValue`/`AXNumberOfCharacters`/`AXElementBusy`/`AXLoaded` which are queried only on
+/// the specific roles that use them).
+pub const BASE_BATCH_ATTR_NAMES: &[&str] = &[
+    "AXRole",        // 0
+    "AXSubrole",     // 1
+    "AXTitle",       // 2
+    "AXDescription", // 3
+    "AXEnabled",     // 4
+    "AXFocused",     // 5
+    "AXSelected",    // 6
+    "AXChildren",    // 7
+    "AXHelp",        // 8
+];
+
+/// Text-input metadata queried lazily only on text/value-bearing roles so buttons and layout
+/// containers never pay `AXPlaceholderValue`/`AXNumberOfCharacters` evaluations.
+const TEXT_META_BATCH_ATTR_NAMES: &[&str] = &[
+    "AXPlaceholderValue",   // 0
+    "AXNumberOfCharacters", // 1
+];
+
+/// Web/busy status attributes queried lazily only on `AXWebArea` and `AXBusyIndicator`.
+const BUSY_STATUS_BATCH_ATTR_NAMES: &[&str] = &[
+    "AXElementBusy", // 0
+    "AXLoaded",      // 1
+];
+
+/// Menu-shortcut attributes appended to the batch for menu/menubar surfaces (or queried lazily
+/// if a menu item appears inside a window walk).
+const MENU_SHORTCUT_BATCH_ATTR_NAMES: &[&str] = &[
+    "AXMenuItemCmdChar",       // +0
+    "AXMenuItemCmdModifiers",  // +1
+    "AXMenuItemCmdVirtualKey", // +2
+    "AXMenuItemCmdGlyph",      // +3
+];
+
+/// Geometry attributes appended to the batch ONLY when `whole == true`.
+pub const GEOMETRY_BATCH_ATTR_NAMES: &[&str] = &[
+    "AXPosition", // +0
+    "AXSize",     // +1
+];
+
+pub(super) struct WalkOutcome {
+    pub tree: AxTree,
+    pub elements: HashMap<u32, CfRef>,
+}
+
+type ChromiumPidCache = Mutex<HashMap<(u32, u64, u64), bool>>;
+
+/// Detect whether `pid` is a Chromium/Electron/CEF bundle that needs manual AX activation,
+/// cached per `(pid, start_sec, start_usec)` so repeated `observe()` walks skip filesystem scans.
+fn is_chromium_or_electron_pid(pid: u32) -> bool {
+    static CACHE: OnceLock<ChromiumPidCache> = OnceLock::new();
+    let Some((start_sec, start_usec)) = process_start_time(pid) else {
+        return false;
+    };
+    let key = (pid, start_sec, start_usec);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&hit) = guard.get(&key)
+    {
+        return hit;
+    }
+
+    let computed = is_chromium_or_electron_pid_uncached(pid);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 512 {
+            guard.clear();
+        }
+        guard.insert(key, computed);
+    }
+    computed
+}
+
+fn is_chromium_or_electron_pid_uncached(pid: u32) -> bool {
+    let Some(exec) = process_path(pid) else {
+        return false;
+    };
+    if exec.contains("Electron") || exec.contains("Chromium") || exec.contains("Chrome") {
+        return true;
+    }
+    let Some(bundle) = bundle_root_from_exec(&exec) else {
+        return false;
+    };
+    let fw = Path::new(&bundle).join("Contents").join("Frameworks");
+    if fw.join("Electron Framework.framework").exists()
+        || fw.join("Chromium Embedded Framework.framework").exists()
+        || fw.join("Google Chrome Framework.framework").exists()
+    {
+        return true;
+    }
+    std::fs::read_dir(&fw).ok().is_some_and(|entries| {
+        entries.flatten().any(|entry| {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            name.ends_with(".framework")
+                && (name.contains("electron") || name.contains("chromium") || name.contains("chrome"))
+        })
+    })
+}
+
+/// Force-enable Chromium/Electron manual accessibility attributes on `app_el` if not already set,
+/// checking `is_live` before every mutation so a revoked/unleased observe never re-enables AX.
+fn enable_chromium_ax_attrs(
+    app_el: AXUIElementRef,
+    deadline: Instant,
+    is_live: &dyn Fn() -> bool,
+    on_enabled: &mut dyn FnMut(&'static str),
+) {
+    for attr in ["AXEnhancedUserInterface", "AXManualAccessibility"] {
+        if !is_live() || !apply_deadline_timeout(app_el, deadline) {
+            return;
+        }
+        if copy_ax_bool_or_int(app_el, attr) == Some(true) {
+            continue;
+        }
+        if !is_live() || !apply_deadline_timeout(app_el, deadline) {
+            return;
+        }
+        if let Some(cf_attr) = cf_string(attr) {
+            // SAFETY: `app_el`, `cf_attr`, and `kCFBooleanTrue` are valid live CF objects.
+            if unsafe { AXUIElementSetAttributeValue(app_el, cf_attr.as_ptr(), kCFBooleanTrue) } == K_AX_ERROR_SUCCESS {
+                on_enabled(attr);
+            }
+        }
+    }
+}
+
+/// Enable Chromium/Electron accessibility ONLY on Chromium/Electron apps for attributes that are
+/// not already enabled, reporting each toggled attribute immediately so cleanup restores only what
+/// we changed (even if the walk later fails or races with unlease).
+fn maybe_enable_chromium_ax(
+    pid: u32,
+    app_el: AXUIElementRef,
+    deadline: Instant,
+    is_live: &dyn Fn() -> bool,
+    on_enabled: &mut dyn FnMut(&'static str),
+) -> bool {
+    if !is_live() || !is_chromium_or_electron_pid(pid) {
+        return false;
+    }
+    enable_chromium_ax_attrs(app_el, deadline, is_live, on_enabled);
+    true
+}
+
+/// Revert only the Chromium/Electron AX attributes that we actually enabled when all leases on `pid` stop.
+pub(super) fn revert_chromium_ax(pid: u32, attrs: &[&'static str]) {
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        return;
+    };
+    // SAFETY: Creates owned AX application handle for `pid`.
+    let Some(app_el) = CfRef::from_owned(unsafe { AXUIElementCreateApplication(pid_i32) }) else {
+        return;
+    };
+    for &attr in attrs {
+        if let Some(cf_attr) = cf_string(attr) {
+            // SAFETY: `app_el`, `cf_attr`, and `kCFBooleanFalse` are valid live CF objects.
+            unsafe {
+                let _ = AXUIElementSetAttributeValue(app_el.as_ptr(), cf_attr.as_ptr(), kCFBooleanFalse);
+            }
+        }
+    }
+}
+
+/// Walk the accessibility tree for a specific `ObserveSurface` of `(pid, window_id)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn walk_surface(
+    pid: u32,
+    requested_window_id: Option<u64>,
+    explicit_window: bool,
+    surface: ObserveSurface,
+    whole: bool,
+    max_chars: usize,
+    is_live: &dyn Fn() -> bool,
+    mut take_id_table: impl FnMut((u32, u64)) -> Result<WindowElementIdTable, DriverError>,
+    mut retained_ids_for_window: impl FnMut((u32, u64)) -> HashSet<u32>,
+    mut put_id_table: impl FnMut((u32, u64), WindowElementIdTable) -> Result<(), DriverError>,
+    mut on_chromium_ax: impl FnMut(&'static str),
+) -> Result<WalkOutcome, DriverError> {
+    if !is_live() {
+        return Err(DriverError::refused(RefusalCode::LeaseRevoked, "lease revoked before AX walk started"));
+    }
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        return Err(DriverError::new("invalid process ID"));
+    };
+
+    // SAFETY: AXUIElementCreateApplication returns an owned (+1) AXUIElementRef for `pid`.
+    let app_el = CfRef::from_owned(unsafe { AXUIElementCreateApplication(pid_i32) })
+        .ok_or_else(|| DriverError::new("failed to create AX application handle"))?;
+
+    // SAFETY: `app_el` is a live AXUIElementRef; bounded timeout prevents unresponsive apps from stalling us.
+    unsafe {
+        let _ = AXUIElementSetMessagingTimeout(app_el.as_ptr(), APP_MESSAGING_TIMEOUT_SECS);
+    }
+
+    let deadline_secs = if whole { WHOLE_WALK_DEADLINE_SECS } else { DEFAULT_WALK_DEADLINE_SECS };
+    let deadline = Instant::now() + Duration::from_secs_f64(deadline_secs);
+
+    // Pick matching AXWindow strictly via `_AXUIElementGetWindow` under the shared deadline.
+    // `ObserveSurface::Menubar` belongs to the application (`AXMenuBar`), so when no visible
+    // window exists on the current macOS Space (e.g. closed windows or Fullscreen Space) we can
+    // still observe the menu bar to open a new window via File -> New Window.
+    let window_target = match select_target_window(pid, app_el.as_ptr(), requested_window_id, explicit_window, deadline) {
+        Ok(found) => Some(found),
+        Err(_) if surface == ObserveSurface::Menubar && requested_window_id.is_none() => None,
+        Err(err) => return Err(err),
+    };
+    if !is_live() {
+        return Err(DriverError::refused(RefusalCode::LeaseRevoked, "lease revoked during window selection"));
+    }
+    let chromium_ax_enabled = maybe_enable_chromium_ax(pid, app_el.as_ptr(), deadline, is_live, &mut on_chromium_ax);
+
+    let root = if let Some((win_el, resolved_wid, prechecked_info)) = window_target {
+        let live_info = prechecked_info.or_else(|| find_nonnegative_layer_window_by_id(pid, resolved_wid).ok().flatten());
+        let win_title = live_info
+            .as_ref()
+            .map(|w| w.title.clone())
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| {
+                apply_deadline_timeout(win_el.as_ptr(), deadline)
+                    .then(|| copy_ax_string(win_el.as_ptr(), "AXTitle"))
+                    .flatten()
+            })
+            .unwrap_or_default();
+        let win_bounds = live_info
+            .map(|w| w.bounds)
+            .or_else(|| {
+                apply_deadline_timeout(win_el.as_ptr(), deadline).then(|| read_element_bounds(win_el.as_ptr())).flatten()
+            })
+            .unwrap_or_default();
+        resolve_surface_root(
+            &SurfaceContext {
+                pid,
+                app_el: app_el.as_ptr(),
+                win_el: &win_el,
+                window_id: resolved_wid,
+                explicit_window,
+                win_title: &win_title,
+                win_bounds,
+                deadline,
+            },
+            surface,
+        )?
+    } else {
+        super::surface::resolve_windowless_menubar(pid, app_el.as_ptr(), deadline)?
+    };
+
+    let include_menu_shortcuts = matches!(surface, ObserveSurface::Menubar | ObserveSurface::Menu);
+    let batch_keys = build_batch_attr_array(include_menu_shortcuts, whole)
+        .ok_or_else(|| DriverError::new("failed to allocate AX attribute batch array"))?;
+
+    let table_key = (pid, root.window_id);
+    let mut id_table = take_id_table(table_key)?;
+    let mut used_ids = HashSet::with_capacity(256);
+
+    let mut walker = AxWalker {
+        app_el: app_el.as_ptr(),
+        chromium_ax_enabled,
+        is_live,
+        on_chromium_ax: &mut on_chromium_ax,
+        deadline,
+        max_nodes: MAX_WALK_NODES,
+        max_chars,
+        estimated_chars: 0,
+        id_table: &mut id_table,
+        used_ids: &mut used_ids,
+        nodes: Vec::with_capacity(256),
+        elements: HashMap::with_capacity(256),
+        visited: HashMap::with_capacity(256),
+        focused_id: None,
+        traversal_complete: true,
+        incomplete_reason: None,
+        exhausted: false,
+        include_menu_shortcuts,
+        include_geometry: whole,
+        window_bounds: root.bounds,
+        batch_keys,
+    };
+
+    walker.visit(&root.element, None, 0, false);
+
+    let AxWalker { nodes, elements, focused_id, traversal_complete, incomplete_reason, .. } = walker;
+    if !is_live() {
+        return Err(DriverError::refused(
+            RefusalCode::LeaseRevoked,
+            "lease revoked mid-observe; discarding walk results without mutating ID tables",
+        ));
+    }
+
+    let retained_ids = retained_ids_for_window(table_key);
+    id_table.prune_after_walk(&used_ids, &retained_ids, surface == ObserveSurface::Window && traversal_complete);
+    put_id_table(table_key, id_table)?;
+
+    Ok(WalkOutcome {
+        tree: AxTree {
+            root_kind: root.root_kind,
+            window_id: root.window_id,
+            title: plain_label(&root.title, MAX_LABEL_CHARS),
+            bounds: root.bounds,
+            nodes,
+            focused_id,
+            traversal_complete,
+            incomplete_reason,
+        },
+        elements,
+    })
+}
+
+/// Locate the exact `AXWindow` handle for `(pid, window_id)` via `_AXUIElementGetWindow`.
+pub(super) fn find_ax_window(pid: u32, window_id: u64) -> Option<CfRef> {
+    let pid_i32 = i32::try_from(pid).ok()?;
+    // SAFETY: Creates owned AX application handle.
+    let app_el = CfRef::from_owned(unsafe { AXUIElementCreateApplication(pid_i32) })?;
+    // SAFETY: Short messaging timeout prevents hung apps from stalling actions.
+    unsafe {
+        let _ = AXUIElementSetMessagingTimeout(app_el.as_ptr(), APP_MESSAGING_TIMEOUT_SECS);
+    }
+    let deadline = Instant::now() + Duration::from_millis(500);
+    select_target_window(pid, app_el.as_ptr(), Some(window_id), true, deadline).ok().map(|(win, _, _)| win)
+}
+
+/// Return the verifiable `CGWindowID`s of any same-PID `AXSheets` attached to `(pid, window_id)`.
+#[must_use]
+pub(super) fn attached_sheet_window_ids(pid: u32, window_id: u64) -> Vec<u64> {
+    let Some(win_el) = find_ax_window(pid, window_id) else {
+        return Vec::new();
+    };
+    set_ax_timeout_secs(win_el.as_ptr(), 0.15);
+    copy_ax_element_array_paged(win_el.as_ptr(), "AXSheets", 4)
+        .into_iter()
+        .filter(|s| super::ax_filters::ax_element_pid(s.as_ptr()) == Some(pid))
+        .filter_map(|s| element_window_id(s.as_ptr()))
+        .collect()
+}
+
+fn select_target_window(
+    pid: u32,
+    app_el: AXUIElementRef,
+    requested_wid: Option<u64>,
+    explicit_window: bool,
+    deadline: Instant,
+) -> Result<(CfRef, u64, Option<crate::protocol::WindowInfo>), DriverError> {
+    const MAX_DISCOVERY_WINDOWS: usize = 64;
+    if !apply_deadline_timeout(app_el, deadline) {
+        return Err(DriverError::new("observe deadline exceeded before inspecting windows"));
+    }
+    if let Some(target_wid) = requested_wid {
+        for attempt in 0..2 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(60));
+                if !apply_deadline_timeout(app_el, deadline) {
+                    break;
+                }
+            }
+            if let Some(focused) = copy_ax_ui_element(app_el, "AXFocusedWindow")
+                && apply_deadline_timeout(focused.as_ptr(), deadline)
+                && ax_window_id(focused.as_ptr()) == Some(target_wid)
+            {
+                return Ok((focused, target_wid, None));
+            }
+            if apply_deadline_timeout(app_el, deadline)
+                && let Some(main_win) = copy_ax_ui_element(app_el, "AXMainWindow")
+                && apply_deadline_timeout(main_win.as_ptr(), deadline)
+                && ax_window_id(main_win.as_ptr()) == Some(target_wid)
+            {
+                return Ok((main_win, target_wid, None));
+            }
+            if apply_deadline_timeout(app_el, deadline) {
+                let candidate_windows = copy_ax_element_array_paged(app_el, "AXWindows", MAX_DISCOVERY_WINDOWS);
+                for win in &candidate_windows {
+                    if !apply_deadline_timeout(win.as_ptr(), deadline) {
+                        break;
+                    }
+                    if ax_window_id(win.as_ptr()) == Some(target_wid) {
+                        return Ok((win.clone(), target_wid, None));
+                    }
+                }
+            }
+            if !explicit_window || Instant::now() + Duration::from_millis(80) >= deadline {
+                break;
+            }
+        }
+        if explicit_window {
+            if let Ok(Some(info)) = find_nonnegative_layer_window_by_id(pid, target_wid)
+                && !info.on_screen
+            {
+                let label = if info.title.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({:?})", info.title)
+                };
+                return Err(DriverError::refused(
+                    RefusalCode::SurfaceIdentityUnproven,
+                    format!(
+                        "requested window {target_wid}{label} is on another macOS Space or hidden (off-space) \
+                         and cannot be observed via AX on the current Space; switch Spaces or open a window via menubar"
+                    ),
+                ));
+            }
+            return Err(DriverError::refused(
+                RefusalCode::WindowMoved,
+                format!("requested window {target_wid} is not present in accessible windows"),
+            ));
+        }
+    }
+
+    for attr in ["AXFocusedWindow", "AXMainWindow"] {
+        if !apply_deadline_timeout(app_el, deadline) {
+            break;
+        }
+        if let Some(candidate) = copy_ax_ui_element(app_el, attr)
+            && apply_deadline_timeout(candidate.as_ptr(), deadline)
+            && !is_sharing_indicator(candidate.as_ptr(), Some(deadline))
+            && let Some(wid) = ax_window_id(candidate.as_ptr())
+            && let Ok(Some(info)) = find_nonnegative_layer_window_by_id(pid, wid)
+        {
+            return Ok((candidate, wid, Some(info)));
+        }
+    }
+    if apply_deadline_timeout(app_el, deadline) {
+        let windows = copy_ax_element_array_paged(app_el, "AXWindows", MAX_DISCOVERY_WINDOWS);
+        for candidate in windows {
+            if !apply_deadline_timeout(candidate.as_ptr(), deadline) {
+                break;
+            }
+            if is_sharing_indicator(candidate.as_ptr(), Some(deadline)) {
+                continue;
+            }
+            if let Some(wid) = ax_window_id(candidate.as_ptr())
+                && let Ok(Some(info)) = find_nonnegative_layer_window_by_id(pid, wid)
+            {
+                return Ok((candidate, wid, Some(info)));
+            }
+        }
+    }
+    let off_space_count = list_cg_windows(Some(pid))
+        .map(|wins| wins.into_iter().filter(|w| w.selectable && !w.on_screen).count())
+        .unwrap_or(0);
+    if off_space_count > 0 {
+        return Err(DriverError::refused(
+            RefusalCode::SurfaceIdentityUnproven,
+            format!(
+                "target application has {off_space_count} window(s) on another macOS Space (off-space) \
+                 and 0 accessible windows on the current Space; switch Spaces or open a window via menubar"
+            ),
+        ));
+    }
+    Err(DriverError::refused(
+        RefusalCode::SurfaceIdentityUnproven,
+        "target application exposes no accessible window with verifiable CGWindowID",
+    ))
+}
+
+/// Distinguish truly minimized windows (`AXMinimized == true`) from windows that live on another
+/// macOS Space (`!on_screen` in CGWindowList and omitted from `AXWindows` on the current Space).
+pub(super) fn classify_offscreen_windows(pid: u32, windows: &mut [WindowInfo]) {
+    if !windows.iter().any(|w| w.selectable && !w.on_screen) {
+        return;
+    }
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        return;
+    };
+    // SAFETY: Standard read-only AXUIElementCreateApplication with a tight 150 ms timeout.
+    let Some(app_el) = CfRef::from_owned(unsafe { AXUIElementCreateApplication(pid_i32) }) else {
+        return;
+    };
+    set_ax_timeout_secs(app_el.as_ptr(), 0.15);
+    let ax_windows = copy_ax_element_array_paged(app_el.as_ptr(), "AXWindows", 32);
+    let mut ax_minimized_by_id: HashMap<u64, bool> = HashMap::with_capacity(ax_windows.len());
+    for win in &ax_windows {
+        set_ax_timeout_secs(win.as_ptr(), 0.05);
+        if let Some(wid) = ax_window_id(win.as_ptr()) {
+            let is_min = copy_ax_bool_or_int(win.as_ptr(), "AXMinimized").unwrap_or(false);
+            ax_minimized_by_id.insert(wid, is_min);
+        }
+    }
+    for win in windows.iter_mut() {
+        if win.on_screen || !win.selectable {
+            continue;
+        }
+        match ax_minimized_by_id.get(&win.window_id).copied() {
+            Some(true) => {
+                win.minimized = true;
+                win.off_space = false;
+            }
+            Some(false) => {
+                win.minimized = false;
+                win.off_space = false;
+            }
+            None if win.layer == 0 => {
+                win.minimized = false;
+                win.off_space = true;
+            }
+            None => {}
+        }
+    }
+}
+
+struct AxWalker<'a> {
+    app_el: AXUIElementRef,
+    chromium_ax_enabled: bool,
+    is_live: &'a dyn Fn() -> bool,
+    on_chromium_ax: &'a mut dyn FnMut(&'static str),
+    deadline: Instant,
+    max_nodes: usize,
+    max_chars: usize,
+    estimated_chars: usize,
+    id_table: &'a mut WindowElementIdTable,
+    used_ids: &'a mut HashSet<u32>,
+    nodes: Vec<AxNode>,
+    elements: HashMap<u32, CfRef>,
+    visited: HashMap<usize, Vec<CfRef>>,
+    focused_id: Option<u32>,
+    traversal_complete: bool,
+    incomplete_reason: Option<String>,
+    exhausted: bool,
+    include_menu_shortcuts: bool,
+    include_geometry: bool,
+    window_bounds: Rect,
+    batch_keys: CfRef,
+}
+
+impl AxWalker<'_> {
+    fn mark_visited(&mut self, el: &CfRef) -> bool {
+        // SAFETY: `el` is a live AXUIElementRef supporting `CFHash` and `CFEqual`.
+        let hash = unsafe { CFHash(el.as_ptr()) };
+        let bucket = self.visited.entry(hash).or_default();
+        for existing in bucket.iter() {
+            // SAFETY: Both `existing` and `el` are live CF objects.
+            if unsafe { CFEqual(existing.as_ptr(), el.as_ptr()) != 0 } {
+                return false;
+            }
+        }
+        bucket.push(el.clone());
+        true
+    }
+
+    fn visit(&mut self, el: &CfRef, parent_id: Option<u32>, depth: usize, parent_is_menubar: bool) -> Option<u32> {
+        let mut out = Vec::with_capacity(1);
+        self.visit_into(el, parent_id, depth, 0, parent_is_menubar, false, &mut out);
+        out.into_iter().next()
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "internal recursive AX walker state")]
+    fn visit_into(
+        &mut self,
+        el: &CfRef,
+        parent_id: Option<u32>,
+        depth: usize,
+        raw_depth: usize,
+        parent_is_menubar: bool,
+        in_web_area: bool,
+        out_ids: &mut Vec<u32>,
+    ) {
+        if !self.mark_visited(el) {
+            return;
+        }
+        if !(self.is_live)() {
+            self.exhausted = true;
+            self.mark_incomplete("lease revoked during walk");
+            return;
+        }
+        if self.nodes.len() >= self.max_nodes {
+            self.exhausted = true;
+            self.mark_incomplete("node budget (1500) reached");
+            return;
+        }
+        if self.estimated_chars >= self.max_chars {
+            self.exhausted = true;
+            self.mark_incomplete("character budget reached");
+            return;
+        }
+        if Instant::now() >= self.deadline {
+            self.exhausted = true;
+            self.mark_incomplete("walk wall-clock deadline reached");
+            return;
+        }
+        if depth > MAX_WALK_DEPTH || raw_depth > MAX_WALK_DEPTH * 2 {
+            self.mark_incomplete("maximum depth reached");
+            return;
+        }
+
+        if !apply_deadline_timeout(el.as_ptr(), self.deadline) {
+            self.exhausted = true;
+            self.mark_incomplete("walk wall-clock deadline reached");
+            return;
+        }
+
+        let Some(batch) = copy_multiple_attributes(el.as_ptr(), self.batch_keys.as_ptr()) else {
+            self.mark_incomplete("accessibility attributes unavailable");
+            return;
+        };
+        let raw_role_res = batch_string_checked(&batch, 0);
+        let subrole_res = batch_string_checked(&batch, 1);
+        let title_res = batch_optional_label_checked(&batch, 2);
+        let desc_res = batch_optional_label_checked(&batch, 3);
+        let help_res = batch_optional_label_checked(&batch, 8);
+        let raw_role_nonblank =
+            raw_role_res.as_ref().ok().and_then(|v| v.as_deref()).map(str::trim).filter(|s| !s.is_empty());
+        let role_unclassified = raw_role_res.is_err() || raw_role_nonblank.is_none();
+        let raw_role = raw_role_nonblank.unwrap_or("AXUnknown").to_string();
+        let subrole = subrole_res.as_ref().ok().and_then(|v| v.clone());
+        let title = title_res.as_ref().ok().and_then(|v| v.clone());
+        let desc = desc_res.as_ref().ok().and_then(|v| v.clone());
+        let help = help_res.as_ref().ok().and_then(|v| v.clone());
+        if (parent_is_menubar && role_unclassified)
+            || ((parent_is_menubar || raw_role == "AXMenuBarItem")
+                && (title_res.is_err()
+                    || desc_res.is_err()
+                    || is_blocked_menubar_labels(title.as_deref(), desc.as_deref())))
+        {
+            return;
+        }
+        let enabled = batch_bool(&batch, 4).unwrap_or(true);
+        let focused = batch_bool(&batch, 5).unwrap_or(false);
+        let selected = batch_bool(&batch, 6).unwrap_or(false);
+        let geom_base: isize = if self.include_menu_shortcuts { 13 } else { 9 };
+        let (pos, size) = if self.include_geometry {
+            (
+                batch_ref(&batch, geom_base).and_then(ax_value_point),
+                batch_ref(&batch, geom_base + 1).and_then(ax_value_size),
+            )
+        } else {
+            (None, None)
+        };
+
+        let role = match subrole.as_deref() {
+            Some("AXSecureTextField") => "AXSecureTextField".to_string(),
+            _ => raw_role,
+        };
+        let secure = role_unclassified
+            || subrole_res.is_err()
+            || is_password_node(&role, false)
+            || subrole.as_deref().is_some_and(|s| is_password_node(s, false));
+        let label_sensitive_target = is_text_input_role(&role) || is_value_bearing_role(&role);
+        let (placeholder_res, num_chars) = if label_sensitive_target && !secure {
+            if let Some(meta_batch) =
+                text_meta_attr_array().and_then(|keys| copy_multiple_attributes(el.as_ptr(), keys.as_ptr()))
+            {
+                (batch_optional_label_checked(&meta_batch, 0), batch_i64(&meta_batch, 1))
+            } else {
+                (Err(-1), None)
+            }
+        } else {
+            (Ok(None), None)
+        };
+        let placeholder = placeholder_res.as_ref().ok().and_then(|v| v.clone());
+        // Only expose `expanded` on genuinely expandable/disclosure controls so Electron/Chromium
+        // `AXGroup`/`AXWebArea`/`AXStaticText` nodes stop spamming `(collapsed)` and bogus expand verbs.
+        let expanded =
+            if is_expandable_role(&role, subrole.as_deref()) { copy_ax_bool_or_int(el.as_ptr(), "AXExpanded") } else { None };
+        let label = choose_label(title.as_deref(), desc.as_deref(), help.as_deref(), placeholder.as_deref());
+        let sensitive = label_sensitive_target
+            && (title_res.is_err()
+                || desc_res.is_err()
+                || help_res.is_err()
+                || placeholder_res.is_err()
+                || is_sensitive_field_label(&label)
+                || [title.as_deref(), desc.as_deref(), help.as_deref(), placeholder.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(is_sensitive_field_label));
+        let mut busy = if matches!(role.as_str(), "AXWebArea" | "AXBusyIndicator") {
+            if let Some(status_batch) =
+                busy_status_attr_array().and_then(|keys| copy_multiple_attributes(el.as_ptr(), keys.as_ptr()))
+            {
+                let element_busy = batch_bool(&status_batch, 0).unwrap_or(false);
+                let loaded = batch_bool(&status_batch, 1);
+                element_busy || (role == "AXWebArea" && loaded == Some(false))
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if role == "AXBusyIndicator" {
+            // A spinner proven hidden never marks the tree busy, even if it reports `AXElementBusy`.
+            busy = !is_hidden_spinner(el.as_ptr(), self.window_bounds, self.deadline);
+        }
+
+        // Read value lazily AFTER proving non-secure and non-sensitive so secrets/giant buffers are never pulled.
+        let (value, value_total_chars, checked) = if secure || sensitive {
+            (None, None, None)
+        } else if role == "AXCheckBox" || role == "AXRadioButton" {
+            let ck = match copy_ax_checked_state(el.as_ptr()) {
+                Some(CheckedState::Checked) => Some(true),
+                Some(CheckedState::Unchecked) => Some(false),
+                Some(CheckedState::Mixed) | None => None,
+            };
+            (None, None, ck)
+        } else if let Some(total) = num_chars
+            && total > LONG_TEXT_THRESHOLD
+        {
+            let slice = read_visible_text_range(el.as_ptr()).or_else(|| {
+                (total <= 16_384 && is_value_bearing_role(&role)).then(|| copy_ax_string(el.as_ptr(), "AXValue")).flatten()
+            });
+            (slice, usize::try_from(total).ok(), None)
+        } else if is_value_bearing_role(&role) {
+            let val = copy_ax_string(el.as_ptr(), "AXValue");
+            let total = val.as_ref().map(|s| s.chars().count());
+            (val, total, None)
+        } else {
+            (None, None, None)
+        };
+
+        let bounds = match (pos, size) {
+            (Some(p), Some(s)) if s.width >= 0.0 && s.height >= 0.0 => {
+                Some(Rect { x: p.x, y: p.y, width: s.width, height: s.height })
+            }
+            _ => None,
+        };
+
+        let settable =
+            !secure && !sensitive && is_potentially_settable_role(&role) && is_attr_settable(el.as_ptr(), "AXValue");
+        let scrollable = role == "AXScrollArea";
+        let shortcut = if is_menu_role(&role) {
+            let (cmd_char_res, cmd_mods_res, cmd_vk_res, cmd_glyph_res) = if self.include_menu_shortcuts {
+                (
+                    batch_string_checked(&batch, 9),
+                    batch_i64_checked(&batch, 10),
+                    batch_i64_checked(&batch, 11),
+                    batch_i64_checked(&batch, 12),
+                )
+            } else if let Some(menu_batch) = menu_shortcut_attr_array()
+                .and_then(|keys| copy_multiple_attributes(el.as_ptr(), keys.as_ptr()))
+            {
+                (
+                    batch_string_checked(&menu_batch, 0),
+                    batch_i64_checked(&menu_batch, 1),
+                    batch_i64_checked(&menu_batch, 2),
+                    batch_i64_checked(&menu_batch, 3),
+                )
+            } else {
+                (Err(-1), Err(-1), Err(-1), Err(-1))
+            };
+            if cmd_char_res.is_err() || cmd_mods_res.is_err() || cmd_vk_res.is_err() || cmd_glyph_res.is_err() {
+                Some("\u{E000}".to_string())
+            } else {
+                select_menu_shortcut(
+                    &role,
+                    cmd_char_res.ok().flatten().as_deref(),
+                    cmd_mods_res.ok().flatten(),
+                    cmd_vk_res.ok().flatten(),
+                    cmd_glyph_res.ok().flatten(),
+                )
+            }
+        } else {
+            None
+        };
+        let secondary_actions = if should_read_secondary_actions(&role, subrole.as_deref()) {
+            read_secondary_actions(el.as_ptr())
+        } else {
+            Vec::new()
+        };
+
+        // Collapse unlabeled, non-interactive DOM layout wrappers (and whitespace-only or
+        // parent-duplicate leaf static text) inside web areas so real links, inputs, headings,
+        // and content aren't crowded out of the budget.
+        let value_blank = value.as_deref().is_none_or(|v| v.trim().is_empty());
+        let plain_flags = !secure
+            && !sensitive
+            && !focused
+            && !selected
+            && !settable
+            && !scrollable
+            && !busy
+            && checked.is_none()
+            && expanded.is_none()
+            && shortcut.is_none()
+            && secondary_actions.is_empty();
+        let dup_parent_static_text = in_web_area
+            && role == "AXStaticText"
+            && plain_flags
+            && parent_id.is_some_and(|pid| {
+                let text = if !label.is_empty() { label.trim() } else { value.as_deref().unwrap_or("").trim() };
+                !text.is_empty()
+                    && self
+                        .nodes
+                        .iter()
+                        .rev()
+                        .find(|n| n.id == pid)
+                        .is_some_and(|p| p.label.trim() == text)
+            });
+        let skippable_web_wrapper = in_web_area
+            && plain_flags
+            && (((is_web_structural_role(&role) || role == "AXStaticText") && label.is_empty() && value_blank)
+                || dup_parent_static_text);
+        if skippable_web_wrapper {
+            if !dup_parent_static_text {
+                let (child_elements, children_complete) = extract_batch_children(el.as_ptr(), &batch, &role);
+                if !children_complete {
+                    self.mark_incomplete("accessibility child coverage incomplete");
+                }
+                for child in child_elements {
+                    self.visit_into(&child, parent_id, depth, raw_depth + 1, false, true, out_ids);
+                    if self.exhausted {
+                        break;
+                    }
+                }
+            }
+            return;
+        }
+
+        let id = self.id_table.id_for(el, self.used_ids);
+        if focused {
+            self.focused_id = Some(id);
+        }
+
+        let estimated = depth * 2 + role.len() + label.len() + value.as_ref().map_or(0, String::len) + 28;
+        self.estimated_chars = self.estimated_chars.saturating_add(estimated);
+
+        let node_idx = self.nodes.len();
+        self.nodes.push(AxNode {
+            id,
+            parent_id,
+            depth,
+            role: role.clone(),
+            label,
+            value,
+            value_total_chars,
+            bounds,
+            flags: AxFlags {
+                enabled,
+                focused,
+                selected,
+                settable,
+                checked,
+                secure,
+                sensitive,
+                scrollable,
+                expanded,
+                busy,
+            },
+            shortcut,
+            secondary_actions,
+            children: Vec::new(),
+        });
+        self.elements.insert(id, el.clone());
+
+        // For AXWebArea, prefer `AXUIElementsForSearchPredicate` (deduplicated via `visited`!).
+        let (mut child_elements, children_complete) = if role == "AXWebArea" {
+            let limit = if self.nodes.len() < self.max_nodes { MAX_WEB_PREDICATE_RESULTS } else { 0 };
+            let mut via_predicate =
+                if limit > 0 { web_area_search_predicate(el.as_ptr(), limit) } else { Vec::new() };
+            let mut fallback_children =
+                if via_predicate.is_empty() { extract_batch_children(el.as_ptr(), &batch, &role) } else { (Vec::new(), true) };
+            // If an `AXWebArea` exposes 0 children and manual accessibility wasn't enabled yet
+            // (e.g. Brave/Edge/Arc/custom Chromium bundle), enable it once and re-probe.
+            if via_predicate.is_empty()
+                && fallback_children.0.is_empty()
+                && !self.chromium_ax_enabled
+                && !self.app_el.is_null()
+                && (self.is_live)()
+            {
+                self.chromium_ax_enabled = true;
+                enable_chromium_ax_attrs(self.app_el, self.deadline, self.is_live, self.on_chromium_ax);
+                if limit > 0 {
+                    via_predicate = web_area_search_predicate(el.as_ptr(), limit);
+                }
+                if via_predicate.is_empty() {
+                    fallback_children = (copy_ax_element_array_paged(el.as_ptr(), "AXChildren", 64), true);
+                }
+            }
+            if via_predicate.is_empty() {
+                fallback_children
+            } else {
+                let below_limit = via_predicate.len() < limit as usize;
+                (via_predicate, below_limit)
+            }
+        } else {
+            extract_batch_children(el.as_ptr(), &batch, &role)
+        };
+        if !children_complete {
+            self.mark_incomplete("accessibility child coverage incomplete");
+        }
+        if role == "AXMenuBar" && !child_elements.is_empty() {
+            // Child 0 of every macOS AXMenuBar is the Apple system menu; always skip it.
+            child_elements.remove(0);
+        }
+
+        let child_is_menubar = role == "AXMenuBar";
+        let child_in_web = in_web_area || role == "AXWebArea";
+        let mut child_ids = Vec::with_capacity(child_elements.len());
+        for child in child_elements {
+            self.visit_into(&child, Some(id), depth + 1, raw_depth + 1, child_is_menubar, child_in_web, &mut child_ids);
+            if self.exhausted {
+                break;
+            }
+        }
+        if let Some(node) = self.nodes.get_mut(node_idx) {
+            node.children = child_ids;
+        }
+        out_ids.push(id);
+    }
+
+    fn mark_incomplete(&mut self, reason: &str) {
+        if self.traversal_complete {
+            self.traversal_complete = false;
+            self.incomplete_reason = Some(reason.to_string());
+        }
+    }
+}
+
+fn is_web_structural_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXGroup"
+            | "AXGenericElement"
+            | "AXList"
+            | "AXRow"
+            | "AXCell"
+            | "AXColumn"
+            | "AXTable"
+            | "AXSplitGroup"
+            | "AXLayoutArea"
+    )
+}
+
+fn is_expandable_role(role: &str, subrole: Option<&str>) -> bool {
+    matches!(
+        role,
+        "AXDisclosureTriangle" | "AXOutlineRow" | "AXComboBox" | "AXPopUpButton" | "AXMenuButton" | "AXTreeItem"
+    ) || subrole == Some("AXDisclosureTriangle")
+}
+
+fn is_value_bearing_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXTextField"
+            | "AXTextArea"
+            | "AXSearchField"
+            | "AXComboBox"
+            | "AXPopUpButton"
+            | "AXStaticText"
+            | "AXSlider"
+            | "AXScrollBar"
+            | "AXProgressIndicator"
+            | "AXValueIndicator"
+            | "AXIncrementor"
+            | "AXDateField"
+    )
+}
+
+fn is_potentially_settable_role(role: &str) -> bool {
+    is_value_bearing_role(role)
+        && !matches!(role, "AXStaticText" | "AXProgressIndicator" | "AXValueIndicator")
+}
+
+/// CGWindowID of the window that contains `el` (`AXWindow`, or `el` itself when it is a window).
+#[must_use]
+pub(super) fn element_window_id(el: AXUIElementRef) -> Option<u64> {
+    copy_ax_ui_element(el, "AXWindow").and_then(|win| ax_window_id(win.as_ptr())).or_else(|| ax_window_id(el))
+}
+
+/// Enumerate web-area descendants quickly via `AXUIElementsForSearchPredicate`.
+fn web_area_search_predicate(web_area: AXUIElementRef, limit: i32) -> Vec<CfRef> {
+    if limit <= 0 {
+        return Vec::new();
+    }
+    let (Some(k_search), Some(v_any), Some(k_dir), Some(v_next), Some(k_limit), Some(v_limit), Some(k_imm), Some(attr)) = (
+        cf_string("AXSearchKey"),
+        cf_string("AXAnyTypeSearchKey"),
+        cf_string("AXDirection"),
+        cf_string("AXDirectionNext"),
+        cf_string("AXResultsLimit"),
+        cf_number_from_i32(limit),
+        cf_string("AXImmediateDescendantsOnly"),
+        cf_string("AXUIElementsForSearchPredicate"),
+    ) else {
+        return Vec::new();
+    };
+
+    // SAFETY: All keys and values are valid live CF objects matching the 4-entry dictionary.
+    let dict = CfRef::from_owned(unsafe {
+        let keys = [k_search.as_ptr(), k_dir.as_ptr(), k_limit.as_ptr(), k_imm.as_ptr()];
+        let vals = [v_any.as_ptr(), v_next.as_ptr(), v_limit.as_ptr(), kCFBooleanFalse];
+        CFDictionaryCreate(
+            ptr::null(),
+            keys.as_ptr(),
+            vals.as_ptr(),
+            4,
+            &raw const kCFTypeDictionaryKeyCallBacks,
+            &raw const kCFTypeDictionaryValueCallBacks,
+        )
+    });
+    let Some(dict) = dict else {
+        return Vec::new();
+    };
+
+    let mut out: CFTypeRef = ptr::null();
+    // SAFETY: `web_area`, `attr`, and `dict` are valid live CF objects.
+    let rc = unsafe { AXUIElementCopyParameterizedAttributeValue(web_area, attr.as_ptr(), dict.as_ptr(), &mut out) };
+    if rc != K_AX_ERROR_SUCCESS {
+        return Vec::new();
+    }
+    let Some(arr) = CfRef::from_owned(out) else {
+        return Vec::new();
+    };
+    cf_array_to_ax_elements(arr.as_ptr())
+}
+
+/// Read only the visible slice of a huge text element via `AXVisibleCharacterRange` + `AXStringForRange`.
+fn read_visible_text_range(el: AXUIElementRef) -> Option<String> {
+    let range_attr = cf_string("AXVisibleCharacterRange")?;
+    let mut range_val: CFTypeRef = ptr::null();
+    // SAFETY: `el` and `range_attr` are valid live CF objects.
+    let rc = unsafe { AXUIElementCopyAttributeValue(el, range_attr.as_ptr(), &mut range_val) };
+    if rc != K_AX_ERROR_SUCCESS {
+        return None;
+    }
+    let range_ref = CfRef::from_owned(range_val)?;
+    let mut visible = ax_value_range(range_ref.as_ptr())?;
+    visible.length = visible.length.clamp(0, 2_048);
+    if visible.length == 0 {
+        return Some(String::new());
+    }
+    let clamped_param = ax_create_range(CFRange { location: visible.location.max(0), length: visible.length })?;
+    let str_attr = cf_string("AXStringForRange")?;
+    let mut str_out: CFTypeRef = ptr::null();
+    // SAFETY: `el`, `str_attr`, and `clamped_param` are valid live CF objects.
+    let rc2 = unsafe {
+        AXUIElementCopyParameterizedAttributeValue(el, str_attr.as_ptr(), clamped_param.as_ptr(), &mut str_out)
+    };
+    if rc2 != K_AX_ERROR_SUCCESS {
+        return None;
+    }
+    let str_ref = CfRef::from_owned(str_out)?;
+    cf_string_to_rust(str_ref.as_ptr())
+}
+
+fn build_batch_attr_array_uncached(include_menu_shortcuts: bool, include_geometry: bool) -> Option<CfRef> {
+    let cap = BASE_BATCH_ATTR_NAMES.len()
+        + usize::from(include_menu_shortcuts) * MENU_SHORTCUT_BATCH_ATTR_NAMES.len()
+        + usize::from(include_geometry) * GEOMETRY_BATCH_ATTR_NAMES.len();
+    let mut owned = Vec::with_capacity(cap);
+    for name in BASE_BATCH_ATTR_NAMES {
+        owned.push(cf_string(name)?);
+    }
+    if include_menu_shortcuts {
+        for name in MENU_SHORTCUT_BATCH_ATTR_NAMES {
+            owned.push(cf_string(name)?);
+        }
+    }
+    if include_geometry {
+        for name in GEOMETRY_BATCH_ATTR_NAMES {
+            owned.push(cf_string(name)?);
+        }
+    }
+    let ptrs: Vec<CFTypeRef> = owned.iter().map(CfRef::as_ptr).collect();
+    cf_array_from_refs(&ptrs)
+}
+
+fn menu_shortcut_attr_array() -> Option<CfRef> {
+    static MENU_ONLY: OnceLock<Option<CfRef>> = OnceLock::new();
+    MENU_ONLY
+        .get_or_init(|| {
+            let mut owned = Vec::with_capacity(MENU_SHORTCUT_BATCH_ATTR_NAMES.len());
+            for name in MENU_SHORTCUT_BATCH_ATTR_NAMES {
+                owned.push(cf_string(name)?);
+            }
+            let ptrs: Vec<CFTypeRef> = owned.iter().map(CfRef::as_ptr).collect();
+            cf_array_from_refs(&ptrs)
+        })
+        .clone()
+}
+
+fn text_meta_attr_array() -> Option<CfRef> {
+    static TEXT_META: OnceLock<Option<CfRef>> = OnceLock::new();
+    TEXT_META
+        .get_or_init(|| {
+            let mut owned = Vec::with_capacity(TEXT_META_BATCH_ATTR_NAMES.len());
+            for name in TEXT_META_BATCH_ATTR_NAMES {
+                owned.push(cf_string(name)?);
+            }
+            let ptrs: Vec<CFTypeRef> = owned.iter().map(CfRef::as_ptr).collect();
+            cf_array_from_refs(&ptrs)
+        })
+        .clone()
+}
+
+fn busy_status_attr_array() -> Option<CfRef> {
+    static BUSY_STATUS: OnceLock<Option<CfRef>> = OnceLock::new();
+    BUSY_STATUS
+        .get_or_init(|| {
+            let mut owned = Vec::with_capacity(BUSY_STATUS_BATCH_ATTR_NAMES.len());
+            for name in BUSY_STATUS_BATCH_ATTR_NAMES {
+                owned.push(cf_string(name)?);
+            }
+            let ptrs: Vec<CFTypeRef> = owned.iter().map(CfRef::as_ptr).collect();
+            cf_array_from_refs(&ptrs)
+        })
+        .clone()
+}
+
+fn build_batch_attr_array(include_menu_shortcuts: bool, include_geometry: bool) -> Option<CfRef> {
+    static BASE: OnceLock<Option<CfRef>> = OnceLock::new();
+    static WITH_MENU: OnceLock<Option<CfRef>> = OnceLock::new();
+    static WITH_GEOM: OnceLock<Option<CfRef>> = OnceLock::new();
+    static WITH_BOTH: OnceLock<Option<CfRef>> = OnceLock::new();
+    let slot = match (include_menu_shortcuts, include_geometry) {
+        (false, false) => BASE.get_or_init(|| build_batch_attr_array_uncached(false, false)),
+        (true, false) => WITH_MENU.get_or_init(|| build_batch_attr_array_uncached(true, false)),
+        (false, true) => WITH_GEOM.get_or_init(|| build_batch_attr_array_uncached(false, true)),
+        (true, true) => WITH_BOTH.get_or_init(|| build_batch_attr_array_uncached(true, true)),
+    };
+    slot.clone()
+}
+
+fn copy_multiple_attributes(el: AXUIElementRef, attrs: CFTypeRef) -> Option<CfRef> {
+    let mut values: CFTypeRef = ptr::null();
+    // SAFETY: `el` and `attrs` are valid live CF objects; `values` receives an owned CFArrayRef.
+    let rc = unsafe { AXUIElementCopyMultipleAttributeValues(el, attrs, 0, &mut values) };
+    if rc != K_AX_ERROR_SUCCESS {
+        return None;
+    }
+    CfRef::from_owned(values)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_ax_element_cannot_prove_tree_coverage() -> Result<(), &'static str> {
+        // SAFETY: Creates an AX application proxy for an impossible PID without sending input.
+        let dead = CfRef::from_owned(unsafe { AXUIElementCreateApplication(i32::MAX) }).ok_or("AX proxy")?;
+        let mut id_table = WindowElementIdTable::default();
+        let mut used_ids = HashSet::new();
+        let always_live = || true;
+        let mut noop_ax = |_attr: &'static str| {};
+        let mut walker = AxWalker {
+            app_el: ptr::null(),
+            chromium_ax_enabled: true,
+            is_live: &always_live,
+            on_chromium_ax: &mut noop_ax,
+            deadline: Instant::now() + Duration::from_secs(1),
+            max_nodes: 10,
+            max_chars: 1000,
+            estimated_chars: 0,
+            id_table: &mut id_table,
+            used_ids: &mut used_ids,
+            nodes: Vec::new(),
+            elements: HashMap::new(),
+            visited: HashMap::new(),
+            focused_id: None,
+            traversal_complete: true,
+            incomplete_reason: None,
+            exhausted: false,
+            include_menu_shortcuts: false,
+            include_geometry: false,
+            window_bounds: Rect::default(),
+            batch_keys: build_batch_attr_array(false, false).ok_or("batch attr array")?,
+        };
+        assert_eq!(walker.visit(&dead, None, 0, false), None);
+        assert!(!walker.traversal_complete);
+        assert_eq!(walker.incomplete_reason.as_deref(), Some("accessibility attributes unavailable"));
+        Ok(())
+    }
+
+    #[test]
+    fn expandable_role_gate_suppresses_non_disclosure_nodes() {
+        assert!(is_expandable_role("AXDisclosureTriangle", None));
+        assert!(is_expandable_role("AXOutlineRow", None));
+        assert!(is_expandable_role("AXComboBox", None));
+        assert!(is_expandable_role("AXButton", Some("AXDisclosureTriangle")));
+        assert!(!is_expandable_role("AXGroup", None));
+        assert!(!is_expandable_role("AXWebArea", None));
+        assert!(!is_expandable_role("AXStaticText", None));
+        assert!(!is_expandable_role("AXRow", None));
+    }
+
+    #[test]
+    fn persistent_id_table_keeps_stable_ids_across_reads() -> Result<(), &'static str> {
+        // SAFETY: Creates distinct AX application proxies for synthetic PIDs without sending input.
+        let a = CfRef::from_owned(unsafe { AXUIElementCreateApplication(i32::MAX - 1) }).ok_or("AX proxy a")?;
+        // SAFETY: Creates distinct AX application proxies for synthetic PIDs without sending input.
+        let b = CfRef::from_owned(unsafe { AXUIElementCreateApplication(i32::MAX - 2) }).ok_or("AX proxy b")?;
+        let mut table = WindowElementIdTable::default();
+
+        let mut walk1 = HashSet::new();
+        let id_a1 = table.id_for(&a, &mut walk1);
+        let id_b1 = table.id_for(&b, &mut walk1);
+        assert_ne!(id_a1, id_b1);
+
+        // Even when visited in reverse order on a second read, both keep their original IDs!
+        let mut walk2 = HashSet::new();
+        let id_b2 = table.id_for(&b, &mut walk2);
+        let id_a2 = table.id_for(&a, &mut walk2);
+        assert_eq!(id_a1, id_a2);
+        assert_eq!(id_b1, id_b2);
+        Ok(())
+    }
+
+    #[test]
+    fn persistent_id_table_prunes_unvisited_refs_after_complete_window_walk() -> Result<(), &'static str> {
+        let mut table = WindowElementIdTable::default();
+        let mut walk1 = HashSet::new();
+        let mut keep_refs = Vec::new();
+        let mut keep_ids = HashSet::new();
+
+        for i in 0..=(MAX_PERSISTENT_IDS_PER_WINDOW as i32) {
+            // SAFETY: Creates distinct AX application proxies for synthetic PIDs without sending input.
+            let el = CfRef::from_owned(unsafe { AXUIElementCreateApplication(i32::MAX - 10 - i) }).ok_or("AX proxy")?;
+            let id = table.id_for(&el, &mut walk1);
+            if i < 3 {
+                keep_refs.push((el, id));
+                keep_ids.insert(id);
+            }
+        }
+        assert_eq!(table.total_entries, MAX_PERSISTENT_IDS_PER_WINDOW + 1);
+
+        let empty_retained = HashSet::new();
+        // An incomplete walk just over 1,500 preserves unvisited IDs (no spurious ID churn).
+        table.prune_after_walk(&keep_ids, &empty_retained, false);
+        assert_eq!(table.total_entries, MAX_PERSISTENT_IDS_PER_WINDOW + 1);
+
+        // A complete window walk over 1,500 prunes all unvisited AXUIElementRefs cleanly.
+        table.prune_after_walk(&keep_ids, &empty_retained, true);
+        assert_eq!(table.total_entries, keep_ids.len());
+
+        // Surviving elements retain their exact original IDs on the next read.
+        let mut walk2 = HashSet::new();
+        for (el, expected_id) in &keep_refs {
+            assert_eq!(table.id_for(el, &mut walk2), *expected_id);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn persistent_id_table_lru_prune_preserves_recently_seen_and_retained_ids_past_hard_cap() -> Result<(), &'static str>
+    {
+        let mut table = WindowElementIdTable::default();
+        let mut walk1 = HashSet::new();
+        let total = HARD_MAX_PERSISTENT_IDS_PER_WINDOW + 50;
+        let mut refs: Vec<(CfRef, u32)> = Vec::with_capacity(total);
+
+        for i in 0..(total as i32) {
+            // SAFETY: Creates distinct AX application proxies for synthetic PIDs without sending input.
+            let el =
+                CfRef::from_owned(unsafe { AXUIElementCreateApplication(i32::MAX - 5000 - i) }).ok_or("AX proxy")?;
+            let id = table.id_for(&el, &mut walk1);
+            refs.push((el, id));
+        }
+        assert_eq!(table.total_entries, total);
+
+        // Re-touch the very oldest element (index 0) in a later walk so its LRU timestamp becomes newest.
+        let mut walk2 = HashSet::new();
+        let refreshed_id = table.id_for(&refs[0].0, &mut walk2);
+        assert_eq!(refreshed_id, refs[0].1);
+
+        // Protect an older element (index 2) as still held by a retained snapshot, even though it
+        // was NOT visited in walk2.
+        let mut retained_ids = HashSet::new();
+        retained_ids.insert(refs[2].1);
+
+        // Incomplete walk past 3,000 must evict only the 50 oldest unreferenced entries (NOT wipe
+        // everything down to walk2's 1 live ID!).
+        table.prune_after_walk(&walk2, &retained_ids, false);
+        assert_eq!(table.total_entries, HARD_MAX_PERSISTENT_IDS_PER_WINDOW);
+
+        // Verify the refreshed element (0), retained snapshot element (2), and the newest entries
+        // all retained their exact original IDs, while the oldest unreferenced entry (index 1) was evicted.
+        let mut walk3 = HashSet::new();
+        assert_eq!(table.id_for(&refs[0].0, &mut walk3), refs[0].1, "recently seen ID must survive LRU prune");
+        assert_eq!(table.id_for(&refs[2].0, &mut walk3), refs[2].1, "retained snapshot ID must survive LRU prune");
+        assert_eq!(
+            table.id_for(&refs[total - 1].0, &mut walk3),
+            refs[total - 1].1,
+            "newest entry must survive LRU prune"
+        );
+        // Index 1 was the oldest unreferenced entry and should have been evicted (gets a brand new ID).
+        let reassigned_oldest = table.id_for(&refs[1].0, &mut walk3);
+        assert_ne!(reassigned_oldest, refs[1].1, "oldest unreferenced entry should be evicted first");
+        Ok(())
+    }
+}

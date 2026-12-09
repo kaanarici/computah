@@ -1,0 +1,98 @@
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import assert from 'node:assert/strict';
+
+const BINARY = process.env.COMPUTAH_HELPER_BIN || './target/release/computah';
+const LOCK = process.env.COMPUTAH_E2E_LOCK || '/tmp/computah-ci-linux-fg.lock';
+
+function startHelper(tag) {
+  const proc = spawn(BINARY, [], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, COMPUTAH_FOREGROUND_LOCK: LOCK, COMPUTAH_FOREGROUND_WAIT_MS: '150' },
+  });
+  const rl = createInterface({ input: proc.stdout });
+  const pending = new Map();
+  rl.on('line', (line) => {
+    const msg = JSON.parse(line);
+    const resolve = pending.get(msg.request_id);
+    if (resolve) {
+      pending.delete(msg.request_id);
+      resolve(msg);
+    }
+  });
+  let seq = 0;
+  return {
+    proc,
+    call(method, params = {}) {
+      const request_id = `${tag}-${++seq}`;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`timeout ${method}`)), 10_000);
+        pending.set(request_id, (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        });
+        proc.stdin.write(`${JSON.stringify({ request_id, method, params })}\n`);
+      });
+    },
+  };
+}
+
+const a = startHelper('A');
+const b = startHelper('B');
+try {
+  const displays = await a.call('displays');
+  assert.equal(displays.ok, true, JSON.stringify(displays));
+  assert.ok(displays.result.length >= 1, 'expected >=1 X11 display');
+
+  const apps = await a.call('apps');
+  assert.equal(apps.ok, true, JSON.stringify(apps));
+  const targetPid = Number(process.env.APP_PID || 0);
+  const gtk = (targetPid ? apps.result.find((x) => x.pid === targetPid) : null) ?? apps.result[0];
+  assert.ok(gtk, 'expected GTK app in apps()');
+
+  const la = await a.call('start', { session_id: 'ci-a', target_app: gtk.app_id });
+  const lb = await b.call('start', { session_id: 'ci-b', target_app: gtk.app_id });
+  assert.equal(la.ok, true, JSON.stringify(la));
+  assert.equal(lb.ok, true, JSON.stringify(lb));
+
+  const obs = await a.call('observe', { lease_id: la.result.lease_id, include_screenshot: true });
+  assert.equal(obs.ok, true, JSON.stringify(obs));
+  const btn = obs.result.elements.find((e) => String(e.label).includes('Increment Counter'));
+  assert.ok(btn, 'expected Increment Counter button in AT-SPI2 tree');
+
+  const click = await a.call('act', {
+    lease_id: la.result.lease_id,
+    snapshot_id: obs.result.snapshot_id,
+    kind: {
+      action: 'click',
+      target: { kind: 'element', element_id: btn.element_id, element_token: btn.element_token },
+      button: 'left',
+      click_count: 1,
+      modifiers: [],
+    },
+  });
+  assert.equal(click.ok, true, JSON.stringify(click));
+
+  const obs2 = await a.call('observe', { lease_id: la.result.lease_id, disable_diffing: true });
+  assert.ok(String(obs2.result.tree_markdown ?? '').includes('Clicks: 1'), 'expected Clicks: 1 after click');
+
+  const fga = await a.call('foreground', { lease_id: la.result.lease_id, reason: 'ci-a', duration_ms: 5000 });
+  assert.equal(fga.ok, true, JSON.stringify(fga));
+
+  const fgb1 = await b.call('foreground', { lease_id: lb.result.lease_id, reason: 'ci-b', duration_ms: 5000 });
+  assert.equal(fgb1.ok, false);
+  assert.equal(fgb1.error.code, 'foreground_busy');
+
+  a.proc.kill('SIGKILL');
+  await new Promise((r) => a.proc.once('exit', r));
+
+  const fgb2 = await b.call('foreground', { lease_id: lb.result.lease_id, reason: 'ci-b-takeover', duration_ms: 2000 });
+  assert.equal(fgb2.ok, true, JSON.stringify(fgb2));
+
+  await b.call('release_foreground', { foreground_id: fgb2.result.foreground_id });
+  await b.call('shutdown');
+  console.log(`Linux live E2E PASS (displays=${displays.result.length}, clicks=1, flock SIGKILL takeover OK)`);
+} finally {
+  a.proc.kill('SIGKILL');
+  b.proc.kill('SIGKILL');
+}

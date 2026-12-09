@@ -1,0 +1,33 @@
+{
+  "name": "computah-driver",
+  "version": "0.1.0",
+  "description": "The native computer use driver. Fast. Cross-platform. Built in Rust.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "computah": "dist/host/computer-use-mcp-cli.js",
+    "computah-mcp": "dist/host/computer-use-mcp-cli.js"
+  },
+  "files": [
+    "dist",
+    "bin"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && cp src/runtime/code-mode-prelude.js dist/runtime/code-mode-prelude.js && mkdir -p dist/features/computer-use/prompts/tools && cp src/features/computer-use/prompts/tools/computer.md dist/features/computer-use/prompts/tools/computer.md && chmod +x dist/host/computer-use-mcp-cli.js",
+    "start": "node dist/host/computer-use-mcp-cli.js",
+    "doctor": "node dist/host/computer-use-mcp-cli.js doctor",
+    "test": "node --test --test-timeout=60000 src/safety-parity.test.ts src/host/computer-use-mcp.test.ts src/features/computer-use/supervisor.test.ts",
+    "typecheck": "tsc --noEmit -p ."
+  },
+  "dependencies": {
+    "@earendil-works/pi-codemode": "1.8.0",
+    "effect": "4.1.5"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.0",
+    "typescript": "^5.9.3"
+  }
+}

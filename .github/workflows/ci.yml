@@ -1,0 +1,131 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Rust clippy & tests
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+          cargo build --release
+      - name: MCP typecheck & tests
+        working-directory: mcp
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Install Xvfb, AT-SPI2, and GTK3 test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb dbus-x11 at-spi2-core python3-gi gir1.2-gtk-3.0 openbox x11-utils
+      - name: Rust clippy, tests & release build
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+          cargo build --release
+      - name: Live Xvfb + AT-SPI2 + GTK3 + 2-process foreground lease test
+        run: |
+          dbus-run-session -- bash -lc '
+            set -euo pipefail
+            export DISPLAY=:99
+            export GTK_MODULES=gail:atk-bridge
+            export NO_AT_BRIDGE=0
+            Xvfb :99 -screen 0 1440x900x24 -ac +extension Composite +extension RANDR >/tmp/xvfb.log 2>&1 &
+            XVFB_PID=$!
+            sleep 1
+            openbox >/tmp/openbox.log 2>&1 &
+            OB_PID=$!
+            if [ -x /usr/libexec/at-spi-bus-launcher ]; then
+              /usr/libexec/at-spi-bus-launcher --launch-immediately >/tmp/atspi.log 2>&1 &
+            elif [ -x /usr/lib/at-spi2-core/at-spi-bus-launcher ]; then
+              /usr/lib/at-spi2-core/at-spi-bus-launcher --launch-immediately >/tmp/atspi.log 2>&1 &
+            fi
+            sleep 1
+            python3 -c "
+          import gi
+          gi.require_version(\"Gtk\", \"3.0\")
+          from gi.repository import Gtk
+          w = Gtk.Window(title=\"CI GTK Test\")
+          w.set_default_size(640, 420)
+          b = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+          l = Gtk.Label(label=\"Clicks: 0\")
+          btn = Gtk.Button(label=\"Increment Counter\")
+          c = [0]
+          def on_click(_):
+              c[0] += 1
+              l.set_text(f\"Clicks: {c[0]}\")
+          btn.connect(\"clicked\", on_click)
+          b.pack_start(l, False, False, 0)
+          b.pack_start(btn, False, False, 0)
+          w.add(b)
+          w.connect(\"destroy\", Gtk.main_quit)
+          w.show_all()
+          Gtk.main()
+          " >/tmp/gtk.log 2>&1 &
+            APP_PID=$!
+            sleep 2
+            APP_PID=$APP_PID node tests/e2e/linux-live.mjs
+            kill $APP_PID $OB_PID $XVFB_PID 2>/dev/null || true
+          '
+      - name: MCP typecheck & tests
+        working-directory: mcp
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Rust clippy, tests & release build
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+          cargo build --release
+      - name: Live Windows displays + Notepad UIA + 2-process LockFileEx foreground lease test
+        shell: pwsh
+        run: |
+          $np = Start-Process notepad.exe -PassThru
+          Start-Sleep -Seconds 2
+          try {
+            node tests/e2e/windows-live.mjs
+          } finally {
+            Stop-Process -Id $np.Id -Force -ErrorAction SilentlyContinue
+          }
+      - name: MCP typecheck & tests
+        working-directory: mcp
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
