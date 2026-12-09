@@ -18,14 +18,53 @@ export function isInstallClient(raw: string): raw is InstallClient {
   return VALID_CLIENTS.has(raw as InstallClient);
 }
 
+export type InstallOptions = {
+  readonly allowedApps?: readonly string[];
+  readonly deniedApps?: readonly string[];
+  readonly scrubCards?: boolean;
+  readonly entryPath?: string;
+  readonly nodePath?: string;
+};
+
+export type ApplyInstallOptions = InstallOptions & {
+  readonly homeDir?: string;
+};
+
 function defaultCliEntrypoint(): string {
   return resolve(dirname(fileURLToPath(import.meta.url)), 'computer-use-mcp-cli.js');
 }
 
-function serverArgs(entry: string, allowedApps?: readonly string[]): string[] {
+/**
+ * Normalize versioned Homebrew Cellar Node paths (e.g. `/opt/homebrew/Cellar/node/26.13.0_2/bin/node`)
+ * to their stable prefix or opt symlink so generated client configs survive `brew upgrade node`.
+ */
+export function resolvePortableNodePath(
+  execPath: string = process.execPath,
+  exists: (path: string) => boolean = existsSync,
+): string {
+  const cellarMatch = /^(.*)\/Cellar\/([^/]+)\/[^/]+\/bin\/(node(?:\.exe)?)$/.exec(execPath);
+  if (cellarMatch) {
+    const [, prefix, formula, bin] = cellarMatch;
+    if (formula === 'node') {
+      const linked = `${prefix}/bin/${bin}`;
+      if (exists(linked)) return linked;
+    }
+    const optStable = `${prefix}/opt/${formula}/bin/${bin}`;
+    if (exists(optStable)) return optStable;
+  }
+  return execPath;
+}
+
+function serverArgs(entry: string, options: InstallOptions = {}): string[] {
   const args = [entry];
-  if (allowedApps && allowedApps.length > 0) {
-    for (const app of allowedApps) args.push('--app', app);
+  if (options.allowedApps && options.allowedApps.length > 0) {
+    for (const app of options.allowedApps) args.push('--app', app);
+  }
+  if (options.deniedApps && options.deniedApps.length > 0) {
+    for (const app of options.deniedApps) args.push('--deny-app', app);
+  }
+  if (options.scrubCards) {
+    args.push('--scrub-cards');
   }
   return args;
 }
@@ -45,22 +84,20 @@ function antigravityConfigPath(home: string): string {
   return join(home, '.gemini', 'antigravity', 'mcp_config.json');
 }
 
-export function renderInstallInstructions(
-  client: InstallClient,
-  options: { readonly allowedApps?: readonly string[]; readonly entryPath?: string } = {},
-): string {
+export function renderInstallInstructions(client: InstallClient, options: InstallOptions = {}): string {
   const entry = options.entryPath ?? defaultCliEntrypoint();
-  const args = serverArgs(entry, options.allowedApps);
-  const cmd = process.execPath;
+  const args = serverArgs(entry, options);
+  const cmd = resolvePortableNodePath(options.nodePath);
 
   if (client === 'claude') {
-    const quoted = args.map((a) => (/\s/.test(a) ? JSON.stringify(a) : a)).join(' ');
+    const quoteArg = (a: string) => (/\s/.test(a) ? JSON.stringify(a) : a);
+    const quoted = args.map(quoteArg).join(' ');
     return [
       '# Register computah with Claude Code:',
-      `claude mcp add computah -- ${cmd} ${quoted}`,
+      `claude mcp add computah -- ${quoteArg(cmd)} ${quoted}`,
       '',
       '# Then verify permissions and displays:',
-      `${cmd} ${entry} doctor`,
+      `${quoteArg(cmd)} ${quoteArg(entry)} doctor`,
     ].join('\n');
   }
 
@@ -152,14 +189,11 @@ function removeTomlSection(content: string, header: string): { readonly changed:
   return { changed, text: cleaned ? `${cleaned}\n` : '' };
 }
 
-export function applyInstallConfig(
-  client: InstallClient,
-  options: { readonly allowedApps?: readonly string[]; readonly entryPath?: string; readonly homeDir?: string } = {},
-): string {
+export function applyInstallConfig(client: InstallClient, options: ApplyInstallOptions = {}): string {
   const home = options.homeDir ?? homedir();
   const entry = options.entryPath ?? defaultCliEntrypoint();
-  const args = serverArgs(entry, options.allowedApps);
-  const cmd = process.execPath;
+  const args = serverArgs(entry, options);
+  const cmd = resolvePortableNodePath(options.nodePath);
 
   if (client === 'cursor') {
     return upsertJsonServer(join(home, '.cursor', 'mcp.json'), 'mcpServers', { command: cmd, args });

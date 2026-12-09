@@ -20,7 +20,7 @@ use crate::receipt::{ActionEffect, RefusalCode};
 use super::ax::{attached_sheet_window_ids, element_window_id};
 use super::ax_filters::{
     apply_deadline_timeout, ax_element_pid_checked, batch_i64_checked, batch_optional_label_checked,
-    batch_string_checked, copy_ax_raw, is_attr_settable,
+    batch_string_checked, batch_subrole_checked, copy_ax_raw, is_attr_settable,
 };
 use super::capture::query_above_window_records;
 use super::cf_helpers::{ax_window_id, cf_array_from_refs, cf_string, cf_string_to_rust};
@@ -411,7 +411,8 @@ fn check_live_ancestor_element_probe(el: AXUIElementRef, mode: DeliveryMode) -> 
                 "AXRole of the ancestor element was empty; refusing fail-closed",
             )
         })?;
-    let subrole = batch_string_checked(&batch, 1).map_err(|rc| PointProbeError::Ax("ancestor AXSubrole", rc))?;
+    let subrole = batch_subrole_checked(&batch, 1, Some(role.trim()))
+        .map_err(|rc| PointProbeError::Ax("ancestor AXSubrole", rc))?;
     if is_password_node(&role, false) || subrole.as_deref().is_some_and(|s| is_password_node(s, false)) {
         return Err(ActionEffect::refused(RefusalCode::PasswordField, "ancestor is a secure/password field").into());
     }
@@ -449,7 +450,8 @@ fn check_live_element_probe(el: AXUIElementRef, mode: DeliveryMode) -> Result<St
                 "AXRole of the target element was empty; refusing fail-closed",
             )
         })?;
-    let subrole = batch_string_checked(&batch, 1).map_err(|rc| PointProbeError::Ax("AXSubrole", rc))?;
+    let subrole =
+        batch_subrole_checked(&batch, 1, Some(role.trim())).map_err(|rc| PointProbeError::Ax("AXSubrole", rc))?;
     if is_password_node(&role, false) || subrole.as_deref().is_some_and(|s| is_password_node(s, false)) {
         return Err(ActionEffect::refused(RefusalCode::PasswordField, "element is a secure/password field").into());
     }

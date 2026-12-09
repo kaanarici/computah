@@ -785,14 +785,45 @@ fn release_owned_displays(engine: &ComputerEngine, owned: &Mutex<std::collection
 }
 
 /// Bridge process `stdin`/`stdout` transparently to an already-connected Unix domain socket daemon.
+///
+/// When `wait_for_signal` fires (e.g. `SIGTERM` or `SIGINT`), shuts down the socket connection so
+/// the proxy exits promptly even while `stdin` stays open, releasing only this client's leases on
+/// the shared daemon without disturbing sibling clients.
 #[cfg(unix)]
-pub fn proxy_stdio_to_unix_socket(stream: std::os::unix::net::UnixStream) -> io::Result<()> {
+pub fn proxy_stdio_to_unix_socket(
+    stream: std::os::unix::net::UnixStream,
+    wait_for_signal: Option<Box<dyn FnOnce() + Send>>,
+) -> io::Result<()> {
+    proxy_stdio_to_unix_socket_with_io(stream, io::stdin(), io::stdout(), wait_for_signal)
+}
+
+#[cfg(unix)]
+fn proxy_stdio_to_unix_socket_with_io<R, W>(
+    stream: std::os::unix::net::UnixStream,
+    stdin: R,
+    mut stdout: W,
+    wait_for_signal: Option<Box<dyn FnOnce() + Send>>,
+) -> io::Result<()>
+where
+    R: io::Read + Send + 'static,
+    W: io::Write,
+{
     use std::net::Shutdown;
 
     let mut sock_write = stream.try_clone()?;
+    let signal_stream = wait_for_signal.as_ref().map(|_| stream.try_clone()).transpose()?;
     let sock_read = stream;
+    let signal_handle = match (wait_for_signal, signal_stream) {
+        (Some(wait), Some(sig_stream)) => {
+            Some(thread::Builder::new().name("computah-proxy-signal".into()).spawn(move || {
+                wait();
+                drop(sig_stream.shutdown(Shutdown::Both));
+            })?)
+        }
+        _ => None,
+    };
     let stdin_handle = thread::Builder::new().name("computah-proxy-in".into()).spawn(move || {
-        let mut reader = BufReader::new(io::stdin());
+        let mut reader = BufReader::new(stdin);
         let mut buf = String::new();
         loop {
             buf.clear();
@@ -809,7 +840,6 @@ pub fn proxy_stdio_to_unix_socket(stream: std::os::unix::net::UnixStream) -> io:
     })?;
 
     let mut reader = BufReader::new(sock_read);
-    let mut stdout = io::stdout();
     let mut buf = String::new();
     loop {
         buf.clear();
@@ -822,7 +852,9 @@ pub fn proxy_stdio_to_unix_socket(stream: std::os::unix::net::UnixStream) -> io:
             }
         }
     }
+    drop(reader.into_inner().shutdown(Shutdown::Both));
     drop(stdin_handle);
+    drop(signal_handle);
     Ok(())
 }
 
@@ -2128,6 +2160,105 @@ mod tests {
 
         daemon_thread.join().map_err(|_| "daemon panicked".to_string())?.map_err(|e| e.to_string())?;
         assert!(!sock_path.exists(), "socket file should be removed on clean idle exit");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proxy_exits_promptly_on_signal_with_stdin_open_and_preserves_sibling_client() -> Result<(), String> {
+        use std::os::unix::net::UnixStream;
+        use std::sync::mpsc;
+
+        let driver = Arc::new(BlockingActionDriver::new());
+        let engine = ComputerEngine::with_memory_journal(driver);
+        let server = NdjsonServer::new(engine).with_idle_exit_secs(1);
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "computah-proxy-sig-{}-{}.sock",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let daemon_sock = sock_path.clone();
+        let daemon_thread = thread::spawn(move || server.run_unix_socket_daemon(&daemon_sock, None));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let proxy_stream = loop {
+            match UnixStream::connect(&sock_path) {
+                Ok(s) => break s,
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(15)),
+                Err(err) => return Err(format!("failed to connect proxy stream: {err}")),
+            }
+        };
+        let mut sibling = UnixStream::connect(&sock_path).map_err(|e| e.to_string())?;
+        let mut sibling_reader = BufReader::new(sibling.try_clone().map_err(|e| e.to_string())?);
+
+        let (mut stdin_writer, stdin_reader) = UnixStream::pair().map_err(|e| e.to_string())?;
+        let (stdout_writer, stdout_reader) = UnixStream::pair().map_err(|e| e.to_string())?;
+        let mut proxy_out = BufReader::new(stdout_reader);
+        let (sig_tx, sig_rx) = mpsc::channel::<()>();
+
+        let proxy_thread = thread::spawn(move || {
+            proxy_stdio_to_unix_socket_with_io(
+                proxy_stream,
+                stdin_reader,
+                stdout_writer,
+                Some(Box::new(move || {
+                    let _received = sig_rx.recv();
+                })),
+            )
+        });
+
+        // Start one lease through the proxy and one on the sibling client.
+        writeln!(
+            stdin_writer,
+            r#"{{"request_id":"p1","method":"start","params":{{"session_id":"proxy-a","app_id":"com.example.slow"}}}}"#
+        )
+        .map_err(|e| e.to_string())?;
+        stdin_writer.flush().map_err(|e| e.to_string())?;
+        let mut proxy_line = String::new();
+        proxy_out.read_line(&mut proxy_line).map_err(|e| e.to_string())?;
+        let start_proxy: Value = serde_json::from_str(&proxy_line).map_err(|e| e.to_string())?;
+        assert_eq!(start_proxy["ok"], true);
+
+        writeln!(
+            sibling,
+            r#"{{"request_id":"s1","method":"start","params":{{"session_id":"sib-b","app_id":"com.example.slow"}}}}"#
+        )
+        .map_err(|e| e.to_string())?;
+        sibling.flush().map_err(|e| e.to_string())?;
+        let mut sib_line = String::new();
+        sibling_reader.read_line(&mut sib_line).map_err(|e| e.to_string())?;
+        let start_sib: Value = serde_json::from_str(&sib_line).map_err(|e| e.to_string())?;
+        assert_eq!(start_sib["ok"], true);
+
+        // Fire termination signal while proxy stdin remains open.
+        let t0 = Instant::now();
+        sig_tx.send(()).map_err(|e| e.to_string())?;
+        proxy_thread.join().map_err(|_| "proxy thread panicked".to_string())?.map_err(|e| e.to_string())?;
+        assert!(t0.elapsed() < Duration::from_secs(2), "proxy did not exit promptly on signal");
+        drop(stdin_writer);
+
+        // Wait briefly for the daemon to release the disconnected proxy's lease; sibling lease stays active.
+        let lease_deadline = Instant::now() + Duration::from_secs(2);
+        let active_leases = loop {
+            writeln!(sibling, r#"{{"request_id":"s2","method":"health","params":{{}}}}"#).map_err(|e| e.to_string())?;
+            sibling.flush().map_err(|e| e.to_string())?;
+            sib_line.clear();
+            sibling_reader.read_line(&mut sib_line).map_err(|e| e.to_string())?;
+            let health: Value = serde_json::from_str(&sib_line).map_err(|e| e.to_string())?;
+            assert_eq!(health["ok"], true);
+            let count = health["result"]["active_leases"].as_u64();
+            if count == Some(1) || Instant::now() >= lease_deadline {
+                break count;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(active_leases, Some(1), "only proxy lease should be released while sibling lease stays active");
+
+        drop(sibling_reader);
+        drop(sibling);
+        daemon_thread.join().map_err(|_| "daemon panicked".to_string())?.map_err(|e| e.to_string())?;
+        assert!(!sock_path.exists());
         Ok(())
     }
 }

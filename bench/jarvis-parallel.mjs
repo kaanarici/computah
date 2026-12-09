@@ -41,24 +41,31 @@ function summarizeMs(values) {
   };
 }
 
-// Create two clean scratch TextEdit windows tagged with a unique per-run marker so cleanup
-// ONLY ever closes the two documents created by this run (never touching user documents).
+// Create two clean scratch TextEdit windows and capture their exact CGWindowIDs by diffing
+// TextEdit's window list before/after creation so we ONLY touch and close our own windows.
 const RUN_TAG = `computah-bench-${process.pid}-${Date.now()}`;
-const createdWindowIds = execSync(
+const getTextEditWinIds = () =>
+  execSync(
+    `osascript -e 'tell application "TextEdit" to return id of every window'`,
+    { encoding: 'utf8' },
+  )
+    .trim()
+    .split(',')
+    .map((s) => Number(s.trim()))
+    .filter((n) => Number.isFinite(n) && n > 0);
+const beforeSet = new Set(getTextEditWinIds());
+execSync(
   `osascript -e 'tell application "TextEdit"
-    set d1 to make new document with properties {text:"${RUN_TAG}-A"}
-    set w1 to id of front window
-    set d2 to make new document with properties {text:"${RUN_TAG}-B"}
-    set w2 to id of front window
-    return (w1 as text) & "," & (w2 as text)
+    make new document with properties {text:"${RUN_TAG}-A"}
+    make new document with properties {text:"${RUN_TAG}-B"}
   end tell'`,
   { encoding: 'utf8' },
-)
-  .trim()
-  .split(',')
-  .map((s) => Number(s.trim()))
-  .filter((n) => Number.isFinite(n) && n > 0);
-await new Promise((r) => setTimeout(r, 400));
+);
+await new Promise((r) => setTimeout(r, 300));
+const createdWindowIds = getTextEditWinIds().filter((id) => !beforeSet.has(id));
+if (createdWindowIds.length < 2) {
+  throw new Error(`Expected 2 distinct scratch TextEdit window IDs, got ${JSON.stringify(createdWindowIds)}`);
+}
 
 const [agentA, agentB, agentC] = await Promise.all([
   createComputah({ helperPath: BIN }),
@@ -68,33 +75,15 @@ const [agentA, agentB, agentC] = await Promise.all([
 
 let witness;
 try {
-  // Discover displays & TextEdit windows via Agent A before starting witness.
-  const setup = await agentA.eval(`
-    const displays = await computer.listDisplays();
-    await computer.getApp("Calculator").open();
-    const te = computer.getApp("com.apple.TextEdit");
-    const wins = await te.listWindows();
-    return { displays, wins };
-  `);
-  if (!setup.ok) throw new Error(`Setup failed: ${setup.text}`);
-
   const parsedSetup = await agentA.eval(`
     const displays = await computer.listDisplays();
-    const te = computer.getApp("com.apple.TextEdit");
-    const wins = await te.listWindows();
-    const ids = [];
-    for (const line of String(wins).split("\\n")) {
-      const m = line.match(/^\\s*(?:[-*]\\s*)?(?:id=)?(\\d+)\\b/) || line.match(/#(\\d+)\\b/);
-      if (m && !line.includes("(minimized)") && !line.includes("(off-space)")) ids.push(Number(m[1]));
-    }
-    return JSON.stringify({ displayIds: displays.map(d => d.id), teWindowIds: ids.slice(0, 2), rawWins: String(wins) });
+    await computer.getApp("Calculator").open();
+    return JSON.stringify({ displayIds: displays.map(d => d.id) });
   `);
-  if (!parsedSetup.ok) throw new Error(`Window discovery failed: ${parsedSetup.text}`);
+  if (!parsedSetup.ok) throw new Error(`Setup failed: ${parsedSetup.text}`);
   const matchJson = parsedSetup.text.match(/\{[\s\S]*\}/);
-  const { displayIds, teWindowIds } = JSON.parse(matchJson[0]);
-  if (teWindowIds.length < 2) {
-    throw new Error(`Expected 2 visible TextEdit windows, found ${JSON.stringify(teWindowIds)}`);
-  }
+  const { displayIds } = JSON.parse(matchJson[0]);
+  const teWindowIds = createdWindowIds.slice(0, 2);
 
   const d0 = displayIds[0];
   const d1 = displayIds[1] ?? d0;
@@ -116,6 +105,8 @@ try {
     await calc.readNodes();
     await calc.setFrame({ displayId: ${d2}, x: 140, y: 100, width: 230, height: 408 });
   `);
+  // Let AppKit finish any cross-monitor backing-scale settle before starting the parallel loop.
+  await new Promise((r) => setTimeout(r, 200));
 
   witness = startMacWitness();
   const tStart = performance.now();
@@ -218,7 +209,9 @@ try {
   await Promise.allSettled([agentA.close(), agentB.close(), agentC.close()]);
   for (const wid of createdWindowIds) {
     try {
-      execSync(`osascript -e 'tell application "TextEdit" to close window id ${wid} saving no'`);
+      execSync(`osascript -e 'tell application "TextEdit" to close (first window whose id is ${wid}) saving no'`, {
+        stdio: 'ignore',
+      });
     } catch {}
   }
 }

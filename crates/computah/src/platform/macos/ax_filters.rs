@@ -606,14 +606,46 @@ fn is_benign_batch_absence(code: i32, allow_appkit_label_absence: bool) -> bool 
         return true;
     }
     // AppKit `NSTextView` (TextEdit, Notes, etc.) routinely returns `kAXErrorFailure (-25200)` or
-    // `kAXErrorNotImplemented (-25208)` for optional label attributes like `AXDescription` even
-    // while `AXRole` succeeds cleanly in the same IPC batch. Keep `AXRole`/`AXSubrole` strict
-    // and always fail closed on IPC/element errors (`CannotComplete`, `InvalidUIElement`, etc.).
+    // `kAXErrorNotImplemented (-25208)` for optional label attributes like `AXDescription`, and
+    // macOS 27 AppKit `AXToolbar` `AXButton`s return `-25200` for `AXSubrole`, even while `AXRole`
+    // succeeds cleanly in the same IPC batch. Keep `AXRole` and text/value/unclassified `AXSubrole`
+    // strict, and always fail closed on IPC/element errors (`CannotComplete`, `InvalidUIElement`, etc.).
     allow_appkit_label_absence && matches!(code, K_AX_ERROR_FAILURE | K_AX_ERROR_NOT_IMPLEMENTED)
+}
+
+/// Non-text action/chrome roles that cannot be macOS secure text inputs (`AXSecureTextField`),
+/// where AppKit (e.g. macOS 27 `AXToolbar` `AXButton`s) can return `kAXErrorFailure (-25200)` or
+/// `kAXErrorNotImplemented (-25208)` for `AXSubrole` even while `AXRole` succeeds cleanly.
+#[must_use]
+pub(super) fn allows_appkit_subrole_absence(role: &str) -> bool {
+    matches!(
+        role,
+        "AXButton"
+            | "AXCheckBox"
+            | "AXRadioButton"
+            | "AXDisclosureTriangle"
+            | "AXToolbar"
+            | "AXMenuButton"
+            | "AXLink"
+            | "AXTab"
+    )
 }
 
 pub(super) fn batch_string_checked(batch: &CfRef, idx: isize) -> Result<Option<String>, i32> {
     batch_ref_checked(batch, idx, false)?.map(|val| cf_string_to_rust(val).ok_or(-1)).transpose()
+}
+
+/// Read `AXSubrole` with role-aware AppKit absence tolerance: text/value-bearing, web, container,
+/// and unclassified roles stay strictly fail-closed on every error code, while verified non-text
+/// action/chrome roles tolerate AppKit `kAXErrorFailure`/`kAXErrorNotImplemented` (still failing
+/// closed on IPC/element errors like `CannotComplete`/`InvalidUIElement` and non-string values).
+pub(super) fn batch_subrole_checked(
+    batch: &CfRef,
+    idx: isize,
+    verified_role: Option<&str>,
+) -> Result<Option<String>, i32> {
+    let allow_appkit = verified_role.is_some_and(allows_appkit_subrole_absence);
+    batch_ref_checked(batch, idx, allow_appkit)?.map(|val| cf_string_to_rust(val).ok_or(-1)).transpose()
 }
 
 pub(super) fn batch_optional_label_checked(batch: &CfRef, idx: isize) -> Result<Option<String>, i32> {

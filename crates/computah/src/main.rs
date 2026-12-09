@@ -83,24 +83,6 @@ fn main() -> ExitCode {
 
     let env = StartupEnv::capture();
 
-    // On macOS, transparently bridge multiple unbundled CLI helpers spawned under the same
-    // responsible app onto one shared Unix-socket daemon so `ScreenCaptureKit` / `replayd` never
-    // wedges concurrent clients. Run before `unix_signals` masks SIGTERM/SIGINT so proxy clients
-    // exit immediately on SIGTERM and the shared daemon releases their leases on socket EOF.
-    #[cfg(target_os = "macos")]
-    if serve_socket_path.is_none()
-        && positional.is_empty()
-        && !no_shared_daemon
-        && should_use_macos_shared_daemon(&env)
-        && let Some(stream) = connect_or_spawn_macos_shared_daemon()
-    {
-        if let Err(err) = computah::proxy_stdio_to_unix_socket(stream) {
-            drop(writeln!(io::stderr(), "computah shared-daemon proxy error: {err}"));
-            return ExitCode::FAILURE;
-        }
-        return ExitCode::SUCCESS;
-    }
-
     #[cfg(unix)]
     let wait_for_signal =
         match unix_signals(positional.first().is_none_or(|arg| arg.starts_with('-') && *arg != "--self-test")) {
@@ -112,6 +94,24 @@ fn main() -> ExitCode {
         };
     #[cfg(not(unix))]
     let wait_for_signal = None;
+
+    // On macOS, transparently bridge multiple unbundled CLI helpers spawned under the same
+    // responsible app onto one shared Unix-socket daemon so `ScreenCaptureKit` / `replayd` never
+    // wedges concurrent clients. Forward `wait_for_signal` so SIGTERM/SIGINT shuts down the socket
+    // cleanly with exit status 0 even while stdin remains open.
+    #[cfg(target_os = "macos")]
+    if serve_socket_path.is_none()
+        && positional.is_empty()
+        && !no_shared_daemon
+        && should_use_macos_shared_daemon(&env)
+        && let Some(stream) = connect_or_spawn_macos_shared_daemon()
+    {
+        if let Err(err) = computah::proxy_stdio_to_unix_socket(stream, wait_for_signal) {
+            drop(writeln!(io::stderr(), "computah shared-daemon proxy error: {err}"));
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
 
     let driver = create_native_driver(&env);
     let journal: Arc<dyn NonReplayableJournal> = Arc::new(AtomicFileJournal::new(env.resolve_journal_dir()));
