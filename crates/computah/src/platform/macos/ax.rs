@@ -387,13 +387,16 @@ pub(super) fn walk_surface(
 
     let root = if let Some((win_el, resolved_wid)) = window_target {
         let live_info = find_nonnegative_layer_window_by_id(pid, resolved_wid).ok().flatten();
-        let win_title = if apply_deadline_timeout(win_el.as_ptr(), deadline) {
-            copy_ax_string(win_el.as_ptr(), "AXTitle")
-        } else {
-            None
-        }
-        .or_else(|| live_info.as_ref().map(|w| w.title.clone()))
-        .unwrap_or_default();
+        let win_title = live_info
+            .as_ref()
+            .map(|w| w.title.clone())
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| {
+                apply_deadline_timeout(win_el.as_ptr(), deadline)
+                    .then(|| copy_ax_string(win_el.as_ptr(), "AXTitle"))
+                    .flatten()
+            })
+            .unwrap_or_default();
         let win_bounds = live_info
             .map(|w| w.bounds)
             .or_else(|| {
@@ -823,8 +826,11 @@ impl AxWalker<'_> {
         } else {
             None
         };
-        let secondary_actions =
-            if should_read_secondary_actions(&role) { read_secondary_actions(el.as_ptr()) } else { Vec::new() };
+        let secondary_actions = if should_read_secondary_actions(&role, subrole.as_deref()) {
+            read_secondary_actions(el.as_ptr())
+        } else {
+            Vec::new()
+        };
 
         // Collapse unlabeled, non-interactive DOM layout wrappers (and whitespace-only or
         // parent-duplicate leaf static text) inside web areas so real links, inputs, headings,

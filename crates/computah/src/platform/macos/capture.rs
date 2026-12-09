@@ -305,6 +305,14 @@ pub(super) fn find_nonnegative_layer_window_by_id(pid: u32, window_id: u64) -> R
 /// for same-PID overlay compositing.
 #[must_use]
 pub fn query_above_window_records(window_id: u32) -> Vec<WindowOverlayRecord> {
+    query_above_window_records_filtered(window_id, None)
+}
+
+fn query_above_window_records_for_pid(window_id: u32, filter_pid: u32) -> Vec<WindowOverlayRecord> {
+    query_above_window_records_filtered(window_id, Some(filter_pid))
+}
+
+fn query_above_window_records_filtered(window_id: u32, filter_pid: Option<u32>) -> Vec<WindowOverlayRecord> {
     // SAFETY: `CGWindowListCopyWindowInfo` returns an owned (+1) CFArrayRef in front-to-back order.
     let Some(arr) = CfRef::from_owned(unsafe {
         CGWindowListCopyWindowInfo(K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ABOVE_WINDOW, window_id)
@@ -323,12 +331,15 @@ pub fn query_above_window_records(window_id: u32) -> Vec<WindowOverlayRecord> {
             if dict.is_null() {
                 continue;
             }
-            let Some(wid) = cf_number_i64(cf_dict_get(dict, "kCGWindowNumber")).and_then(|v| u32::try_from(v).ok())
+            let Some(owner_pid) =
+                cf_number_i64(cf_dict_get(dict, "kCGWindowOwnerPID")).and_then(|v| u32::try_from(v).ok())
             else {
                 continue;
             };
-            let Some(owner_pid) =
-                cf_number_i64(cf_dict_get(dict, "kCGWindowOwnerPID")).and_then(|v| u32::try_from(v).ok())
+            if filter_pid.is_some_and(|want| owner_pid != want) {
+                continue;
+            }
+            let Some(wid) = cf_number_i64(cf_dict_get(dict, "kCGWindowNumber")).and_then(|v| u32::try_from(v).ok())
             else {
                 continue;
             };
@@ -592,18 +603,25 @@ fn verify_window_unchanged(pid: u32, window_id: u64, bounds_before: Rect) -> Res
 /// `SLSHWCaptureWindowListInRect`. When one image per window comes back, overlays (tooltips,
 /// popovers, sheets) are composited back-to-front onto the target window image so screenshots never
 /// drop same-PID overlays; an ambiguous count or mismatched geometry falls back to ScreenCaptureKit.
+/// True when a same-PID window above the target is large enough to be an attached `AXSheet`
+/// (filters out tiny SwiftUI traffic-light/focus-ring accessory windows such as 66x20 pt).
+fn is_sheet_candidate_bounds(bounds: Rect) -> bool {
+    bounds.width >= 64.0 && bounds.height >= 40.0
+}
+
 fn capture_via_skylight(pid: u32, wid: u32, bounds: Rect) -> Option<CfRef> {
     let spis = optional_spis();
     let cid_fn = spis.sls_main_connection_id?;
     let cap_fn = spis.sls_hw_capture_window_list?;
 
-    let above = query_above_window_records(wid);
+    let above = query_above_window_records_for_pid(wid, pid);
     let mut ids = collect_composited_window_ids(wid, pid, bounds, &above);
-    // Only incur an AX IPC round-trip for attached AXSheets if an intersecting same-PID window
-    // actually sits above `wid` and was not already included as a `layer > 0` overlay.
+    // Only incur an AX IPC round-trip for attached AXSheets if a sheet-sized same-PID window
+    // sits above `wid` and was not already included as a `layer > 0` overlay.
     let has_sheet_candidate = above.iter().any(|rec| {
         rec.window_id != wid
             && rec.owner_pid == pid
+            && is_sheet_candidate_bounds(rec.bounds)
             && bounds.intersects(&rec.bounds)
             && !ids.contains(&rec.window_id)
     });
@@ -951,5 +969,13 @@ mod tests {
         assert!((r_bot.size.width - 200.0).abs() < 1e-6);
         assert!((r_bot.size.height - 100.0).abs() < 1e-6);
         Ok(())
+    }
+
+    #[test]
+    fn sheet_candidate_bounds_filters_tiny_swiftui_chrome_overlays() {
+        use super::is_sheet_candidate_bounds;
+        assert!(!is_sheet_candidate_bounds(Rect { x: 236.0, y: 176.0, width: 66.0, height: 20.0 }));
+        assert!(!is_sheet_candidate_bounds(Rect { x: 0.0, y: 0.0, width: 1800.0, height: 39.0 }));
+        assert!(is_sheet_candidate_bounds(Rect { x: 200.0, y: 100.0, width: 360.0, height: 180.0 }));
     }
 }

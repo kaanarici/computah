@@ -918,6 +918,20 @@ fn atspi_cache_disabled() -> bool {
     })
 }
 
+/// Compute the bounded `end_offset` for `org.a11y.atspi.Text.GetText(0, end)`:
+/// - `Some(c)` with `c <= 0`: empty field — skip `GetText` entirely (`None`).
+/// - `Some(c)` with `c > 0`: clamp to `c.min(4096)` so Qt6's AT-SPI2 bridge (which returns `""`
+///   when `end > CharacterCount`) returns the full text.
+/// - `None`: `CharacterCount` unavailable — fall back to `-1` (end of buffer).
+#[must_use]
+pub fn atspi_text_read_end(char_count: Option<i32>) -> Option<i32> {
+    match char_count {
+        Some(c) if c <= 0 => None,
+        Some(c) => Some(c.min(4096)),
+        None => Some(-1),
+    }
+}
+
 /// Stable `AtspiRole` numeric IDs from `atspi-constants.h` (ATK/AT-SPI2 ABI).
 /// Unmapped IDs cleanly fall back to live `GetRoleName`.
 #[must_use]
@@ -1319,19 +1333,50 @@ impl<'a> Walk<'a> {
                     if self.budget_exhausted() {
                         return;
                     }
-                    match call::<String>(conn, o, "org.a11y.atspi.Text", "GetText", &(0i32, 4096i32)) {
-                        Some(text) if !text.is_empty() => {
-                            let count = if Instant::now() < self.deadline {
-                                prop::<i32>(conn, o, "org.a11y.atspi.Text", "CharacterCount")
-                                    .and_then(|c| usize::try_from(c).ok())
-                                    .unwrap_or_else(|| text.chars().count())
-                            } else {
-                                self.complete = false;
-                                text.chars().count()
-                            };
-                            (Some(text), Some(count))
+                    // Read `CharacterCount` first: Qt6's AT-SPI2 bridge returns `""` when
+                    // `GetText(0, end)` passes `end > CharacterCount`, and empty fields (`0`)
+                    // skip the `GetText` round-trip altogether.
+                    let char_count = prop::<i32>(conn, o, "org.a11y.atspi.Text", "CharacterCount");
+                    match atspi_text_read_end(char_count) {
+                        None => (None, None),
+                        Some(-1) => {
+                            if self.budget_exhausted() {
+                                return;
+                            }
+                            match call::<String>(conn, o, "org.a11y.atspi.Text", "GetText", &(0i32, -1i32)) {
+                                Some(text) if !text.is_empty() => {
+                                    let total = text.chars().count();
+                                    let clamped =
+                                        if total > 4096 { text.chars().take(4096).collect() } else { text };
+                                    (Some(clamped), Some(total))
+                                }
+                                _ => (None, None),
+                            }
                         }
-                        _ => (None, None),
+                        Some(end) => {
+                            if self.budget_exhausted() {
+                                return;
+                            }
+                            let raw = call::<String>(conn, o, "org.a11y.atspi.Text", "GetText", &(0i32, end))
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    // Surrogate-pair boundary at 4096 in UTF-16 toolkits (Qt6).
+                                    if end == 4096 && Instant::now() < self.deadline {
+                                        call::<String>(conn, o, "org.a11y.atspi.Text", "GetText", &(0i32, 4095i32))
+                                    } else {
+                                        None
+                                    }
+                                });
+                            match raw {
+                                Some(text) if !text.is_empty() => {
+                                    let total = char_count
+                                        .and_then(|c| usize::try_from(c).ok())
+                                        .unwrap_or_else(|| text.chars().count());
+                                    (Some(text), Some(total))
+                                }
+                                _ => (None, None),
+                            }
+                        }
                     }
                 } else {
                     (None, None)
@@ -1464,4 +1509,19 @@ where
     let mut out = Vec::new();
     dfs(root, 0, max_nodes, max_depth, &mut visited, &mut out, &mut children_of);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::atspi_text_read_end;
+
+    #[test]
+    fn atspi_text_read_end_clamps_to_character_count_for_qt6_and_skips_empty() {
+        assert_eq!(atspi_text_read_end(Some(0)), None);
+        assert_eq!(atspi_text_read_end(Some(-5)), None);
+        assert_eq!(atspi_text_read_end(Some(39)), Some(39));
+        assert_eq!(atspi_text_read_end(Some(4096)), Some(4096));
+        assert_eq!(atspi_text_read_end(Some(10_000)), Some(4096));
+        assert_eq!(atspi_text_read_end(None), Some(-1));
+    }
 }

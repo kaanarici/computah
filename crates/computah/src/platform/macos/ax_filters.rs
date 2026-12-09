@@ -656,20 +656,20 @@ pub(super) fn extract_batch_children(batch: &CfRef, role: &str) -> (Vec<CfRef>, 
     (Vec::new(), complete)
 }
 
-pub(super) fn should_read_secondary_actions(role: &str) -> bool {
-    matches!(
-        role,
-        "AXButton"
-            | "AXPopUpButton"
-            | "AXMenuButton"
-            | "AXComboBox"
-            | "AXStepper"
-            | "AXIncrementor"
-            | "AXSlider"
-            | "AXRow"
-            | "AXCell"
-            | "AXDisclosureTriangle"
-    )
+pub(super) fn should_read_secondary_actions(role: &str, subrole: Option<&str>) -> bool {
+    match role {
+        "AXButton" => matches!(subrole, Some("AXMenuButton" | "AXFullScreenButton" | "AXZoomButton")),
+        "AXPopUpButton"
+        | "AXMenuButton"
+        | "AXComboBox"
+        | "AXStepper"
+        | "AXIncrementor"
+        | "AXSlider"
+        | "AXRow"
+        | "AXCell"
+        | "AXDisclosureTriangle" => true,
+        _ => false,
+    }
 }
 
 pub(super) fn read_secondary_actions(el: AXUIElementRef) -> Vec<String> {
@@ -749,5 +749,18 @@ mod tests {
         assert!(!is_inert_titlebar_hit_role("AXButton"));
         assert!(!is_inert_titlebar_hit_role("AXRadioButton"));
         assert!(!is_inert_titlebar_hit_role("AXWebArea"));
+    }
+
+    #[test]
+    fn plain_ax_button_skips_secondary_actions_while_menu_and_zoom_buttons_keep_them() {
+        use super::should_read_secondary_actions;
+        assert!(!should_read_secondary_actions("AXButton", None));
+        assert!(!should_read_secondary_actions("AXButton", Some("AXCloseButton")));
+        assert!(should_read_secondary_actions("AXButton", Some("AXMenuButton")));
+        assert!(should_read_secondary_actions("AXButton", Some("AXFullScreenButton")));
+        assert!(should_read_secondary_actions("AXButton", Some("AXZoomButton")));
+        assert!(should_read_secondary_actions("AXPopUpButton", None));
+        assert!(should_read_secondary_actions("AXDisclosureTriangle", None));
+        assert!(!should_read_secondary_actions("AXStaticText", None));
     }
 }
