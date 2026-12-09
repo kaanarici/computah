@@ -630,7 +630,17 @@ pub(super) fn dispatch(
                         return Err(refuse("UIA value is read-only or writability could not be verified"));
                     }
                     let text = BSTR::from(value);
-                    mutate("SetValue", &|| pattern.SetValue(&text))?;
+                    if let Err(err) = mutate("SetValue", &|| pattern.SetValue(&text)) {
+                        // Some WinUI/Electron/Chromium providers apply the value and still return
+                        // an error HRESULT (e.g. E_FAIL). Read back before reporting unverifiable
+                        // so callers never duplicate text on retry.
+                        if root.check(el, None, mode).is_ok()
+                            && pattern.CurrentValue().is_ok_and(|actual| actual == text)
+                        {
+                            return Ok(readback(element_id, value));
+                        }
+                        return Err(err);
+                    }
                     if root.check(el, None, mode).is_err() {
                         return Ok(ActionEffect::unverifiable("live UIA security state changed after SetValue"));
                     }

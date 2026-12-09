@@ -19,7 +19,10 @@
 #![allow(unsafe_code, reason = "isolated macOS CoreGraphics/SkyLight/ScreenCaptureKit/ImageIO FFI")]
 
 use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::os::fd::AsRawFd;
 use std::ptr;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 
@@ -54,6 +57,42 @@ pub use super::sck::sck_cache_contains;
 
 const SKYLIGHT_ASPECT_TOLERANCE: f64 = 0.02;
 const SKYLIGHT_MIN_WIDTH_RATIO: f64 = 0.95;
+
+/// Cross-process `flock` around macOS SkyLight / ScreenCaptureKit window capture.
+///
+/// On macOS 15+, `SLSHWCaptureWindowListInRect` proxies through `ScreenCaptureKit` → `replayd`
+/// XPC (`SLSHWCaptureWindowListToIOSurfaceProxying`). Concurrent calls from two separate
+/// `computah` processes wedge `replayd` for 15+ seconds; serializing just the ~20–70 ms capture
+/// call (releasing before JPEG downscale/encode) keeps multi-agent screenshots fast and deadlock-free.
+struct CaptureLock {
+    _file: File,
+}
+
+impl CaptureLock {
+    const MAX_WAIT: Duration = Duration::from_secs(4);
+    const POLL_SLICE: Duration = Duration::from_millis(5);
+
+    fn acquire() -> Option<Self> {
+        let path = std::env::temp_dir().join("computah-macos-capture.lock");
+        let file = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&path).ok()?;
+        let deadline = Instant::now() + Self::MAX_WAIT;
+        loop {
+            // SAFETY: `file` is an open file descriptor owned by this struct for its lifetime.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                return Some(Self { _file: file });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EWOULDBLOCK) && err.raw_os_error() != Some(libc::EAGAIN) {
+                return None;
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Self::POLL_SLICE);
+        }
+    }
+}
 
 /// Backend selection for `capture_window_with_backend` (default `Auto`: SkyLight -> SCK -> CG).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -543,32 +582,35 @@ pub fn capture_window_with_backend(
     };
     let cg = || capture_via_cg_window_list(wid_u32).map(|img| (img, "cg_window_list"));
 
-    let (cg_image, backend_name) = match preference {
-        CaptureBackendPreference::SkyLightOnly => {
-            skylight().ok_or_else(|| fail("SkyLight hardware window capture unavailable"))?
-        }
-        CaptureBackendPreference::ScreenCaptureKitOnly => {
-            sck().ok_or_else(|| fail("ScreenCaptureKit window capture failed"))?
-        }
-        CaptureBackendPreference::CgWindowListOnly => {
-            cg().ok_or_else(|| fail("CGWindowListCreateImage capture unavailable or blank"))?
-        }
-        CaptureBackendPreference::Auto => match skylight() {
-            Some(found) => found,
-            None => {
-                // Never fall back if window ownership or bounds changed.
-                verify_window_unchanged(pid, window_id, bounds_before)?;
-                match sck() {
-                    Some(found) => found,
-                    None => {
-                        verify_window_unchanged(pid, window_id, bounds_before)?;
-                        cg().ok_or_else(|| {
-                            fail("window capture failed (grant Screen Recording permission or verify window backing store)")
-                        })?
+    let (cg_image, backend_name) = {
+        let _capture_lock = CaptureLock::acquire();
+        match preference {
+            CaptureBackendPreference::SkyLightOnly => {
+                skylight().ok_or_else(|| fail("SkyLight hardware window capture unavailable"))?
+            }
+            CaptureBackendPreference::ScreenCaptureKitOnly => {
+                sck().ok_or_else(|| fail("ScreenCaptureKit window capture failed"))?
+            }
+            CaptureBackendPreference::CgWindowListOnly => {
+                cg().ok_or_else(|| fail("CGWindowListCreateImage capture unavailable or blank"))?
+            }
+            CaptureBackendPreference::Auto => match skylight() {
+                Some(found) => found,
+                None => {
+                    // Never fall back if window ownership or bounds changed.
+                    verify_window_unchanged(pid, window_id, bounds_before)?;
+                    match sck() {
+                        Some(found) => found,
+                        None => {
+                            verify_window_unchanged(pid, window_id, bounds_before)?;
+                            cg().ok_or_else(|| {
+                                fail("window capture failed (grant Screen Recording permission or verify window backing store)")
+                            })?
+                        }
                     }
                 }
-            }
-        },
+            },
+        }
     };
 
     // Verify window did not disappear, change owner, or move/resize during capture!

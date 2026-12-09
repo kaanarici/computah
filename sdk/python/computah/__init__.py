@@ -1,0 +1,309 @@
+"""Zero-dependency Python client for the native `computah` NDJSON stdio driver."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import threading
+from pathlib import Path
+from typing import Any
+
+EXPECTED_PROTOCOL_VERSION = 1
+
+
+class ComputahError(RuntimeError):
+    """Structured error returned by the native `computah` driver."""
+
+    def __init__(self, message: str, *, code: str = "driver_error", refusal: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.refusal = refusal
+
+
+def resolve_binary(explicit: str | os.PathLike[str] | None = None) -> str:
+    """Locate the native `computah` binary from explicit arg, env, repo build, or PATH."""
+    if explicit:
+        p = Path(explicit)
+        if p.is_file():
+            return str(p)
+        raise FileNotFoundError(f"computah binary not found at {p}")
+
+    env_bin = os.environ.get("COMPUTAH_BIN", "").strip()
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+
+    exe = "computah.exe" if os.name == "nt" else "computah"
+    repo_root = Path(__file__).resolve().parents[3]
+    for rel in (
+        Path("target") / "release" / exe,
+        Path("target") / "release-quick" / exe,
+        Path("target") / "debug" / exe,
+    ):
+        cand = repo_root / rel
+        if cand.is_file():
+            return str(cand)
+
+    found = shutil.which(exe) or shutil.which("computah")
+    if found:
+        return found
+    raise FileNotFoundError(
+        "Could not locate the native `computah` binary. Build it with `cargo build --release` "
+        "or pass `binary=...` / set `COMPUTAH_BIN`."
+    )
+
+
+class ComputahClient:
+    """Thread-safe persistent stdio NDJSON client with automatic respawn and protocol check."""
+
+    def __init__(
+        self,
+        binary: str | os.PathLike[str] | None = None,
+        *,
+        timeout: float = 15.0,
+        verify_protocol: bool = True,
+    ) -> None:
+        self._binary = resolve_binary(binary)
+        self._timeout = timeout
+        self._verify_protocol = verify_protocol
+        self._proc: subprocess.Popen[str] | None = None
+        self._lock = threading.Lock()
+        self._req_seq = 0
+        self._events: list[dict[str, Any]] = []
+        self._protocol_verified = False
+
+    def __enter__(self) -> "ComputahClient":
+        self._ensure_started()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    @property
+    def events(self) -> list[dict[str, Any]]:
+        """Async push events received from the driver (e.g., lease_stopped, foreground_ended)."""
+        return list(self._events)
+
+    def _ensure_started(self) -> subprocess.Popen[str]:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        self._proc = subprocess.Popen(
+            [self._binary],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
+            creationflags=creationflags,
+        )
+        self._protocol_verified = False
+        if self._verify_protocol:
+            info = self._request_locked("status", {})
+            ver = info.get("protocol_version") if isinstance(info, dict) else None
+            if ver != EXPECTED_PROTOCOL_VERSION:
+                self.close()
+                raise ComputahError(
+                    f"helper protocol version {ver!r} is incompatible with this SDK "
+                    f"(expected {EXPECTED_PROTOCOL_VERSION})",
+                    code="protocol_mismatch",
+                )
+            self._protocol_verified = True
+        return self._proc
+
+    def _request_locked(self, method: str, params: dict[str, Any]) -> Any:
+        proc = self._proc
+        if proc is None or proc.poll() is not None or proc.stdin is None or proc.stdout is None:
+            raise ComputahError("computah helper process is not running", code="helper_exited")
+
+        self._req_seq += 1
+        req_id = f"py-{self._req_seq}"
+        line = json.dumps({"request_id": req_id, "method": method, "params": params}, separators=(",", ":"))
+        try:
+            proc.stdin.write(line + "\n")
+            proc.stdin.flush()
+        except OSError as exc:
+            self._kill_locked()
+            raise ComputahError(f"failed writing request to helper: {exc}", code="io_error") from exc
+
+        while True:
+            raw = proc.stdout.readline()
+            if not raw:
+                stderr_tail = ""
+                if proc.stderr is not None:
+                    try:
+                        stderr_tail = proc.stderr.read(4096).strip()
+                    except OSError:
+                        pass
+                self._kill_locked()
+                msg = f"computah helper closed stdout during {method}"
+                if stderr_tail:
+                    msg += f": {stderr_tail}"
+                raise ComputahError(msg, code="helper_exited")
+            msg_obj = json.loads(raw)
+            msg_type = msg_obj.get("type")
+            if msg_type == "event":
+                self._events.append(msg_obj)
+                continue
+            if msg_type == "protocol_error":
+                raise ComputahError(str(msg_obj.get("message", "protocol error")), code="protocol_error")
+            if msg_type == "result" and msg_obj.get("request_id") == req_id:
+                if msg_obj.get("ok"):
+                    return msg_obj.get("result")
+                err = msg_obj.get("error") or {}
+                raise ComputahError(
+                    str(err.get("message", f"{method} failed")),
+                    code=str(err.get("code", "driver_error")),
+                    refusal=err.get("refusal"),
+                )
+
+    def request(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        with self._lock:
+            self._ensure_started()
+            return self._request_locked(method, params or {})
+
+    def status(self) -> dict[str, Any]:
+        return self.request("status")
+
+    def health(self) -> dict[str, Any]:
+        return self.request("health")
+
+    def displays(self) -> list[dict[str, Any]]:
+        return self.request("displays")
+
+    def apps(self) -> list[dict[str, Any]]:
+        return self.request("apps")
+
+    def windows(
+        self,
+        *,
+        pid: int | None = None,
+        app_id: str | None = None,
+        lease_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {}
+        if pid is not None:
+            params["pid"] = pid
+        if app_id is not None:
+            params["app_id"] = app_id
+        if lease_id is not None:
+            params["lease_id"] = lease_id
+        return self.request("windows", params)
+
+    def start(
+        self,
+        *,
+        app_id: str | None = None,
+        pid: int | None = None,
+        session_id: str = "python",
+        launch_if_closed: bool = False,
+        reset_user_stop: bool = False,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "session_id": session_id,
+            "launch_if_closed": launch_if_closed,
+            "reset_user_stop": reset_user_stop,
+        }
+        if app_id is not None:
+            params["app_id"] = app_id
+        if pid is not None:
+            params["pid"] = pid
+        return self.request("start", params)
+
+    def observe(
+        self,
+        lease_id: str,
+        *,
+        window_id: int | str | None = None,
+        surface: str = "window",
+        query: str | None = None,
+        whole: bool = False,
+        disable_diffing: bool = False,
+        include_screenshot: bool = False,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "lease_id": lease_id,
+            "surface": surface,
+            "whole": whole,
+            "disable_diffing": disable_diffing,
+            "include_screenshot": include_screenshot,
+        }
+        if window_id is not None:
+            params["window_id"] = window_id
+        if query is not None:
+            params["query"] = query
+        return self.request("observe", params)
+
+    def act(
+        self,
+        lease_id: str,
+        snapshot_id: str,
+        action: dict[str, Any],
+        *,
+        delivery_mode: str = "background",
+    ) -> dict[str, Any]:
+        return self.request(
+            "act",
+            {
+                "lease_id": lease_id,
+                "snapshot_id": snapshot_id,
+                "delivery_mode": delivery_mode,
+                "kind": action,
+            },
+        )
+
+    def foreground(self, lease_id: str, *, reason: str = "automation", max_duration_ms: int | None = None) -> dict[str, Any]:
+        params: dict[str, Any] = {"lease_id": lease_id, "reason": reason}
+        if max_duration_ms is not None:
+            params["max_duration_ms"] = max_duration_ms
+        return self.request("foreground", params)
+
+    def end_foreground(self, lease_id: str, *, foreground_id: str | None = None) -> dict[str, Any]:
+        params: dict[str, Any] = {"lease_id": lease_id}
+        if foreground_id is not None:
+            params["foreground_id"] = foreground_id
+        return self.request("end_foreground", params)
+
+    def preview(self, lease_id: str, *, window_id: int | str | None = None, max_side: int | None = None) -> dict[str, Any]:
+        params: dict[str, Any] = {"lease_id": lease_id}
+        if window_id is not None:
+            params["window_id"] = window_id
+        if max_side is not None:
+            params["max_side"] = max_side
+        return self.request("preview", params)
+
+    def stop(self, lease_id: str, *, reason: str = "done") -> dict[str, Any]:
+        return self.request("stop", {"lease_id": lease_id, "reason": reason})
+
+    def _kill_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=1.0)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                try:
+                    self._request_locked("shutdown", {})
+                except ComputahError:
+                    pass
+            self._kill_locked()
+
+
+__all__ = ["ComputahClient", "ComputahError", "EXPECTED_PROTOCOL_VERSION", "resolve_binary"]

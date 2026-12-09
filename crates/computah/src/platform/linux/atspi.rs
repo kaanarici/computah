@@ -227,6 +227,9 @@ pub(super) struct DbusPool {
     system: Mutex<CachedBusSlot>,
     system_connecting: Arc<AtomicBool>,
     env_a11y_address: Option<String>,
+    allow_screen_reader: bool,
+    a11y_status_checked: AtomicBool,
+    flipped_a11y_props: Mutex<Vec<&'static str>>,
     a11y_address: Mutex<Option<String>>,
     a11y_addr_err_seq: AtomicU64,
     a11y: Mutex<CachedBusSlot>,
@@ -279,7 +282,7 @@ pub fn probe_dbus_address_bounded(addr: &str, timeout: Duration) -> Result<(), S
 }
 
 impl DbusPool {
-    pub(super) fn new(initial_a11y_address: Option<String>) -> Self {
+    pub(super) fn new(initial_a11y_address: Option<String>, allow_screen_reader: bool) -> Self {
         let env_addr = initial_a11y_address.filter(|s| !s.trim().is_empty());
         Self {
             session: Mutex::new(CachedBusSlot::default()),
@@ -287,6 +290,9 @@ impl DbusPool {
             system: Mutex::new(CachedBusSlot::default()),
             system_connecting: Arc::new(AtomicBool::new(false)),
             env_a11y_address: env_addr.clone(),
+            allow_screen_reader,
+            a11y_status_checked: AtomicBool::new(false),
+            flipped_a11y_props: Mutex::new(Vec::new()),
             a11y_address: Mutex::new(env_addr),
             a11y_addr_err_seq: AtomicU64::new(A11Y_TRANSPORT_ERR_SEQ.load(Ordering::Acquire)),
             a11y: Mutex::new(CachedBusSlot::default()),
@@ -392,7 +398,78 @@ impl DbusPool {
         seq
     }
 
+    /// Lazily enable `org.a11y.Status.IsEnabled` (and `ScreenReaderEnabled` only on desktops where
+    /// doing so does not auto-launch Orca) on first AT-SPI2 use, recording any properties flipped
+    /// from `false` to `true` so `restore_a11y_status()` can revert them cleanly on exit.
+    fn ensure_a11y_enabled(&self) {
+        if self.a11y_status_checked.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Ok(session) = self.session() else {
+            return;
+        };
+        let props: &[&'static str] =
+            if self.allow_screen_reader { &["IsEnabled", "ScreenReaderEnabled"] } else { &["IsEnabled"] };
+        for &prop_name in props {
+            let already_enabled = session
+                .call_method(
+                    Some("org.a11y.Bus"),
+                    "/org/a11y/bus",
+                    Some("org.freedesktop.DBus.Properties"),
+                    "Get",
+                    &("org.a11y.Status", prop_name),
+                )
+                .ok()
+                .and_then(|reply| reply.body().deserialize::<zbus::zvariant::OwnedValue>().ok())
+                .and_then(|val| bool::try_from(val).ok())
+                .unwrap_or(false);
+            if already_enabled {
+                continue;
+            }
+            match session.call_method(
+                Some("org.a11y.Bus"),
+                "/org/a11y/bus",
+                Some("org.freedesktop.DBus.Properties"),
+                "Set",
+                &("org.a11y.Status", prop_name, zbus::zvariant::Value::Bool(true)),
+            ) {
+                Ok(_) => {
+                    if let Ok(mut guard) = self.flipped_a11y_props.lock() {
+                        guard.push(prop_name);
+                    }
+                }
+                Err(err) if is_transport_error(&err) => {
+                    self.invalidate_session();
+                    break;
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// Restore any `org.a11y.Status` properties that this driver flipped from `false` to `true`.
+    pub(super) fn restore_a11y_status(&self) {
+        let props: Vec<&'static str> =
+            self.flipped_a11y_props.lock().ok().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
+        if props.is_empty() {
+            return;
+        }
+        let Ok(session) = self.session() else {
+            return;
+        };
+        for prop_name in props {
+            drop(session.call_method(
+                Some("org.a11y.Bus"),
+                "/org/a11y/bus",
+                Some("org.freedesktop.DBus.Properties"),
+                "Set",
+                &("org.a11y.Status", prop_name, zbus::zvariant::Value::Bool(false)),
+            ));
+        }
+    }
+
     /// Resolve and cache the AT-SPI2 bus address via the cached session bus if not already set.
+    /// Pure read-only lookup (does not mutate `org.a11y.Status` during startup or `doctor`).
     pub(super) fn a11y_address(&self) -> Option<String> {
         let _ = self.sync_a11y_disconnect_state();
         if let Ok(guard) = self.a11y_address.lock()
@@ -401,22 +478,6 @@ impl DbusPool {
             return Some(addr.clone());
         }
         let discovered = self.session().ok().and_then(|session| {
-            // Best-effort enable `org.a11y.Status` (`IsEnabled` + `ScreenReaderEnabled`) so
-            // Chromium/Electron/Firefox/GTK4 and Qt5/Qt6 (`QAccessible`) apps expose their full
-            // AT-SPI2 accessibility trees automatically.
-            for prop_name in ["IsEnabled", "ScreenReaderEnabled"] {
-                if let Err(err) = session.call_method(
-                    Some("org.a11y.Bus"),
-                    "/org/a11y/bus",
-                    Some("org.freedesktop.DBus.Properties"),
-                    "Set",
-                    &("org.a11y.Status", prop_name, zbus::zvariant::Value::Bool(true)),
-                ) && is_transport_error(&err)
-                {
-                    self.invalidate_session();
-                    break;
-                }
-            }
             match session.call_method(Some("org.a11y.Bus"), "/org/a11y/bus", Some("org.a11y.Bus"), "GetAddress", &()) {
                 Ok(reply) => reply.body().deserialize::<String>().ok().filter(|s| !s.trim().is_empty()),
                 Err(err) => {
@@ -439,6 +500,7 @@ impl DbusPool {
     }
 
     pub(super) fn a11y(&self) -> Result<Connection, String> {
+        self.ensure_a11y_enabled();
         let seq = self.sync_a11y_disconnect_state();
         let addr = self.a11y_address().ok_or_else(|| "AT-SPI2 accessibility bus is unavailable".to_string())?;
         let addr_owned = addr.clone();

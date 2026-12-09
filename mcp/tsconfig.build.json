@@ -6,7 +6,7 @@
     "outDir": "dist",
     "rewriteRelativeImportExtensions": true,
     "allowImportingTsExtensions": false,
-    "declaration": false,
+    "declaration": true,
     "sourceMap": false
   },
   "include": ["src"],

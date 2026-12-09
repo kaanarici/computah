@@ -517,6 +517,30 @@ const { computer } = (function (__tools) {
     return mergeOpts(base, refOrOpts);
   }
 
+  async function resolveSetFrameCall(appId, boundsOrApp, boundsOrOpts, maybeOpts) {
+    const args = buildSetFrameArgs(appId, boundsOrApp, boundsOrOpts, maybeOpts);
+    const rawBounds = args.bounds && typeof args.bounds === "object" ? args.bounds : null;
+    const targetDisplayId = rawBounds && rawBounds.displayId !== undefined ? rawBounds.displayId : args.displayId;
+    if (targetDisplayId !== undefined) {
+      const list = await computer.listDisplays();
+      const disp = list.find((d) => d && d.id === targetDisplayId);
+      if (!disp || !disp.visibleBounds) {
+        throw new Error("Display " + String(targetDisplayId) + " not found in listDisplays().");
+      }
+      const vb = disp.visibleBounds;
+      const w = rawBounds && typeof rawBounds.width === "number" ? rawBounds.width : Math.min(1200, Math.round(vb.width * 0.8));
+      const h = rawBounds && typeof rawBounds.height === "number" ? rawBounds.height : Math.min(800, Math.round(vb.height * 0.8));
+      const rx = rawBounds && typeof rawBounds.x === "number" ? rawBounds.x : Math.max(0, Math.round((vb.width - w) / 2));
+      const ry = rawBounds && typeof rawBounds.y === "number" ? rawBounds.y : Math.max(0, Math.round((vb.height - h) / 2));
+      const next = Object.assign({}, args, {
+        bounds: { x: Math.round(vb.x + rx), y: Math.round(vb.y + ry), width: Math.round(w), height: Math.round(h) },
+      });
+      delete next.displayId;
+      return callTool("computer", next);
+    }
+    return callTool("computer", args);
+  }
+
   function buildSetFrameArgs(appId, boundsOrApp, boundsOrOpts, maybeOpts) {
     if (!appId && typeof boundsOrApp === "string") {
       return mergeOpts({ action: "set_frame", app: boundsOrApp, bounds: boundsOrOpts }, maybeOpts);
@@ -591,7 +615,7 @@ const { computer } = (function (__tools) {
           return callTool("computer", buildSelectTextArgs(appId, refOrOpts, text, opts));
         },
         setFrame(bounds, opts) {
-          return callTool("computer", buildSetFrameArgs(appId, bounds, opts));
+          return resolveSetFrameCall(appId, bounds, opts);
         },
         check(refOrOpts, checkedOrOpts, opts) {
           return callTool("computer", buildCheckArgs({ action: "check" }, refOrOpts, checkedOrOpts, opts, appId));
@@ -697,7 +721,7 @@ const { computer } = (function (__tools) {
         return callTool("computer", buildSelectTextArgs(null, refOrAppOrOpts, textOrOpts, opts, fourthOpts));
       },
       setFrame(appOrBounds, boundsOrOpts, opts) {
-        return callTool("computer", buildSetFrameArgs(null, appOrBounds, boundsOrOpts, opts));
+        return resolveSetFrameCall(null, appOrBounds, boundsOrOpts, opts);
       },
       check(refOrOpts, checkedOrOpts, opts, maybeOpts) {
         return callTool("computer", buildCheckArgs({ action: "check" }, refOrOpts, checkedOrOpts, opts, null, maybeOpts));

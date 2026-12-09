@@ -1,0 +1,56 @@
+# Multi-Monitor, Remote Devices & Isolated Desktops
+
+`computah` keeps the native driver lean (~2 MB single binary) and composes with standard OS and networking primitives instead of shipping a VM hypervisor, kernel display driver, or cloud relay.
+
+## Multi-Monitor Placement (`displayId`)
+
+Every monitor has its own origin and scale factor (for example, external displays above or left of a Retina MacBook use negative coordinates). Rather than hand-computing offsets, pass `displayId` directly to `setFrame()`:
+
+```js
+const displays = await computer.listDisplays();
+const external = displays.find((d) => !d.isMain);
+const app = computer.getApp("Google Chrome");
+await app.readNodes();
+// Centers a 1200x800 window on the external display's visibleBounds:
+await app.setFrame({ displayId: external.id, width: 1200, height: 800 });
+// Or offset relative to that display's top-left visible corner:
+await app.setFrame({ displayId: external.id, x: 40, y: 40, width: 1200, height: 800 });
+```
+
+On macOS, `listWindows()` distinguishes truly `(minimized)` windows from `(off-space)` windows living on another Space, and multiple parallel `computah` agents tag their synthetic events with a shared marker so sibling agents never interrupt each other or steal user focus.
+
+## Driving Remote Machines & VMs
+
+### 1. Remote Linux VM / Headless Box over SSH (Zero Daemon)
+
+Because `computah` speaks bounded NDJSON over stdio, you can drive any Linux box or VM directly over SSH:
+
+```bash
+node mcp/dist/host/computer-use-mcp-cli.js --helper-ssh user@my-linux-vm --remote-bin /usr/local/bin/computah
+```
+
+### 2. Remote Interactive macOS / Windows Machine (Tailscale Serve or SSH Port Forward)
+
+macOS GUI sessions (WindowServer/TCC) and Windows interactive desktops (`Winsta0\Default`) require running inside the logged-in user's graphical session rather than a plain SSH subshell.
+
+Start `computah` in strictly loopback HTTP MCP mode inside the target machine's GUI session:
+
+```bash
+# On the remote Mac or Windows PC (binds 127.0.0.1 only, Bearer-authenticated):
+node mcp/dist/host/computer-use-mcp-cli.js --http --port 4318 --token-file ~/.computah-token
+```
+
+Then expose it privately to your own devices with **Tailscale Serve** (automatic WireGuard + TLS + Tailnet ACLs) or an SSH tunnel:
+
+```bash
+# Option A: Tailscale Serve
+tailscale serve --https=443 http://127.0.0.1:4318
+
+# Option B: SSH local port forward
+ssh -N -L 4318:127.0.0.1:4318 user@remote-mac
+```
+
+## Isolated Agent Desktops Today
+
+- **Linux:** Launch an isolated `Xvfb :99 -screen 0 1920x1080x24 -ac +extension Composite +extension RANDR` display with `DISPLAY=:99`. `computah` automatically detects Xvfb and pins launched apps to X11 (`GDK_BACKEND=x11`, `QT_QPA_PLATFORM=xcb`, `ELECTRON_OZONE_PLATFORM_HINT=x11`, unsetting `WAYLAND_DISPLAY`) so they never escape onto a host Wayland desktop.
+- **macOS & Windows:** Point agents at a secondary physical display (or an existing virtual display such as DeskPad/BetterDisplay on macOS) via `setFrame({ displayId })`. Native opt-in macOS `CGVirtualDisplay` creation and loopback MJPEG live preview streaming are planned as small, composable primitives without VM or WebRTC bloat.

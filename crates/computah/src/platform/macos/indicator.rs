@@ -215,6 +215,12 @@ impl SharingIndicatorManager {
         let Some(wid) = window_id.and_then(|w| u32::try_from(w).ok()) else {
             return;
         };
+        // Avoid ScreenCaptureKit `replayd` client-ID storms when multiple unbundled CLI helper
+        // processes run in parallel (`trycua/cua#7639`); only attach the cosmetic SCStream pill
+        // when running inside a self-responsible `.app` bundle.
+        if !super::cf_helpers::is_responsible_self() {
+            return;
+        }
         // SAFETY: Pure read-only TCC preflight check.
         if unsafe { CGPreflightScreenCaptureAccess() } == 0 || !ensure_sck_loaded() {
             return;

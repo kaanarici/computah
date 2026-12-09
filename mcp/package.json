@@ -4,8 +4,16 @@
   "description": "The native computer use driver. Fast. Cross-platform. Built in Rust.",
   "license": "MIT",
   "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
   "engines": {
-    "node": ">=24"
+    "node": ">=20"
   },
   "bin": {
     "computah": "dist/host/computer-use-mcp-cli.js",

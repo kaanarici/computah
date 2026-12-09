@@ -425,7 +425,7 @@ pub(super) fn try_insert_text(
     if let Err(eff) = fence.check() {
         return Some(eff);
     }
-    if text.is_empty() || text.chars().any(char::is_control) {
+    if text.is_empty() || text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t')) {
         return None;
     }
     let byte_len = i32::try_from(text.len()).ok()?;
@@ -1157,7 +1157,7 @@ pub(super) fn dispatch_xtest(
         }),
         ActionKind::Drag { .. } => drag(t, point, secondary),
         ActionKind::Scroll { direction, amount, .. } => scroll(t, point, *direction, *amount),
-        ActionKind::TypeText { text, .. } => type_text(t, text),
+        ActionKind::TypeText { text, newline_mode, .. } => type_text(t, text, *newline_mode),
         ActionKind::PressKey { chord, .. } => press_chord(t, chord),
         ActionKind::SetValue { .. } => Err(refused(
             RefusalCode::BackgroundUnavailable,
@@ -1271,7 +1271,11 @@ pub fn effective_shift_for_caps_lock(shifted: bool, ch: char, caps_lock_active: 
     if caps_lock_active && ch.is_ascii_alphabetic() { !shifted } else { shifted }
 }
 
-fn type_text(t: &XTarget<'_>, raw: &str) -> Result<ActionEffect, ActionEffect> {
+fn type_text(
+    t: &XTarget<'_>,
+    raw: &str,
+    newline_mode: crate::protocol::NewlineMode,
+) -> Result<ActionEffect, ActionEffect> {
     let text = raw.replace("\r\n", "\n");
     if text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
         return Err(refused(RefusalCode::InvalidAction, "type_text cannot contain control characters"));
@@ -1325,7 +1329,11 @@ fn type_text(t: &XTarget<'_>, raw: &str) -> Result<ActionEffect, ActionEffect> {
                 (guard.code, false)
             }
         };
-        let shifted = effective_shift_for_caps_lock(raw_shifted, c, caps_lock);
+        let shifted = if c == '\n' && newline_mode == crate::protocol::NewlineMode::ShiftEnter {
+            true
+        } else {
+            effective_shift_for_caps_lock(raw_shifted, c, caps_lock)
+        };
         if !t.conn.focus_within(t.xid) {
             return Err(fail_or_partial(refused(
                 RefusalCode::CoveredTarget,

@@ -48,7 +48,7 @@ try {
   assert.equal(apps.ok, true, JSON.stringify(apps));
   const targetPid = Number(process.env.APP_PID || 0);
   const gtk = (targetPid ? apps.result.find((x) => x.pid === targetPid) : null) ?? apps.result[0];
-  assert.ok(gtk, 'expected GTK app in apps()');
+  assert.ok(gtk, `expected GTK app in apps() (targetPid=${targetPid}, got=${JSON.stringify(apps.result)})`);
 
   const la = await a.call('start', { session_id: 'ci-a', target_app: gtk.app_id });
   const lb = await b.call('start', { session_id: 'ci-b', target_app: gtk.app_id });
@@ -75,6 +75,24 @@ try {
 
   const obs2 = await a.call('observe', { lease_id: la.result.lease_id, disable_diffing: true });
   assert.ok(String(obs2.result.tree_markdown ?? '').includes('Clicks: 1'), 'expected Clicks: 1 after click');
+
+  const notes = (obs2.result.elements ?? []).find(
+    (e) => String(e.label).includes('Notes') || String(e.role).toLowerCase().includes('text'),
+  );
+  if (notes) {
+    const typed = await a.call('act', {
+      lease_id: la.result.lease_id,
+      snapshot_id: obs2.result.snapshot_id,
+      kind: {
+        action: 'type_text',
+        target: { kind: 'element', element_id: notes.element_id, element_token: notes.element_token },
+        text: 'Line one\nLine two',
+        clear_first: true,
+        newline_mode: 'enter',
+      },
+    });
+    assert.equal(typed.ok, true, JSON.stringify(typed));
+  }
 
   const fga = await a.call('foreground', { lease_id: la.result.lease_id, reason: 'ci-a', duration_ms: 5000 });
   assert.equal(fga.ok, true, JSON.stringify(fga));

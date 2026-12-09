@@ -120,6 +120,7 @@ export type Step = {
   readonly clicks?: 1 | 2 | 3;
   readonly modifiers?: readonly string[];
   readonly mode?: 'value' | 'keys';
+  readonly newlineMode?: 'enter' | 'shift_enter';
   readonly selectionMode?: 'select' | 'before' | 'after';
   readonly prefix?: string;
   readonly suffix?: string;

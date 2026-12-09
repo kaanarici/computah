@@ -683,6 +683,18 @@ export class HelperSupervisor {
       this.#consecutiveDataTimeouts = 0;
     }
     if (obj.ok === true) {
+      if (pending.method === 'status' || pending.method === 'health') {
+        const resObj = asJsonObject(obj.result);
+        const pv = resObj?.protocol_version;
+        if (typeof pv === 'number' && pv !== 1) {
+          pending.reject(
+            new DriverError({
+              message: `Helper protocol version ${pv} is incompatible with this SDK (expected 1); rebuild or update computah.`,
+            }),
+          );
+          return;
+        }
+      }
       pending.resolve(obj.result ?? null);
     } else {
       const wireError = asJsonObject(obj.error);
