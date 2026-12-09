@@ -38,6 +38,7 @@ unsafe extern "C" {
     fn CGConfigureDisplayMirrorOfDisplay(config: *mut c_void, display: u32, master: u32) -> i32;
     fn CGCompleteDisplayConfiguration(config: *mut c_void, option: u32) -> i32;
     fn CGCancelDisplayConfiguration(config: *mut c_void) -> i32;
+    fn CGDisplayMirrorsDisplay(display: u32) -> u32;
 }
 
 unsafe extern "C" {
@@ -60,16 +61,14 @@ pub fn clamp_virtual_display_size(width: u32, height: u32) -> (u32, u32) {
     (width.clamp(MIN_WIDTH, MAX_WIDTH), height.clamp(MIN_HEIGHT, MAX_HEIGHT))
 }
 
-/// Compute a non-overlapping right-edge origin `(x, y)` for a new virtual display given existing
-/// displays so it never overlaps physical monitors or sits on top of the main menu bar.
+/// Compute a non-overlapping right-edge origin `(x, y)` flush against the rightmost existing
+/// display so WindowServer integrates the virtual display cleanly into the display topology.
 #[must_use]
 pub fn virtual_display_origin(existing: &[DisplayInfo]) -> (i32, i32) {
-    let right_edge = existing
+    existing
         .iter()
-        .map(|d| (d.bounds.x + d.bounds.width).ceil() as i32)
-        .max()
-        .unwrap_or(1920);
-    (right_edge, 0)
+        .max_by_key(|d| (d.bounds.x + d.bounds.width).ceil() as i32)
+        .map_or((1920, 0), |d| ((d.bounds.x + d.bounds.width).ceil() as i32, d.bounds.y.floor() as i32))
 }
 
 impl VirtualDisplayRegistry {
@@ -101,24 +100,39 @@ impl VirtualDisplayRegistry {
             hi_dpi,
         )?;
 
-        if let Err(err) = configure_session_display_layout(display_id, origin_x, origin_y) {
-            drop(handle);
-            return Err(err);
+        // Wait briefly (up to 1.5s) for WindowServer to publish the new display in `CGGetActiveDisplayList`.
+        let mut published: Option<DisplayInfo> = None;
+        let deadline = Instant::now() + Duration::from_millis(1_500);
+        while Instant::now() < deadline {
+            if let Ok(all) = list_displays()
+                && let Some(found) = all.into_iter().find(|d| d.display_id == display_id)
+            {
+                published = Some(found);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+
+        // Only run an explicit session layout transaction when macOS defaulted to mirroring;
+        // avoiding an unnecessary `CGCompleteDisplayConfiguration` prevents WindowServer display
+        // churn and keeps in-process CoreGraphics display removal immediate.
+        // SAFETY: Pure read-only CoreGraphics display query for our newly created display ID.
+        if unsafe { CGDisplayMirrorsDisplay(display_id) } != K_CG_NULL_DIRECT_DISPLAY {
+            if let Err(err) = configure_session_display_layout(display_id, origin_x, origin_y) {
+                drop(handle);
+                return Err(err);
+            }
+            published = list_displays()
+                .ok()
+                .and_then(|all| all.into_iter().find(|d| d.display_id == display_id));
         }
 
         if let Ok(mut guard) = self.displays.lock() {
             guard.insert(display_id, OwnedVirtualDisplay { _handle: handle });
         }
 
-        // Wait briefly (up to 1.5s) for WindowServer to publish the new display in `CGGetActiveDisplayList`.
-        let deadline = Instant::now() + Duration::from_millis(1_500);
-        while Instant::now() < deadline {
-            if let Ok(all) = list_displays()
-                && let Some(found) = all.into_iter().find(|d| d.display_id == display_id)
-            {
-                return Ok(found);
-            }
-            std::thread::sleep(Duration::from_millis(40));
+        if let Some(found) = published {
+            return Ok(found);
         }
 
         let bounds = Rect {
@@ -137,7 +151,19 @@ impl VirtualDisplayRegistry {
     }
 
     pub(super) fn remove(&self, display_id: u32) -> bool {
-        self.displays.lock().ok().and_then(|mut g| g.remove(&display_id)).is_some()
+        let removed = self.displays.lock().ok().and_then(|mut g| g.remove(&display_id)).is_some();
+        if removed {
+            // Releasing the owned handle triggers async WindowServer teardown; wait briefly so
+            // immediate `displays` calls reflect removal cleanly.
+            let deadline = Instant::now() + Duration::from_millis(1_500);
+            while Instant::now() < deadline {
+                if list_displays().is_ok_and(|all| all.iter().all(|d| d.display_id != display_id)) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        }
+        removed
     }
 
     pub(super) fn remove_all(&self) {
@@ -317,6 +343,6 @@ mod tests {
                 is_main: false,
             },
         ];
-        assert_eq!(virtual_display_origin(&existing), (3403, 0));
+        assert_eq!(virtual_display_origin(&existing), (3403, -1440));
     }
 }

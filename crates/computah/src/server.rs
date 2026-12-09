@@ -553,6 +553,7 @@ impl NdjsonServer {
                         }
                         let _count_guard = ClientCountGuard(clients);
                         let owned_leases = Arc::new(Mutex::new(HashSet::<String>::new()));
+                        let owned_displays = Arc::new(Mutex::new(HashSet::<u32>::new()));
                         let Ok(writer_stream) = stream.try_clone() else {
                             return;
                         };
@@ -626,6 +627,7 @@ impl NdjsonServer {
                             }
                             if method == "shutdown" {
                                 release_owned_leases(&srv.engine, &owned_leases);
+                                release_owned_displays(&srv.engine, &owned_displays);
                                 let frame = encode_ok_line(&env.request_id, &ShutdownResponse { ok: true, shutdown: true });
                                 if let Ok(mut w) = write_lock.lock() {
                                     drop(write_encoded_line(&mut *w, &frame));
@@ -633,8 +635,17 @@ impl NdjsonServer {
                                 break;
                             }
                             let track_start = method == "start";
+                            let track_create_display = method == "create_display";
                             let track_stop_id = (method == "stop")
                                 .then(|| env.params.get("lease_id").and_then(Value::as_str).map(str::to_string))
+                                .flatten();
+                            let track_remove_display = (method == "remove_display")
+                                .then(|| {
+                                    env.params
+                                        .get("display_id")
+                                        .and_then(Value::as_u64)
+                                        .and_then(|id| u32::try_from(id).ok())
+                                })
                                 .flatten();
                             let (frame, poisoned) = srv.dispatch_guarded(env);
                             if track_start
@@ -652,6 +663,23 @@ impl NdjsonServer {
                                 && let Ok(mut g) = owned_leases.lock()
                             {
                                 g.remove(&lid);
+                            } else if track_create_display
+                                && let Ok(parsed) = serde_json::from_slice::<Value>(&frame)
+                                && parsed.get("ok").and_then(Value::as_bool) == Some(true)
+                                && let Some(did) = parsed
+                                    .get("result")
+                                    .and_then(|r| r.get("display"))
+                                    .and_then(|d| d.get("display_id"))
+                                    .and_then(Value::as_u64)
+                                    .and_then(|id| u32::try_from(id).ok())
+                            {
+                                if let Ok(mut g) = owned_displays.lock() {
+                                    g.insert(did);
+                                }
+                            } else if let Some(did) = track_remove_display
+                                && let Ok(mut g) = owned_displays.lock()
+                            {
+                                g.remove(&did);
                             }
                             if write_lock.lock().ok().is_none_or(|mut w| write_encoded_line(&mut *w, &frame).is_err()) {
                                 break;
@@ -664,6 +692,7 @@ impl NdjsonServer {
 
                         srv.engine.remove_event_sink(sink_id);
                         release_owned_leases(&srv.engine, &owned_leases);
+                        release_owned_displays(&srv.engine, &owned_displays);
                     }));
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
@@ -702,6 +731,14 @@ fn release_owned_leases(engine: &ComputerEngine, owned: &Mutex<std::collections:
             user_initiated: false,
             reason: Some("client_disconnected".to_string()),
         }));
+    }
+}
+
+#[cfg(unix)]
+fn release_owned_displays(engine: &ComputerEngine, owned: &Mutex<std::collections::HashSet<u32>>) {
+    let ids: Vec<u32> = owned.lock().ok().map(|mut g| g.drain().collect()).unwrap_or_default();
+    for display_id in ids {
+        drop(engine.remove_display(&RemoveDisplayRequest { display_id }));
     }
 }
 
