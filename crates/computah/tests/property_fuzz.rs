@@ -4,8 +4,13 @@
 //! macOS, Windows, and Linux exercises edge cases across range collapsing, AX diffing,
 //! key-chord normalization & bypass resistance, BiDi/invisible-char stripping, and lease/snapshot fencing.
 
-use std::collections::BTreeSet;
+mod common;
 
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use common::HarnessDriver;
 use computah::diff::{diff_trees, format_changed_line, format_id_ranges};
 use computah::policy::{
     blocked_app_reason, is_clipboard_key_chord_for_platform, normalize_key_chord, plain_label, refused_key_chord,
@@ -13,6 +18,10 @@ use computah::policy::{
 };
 use computah::protocol::{DeliveryMode, Rect, RootKind, TreeOutputMode};
 use computah::tree::{AxFlags, AxNode, AxTree, render_tree};
+use computah::{
+    ActRequest, ActionKind, ActionTarget, ComputerEngine, ElementTarget, EndForegroundRequest, ForegroundRequest,
+    MouseButton, ObserveRequest, RefusalCode, StartRequest, StopRequest, SurfaceDriver,
+};
 
 /// Fast deterministic SplitMix64 PRNG so every fuzz failure is 100% reproducible.
 struct Rng(u64);
@@ -315,6 +324,258 @@ fn fuzz_diff_trees_size_and_unicode_invariants() {
             let formatted = format_changed_line(&l1.text, &l2.text);
             assert!(formatted.starts_with("~ [1] "), "lost [1] header in {formatted:?}");
             assert!(formatted.len() <= l2.text.len() + 2, "excerpt grew longer than full line");
+        }
+    }
+}
+
+#[test]
+fn fuzz_engine_lease_snapshot_security_invariants() {
+    let mut rng = Rng(0xC0DE_5AFE_0006);
+    let driver = HarnessDriver::new();
+    let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+
+    let mut active_lease: Option<String> = None;
+    let mut live_snaps: Vec<(String, ElementTarget, ElementTarget, ElementTarget)> = Vec::new();
+    let mut revoked_snaps: Vec<(String, String, ElementTarget)> = Vec::new();
+    let mut in_foreground = false;
+
+    for step in 0..400 {
+        let op = rng.usize(11);
+        let dispatched_before = driver.dispatched_actions.load(Ordering::SeqCst);
+
+        match op {
+            // 0: Attempt to start a blocked app (must ALWAYS fail closed).
+            0 => {
+                let blocked = if rng.bool() { "com.1password.1password" } else { "app.lumen.desktop" };
+                let res = engine.start(&StartRequest {
+                    session_id: format!("s-{step}"),
+                    app_id: Some(blocked.to_string()),
+                    pid: None,
+                    window_id: None,
+                    permission_fingerprint: "fp".to_string(),
+                    delivery_mode: DeliveryMode::Background,
+                    reset_user_stop: false,
+                    launch_if_closed: false,
+                });
+                assert_eq!(res.err().and_then(|e| e.refusal), Some(RefusalCode::BlockedApp));
+                assert_eq!(driver.dispatched_actions.load(Ordering::SeqCst), dispatched_before);
+            }
+            // 1: Start or restart Notes lease.
+            1 => {
+                driver.identity_valid.store(true, Ordering::SeqCst);
+                let started = engine.start(&StartRequest {
+                    session_id: format!("s-{step}"),
+                    app_id: Some("com.example.notes".to_string()),
+                    pid: None,
+                    window_id: None,
+                    permission_fingerprint: "fp".to_string(),
+                    delivery_mode: DeliveryMode::Background,
+                    reset_user_stop: true,
+                    launch_if_closed: false,
+                });
+                if let Ok(resp) = started {
+                    active_lease = Some(resp.lease_id);
+                    in_foreground = false;
+                }
+            }
+            // 2: Observe current lease and record normal/password/sensitive targets.
+            2 => {
+                if let Some(lease_id) = active_lease.clone() {
+                    driver.identity_valid.store(true, Ordering::SeqCst);
+                    if let Ok(obs) = engine.observe(&ObserveRequest {
+                        lease_id,
+                        include_screenshot: false,
+                        disable_diffing: rng.bool(),
+                        ..ObserveRequest::default()
+                    }) {
+                        let find = |id: u32| {
+                            obs.elements.iter().find(|e| e.element_id == id).map(|e| ElementTarget {
+                                element_id: e.element_id,
+                                element_token: e.element_token.clone(),
+                            })
+                        };
+                        if let (Some(normal), Some(pw), Some(cvv)) = (find(2), find(3), find(4)) {
+                            live_snaps.push((obs.snapshot_id, normal, pw, cvv));
+                            if live_snaps.len() > 8 {
+                                live_snaps.remove(0);
+                            }
+                        }
+                    }
+                }
+            }
+            // 3: Attack password field — must NEVER dispatch.
+            3 => {
+                if let (Some(lease_id), Some((snap_id, _, pw, _))) = (active_lease.clone(), live_snaps.last().cloned()) {
+                    let res = engine.act(&ActRequest {
+                        lease_id,
+                        snapshot_id: snap_id,
+                        generation: None,
+                        permission_fingerprint: None,
+                        delivery_mode: None,
+                        tool_call_id: None,
+                        kind: ActionKind::SetValue { target: pw, value: "pw-fuzz".to_string() },
+                    });
+                    assert!(res.effect.refusal_code().is_some(), "password field action was not refused");
+                    assert_eq!(driver.dispatched_actions.load(Ordering::SeqCst), dispatched_before);
+                }
+            }
+            // 4: Attack sensitive CVV field — must NEVER dispatch.
+            4 => {
+                if let (Some(lease_id), Some((snap_id, _, _, cvv))) = (active_lease.clone(), live_snaps.last().cloned())
+                {
+                    let res = engine.act(&ActRequest {
+                        lease_id,
+                        snapshot_id: snap_id,
+                        generation: None,
+                        permission_fingerprint: None,
+                        delivery_mode: None,
+                        tool_call_id: None,
+                        kind: ActionKind::SetValue { target: cvv, value: "999".to_string() },
+                    });
+                    assert!(res.effect.refusal_code().is_some(), "sensitive field action was not refused");
+                    assert_eq!(driver.dispatched_actions.load(Ordering::SeqCst), dispatched_before);
+                }
+            }
+            // 5: Attack with forged element token — must NEVER dispatch.
+            5 => {
+                if let (Some(lease_id), Some((snap_id, mut normal, _, _))) =
+                    (active_lease.clone(), live_snaps.last().cloned())
+                {
+                    normal.element_token = format!("forged-token-{step}");
+                    let res = engine.act(&ActRequest {
+                        lease_id,
+                        snapshot_id: snap_id,
+                        generation: None,
+                        permission_fingerprint: None,
+                        delivery_mode: None,
+                        tool_call_id: None,
+                        kind: ActionKind::Click {
+                            target: ActionTarget::Element(normal),
+                            button: MouseButton::Left,
+                            click_count: 1,
+                            modifiers: Vec::new(),
+                        },
+                    });
+                    assert!(res.effect.refusal_code().is_some(), "forged element token was not refused");
+                    assert_eq!(driver.dispatched_actions.load(Ordering::SeqCst), dispatched_before);
+                }
+            }
+            // 6: Replay a revoked snapshot after stop/emergency_stop — must NEVER dispatch.
+            6 => {
+                if let Some((old_lease, old_snap, old_normal)) =
+                    revoked_snaps.get(rng.usize(revoked_snaps.len())).cloned()
+                {
+                    let res = engine.act(&ActRequest {
+                        lease_id: old_lease,
+                        snapshot_id: old_snap,
+                        generation: None,
+                        permission_fingerprint: None,
+                        delivery_mode: None,
+                        tool_call_id: None,
+                        kind: ActionKind::Click {
+                            target: ActionTarget::Element(old_normal),
+                            button: MouseButton::Left,
+                            click_count: 1,
+                            modifiers: Vec::new(),
+                        },
+                    });
+                    assert!(res.effect.refusal_code().is_some(), "revoked snapshot replay was not refused");
+                    assert_eq!(driver.dispatched_actions.load(Ordering::SeqCst), dispatched_before);
+                }
+            }
+            // 7: Shift window bounds beyond tolerance and act on stale snapshot — must NEVER dispatch.
+            7 => {
+                if let (Some(lease_id), Some((snap_id, normal, _, _))) =
+                    (active_lease.clone(), live_snaps.last().cloned())
+                {
+                    if let Ok(mut b) = driver.window_bounds.lock() {
+                        b.x += 50.0;
+                    }
+                    let res = engine.act(&ActRequest {
+                        lease_id,
+                        snapshot_id: snap_id,
+                        generation: None,
+                        permission_fingerprint: None,
+                        delivery_mode: None,
+                        tool_call_id: None,
+                        kind: ActionKind::Click {
+                            target: ActionTarget::Element(normal),
+                            button: MouseButton::Left,
+                            click_count: 1,
+                            modifiers: Vec::new(),
+                        },
+                    });
+                    assert!(res.effect.refusal_code().is_some(), "window move did not fail closed");
+                    assert_eq!(driver.dispatched_actions.load(Ordering::SeqCst), dispatched_before);
+                }
+            }
+            // 8: Invalidate code identity and attempt normal act — must NEVER dispatch.
+            8 => {
+                if let (Some(lease_id), Some((snap_id, normal, _, _))) =
+                    (active_lease.clone(), live_snaps.last().cloned())
+                {
+                    driver.identity_valid.store(false, Ordering::SeqCst);
+                    let res = engine.act(&ActRequest {
+                        lease_id,
+                        snapshot_id: snap_id,
+                        generation: None,
+                        permission_fingerprint: None,
+                        delivery_mode: None,
+                        tool_call_id: None,
+                        kind: ActionKind::Click {
+                            target: ActionTarget::Element(normal),
+                            button: MouseButton::Left,
+                            click_count: 1,
+                            modifiers: Vec::new(),
+                        },
+                    });
+                    driver.identity_valid.store(true, Ordering::SeqCst);
+                    assert!(res.effect.refusal_code().is_some(), "invalidated code identity did not fail closed");
+                    assert_eq!(driver.dispatched_actions.load(Ordering::SeqCst), dispatched_before);
+                }
+            }
+            // 9: Toggle foreground entry/exit.
+            9 => {
+                if let Some(lease_id) = active_lease.clone() {
+                    if !in_foreground {
+                        if engine
+                            .foreground(&ForegroundRequest {
+                                lease_id,
+                                reason: "fuzz".to_string(),
+                                max_duration_ms: None,
+                            })
+                            .is_ok()
+                        {
+                            in_foreground = true;
+                        }
+                    } else {
+                        let _res = engine.end_foreground(&EndForegroundRequest {
+                            lease_id,
+                            foreground_id: None,
+                            reason: Some("fuzz end fg".to_string()),
+                        });
+                        drop(_res);
+                        in_foreground = false;
+                    }
+                }
+            }
+            // 10: Stop or user-initiated stop current lease, moving live snaps into revoked_snaps.
+            _ => {
+                if let Some(lease_id) = active_lease.take() {
+                    for (snap_id, normal, _, _) in live_snaps.drain(..) {
+                        revoked_snaps.push((lease_id.clone(), snap_id, normal));
+                    }
+                    if revoked_snaps.len() > 24 {
+                        revoked_snaps.drain(0..revoked_snaps.len() - 24);
+                    }
+                    drop(engine.stop(&StopRequest {
+                        lease_id,
+                        reason: Some("fuzz stop".to_string()),
+                        user_initiated: rng.bool(),
+                    }));
+                    in_foreground = false;
+                }
+            }
         }
     }
 }

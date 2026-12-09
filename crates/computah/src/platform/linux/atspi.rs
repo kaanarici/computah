@@ -1041,29 +1041,34 @@ impl<'a> Walk<'a> {
         // Collapse unlabeled, non-interactive DOM layout wrappers (and leaf static-text nodes
         // whose label duplicates their parent's label) inside web documents BEFORE querying
         // `GetExtents` over D-Bus, saving both node budget and IPC round-trips.
-        let plain_flags = !is_password
+        let non_stateful_leaf = !is_password
             && !sensitive
             && !value_bearing
-            && !supports_action
             && !supports_editable
             && !st.has(state::FOCUSED)
             && !st.has(state::SELECTED)
             && st.checked(&role).is_none()
             && st.expanded().is_none();
+        let plain_flags = non_stateful_leaf && !supports_action;
+        // Chromium exposes a bubbling `Action` (`clickAncestor`) on `static` text leaves inside
+        // links/buttons; if the parent already has the exact same label and is interactive (or the
+        // text leaf itself is non-actionable), skip the duplicate leaf.
         let dup_parent_text = in_web_doc
-            && plain_flags
+            && non_stateful_leaf
             && matches!(role.as_str(), "static" | "label")
             && !label.is_empty()
             && parent_id.is_some_and(|pid| {
-                self.nodes
+                let parent_matches = self
+                    .nodes
                     .iter()
                     .rev()
                     .find(|n| n.id == pid)
-                    .is_some_and(|p| p.label.trim() == label.trim())
+                    .is_some_and(|p| p.label.trim() == label.trim());
+                parent_matches && (!supports_action || self.refs.get(&pid).is_some_and(|r| r.supports_action))
             });
-        let skippable_web_wrapper = in_web_doc
+        let skippable_web_wrapper = (in_web_doc
             && plain_flags
-            && ((matches!(
+            && matches!(
                 role.as_str(),
                 "section"
                     | "panel"
@@ -1075,8 +1080,9 @@ impl<'a> Walk<'a> {
                     | "table row"
                     | "table cell"
                     | "list"
-            ) && label.is_empty())
-                || dup_parent_text);
+            )
+            && label.is_empty())
+            || dup_parent_text;
 
         let emitted = if skippable_web_wrapper {
             None
