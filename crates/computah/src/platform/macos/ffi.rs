@@ -104,6 +104,10 @@ pub const K_CG_MOUSE_EVENT_SUBTYPE: u32 = 7;
 pub const K_CG_MOUSE_SUBTYPE_TOUCH: i64 = 3;
 pub const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
 pub const K_CG_EVENT_SOURCE_UNIX_PROCESS_ID: u32 = 41;
+/// `kCGEventSourceUserData` (`CGEventTypes.h`): shared magic identifying synthetic `computah`
+/// events across sibling helper processes so parallel agents never mistake each other for human input.
+pub const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
+pub const COMPUTAH_SYNTHETIC_EVENT_MAGIC: i64 = 0x434D_5054_4148_5359;
 /// `kCGEventTargetUnixProcessID` (`CGEventTypes.h`); `45` is `kCGEventSourceStateID`.
 pub const K_CG_EVENT_TARGET_UNIX_PROCESS_ID: u32 = 40;
 pub const K_CG_EVENT_WINDOW_ID: u32 = 51;

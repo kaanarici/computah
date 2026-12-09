@@ -639,6 +639,7 @@ export function createComputerEngine(
               : {}),
             focused: w.focused,
             minimized: w.minimized,
+            ...(w.offSpace ? { offSpace: true } : {}),
           }));
           return ok({
             text: safe.length
@@ -648,7 +649,7 @@ export function createComputerEngine(
                     (w) =>
                       `${w.id}: ${JSON.stringify(w.title)}${
                         w.bounds ? ` [${w.bounds.x}, ${w.bounds.y}, ${w.bounds.width}×${w.bounds.height}]` : ''
-                      }${w.focused ? ' (focused)' : ''}${w.minimized ? ' (minimized)' : ''}`,
+                      }${w.focused ? ' (focused)' : ''}${w.minimized ? ' (minimized)' : ''}${w.offSpace ? ' (off-space)' : ''}`,
                   )
                   .join('\n')
               : `No selectable windows in ${app.name}.`,

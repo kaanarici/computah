@@ -16,7 +16,8 @@ use super::fence::check_fence;
 use super::ffi::{
     CGEventCreateKeyboardEvent, CGEventKeyboardSetUnicodeString, CGEventPost, CGEventPostToPid, CGEventSetFlags,
     CGEventSetIntegerValueField, CfRef, K_CG_EVENT_FLAG_MASK_ALTERNATE, K_CG_EVENT_FLAG_MASK_COMMAND,
-    K_CG_EVENT_FLAG_MASK_CONTROL, K_CG_EVENT_FLAG_MASK_SHIFT, K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, K_CG_EVENT_WINDOW_ID,
+    COMPUTAH_SYNTHETIC_EVENT_MAGIC, K_CG_EVENT_FLAG_MASK_CONTROL, K_CG_EVENT_FLAG_MASK_SHIFT,
+    K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, K_CG_EVENT_SOURCE_USER_DATA, K_CG_EVENT_WINDOW_ID,
     K_CG_HID_EVENT_TAP,
 };
 use super::focus::{BackgroundFocusScope, MakeKeyState};
@@ -108,6 +109,11 @@ fn build_keyboard_event_pair(
                 ev.as_mut_ptr(),
                 K_CG_EVENT_SOURCE_UNIX_PROCESS_ID,
                 i64::from(std::process::id()),
+            );
+            CGEventSetIntegerValueField(
+                ev.as_mut_ptr(),
+                K_CG_EVENT_SOURCE_USER_DATA,
+                COMPUTAH_SYNTHETIC_EVENT_MAGIC,
             );
         }
         Ok((down, up))

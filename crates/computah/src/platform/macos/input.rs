@@ -36,7 +36,8 @@ use super::ffi::{
     CGEventSourceCreate, CGPoint, CfRef, K_AX_ERROR_SUCCESS, K_CG_EVENT_FLAG_MASK_COMMAND, K_CG_EVENT_LEFT_MOUSE_DOWN,
     K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_EVENT_LEFT_MOUSE_UP, K_CG_EVENT_MOUSE_ENTERED, K_CG_EVENT_MOUSE_MOVED,
     K_CG_EVENT_OTHER_MOUSE_DOWN, K_CG_EVENT_OTHER_MOUSE_UP, K_CG_EVENT_RIGHT_MOUSE_DOWN, K_CG_EVENT_RIGHT_MOUSE_UP,
-    K_CG_EVENT_SOURCE_STATE_HID_SYSTEM, K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, K_CG_EVENT_WINDOW_ID, K_CG_HID_EVENT_TAP,
+    K_CG_EVENT_SOURCE_STATE_HID_SYSTEM, K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, K_CG_EVENT_SOURCE_USER_DATA,
+    K_CG_EVENT_WINDOW_ID, K_CG_HID_EVENT_TAP, COMPUTAH_SYNTHETIC_EVENT_MAGIC,
     K_CG_MOUSE_BUTTON_CENTER, K_CG_MOUSE_BUTTON_LEFT, K_CG_MOUSE_BUTTON_RIGHT, K_CG_MOUSE_EVENT_BUTTON_NUMBER,
     K_CG_MOUSE_EVENT_CLICK_STATE, K_CG_MOUSE_EVENT_DELTA_X, K_CG_MOUSE_EVENT_DELTA_Y, K_CG_MOUSE_EVENT_NUMBER,
     K_CG_MOUSE_EVENT_PAIR_NUMBER, K_CG_MOUSE_EVENT_SUBTYPE, K_CG_MOUSE_EVENT_WINDOW_UNDER_POINTER,
@@ -1169,6 +1170,7 @@ fn build_background_mouse_entered_event(window_id: u64, win_bounds: Rect, pt: (f
         }
         let ev = CfRef::from_owned(CGEventCreateCopy(raw_cg).cast_const())?;
         CGEventSetIntegerValueField(ev.as_mut_ptr(), K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, i64::from(std::process::id()));
+        CGEventSetIntegerValueField(ev.as_mut_ptr(), K_CG_EVENT_SOURCE_USER_DATA, COMPUTAH_SYNTHETIC_EVENT_MAGIC);
         CGEventSetLocation(ev.as_mut_ptr(), CGPoint { x: pt.0, y: pt.1 });
         stamp_background_routing(&ev, window_id, win_bounds, pt);
         Some(ev)
@@ -1329,6 +1331,7 @@ pub(super) fn build_mouse_event(
         };
 
         CGEventSetIntegerValueField(ev.as_mut_ptr(), K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, i64::from(std::process::id()));
+        CGEventSetIntegerValueField(ev.as_mut_ptr(), K_CG_EVENT_SOURCE_USER_DATA, COMPUTAH_SYNTHETIC_EVENT_MAGIC);
         CGEventSetIntegerValueField(ev.as_mut_ptr(), K_CG_MOUSE_EVENT_CLICK_STATE, click_state);
         if let Some((dx, dy)) = delta {
             CGEventSetIntegerValueField(ev.as_mut_ptr(), K_CG_MOUSE_EVENT_DELTA_X, dx);

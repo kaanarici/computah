@@ -326,7 +326,11 @@ impl SurfaceDriver for MacOsDriver {
     }
 
     fn list_windows(&self, pid: Option<u32>) -> Result<Vec<WindowInfo>, DriverError> {
-        capture::list_windows(pid)
+        let mut windows = capture::list_windows(pid)?;
+        if let Some(target_pid) = pid {
+            ax::classify_offscreen_windows(target_pid, &mut windows);
+        }
+        Ok(windows)
     }
 
     /// `/usr/bin/open -g -b <bundle_id>`: no shell, launched behind the frontmost app, bounded by

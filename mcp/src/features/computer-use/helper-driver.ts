@@ -146,6 +146,7 @@ export function parseHelperWindows(raw: Json): readonly AppWindow[] {
             ...(bounds ? { bounds } : {}),
             focused: win.focused === true,
             minimized: win.minimized === true,
+            ...(win.off_space === true ? { offSpace: true } : {}),
           },
         ]
       : [];

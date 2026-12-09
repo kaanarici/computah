@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use crate::driver::DriverError;
 use crate::policy::{is_menu_role, is_password_node, is_sensitive_field_label, is_text_input_role, plain_label};
-use crate::protocol::{ObserveSurface, Rect};
+use crate::protocol::{ObserveSurface, Rect, WindowInfo};
 use crate::receipt::RefusalCode;
 use crate::tree::{AxFlags, AxNode, AxTree, MAX_LABEL_CHARS};
 
@@ -36,7 +36,7 @@ pub(super) use super::ax_filters::{
 };
 pub(super) use super::ax_security::{check_live_element, check_live_point_target};
 use super::ax_security::{is_blocked_menubar_labels, select_menu_shortcut};
-use super::capture::find_nonnegative_layer_window_by_id;
+use super::capture::{find_nonnegative_layer_window_by_id, list_windows as list_cg_windows};
 use super::cf_helpers::{
     ax_create_range, ax_value_point, ax_value_range, ax_value_size, ax_window_id, bundle_root_from_exec,
     cf_array_from_refs, cf_number_from_i32, cf_string, cf_string_to_rust, process_path, process_start_time,
@@ -565,6 +565,22 @@ fn select_target_window(
             }
         }
         if explicit_window {
+            if let Ok(Some(info)) = find_nonnegative_layer_window_by_id(pid, target_wid)
+                && !info.on_screen
+            {
+                let label = if info.title.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({:?})", info.title)
+                };
+                return Err(DriverError::refused(
+                    RefusalCode::SurfaceIdentityUnproven,
+                    format!(
+                        "requested window {target_wid}{label} is on another macOS Space or hidden (off-space) \
+                         and cannot be observed via AX on the current Space; switch Spaces or open a window via menubar"
+                    ),
+                ));
+            }
             return Err(DriverError::refused(
                 RefusalCode::WindowMoved,
                 format!("requested window {target_wid} is not present in accessible windows"),
@@ -601,10 +617,67 @@ fn select_target_window(
             }
         }
     }
+    let off_space_count = list_cg_windows(Some(pid))
+        .map(|wins| wins.into_iter().filter(|w| w.selectable && !w.on_screen).count())
+        .unwrap_or(0);
+    if off_space_count > 0 {
+        return Err(DriverError::refused(
+            RefusalCode::SurfaceIdentityUnproven,
+            format!(
+                "target application has {off_space_count} window(s) on another macOS Space (off-space) \
+                 and 0 accessible windows on the current Space; switch Spaces or open a window via menubar"
+            ),
+        ));
+    }
     Err(DriverError::refused(
         RefusalCode::SurfaceIdentityUnproven,
         "target application exposes no accessible window with verifiable CGWindowID",
     ))
+}
+
+/// Distinguish truly minimized windows (`AXMinimized == true`) from windows that live on another
+/// macOS Space (`!on_screen` in CGWindowList and omitted from `AXWindows` on the current Space).
+pub(super) fn classify_offscreen_windows(pid: u32, windows: &mut [WindowInfo]) {
+    if !windows.iter().any(|w| w.selectable && !w.on_screen) {
+        return;
+    }
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        return;
+    };
+    // SAFETY: Standard read-only AXUIElementCreateApplication with a tight 150 ms timeout.
+    let Some(app_el) = CfRef::from_owned(unsafe { AXUIElementCreateApplication(pid_i32) }) else {
+        return;
+    };
+    set_ax_timeout_secs(app_el.as_ptr(), 0.15);
+    let ax_windows = copy_ax_element_array_paged(app_el.as_ptr(), "AXWindows", 32);
+    let mut ax_minimized_by_id: HashMap<u64, bool> = HashMap::with_capacity(ax_windows.len());
+    for win in &ax_windows {
+        set_ax_timeout_secs(win.as_ptr(), 0.05);
+        if let Some(wid) = ax_window_id(win.as_ptr()) {
+            let is_min = copy_ax_bool_or_int(win.as_ptr(), "AXMinimized").unwrap_or(false);
+            ax_minimized_by_id.insert(wid, is_min);
+        }
+    }
+    for win in windows.iter_mut() {
+        if win.on_screen || !win.selectable {
+            continue;
+        }
+        match ax_minimized_by_id.get(&win.window_id).copied() {
+            Some(true) => {
+                win.minimized = true;
+                win.off_space = false;
+            }
+            Some(false) => {
+                win.minimized = false;
+                win.off_space = false;
+            }
+            None if win.layer == 0 => {
+                win.minimized = false;
+                win.off_space = true;
+            }
+            None => {}
+        }
+    }
 }
 
 struct AxWalker<'a> {

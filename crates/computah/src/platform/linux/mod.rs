@@ -1026,6 +1026,7 @@ impl SurfaceDriver for LinuxDriver {
                 focused: w.focused,
                 selectable: w.viewable && w.bounds.width >= 32.0 && w.bounds.height >= 32.0,
                 minimized: w.minimized,
+                off_space: false,
                 on_screen: w.viewable,
                 layer: 0,
             })

@@ -204,7 +204,7 @@ rl.on('line', (line) => {
 });
 `;
 
-test('Radar canonical NDJSON schema: structured errors, async push events, --self-test snake_case, boolean permissions, and packaged binary discovery', async (t) => {
+test('canonical NDJSON schema: structured errors, async push events, --self-test snake_case, boolean permissions, and packaged binary discovery', async (t) => {
   // 1. --self-test snake_case parser + boolean permission mapping.
   const selfTest = parseHelperSelfTest(
     JSON.stringify({
@@ -358,7 +358,7 @@ test('Radar canonical NDJSON schema: structured errors, async push events, --sel
   assert.deepEqual(driverPerms, { accessibility: 'granted', screen: 'missing' });
 });
 
-test('P1-2: helper closing stdin / triggering EPIPE never crashes service with unhandled error', async (t) => {
+test('helper closing stdin / triggering EPIPE never crashes service with unhandled error', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'computah-helper-epipe-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   // Child immediately destroys stdin and exits so a large stdin write hits EPIPE/broken pipe.
@@ -394,7 +394,7 @@ test('P1-2: helper closing stdin / triggering EPIPE never crashes service with u
   assert.equal(sup.running, false);
 });
 
-test('P1-5: chatty helper writing 128 KiB to stderr never deadlocks pipe and caps retained stderr to 4 KiB', async (t) => {
+test('chatty helper writing 128 KiB to stderr never deadlocks pipe and caps retained stderr to 4 KiB', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'computah-helper-stderr-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const helperScript = writeHelperScript(
@@ -437,7 +437,7 @@ test('P1-5: chatty helper writing 128 KiB to stderr never deadlocks pipe and cap
   assert.ok(sup.recentStderr.endsWith('TAIL-MARKER'));
 });
 
-test('P2-11: O(n) chunked Buffer NDJSON framing handles multi-MiB frames and split multi-byte UTF-8 across chunks', async (t) => {
+test('O(n) chunked Buffer NDJSON framing handles multi-MiB frames and split multi-byte UTF-8 across chunks', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'computah-helper-framing-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const helperScript = writeHelperScript(
@@ -474,7 +474,7 @@ test('P2-11: O(n) chunked Buffer NDJSON framing handles multi-MiB frames and spl
 });
 
 test(
-  'P2-9: stageHelperBundle verifies codesign + Team ID BEFORE xattr, guards with exclusive lock, swaps symlink atomically, and surfaces rollback errors',
+  'stageHelperBundle verifies codesign + Team ID BEFORE xattr, guards with exclusive lock, swaps symlink atomically, and surfaces rollback errors',
   { skip: process.platform === 'win32' },
   async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'computah-stage-'));
@@ -841,7 +841,7 @@ test('Rust-style user stops require fresh approval and fence every lease request
   );
 });
 
-test('P2-10 & crash-resume: wildcard stop lookup, keepalives do not reset idle timer, shutdown stops leases, SIGKILL respawns cleanly', async (t) => {
+test('crash-resume: wildcard stop lookup, keepalives do not reset idle timer, shutdown stops leases, SIGKILL respawns cleanly', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'computah-helper-lifecycle-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const helperScript = writeHelperScript(dir, 'helper.cjs', STANDARD_HELPER_JS);
@@ -1075,7 +1075,7 @@ test('Rust computah wire contract: apps, start, observe elements, JPEG data_url 
   );
 });
 
-test('Track C wire parity: clearedBefore forces one disable_diffing resync then resumes diffing, ActionKind::Paste, and optional capture_backend', async (t) => {
+test('wire parity: clearedBefore forces one disable_diffing resync then resumes diffing, ActionKind::Paste, and optional capture_backend', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'computah-trackc-wire-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const wireHelper = writeHelperScript(
@@ -1263,7 +1263,7 @@ test('Track C wire parity: clearedBefore forces one disable_diffing resync then 
   assert.equal(shot.height, 720);
 });
 
-test('Track C wire parity: only full observes reset the compaction baseline, a stale paste target throws, and typed codes survive', async (t) => {
+test('wire parity: only full observes reset the compaction baseline, a stale paste target throws, and typed codes survive', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'computah-trackc-parity-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const helper = writeHelperScript(
@@ -1538,7 +1538,7 @@ test('open on a closed app never swallows structured refusals, user Stop, or inv
   assert.deepEqual(launches, [], 'user Stop must prevent /usr/bin/open');
 });
 
-test('P0-1/P0-2/P0-3: canonical Rust ObserveResponse elements[] parsing and stale-ref snapshot pinning in makeHelperDriver', async (t) => {
+test('canonical Rust ObserveResponse elements[] parsing and stale-ref snapshot pinning in makeHelperDriver', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'computah-sup-rust-contract-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const actLog = join(dir, 'acts.jsonl');

@@ -28,8 +28,10 @@ use super::ffi::{
     CGEventCreateKeyboardEvent, CGEventGetIntegerValueField, CGEventGetLocation, CGEventRef,
     CGEventSetIntegerValueField, CGEventSourceButtonState, CGEventSourceCreate, CGEventSourceSecondsSinceLastEventType,
     CGEventTapCreate, CGEventTapEnable, CGPoint, CGWarpMouseCursorPosition, CfRef, K_CG_ANY_INPUT_EVENT_TYPE,
-    K_CG_EVENT_KEY_DOWN, K_CG_EVENT_KEY_UP, K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION,
-    K_CG_EVENT_SOURCE_STATE_HID_SYSTEM, K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT,
+    COMPUTAH_SYNTHETIC_EVENT_MAGIC, K_CG_EVENT_KEY_DOWN, K_CG_EVENT_KEY_UP,
+    K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, K_CG_EVENT_SOURCE_STATE_HID_SYSTEM,
+    K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, K_CG_EVENT_SOURCE_USER_DATA, K_CG_EVENT_TARGET_UNIX_PROCESS_ID,
+    K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT,
     K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT, K_CG_EVENT_TAP_OPTION_DEFAULT, K_CG_HEAD_INSERT_EVENT_TAP,
     K_CG_HID_EVENT_TAP, K_CG_KEYBOARD_EVENT_KEYCODE, K_CG_MOUSE_BUTTON_LEFT, kCFRunLoopDefaultMode,
 };
@@ -148,9 +150,16 @@ extern "C" fn foreground_hid_tap_cb(
         return event;
     }
     // SAFETY: `event` is a non-null Quartz CGEventRef.
-    let source_pid = unsafe { CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_UNIX_PROCESS_ID) };
-    // Strictly tighter than `!= 0`: allow ONLY our own process's stamped events!
-    if source_pid == ctx.self_pid {
+    let (source_pid, user_data, target_pid) = unsafe {
+        (
+            CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_UNIX_PROCESS_ID),
+            CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA),
+            CGEventGetIntegerValueField(event, K_CG_EVENT_TARGET_UNIX_PROCESS_ID),
+        )
+    };
+    // Allow our own process's stamped events, and pass through targeted background events from
+    // sibling `computah` agents without mistaking them for human input or Escape.
+    if source_pid == ctx.self_pid || (user_data == COMPUTAH_SYNTHETIC_EVENT_MAGIC && target_pid != 0) {
         return event;
     }
     ctx.last_non_self_hid_ms.store(now_epoch_ms(), Ordering::Release);

@@ -20,6 +20,7 @@ try {
             title: JSON.parse('"' + m[2] + '"'),
             bounds: { x: Number(m[3]), y: Number(m[4]), width: Number(m[5]), height: Number(m[6]) },
             minimized: /\\(minimized\\)/.test(m[7] || ""),
+            offSpace: /\\(off-space\\)/.test(m[7] || ""),
           });
         }
         return out;
@@ -101,7 +102,7 @@ try {
           if (!area) throw new Error("Missing text_area on display " + stop.displayId);
 
           let clicked = false;
-          if (!landed.minimized) {
+          if (!landed.minimized && !landed.offSpace) {
             await te.click(area);
             clicked = true;
           }
@@ -117,7 +118,7 @@ try {
             displayId: stop.displayId,
             scale: stop.scale,
             landed: landed.bounds,
-            offSpace: landed.minimized,
+            offSpace: Boolean(landed.offSpace || landed.minimized),
             clicked,
             shotText: String(shot).split("\\n")[0],
             verifiedToken: stop.token,

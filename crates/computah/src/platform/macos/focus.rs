@@ -7,6 +7,8 @@
 
 use std::collections::HashSet;
 use std::ffi::c_void;
+use std::fs::{File, OpenOptions};
+use std::os::fd::AsRawFd;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -24,7 +26,8 @@ use super::ffi::{
     AXUIElementCreateApplication, AXUIElementPerformAction, AXUIElementSetAttributeValue,
     AXUIElementSetMessagingTimeout, CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex, CFGetTypeID,
     CGEventPostToPid, CGEventRef, CGEventSetIntegerValueField, CGPoint, CGWindowListCopyWindowInfo, CfRef,
-    K_CG_EVENT_APPKIT_DEFINED, K_CG_EVENT_FOCUS_CHANGE, K_CG_EVENT_SOURCE_UNIX_PROCESS_ID,
+    COMPUTAH_SYNTHETIC_EVENT_MAGIC, K_CG_EVENT_APPKIT_DEFINED, K_CG_EVENT_FOCUS_CHANGE,
+    K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, K_CG_EVENT_SOURCE_USER_DATA,
     K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS, K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY, SUBTYPE_APP_ACTIVATED,
     SUBTYPE_APP_DEACTIVATED, SUBTYPE_FOCUS_GAINED, SUBTYPE_FOCUS_LOST, kCFBooleanTrue,
 };
@@ -196,6 +199,11 @@ fn post_synthetic_other_event(
             K_CG_EVENT_SOURCE_UNIX_PROCESS_ID,
             i64::from(std::process::id()),
         );
+        CGEventSetIntegerValueField(
+            cg_ev.as_mut_ptr(),
+            K_CG_EVENT_SOURCE_USER_DATA,
+            COMPUTAH_SYNTHETIC_EVENT_MAGIC,
+        );
         if fenced {
             check_fence()?;
         }
@@ -213,6 +221,45 @@ pub fn post_focus_event_for_test(pid: i32, gained: bool) -> bool {
     post_synthetic_other_event(pid, K_CG_EVENT_FOCUS_CHANGE, 0, 0, subtype as i16, false).unwrap_or(false)
 }
 
+/// Cross-process per-target-PID `flock` held only for the duration of a short background CGEvent
+/// mutation burst so sibling `computah` agents driving two windows of the SAME app never stomp
+/// each other's synthetic focus/key claims, while agents targeting different apps run in parallel.
+struct TargetPidLock {
+    _file: File,
+}
+
+impl TargetPidLock {
+    const MAX_WAIT: Duration = Duration::from_millis(2_500);
+    const POLL_SLICE: Duration = Duration::from_millis(5);
+
+    fn acquire(target_pid: u32) -> Result<Option<Self>, ActionEffect> {
+        let path = std::env::temp_dir().join(format!("computah-bg-pid-{target_pid}.lock"));
+        let Ok(file) = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&path) else {
+            return Ok(None);
+        };
+        let deadline = Instant::now() + Self::MAX_WAIT;
+        loop {
+            check_fence()?;
+            // SAFETY: `file` is a valid open file descriptor for the duration of this struct.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                return Ok(Some(Self { _file: file }));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EWOULDBLOCK) && err.raw_os_error() != Some(libc::EAGAIN) {
+                return Ok(None);
+            }
+            if Instant::now() >= deadline {
+                return Err(ActionEffect::refused(
+                    RefusalCode::BackgroundUnavailable,
+                    format!("another computah agent is currently mutating pid {target_pid}; retry shortly"),
+                ));
+            }
+            thread::sleep(Self::POLL_SLICE);
+        }
+    }
+}
+
 /// RAII focus preservation guard active STRICTLY during an active background mutation
 /// (ZERO idle background threads or polling timers).
 pub(super) struct BackgroundFocusScope {
@@ -220,15 +267,19 @@ pub(super) struct BackgroundFocusScope {
     target_pid: u32,
     target_window_id: u64,
     tap: Option<MutationTap>,
+    _pid_lock: Option<TargetPidLock>,
 }
 
 impl BackgroundFocusScope {
     /// Enter a mutation-scoped background focus guard:
-    /// 1. Snapshots `user_pid` (if different from `target_pid`).
-    /// 2. Starts the mutation-only session tap, failing closed if it cannot start.
-    /// 3. Calls the fenced `prepare_window(target_pid, target_window_id, key_focus)`; on refusal the
+    /// 1. Acquires the per-target-PID `flock` so sibling agents targeting the same app serialize
+    ///    cleanly without crosstalk (different apps never contend).
+    /// 2. Snapshots `user_pid` (if different from `target_pid`).
+    /// 3. Starts the mutation-only session tap, failing closed if it cannot start.
+    /// 4. Calls the fenced `prepare_window(target_pid, target_window_id, key_focus)`; on refusal the
     ///    scope is dropped normally, so captured focus events are still replayed.
     pub(super) fn enter(target_pid: u32, target_window_id: u64, key_focus: bool) -> Result<Self, ActionEffect> {
+        let pid_lock = TargetPidLock::acquire(target_pid)?;
         check_fence()?;
         let user_pid = frontmost_application_pid().filter(|&u| u != target_pid && u != std::process::id());
         let tap = match user_pid {
@@ -241,7 +292,7 @@ impl BackgroundFocusScope {
             })?),
             None => None,
         };
-        let scope = Self { user_pid, target_pid, target_window_id, tap };
+        let scope = Self { user_pid, target_pid, target_window_id, tap, _pid_lock: pid_lock };
         prepare_window(target_pid, target_window_id, key_focus)?;
         Ok(scope)
     }

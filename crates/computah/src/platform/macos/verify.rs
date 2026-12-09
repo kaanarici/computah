@@ -1,5 +1,5 @@
-//! macOS foreground z-order/frontmost verification (P0-4), background keyboard focus verification
-//! (P1-12), and readback-verified AX window operations (P1-6). Every AX mutation (activation,
+//! macOS foreground z-order/frontmost verification, background keyboard focus verification,
+//! and readback-verified AX window operations. Every AX mutation (activation,
 //! raise, focus, window op) passes the in-flight revocation fence immediately before it is issued.
 
 #![allow(unsafe_code, reason = "isolated macOS Accessibility & WindowServer verification FFI")]

@@ -27,7 +27,7 @@ use computah::{
 
 use common::{HarnessDriver, start_and_observe};
 
-/// (Repro #1 / P1-7) Query-projection observes MUST NEVER overwrite the full diff baseline.
+/// Query-projection observes MUST NEVER overwrite the full diff baseline.
 #[test]
 fn regression_query_projection_never_poisons_diff_baseline() -> Result<(), String> {
     let d = HarnessDriver::new();
@@ -105,7 +105,7 @@ fn regression_query_projection_never_poisons_diff_baseline() -> Result<(), Strin
     Ok(())
 }
 
-/// (Repro #2 / P0-3) Escape while lease A holds foreground stops lease A (NOT unrelated lease B)
+/// Escape while lease A holds foreground stops lease A (NOT unrelated lease B)
 /// and immediately releases foreground + emits `foreground_ended`.
 #[test]
 fn regression_escape_stops_actual_foreground_lease_not_unrelated_caller() -> Result<(), String> {
@@ -216,7 +216,7 @@ fn regression_escape_stops_actual_foreground_lease_not_unrelated_caller() -> Res
     Ok(())
 }
 
-/// (P0-3) Foreground watchdog & heartbeat timeout auto-release foreground lock and emit event.
+/// Foreground watchdog & heartbeat timeout auto-release foreground lock and emit event.
 #[test]
 fn regression_foreground_watchdog_and_heartbeat_auto_release() -> Result<(), String> {
     let d = HarnessDriver::new();
@@ -334,7 +334,7 @@ impl SurfaceDriver for SnapshotSlotDriver {
     }
 }
 
-/// (Repro #3 / P1-5) Failed observe NEVER overwrites committed snapshot handles, and stop/eviction frees handles.
+/// Failed observe NEVER overwrites committed snapshot handles, and stop/eviction frees handles.
 #[test]
 fn regression_failed_observe_keeps_committed_snapshot_handles_and_evicts_cleanly() -> Result<(), String> {
     let d = Arc::new(SnapshotSlotDriver {
@@ -426,7 +426,7 @@ fn regression_blocklist_non_app_binaries_signing_ids_and_privacy_filters() -> Re
     Ok(())
 }
 
-/// (Repro #5 / P1-8) Journal markers include random boot nonce + PID and NEVER overwrite prior runs.
+/// Journal markers include random boot nonce + PID and NEVER overwrite prior runs.
 #[test]
 fn regression_journal_markers_never_overwrite_across_restarts() -> Result<(), String> {
     let dir = std::env::temp_dir().join(format!("lc-journal-regress-{}", std::process::id()));
@@ -489,7 +489,7 @@ fn regression_journal_markers_never_overwrite_across_restarts() -> Result<(), St
     Ok(())
 }
 
-/// (P1-9) Bounded stdin reader rejects a 4 MiB line with `protocol_error` and keeps serving valid lines.
+/// Bounded stdin reader rejects a 4 MiB line with `protocol_error` and keeps serving valid lines.
 #[test]
 fn regression_bounded_stdin_rejects_4mib_line_and_recovers() -> Result<(), String> {
     let d = HarnessDriver::new();
@@ -571,7 +571,7 @@ fn updating_app_permissions_fences_only_the_addressed_session() -> Result<(), St
     Ok(())
 }
 
-/// (P0-1) `reset_user_stop: true` on `start` & `update_permissions` cleanly resumes a stopped app,
+/// `reset_user_stop: true` on `start` & `update_permissions` cleanly resumes a stopped app,
 /// and `SelfTestReport` uses strict `snake_case`.
 #[test]
 fn regression_reset_user_stop_and_snake_case_self_test() -> Result<(), String> {
@@ -611,7 +611,7 @@ fn regression_reset_user_stop_and_snake_case_self_test() -> Result<(), String> {
     Ok(())
 }
 
-/// (P1-10, P1-13, P2) Target-scoped yield, click button/count/modifier preservation, role/action sanitization,
+/// Target-scoped yield, click button/count/modifier preservation, role/action sanitization,
 /// and pre-journal refusal for unimplemented ops.
 #[test]
 fn regression_scoped_yield_planner_click_metadata_sanitization_and_preflight() -> Result<(), String> {

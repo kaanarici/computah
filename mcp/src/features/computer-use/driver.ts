@@ -24,6 +24,7 @@ export type AppWindow = {
   readonly bounds?: Rect;
   readonly focused: boolean;
   readonly minimized: boolean;
+  readonly offSpace?: boolean;
 };
 export type ActionOutcome = Exclude<ActionReceipt, { effect: 'refused' }>;
 export type Surface = 'window' | 'focused' | 'menubar' | 'menu' | 'sheet' | 'popover' | 'alert';

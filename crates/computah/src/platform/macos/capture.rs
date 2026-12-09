@@ -109,6 +109,7 @@ fn parse_window_dict(
         focused: false,
         selectable,
         minimized: !on_screen,
+        off_space: false,
         on_screen,
         layer,
     })

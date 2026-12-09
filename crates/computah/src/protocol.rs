@@ -267,6 +267,8 @@ pub struct WindowInfo {
     pub focused: bool,
     pub selectable: bool,
     pub minimized: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub off_space: bool,
     pub on_screen: bool,
     pub layer: i32,
 }

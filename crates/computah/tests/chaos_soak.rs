@@ -186,6 +186,7 @@ impl SurfaceDriver for Driver {
             focused: true,
             selectable: true,
             minimized: false,
+            off_space: false,
             on_screen: true,
             layer: 0,
         }])

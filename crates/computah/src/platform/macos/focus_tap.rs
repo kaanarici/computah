@@ -21,7 +21,8 @@ use super::ffi::{
     CGEventTapCreate, CGEventTapEnable, CfRef, GetProcessForPID, K_CG_ANNOTATED_SESSION_EVENT_TAP,
     K_CG_EVENT_COMPOUND_SUBTYPE, K_CG_EVENT_FLAGS_CHANGED, K_CG_EVENT_FOCUS_CAUSING_PID, K_CG_EVENT_FOCUS_CHANGE,
     K_CG_EVENT_KEY_DOWN, K_CG_EVENT_KEY_FOCUS_CLAIM, K_CG_EVENT_KEY_UP, K_CG_EVENT_LEFT_MOUSE_DOWN,
-    K_CG_EVENT_OTHER_MOUSE_DOWN, K_CG_EVENT_RIGHT_MOUSE_DOWN, K_CG_EVENT_SOURCE_UNIX_PROCESS_ID,
+    COMPUTAH_SYNTHETIC_EVENT_MAGIC, K_CG_EVENT_OTHER_MOUSE_DOWN, K_CG_EVENT_RIGHT_MOUSE_DOWN,
+    K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, K_CG_EVENT_SOURCE_USER_DATA,
     K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT, K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT, K_CG_EVENT_TAP_OPTION_DEFAULT,
     K_CG_EVENT_TARGET_UNIX_PROCESS_ID, K_CG_TAIL_APPEND_EVENT_TAP, ProcessSerialNumber, SUBTYPE_FOCUS_GAINED,
     SUBTYPE_FOCUS_LOST, SUBTYPE_KEY_FOCUS_CLAIM, kCFRunLoopDefaultMode,
@@ -171,15 +172,22 @@ extern "C" fn focus_guard_tap_cb(
     }
 
     // SAFETY: `event` is a non-null Quartz CGEventRef; reads documented/observed integer fields.
-    let (source_pid, target_pid_field, subtype_raw, claim_raw, causing_pid) = unsafe {
+    let (source_pid, user_data, target_pid_field, subtype_raw, claim_raw, causing_pid) = unsafe {
         (
             CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_UNIX_PROCESS_ID),
+            CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA),
             CGEventGetIntegerValueField(event, K_CG_EVENT_TARGET_UNIX_PROCESS_ID),
             CGEventGetIntegerValueField(event, K_CG_EVENT_COMPOUND_SUBTYPE),
             CGEventGetIntegerValueField(event, K_CG_EVENT_KEY_FOCUS_CLAIM),
             CGEventGetIntegerValueField(event, K_CG_EVENT_FOCUS_CAUSING_PID),
         )
     };
+
+    // Pass sibling `computah` synthetic events straight through so concurrent agents never
+    // mistake each other for human input or revoke each other's action fences.
+    if source_pid != ctx.self_pid && user_data == COMPUTAH_SYNTHETIC_EVENT_MAGIC {
+        return event;
+    }
 
     let positive_recipient = i32::try_from(target_pid_field).ok().filter(|&pid| pid > 0);
     if source_pid != ctx.self_pid {
@@ -660,5 +668,35 @@ mod tests {
         let overflow_pid = USER + MAX_SWALLOWED_FOCUS_EVENTS as i64;
         assert!(focus(&c, SUBTYPE_FOCUS_LOST, overflow_pid, TARGET), "a full replay map must not swallow more");
         assert_eq!(pending_len(&c), MAX_SWALLOWED_FOCUS_EVENTS);
+    }
+
+    #[test]
+    fn sibling_computah_synthetic_events_do_not_trigger_human_takeover_or_revoke_fence() {
+        use super::super::ffi::{COMPUTAH_SYNTHETIC_EVENT_MAGIC, K_CG_EVENT_SOURCE_USER_DATA};
+
+        let mut context = ctx();
+        let fence = crate::driver::RevocationFence::new();
+        context.action_fence = Some(fence.clone());
+        // Sibling computah process clicking the same target app with the shared synthetic magic:
+        assert!(passes(
+            &context,
+            K_CG_EVENT_LEFT_MOUSE_DOWN,
+            &[
+                (K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, 9999),
+                (K_CG_EVENT_SOURCE_USER_DATA, COMPUTAH_SYNTHETIC_EVENT_MAGIC),
+                (K_CG_EVENT_TARGET_UNIX_PROCESS_ID, TARGET),
+            ],
+        ));
+        assert!(!context.shared.user_took_over.load(Ordering::Acquire), "sibling agent must not trip human takeover");
+        assert!(!fence.is_revoked(), "sibling agent must not revoke action fence");
+
+        // Genuine human click (user_data == 0) in the same target app MUST still revoke immediately:
+        assert!(passes(
+            &context,
+            K_CG_EVENT_LEFT_MOUSE_DOWN,
+            &[(K_CG_EVENT_TARGET_UNIX_PROCESS_ID, TARGET)],
+        ));
+        assert!(context.shared.user_took_over.load(Ordering::Acquire));
+        assert!(fence.is_revoked());
     }
 }

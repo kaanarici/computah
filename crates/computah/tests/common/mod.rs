@@ -258,6 +258,7 @@ impl SurfaceDriver for HarnessDriver {
             focused: true,
             selectable: true,
             minimized: false,
+            off_space: false,
             on_screen: true,
             layer: 0,
         }])

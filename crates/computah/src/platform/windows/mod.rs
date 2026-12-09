@@ -632,6 +632,7 @@ impl SurfaceDriver for WindowsDriver {
                     focused: raw_hwnd == ctx.fg_hwnd,
                     selectable: !minimized,
                     minimized,
+                    off_space: false,
                     on_screen: !minimized,
                     layer: i32::from(owned),
                 });

@@ -1,6 +1,4 @@
 disallowed-methods = [
-  { path = "std::env::var", reason = "read the environment once, at the app's startup boundary, and pass what it says down" },
-  { path = "std::env::var_os", reason = "read the environment once, at the app's startup boundary, and pass what it says down" },
-  { path = "std::time::SystemTime::now", reason = "use rune::time, which follows the headless virtual clock" },
-  { path = "std::time::Instant::now", reason = "use rune::time, which follows the headless virtual clock" },
+  { path = "std::env::var", reason = "read the environment once at startup and pass configuration down" },
+  { path = "std::env::var_os", reason = "read the environment once at startup and pass configuration down" },
 ]
