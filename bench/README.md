@@ -26,3 +26,11 @@ node bench/workflows.mjs  --out bench/results/baseline-workflows.json
 node bench/primitives.mjs --out bench/results/candidate-primitives.json
 node bench/compare.mjs bench/results/baseline-primitives.json bench/results/candidate-primitives.json
 ```
+
+## External Benchmark Integration (`agentenv-cua-driver-bench`)
+
+To run `computah` against Scale's CUA Driver Bench v2 (`earakely-scale/agentenv-cua-driver-bench`, tested at commit `f6bf217` with `agentenv-framework==0.9.1677`):
+
+- Expose ONLY the `repl` MCP tool (disable built-in `computer_*` pixel tools) and scope each task's `allowed_apps` to the task's target app.
+- Run the Gate 3 conformance probe first (`probe`), then the unmodified 90-trial schedule (`max_turns=45`, `timeout_seconds=360`) with no custom benchmark skills.
+- When publishing results, report them transparently as **self-run** alongside the exact model ID, harness commit, OS/VM setup, foreground vs. background pass rates, zero-disturbance (`user_undisturbed`) rates, latency, and API token/dollar cost.
