@@ -66,4 +66,12 @@ curl -H "Authorization: Bearer $(cat ~/.computah-token)" \
 ## Isolated Agent Desktops Today
 
 - **Linux:** Launch an isolated `Xvfb :99 -screen 0 1920x1080x24 -ac +extension Composite +extension RANDR` display with `DISPLAY=:99`. `computah` automatically detects Xvfb and pins launched apps to X11 (`GDK_BACKEND=x11`, `QT_QPA_PLATFORM=xcb`, `ELECTRON_OZONE_PLATFORM_HINT=x11`, unsetting `WAYLAND_DISPLAY`) so they never escape onto a host Wayland desktop.
-- **macOS & Windows:** Point agents at a secondary physical display (or an existing virtual display such as DeskPad/BetterDisplay on macOS) via `setFrame({ displayId })`. On macOS, multiple parallel CLI helpers spawned by the same host app transparently share a per-user, per-responsible-PID Unix socket daemon (`--serve-socket`) so `ScreenCaptureKit` / `replayd` never wedges concurrent agents.
+- **macOS:** Point agents at a secondary physical display via `setFrame({ displayId })`, OR create an opt-in session-owned virtual display via `CGVirtualDisplay` (automatically un-mirrored, placed to the right of existing monitors, and torn down cleanly on `removeDisplay()` or exit):
+  ```js
+  const space = await computer.createDisplay({ width: 1920, height: 1080, hiDpi: true });
+  await app.setFrame({ displayId: space.id, width: 1400, height: 900 });
+  // ... work on the isolated display ...
+  await computer.removeDisplay(space.id);
+  ```
+  Multiple parallel CLI helpers spawned by the same host app transparently share a per-user, per-responsible-PID Unix socket daemon (`--serve-socket`) so `ScreenCaptureKit` / `replayd` never wedges concurrent agents.
+- **Windows:** Point agents at a secondary monitor via `setFrame({ displayId })`.

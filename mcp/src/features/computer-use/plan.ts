@@ -352,7 +352,12 @@ export function planCall(ctx: PlanContext, p: Params) {
     if (p.expect !== undefined && !VERBS.some((verb) => verb === p.action)) {
       return yield* fail('invalid', { message: 'expect is only available on a single action' });
     }
-    if (p.windowId !== undefined && ['displays', 'apps', 'open', 'windows', 'end_foreground', 'stop'].includes(p.action)) {
+    if (
+      p.windowId !== undefined &&
+      ['displays', 'create_display', 'remove_display', 'apps', 'open', 'windows', 'end_foreground', 'stop'].includes(
+        p.action,
+      )
+    ) {
       return yield* fail('invalid', {
         message: 'windowId only applies to a read, screenshot, wait, foreground, or pinned action',
       });
@@ -363,7 +368,14 @@ export function planCall(ctx: PlanContext, p: Params) {
     if (p.whole !== undefined && p.action !== 'read') {
       return yield* fail('invalid', { message: 'whole is only available for read' });
     }
-    if (p.action === 'displays' || p.action === 'apps' || p.action === 'end_foreground' || p.action === 'stop') {
+    if (
+      p.action === 'displays' ||
+      p.action === 'create_display' ||
+      p.action === 'remove_display' ||
+      p.action === 'apps' ||
+      p.action === 'end_foreground' ||
+      p.action === 'stop'
+    ) {
       return { app: undefined, steps: emptySteps };
     }
     if (p.action === 'wait' && !p.app && !p.text && p.state === undefined && p.windowId === undefined) {

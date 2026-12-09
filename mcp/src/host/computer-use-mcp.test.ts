@@ -1384,3 +1384,51 @@ test('findInstalledLinuxApp (.desktop scan) and findInstalledWindowsApp (.exe/AU
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('computer.createDisplay() and computer.removeDisplay() round-trip virtual display metadata', async () => {
+  const removedIds: number[] = [];
+  const cu = await createComputah({
+    driver: Layer.succeed(Driver, {
+      kind: 'memory',
+      permissions: () => Effect.succeed({ accessibility: 'granted', screen: 'granted' }),
+      createDisplay: (opts) =>
+        Effect.succeed({
+          id: 99,
+          bounds: { x: 3403, y: 0, width: opts.width ?? 1920, height: opts.height ?? 1080 },
+          visibleBounds: { x: 3403, y: 0, width: opts.width ?? 1920, height: opts.height ?? 1080 },
+          scale: opts.hiDpi === false ? 1 : 2,
+          isMain: false,
+        }),
+      removeDisplay: (id) =>
+        Effect.sync(() => {
+          removedIds.push(id);
+          return id === 99;
+        }),
+      apps: () => Effect.succeed([]),
+      windows: () => Effect.succeed([]),
+      open: () => Effect.void,
+      read: () => Effect.succeed({ title: '', windowId: 1, nodes: [] }),
+      act: () =>
+        Effect.succeed({
+          effect: 'confirmed' as const,
+          evidence: { kind: 'window_state_changed' as const, detail: 'ok' },
+        }),
+      screenshot: () => Effect.succeed({ data: '', mimeType: 'image/jpeg', width: 1, height: 1 }),
+    }),
+  });
+  try {
+    const res = await cu.eval(`
+      const d = await computer.createDisplay({ width: 1600, height: 900, hiDpi: false });
+      const ok = await computer.removeDisplay(d.id);
+      return JSON.stringify({ id: d.id, width: d.bounds.width, scale: d.scale, ok });
+    `);
+    assert.equal(res.ok, true, res.text);
+    assert.match(res.text, /"id":99/);
+    assert.match(res.text, /"width":1600/);
+    assert.match(res.text, /"scale":1/);
+    assert.match(res.text, /"ok":true/);
+    assert.deepEqual(removedIds, [99]);
+  } finally {
+    await cu.close();
+  }
+});

@@ -547,6 +547,26 @@ export function makeHelperDriver(supervisor: HelperSupervisor, options: HelperDr
         Effect.orElseSucceed((): Permissions => ({ accessibility: 'not-checked', screen: 'not-checked' })),
       ),
     displays: () => toEffect(async () => parseHelperDisplays(await supervisor.request('displays', {}))),
+    createDisplay: (opts) =>
+      toEffect(async () => {
+        const res = await supervisor.request('create_display', {
+          ...(opts.width !== undefined ? { width: opts.width } : {}),
+          ...(opts.height !== undefined ? { height: opts.height } : {}),
+          ...(opts.hiDpi !== undefined ? { hi_dpi: opts.hiDpi } : {}),
+          ...(opts.name !== undefined ? { name: opts.name } : {}),
+        });
+        const obj = res && typeof res === 'object' ? (res as Record<string, unknown>) : undefined;
+        const raw = obj?.display ?? obj;
+        const parsed = parseHelperDisplays(raw ? [raw as never] : []);
+        const first = parsed[0];
+        if (!first) throw new Error('create_display returned no display info');
+        return first;
+      }),
+    removeDisplay: (displayId) =>
+      toEffect(async () => {
+        const res = await supervisor.request('remove_display', { display_id: displayId });
+        return Boolean(res && typeof res === 'object' && (res as Record<string, unknown>).removed);
+      }),
     apps: () => toEffect(async () => parseHelperApps(await supervisor.request('apps', {}))),
     windows: (targetApp, meta) =>
       toEffect(() =>

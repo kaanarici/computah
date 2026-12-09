@@ -673,6 +673,15 @@ const { computer } = (function (__tools) {
         const res = await __computerStructured({ action: "displays" });
         return Array.isArray(res && res.details && res.details.displays) ? res.details.displays : [];
       },
+      async createDisplay(opts) {
+        const res = await __computerStructured(mergeOpts({ action: "create_display" }, opts));
+        return res && res.details && res.details.display ? res.details.display : null;
+      },
+      async removeDisplay(displayId) {
+        const id = typeof displayId === "object" && displayId !== null ? displayId.id ?? displayId.displayId : displayId;
+        const res = await __computerStructured({ action: "remove_display", displayId: id });
+        return Boolean(res && res.details && res.details.removed);
+      },
       listApps() {
         return callTool("computer", { action: "apps" });
       },

@@ -15,6 +15,8 @@ import type { Json } from '../../contracts/json.ts';
 export const HELPER_METHODS = [
   'status',
   'displays',
+  'create_display',
+  'remove_display',
   'apps',
   'windows',
   'start',

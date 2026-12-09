@@ -81,23 +81,12 @@ fn main() -> ExitCode {
         out
     };
 
-    #[cfg(unix)]
-    let wait_for_signal =
-        match unix_signals(positional.first().is_none_or(|arg| arg.starts_with('-') && *arg != "--self-test")) {
-            Ok(waiter) => waiter,
-            Err(err) => {
-                drop(writeln!(io::stderr(), "computah signal setup error: {err}"));
-                return ExitCode::FAILURE;
-            }
-        };
-    #[cfg(not(unix))]
-    let wait_for_signal = None;
-
     let env = StartupEnv::capture();
 
     // On macOS, transparently bridge multiple unbundled CLI helpers spawned under the same
     // responsible app onto one shared Unix-socket daemon so `ScreenCaptureKit` / `replayd` never
-    // wedges concurrent clients.
+    // wedges concurrent clients. Run before `unix_signals` masks SIGTERM/SIGINT so proxy clients
+    // exit immediately on SIGTERM and the shared daemon releases their leases on socket EOF.
     #[cfg(target_os = "macos")]
     if serve_socket_path.is_none()
         && positional.is_empty()
@@ -111,6 +100,18 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+
+    #[cfg(unix)]
+    let wait_for_signal =
+        match unix_signals(positional.first().is_none_or(|arg| arg.starts_with('-') && *arg != "--self-test")) {
+            Ok(waiter) => waiter,
+            Err(err) => {
+                drop(writeln!(io::stderr(), "computah signal setup error: {err}"));
+                return ExitCode::FAILURE;
+            }
+        };
+    #[cfg(not(unix))]
+    let wait_for_signal = None;
 
     let driver = create_native_driver(&env);
     let journal: Arc<dyn NonReplayableJournal> = Arc::new(AtomicFileJournal::new(env.resolve_journal_dir()));

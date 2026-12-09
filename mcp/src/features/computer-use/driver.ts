@@ -162,6 +162,13 @@ export class Driver extends Context.Service<
     readonly kind: 'none' | 'memory' | 'helper';
     readonly permissions: () => Effect.Effect<Permissions>;
     readonly displays?: () => Effect.Effect<readonly DisplayInfo[], DriverError>;
+    readonly createDisplay?: (opts: {
+      readonly width?: number;
+      readonly height?: number;
+      readonly hiDpi?: boolean;
+      readonly name?: string;
+    }) => Effect.Effect<DisplayInfo, DriverError>;
+    readonly removeDisplay?: (displayId: number) => Effect.Effect<boolean, DriverError>;
     readonly apps: () => Effect.Effect<readonly AppInfo[], DriverError>;
     readonly windows: (app: string, meta: CallMeta) => Effect.Effect<readonly AppWindow[], DriverError>;
     readonly open: (app: string, meta?: CallMeta) => Effect.Effect<void, DriverError>;

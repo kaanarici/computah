@@ -81,6 +81,8 @@ export const StepArgs = Schema.Struct({
 export const Params = Schema.Struct({
   action: Schema.Literals([
     'displays',
+    'create_display',
+    'remove_display',
     'apps',
     'open',
     'windows',
@@ -135,6 +137,11 @@ export const Params = Schema.Struct({
   ),
   expect: Schema.optionalKey(Expectation),
   state: Schema.optionalKey(Schema.Literals(['present', 'absent'])),
+  displayId: Schema.optionalKey(Schema.Int),
+  width: Schema.optionalKey(Schema.Int),
+  height: Schema.optionalKey(Schema.Int),
+  hiDpi: Schema.optionalKey(Schema.Boolean),
+  name: Schema.optionalKey(Schema.String),
   timeoutMs: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 10_000 }))),
 });
 

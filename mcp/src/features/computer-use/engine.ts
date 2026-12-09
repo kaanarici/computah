@@ -540,6 +540,47 @@ export function createComputerEngine(
               },
             });
           }
+          if (p.action === 'create_display') {
+            const d = yield* useDriver(rt, (drv) =>
+              drv.createDisplay
+                ? drv.createDisplay({
+                    ...(p.width !== undefined ? { width: p.width } : {}),
+                    ...(p.height !== undefined ? { height: p.height } : {}),
+                    ...(p.hiDpi !== undefined ? { hiDpi: p.hiDpi } : {}),
+                    ...(p.name !== undefined ? { name: p.name } : {}),
+                  })
+                : Effect.fail(new DriverError({ message: 'Virtual displays are only supported on macOS.' })),
+            ).pipe(Effect.mapError((e): Refusal => ({ code: 'failed', params: { message: e.message } })));
+            return ok({
+              text: `Created virtual display ${d.id}: bounds=(${d.bounds.x},${d.bounds.y} ${d.bounds.width}x${d.bounds.height}) scale=${d.scale}`,
+              details: {
+                display: {
+                  id: d.id,
+                  bounds: { x: d.bounds.x, y: d.bounds.y, width: d.bounds.width, height: d.bounds.height },
+                  visibleBounds: {
+                    x: d.visibleBounds.x,
+                    y: d.visibleBounds.y,
+                    width: d.visibleBounds.width,
+                    height: d.visibleBounds.height,
+                  },
+                  scale: d.scale,
+                  isMain: d.isMain,
+                },
+              },
+            });
+          }
+          if (p.action === 'remove_display') {
+            if (p.displayId === undefined) {
+              return yield* Effect.fail<Refusal>({ code: 'failed', params: { message: 'removeDisplay requires displayId.' } });
+            }
+            const removed = yield* useDriver(rt, (drv) =>
+              drv.removeDisplay ? drv.removeDisplay(p.displayId!) : Effect.succeed(false),
+            ).pipe(Effect.mapError((e): Refusal => ({ code: 'failed', params: { message: e.message } })));
+            return ok({
+              text: removed ? `Removed virtual display ${p.displayId}.` : `Virtual display ${p.displayId} was not found.`,
+              details: { removed, displayId: p.displayId },
+            });
+          }
           const all = yield* listAppsNow(rt).pipe(
             Effect.mapError((e): Refusal => ({ code: 'failed', params: { message: e.message } })),
           );

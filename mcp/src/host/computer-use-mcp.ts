@@ -68,6 +68,8 @@ const REPL_PARAMETERS: JsonSchema = {
 
 const NON_MUTATING_ACTIONS = new Set([
   'displays',
+  'create_display',
+  'remove_display',
   'apps',
   'open',
   'windows',
@@ -170,6 +172,8 @@ function scopeDriverLayer(
         kind: inner.kind,
         permissions: () => inner.permissions(),
         ...(inner.displays ? { displays: () => inner.displays!() } : {}),
+        ...(inner.createDisplay ? { createDisplay: (opts) => inner.createDisplay!(opts) } : {}),
+        ...(inner.removeDisplay ? { removeDisplay: (id) => inner.removeDisplay!(id) } : {}),
         apps: () =>
           inner.apps().pipe(
             Effect.tap((all) => Effect.sync(() => remember(all))),
