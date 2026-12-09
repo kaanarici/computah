@@ -554,18 +554,27 @@ fn normalize_key_name(key: &str) -> Option<(String, bool)> {
     Some((mapped.to_string(), needs_shift))
 }
 
-/// Returns true if `raw` is a Command-based clipboard chord (`cmd+c`, `cmd+x`, `cmd+v`, or any
-/// modifier variant such as `shift+cmd+v` / `alt+cmd+v` / `ctrl+cmd+v`).
+/// Returns true if `raw` is a platform clipboard chord (`cmd+c/x/v` on all OSes, plus `ctrl+c/x/v`
+/// on Windows and Linux so background shortcuts never disturb the user's clipboard).
 #[must_use]
 pub fn is_clipboard_key_chord(raw: &str) -> bool {
+    is_clipboard_key_chord_for_platform(raw, cfg!(target_os = "macos"))
+}
+
+/// Platform-parameterized clipboard chord check (allows cross-OS unit testing on any host).
+#[must_use]
+pub fn is_clipboard_key_chord_for_platform(raw: &str, is_macos: bool) -> bool {
     let Ok(normalized) = normalize_key_chord(raw) else {
         return false;
     };
     if let Some((mods, key)) = normalized.rsplit_once('+')
-        && mods.split('+').any(|m| m == "cmd")
         && matches!(key, "c" | "x" | "v")
     {
-        return true;
+        let has_cmd = mods.split('+').any(|m| m == "cmd");
+        let has_ctrl = mods.split('+').any(|m| m == "ctrl");
+        if has_cmd || (!is_macos && has_ctrl) {
+            return true;
+        }
     }
     false
 }
@@ -671,5 +680,16 @@ mod key_chord_tests {
         assert_eq!(normalize_key_chord("?").as_deref(), Ok("shift+/"));
         assert_eq!(normalize_key_chord(" ").as_deref(), Ok("space"));
         assert_eq!(normalize_key_chord("Enter").as_deref(), Ok("return"));
+    }
+
+    #[test]
+    fn clipboard_chords_respect_platform_modifier() {
+        assert!(super::is_clipboard_key_chord_for_platform("cmd+v", true));
+        assert!(!super::is_clipboard_key_chord_for_platform("ctrl+c", true));
+        assert!(super::is_clipboard_key_chord_for_platform("ctrl+c", false));
+        assert!(super::is_clipboard_key_chord_for_platform("ctrl+v", false));
+        assert!(super::is_clipboard_key_chord_for_platform("shift+ctrl+v", false));
+        assert!(super::is_clipboard_key_chord_for_platform("ctrl+x", false));
+        assert!(!super::is_clipboard_key_chord_for_platform("ctrl+a", false));
     }
 }

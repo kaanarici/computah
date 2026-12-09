@@ -60,6 +60,15 @@ pub(super) fn owned_by(hwnd: HWND, pid: u32) -> bool {
     thread != 0 && pid != 0 && owner == pid
 }
 
+/// True for Chromium / Edge / Electron top-level windows (`Chrome_WidgetWin_*`) whose renderer
+/// UIA document tree initializes lazily on the first UIA client probe.
+pub(super) fn is_chromium_window(hwnd: HWND) -> bool {
+    let mut cls = [0u16; 64];
+    // SAFETY: Read-only Win32 class query into stack buffer.
+    let len = unsafe { GetClassNameW(hwnd, &mut cls) } as usize;
+    len > 0 && String::from_utf16_lossy(&cls[..len]).starts_with("Chrome_WidgetWin_")
+}
+
 /// For UWP / WinUI apps hosted inside `ApplicationFrameHost.exe` (`ApplicationFrameWindow`),
 /// returns the PID of the direct hosted `Windows.UI.Core.CoreWindow` child whose root ancestor
 /// is `hwnd`. Returns `None` for normal Win32 windows.

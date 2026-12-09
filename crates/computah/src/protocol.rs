@@ -52,9 +52,21 @@ impl Rect {
         (pt.0.is_finite() && pt.1.is_finite() && self.contains(pt.0, pt.1)).then_some(pt)
     }
 
-    /// True if any edge shifted beyond `tolerance` logical points.
+    /// True if any edge shifted beyond `tolerance` logical points (fails closed on non-finite values).
     #[must_use]
     pub fn moved_beyond(&self, other: &Self, tolerance: f64) -> bool {
+        if !self.x.is_finite()
+            || !self.y.is_finite()
+            || !self.width.is_finite()
+            || !self.height.is_finite()
+            || !other.x.is_finite()
+            || !other.y.is_finite()
+            || !other.width.is_finite()
+            || !other.height.is_finite()
+            || !tolerance.is_finite()
+        {
+            return true;
+        }
         (self.x - other.x).abs() > tolerance
             || (self.y - other.y).abs() > tolerance
             || (self.width - other.width).abs() > tolerance

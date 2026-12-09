@@ -266,10 +266,7 @@ pub fn format_id_ranges(sorted_ids: &[u32]) -> String {
     let mut end = sorted_ids[0];
 
     for &id in &sorted_ids[1..] {
-        if id == end {
-            continue;
-        }
-        if id == end.saturating_add(1) {
+        if u64::from(id) <= u64::from(end) + 1 {
             end = id;
         } else {
             parts.push(render_range(start, end));

@@ -176,7 +176,24 @@ fn set_frame(
     })?;
     let target = Rect { x: f64::from(x), y: f64::from(y), width: f64::from(w), height: f64::from(h) };
     let label = format!("frame {x},{y} {w}x{h}");
-    let matches = |c: &XConn| c.geometry(xid).is_some_and(|g| !g.bounds.moved_beyond(&target, 1.0));
+    let matches = |c: &XConn| {
+        let Some(g) = c.geometry(xid) else {
+            return false;
+        };
+        if !g.bounds.moved_beyond(&target, 1.0) {
+            return true;
+        }
+        if let Some((left, top)) = c.frame_extents_origin(xid) {
+            let reparented = Rect {
+                x: f64::from(x) + f64::from(left),
+                y: f64::from(y) + f64::from(top),
+                width: f64::from(w),
+                height: f64::from(h),
+            };
+            return !g.bounds.moved_beyond(&reparented, 1.0);
+        }
+        false
+    };
     if matches(conn) {
         return Ok(changed(window_id, label));
     }

@@ -97,6 +97,7 @@ struct Atoms {
     net_hidden: Atom,
     active: Atom,
     wm_check: Atom,
+    frame_extents: Atom,
 }
 
 /// Owned Xlib `Display*` (closed on drop when still live) plus probed extension support and per-display I/O error latch.
@@ -234,6 +235,7 @@ impl XConn {
             net_hidden: conn.intern("_NET_WM_STATE_HIDDEN"),
             active: conn.intern("_NET_ACTIVE_WINDOW"),
             wm_check: conn.intern("_NET_SUPPORTING_WM_CHECK"),
+            frame_extents: conn.intern("_NET_FRAME_EXTENTS"),
         };
         if conn.is_dead() {
             return Err(format!("X11 display {display} disconnected during startup"));
@@ -926,6 +928,20 @@ impl XConn {
         self.trapped(|| unsafe {
             (self.x().move_resize_window)(self.d(), w, x, y, width, height);
         })
+    }
+
+    /// Reads EWMH `_NET_FRAME_EXTENTS` (`[left, right, top, bottom]`) and returns `(left, top)`
+    /// for reparenting window managers whose titlebar/border shifts client root coordinates.
+    pub(crate) fn frame_extents_origin(&self, w: u64) -> Option<(i32, i32)> {
+        let vals = self.longs(w, self.atoms.frame_extents, XA_CARDINAL);
+        if vals.len() >= 4 {
+            let left = i32::try_from(vals[0]).ok()?;
+            let top = i32::try_from(vals[2]).ok()?;
+            if left >= 0 && top >= 0 {
+                return Some((left, top));
+            }
+        }
+        None
     }
 
     pub(crate) fn set_focus(&self, w: u64) -> bool {

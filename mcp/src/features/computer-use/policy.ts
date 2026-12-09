@@ -7,7 +7,7 @@ const BLOCKED: readonly [RegExp, string][] = [
     'a password manager',
   ],
   [
-    /^(1password|1password-cli|bitwarden|lastpass|dashlane|keepassxc|keychain\s*access|passwords)$/i,
+    /^(1password|1password-cli|bitwarden|lastpass|dashlane|keepassxc|keepass|keychain\s*access|passwords|gnome-keyring|seahorse|kwalletmanager5)$/i,
     'a password manager',
   ],
   [
@@ -15,18 +15,22 @@ const BLOCKED: readonly [RegExp, string][] = [
     'system settings and security',
   ],
   [
-    /^(securityagent|coreautha|authorizationhost|localauthenticationuiagent|authtrampoline|loginwindow|screensaverengine)$/i,
+    /^(securityagent|coreautha|authorizationhost|localauthenticationuiagent|authtrampoline|loginwindow|screensaverengine|consent|credentialuibroker|logonui|lockapp|systemsettings|polkit-gnome-authentication-agent-1|polkit-kde-authentication-agent-1)$/i,
     'system settings and security',
   ],
+  [/^(computah|lumen-computer|lumen)$/i, 'the driver itself cannot be automated'],
 ];
 
 /** Why an app is off limits, or undefined. */
-export const blocked = (app: AppInfo) => BLOCKED.find(([re]) => re.test(app.id))?.[1];
+export const blocked = (app: AppInfo) => {
+  const id = app.id.trim().replace(/\.exe$/i, '');
+  return BLOCKED.find(([re]) => re.test(id))?.[1];
+};
 
 const TEXT_INPUT_ROLE = /text|field|edit|input|search|combo|entry|spin/i;
 
 const SENSITIVE_FIELD_LABEL =
-  /\b(password|passcode|pin code|pin|card number|credit card|cvv|cvc|otp|one[- ]time|verification code|security code|secret key|api key|recovery key)\b/i;
+  /\b(password|passcode|pin code|pin number|enter pin|your pin|card pin|security pin|device pin|sim pin|digit pin|verification pin|personal identification number|card number|credit card|cvv|cvc|otp|one[- ]time|verification code|security code|secret key|api key|recovery key)\b/i;
 
 type Tier = { readonly tier: 'free' | 'person'; readonly why: string };
 
@@ -179,20 +183,26 @@ export function normalizeKey(key: string): string | undefined {
   return [...mods, last].join('+');
 }
 
-function isClipboardChord(key: string): boolean {
+function isClipboardChord(key: string, platform: NodeJS.Platform = process.platform): boolean {
   const norm = normalizeKey(key);
   if (!norm) return false;
   const parts = norm.split('+');
   const last = parts.at(-1);
-  return parts.includes('cmd') && (last === 'c' || last === 'x' || last === 'v');
+  if (last !== 'c' && last !== 'x' && last !== 'v') return false;
+  if (parts.includes('cmd')) return true;
+  return platform !== 'darwin' && parts.includes('ctrl');
 }
 
 /** Why a key chord is refused (clipboard chords refused only when `foreground` is false), or undefined. */
-export function keyRefused(key: string, foreground = false): string | undefined {
+export function keyRefused(
+  key: string,
+  foreground = false,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
   const norm = normalizeKey(key);
   if (!norm) return `“${key}” is not a key this tool can press`;
   if (CHORDS.has(norm)) return `${key} quits, switches, or locks apps, so it is blocked`;
-  if (!foreground && isClipboardChord(norm)) {
+  if (!foreground && isClipboardChord(norm, platform)) {
     return `${key} touches the clipboard and is refused in background mode; request foreground mode first`;
   }
   return undefined;

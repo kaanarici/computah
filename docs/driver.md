@@ -9,10 +9,10 @@
 
 | Capability | macOS (15+) | Windows (10 1903+ / 11) | Linux (X11 / Xvfb) |
 |---|---|---|---|
-| Background AX tree | AXUIElement (batched attrs + persistent IDs + Chromium AX activation) | UI Automation (`CUIAutomation8` + `IUIAutomationCacheRequest` + auto-reconnect) | AT-SPI2 over `zbus` |
-| Background actions | `AXPress`, `AXSetValue`, `AXSelectedTextRange`, targeted `CGEvent` click/scroll/keys | UIA `Invoke`, `Toggle`, `Value`, `Scroll`, `SelectionItem`, `TextPattern` (`select_text`), legacy `PostMessageW` | AT-SPI2 `DoAction`, `EditableText`, `Value`, `Selection`, `ScrollTo` |
+| Background AX tree | AXUIElement (batched attrs + persistent IDs + Chromium AX activation) | UI Automation (`CUIAutomation8` + `IUIAutomationCacheRequest` + auto-reconnect + Chromium lazy-UIA warm-up) | AT-SPI2 over `zbus` |
+| Background actions | `AXPress`, `AXSetValue`, `AXSelectedTextRange`, targeted `CGEvent` click/scroll/keys | UIA `Invoke`, `Toggle`, `Value`, `Scroll`, `SelectionItem`, `TextPattern` (`select_text`), legacy `PostMessageW` (occluded & cursor-silent; some WinUI 3/UWP/Chromium UIA providers self-activate on `Invoke`/`SetValue`) | AT-SPI2 `DoAction`, `EditableText`, `Value`, `Selection`, `ScrollTo` |
 | Occlusion-proof capture | Window-scoped SkyLight / `ScreenCaptureKit` (JPEG/PNG) | `PrintWindow(PW_RENDERFULLCONTENT)` with hang probe + PNG budget fit | XComposite backing pixmap + PNG encoder |
-| Multi-monitor & DPI | `CGGetActiveDisplayList` + `NSScreen` visible frames + `Size->Pos->Size->Pos` commit settle | `PerMonitorAwareV2` + `EnumDisplayMonitors` + `GetDpiForMonitor` + `SetWindowPos` | X11 root geometry + EWMH `_NET_MOVERESIZE_WINDOW` |
+| Multi-monitor & DPI | `CGGetActiveDisplayList` + `NSScreen` visible frames + `Size->Pos->Size->Pos` commit settle | `PerMonitorAwareV2` + `EnumDisplayMonitors` + `GetDpiForMonitor` + `SetWindowPos` | XRandR 1.5 monitors + EWMH `_NET_FRAME_EXTENTS` |
 | Foreground takeover | Exclusive `flock` lease + CGEventTap physical Escape abort + focus restoration | Exclusive handle-bound `LockFileEx` + `WH_KEYBOARD_LL` physical Escape abort | Exclusive `flock` lease + XTest + Escape abort |
 | Crash-proof lease recovery | OS kernel releases `flock` immediately on `SIGKILL` | OS kernel releases `LockFileEx` immediately on `TerminateProcess` | OS kernel releases `flock` immediately on `SIGKILL` |
 

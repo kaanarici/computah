@@ -20,6 +20,10 @@ test('safety parity: blocked apps cover password managers and system security', 
     makeFakeApp('com.1password.1password', '1Password'),
     makeFakeApp('com.bitwarden.desktop', 'Bitwarden'),
     makeFakeApp('SecurityAgent', 'SecurityAgent'),
+    makeFakeApp('SystemSettings.exe', 'Settings'),
+    makeFakeApp('consent.exe', 'Consent UI'),
+    makeFakeApp('gnome-keyring', 'GNOME Keyring'),
+    makeFakeApp('computah', 'Computah'),
   ]) {
     assert.ok(blocked(app), `expected ${app.id} to be blocked`);
   }
@@ -34,6 +38,8 @@ test('safety parity: person-tier fields refuse password, OTP, CVV, and payment i
   assert.equal(classify(app, { role: 'text_field', label: 'One-Time Verification Code', secure: false, sensitive: false }, 'type').tier, 'person');
   assert.equal(classify(app, { role: 'text_field', label: 'Credit Card Number', secure: false, sensitive: false }, 'type').tier, 'person');
   assert.equal(classify(app, { role: 'text_field', label: 'CVV', secure: false, sensitive: false }, 'type').tier, 'person');
+  assert.equal(classify(app, { role: 'text_field', label: 'Enter PIN', secure: false, sensitive: false }, 'type').tier, 'person');
+  assert.equal(classify(app, { role: 'text_field', label: 'Map Pin', secure: false, sensitive: false }, 'type').tier, 'free');
   assert.equal(classify(app, { role: 'text_field', label: 'Search query', secure: false, sensitive: false }, 'type').tier, 'free');
 });
 
@@ -43,9 +49,15 @@ test('safety parity: destructive chords always refused; clipboard chords refused
     assert.ok(keyRefused(chord, true), `expected ${chord} refused in foreground`);
   }
   for (const chord of ['cmd+c', 'cmd+x', 'cmd+v', 'Command+V']) {
-    assert.ok(keyRefused(chord, false), `expected ${chord} refused in background`);
-    assert.equal(keyRefused(chord, true), undefined, `expected ${chord} allowed in foreground`);
+    assert.ok(keyRefused(chord, false, 'darwin'), `expected ${chord} refused in background on darwin`);
+    assert.equal(keyRefused(chord, true, 'darwin'), undefined, `expected ${chord} allowed in foreground`);
   }
+  for (const chord of ['ctrl+c', 'ctrl+x', 'ctrl+v', 'shift+ctrl+v']) {
+    assert.ok(keyRefused(chord, false, 'win32'), `expected ${chord} refused in background on win32`);
+    assert.ok(keyRefused(chord, false, 'linux'), `expected ${chord} refused in background on linux`);
+    assert.equal(keyRefused(chord, true, 'win32'), undefined, `expected ${chord} allowed in foreground on win32`);
+  }
+  assert.equal(keyRefused('ctrl+c', false, 'darwin'), undefined, 'ctrl+c stays allowed on macOS');
   assert.equal(keyRefused('cmd+w', false), undefined);
   assert.equal(keyRefused('return', false), undefined);
 });

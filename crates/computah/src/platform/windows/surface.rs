@@ -274,14 +274,51 @@ pub(super) fn observe(
     let table_key = (pid, win.window_id);
     let mut id_table = take_id_table(table_key);
     let core_pid = uwp_core_window_pid(hwnd);
-    let (nodes, metas, used_ids, complete) = {
-        let mut walk = TreeWalk::new(&cache, &mut id_table, pid, core_pid, deadline);
-        if walk.visit(&el, None, 0, &mut path, root_children_cached).is_none() {
-            put_id_table(table_key, id_table);
-            return Err(unproven("UIA root could not be pinned to the selected window"));
-        }
-        (walk.nodes, walk.metas, walk.used_ids, walk.complete)
+    let run_walk = |el: &IUIAutomationElement,
+                    cache: &IUIAutomationCacheRequest,
+                    id_table: &mut WindowElementIdTable,
+                    path: &mut Vec<i32>,
+                    cached_root: bool,
+                    dl: Instant| {
+        let mut walk = TreeWalk::new(cache, id_table, pid, core_pid, dl);
+        walk.visit(el, None, 0, path, cached_root)?;
+        Some((walk.nodes, walk.metas, walk.used_ids, walk.complete))
     };
+    let Some((mut nodes, mut metas, mut used_ids, mut complete)) =
+        run_walk(&el, &cache, &mut id_table, &mut path, root_children_cached, deadline)
+    else {
+        put_id_table(table_key, id_table);
+        return Err(unproven("UIA root could not be pinned to the selected window"));
+    };
+    // Chromium / Edge / Electron lazily build their renderer UIA Document tree on the first UIA probe.
+    // When a Chromium window returns only browser chrome (no populated document node yet), wait briefly
+    // and re-read once so the caller gets the web DOM on the very first observe.
+    let chromium_needs_dom = surface == ObserveSurface::Window
+        && root_children_cached
+        && window::is_chromium_window(hwnd)
+        && !nodes.iter().any(|n| n.role == "document" && !n.children.is_empty());
+    if chromium_needs_dom {
+        for pause_ms in [250_u64, 350_u64] {
+            std::thread::sleep(Duration::from_millis(pause_ms));
+            let retry_deadline = Instant::now() + Duration::from_secs(2);
+            if let Ok(fresh_root) = element_from_handle_build_cache_resilient(&mut uia, &mut cache, hwnd)
+                && belongs_to_window(&uia, &fresh_root, hwnd, pid)
+                && let Some((n2, m2, u2, c2)) =
+                    run_walk(&fresh_root, &cache, &mut id_table, &mut Vec::new(), true, retry_deadline)
+            {
+                let has_dom = n2.iter().any(|n| n.role == "document" && !n.children.is_empty());
+                if has_dom || n2.len() > nodes.len() {
+                    nodes = n2;
+                    metas = m2;
+                    used_ids = u2;
+                    complete = c2;
+                }
+                if has_dom {
+                    break;
+                }
+            }
+        }
+    }
     let retained = retained_ids_for(table_key);
     id_table.prune_after_walk(&used_ids, &retained, surface == ObserveSurface::Window && complete);
     put_id_table(table_key, id_table);
