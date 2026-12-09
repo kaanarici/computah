@@ -528,9 +528,15 @@ impl LeaseManager {
             ));
         }
 
-        // Prevent cross-session conflicts on the same app identity.
+        // Prevent cross-session conflicts when two different sessions explicitly pin the exact
+        // same window of the same app. Separate windows (or app-level multi-window leases routed
+        // per call via `window_id`) are allowed concurrently and serialized per PID on input.
         for existing in self.leases.values() {
-            if existing.app.app_id.eq_ignore_ascii_case(&app.app_id) && existing.session_id != session_id {
+            if existing.app.app_id.eq_ignore_ascii_case(&app.app_id)
+                && existing.session_id != session_id
+                && existing.window_id.is_some()
+                && existing.window_id == window_id
+            {
                 return Err(LeaseViolation::new(
                     RefusalCode::LeaseRevoked,
                     format!("{} is already controlled by session {}", app.name, existing.session_id),

@@ -13,7 +13,7 @@ import {
   type Surface,
   type Tree,
 } from './driver.ts';
-import { findInstalledMacApp, type FindInstalledApp } from './installed.ts';
+import { findInstalledApp, type FindInstalledApp } from './installed.ts';
 import { blocked, keyRefused, matchesAppIdentifier, normalizeAppId, plain } from './policy.ts';
 import { readWindowId, type WindowId } from './protocol.ts';
 import { classifyPlannedStep, fail, planCall, type Planned, type Refusal } from './plan.ts';
@@ -427,7 +427,7 @@ export function createComputerEngine(
   const rt: EngineRuntime = {
     driver,
     ...(options.supervisor ? { supervisor: options.supervisor } : {}),
-    findInstalled: options.findInstalled ?? (process.platform === 'darwin' ? findInstalledMacApp : async () => undefined),
+    findInstalled: options.findInstalled ?? findInstalledApp,
     scrubber: options.scrubCards ? new CardScrubber(options.now) : noopScrubber,
     now: options.now ?? Date.now,
     queue: Semaphore.makeUnsafe(1),

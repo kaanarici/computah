@@ -32,4 +32,6 @@ pub use protocol::{
 };
 pub use receipt::{ActionEffect, ActionReceipt, NonEmptyEvidence, ReadbackEvidence, ReceiptError, RefusalCode};
 pub use server::NdjsonServer;
+#[cfg(unix)]
+pub use server::proxy_stdio_to_unix_socket;
 pub use tree::{AxFlags, AxNode, AxTree, QueryProjection, RenderedTree};

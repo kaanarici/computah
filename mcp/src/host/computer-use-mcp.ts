@@ -15,7 +15,7 @@ import {
 } from '../domain/agent-mcp.ts';
 import { Driver, DriverError, NoDriver, type AppInfo } from '../features/computer-use/driver.ts';
 import { createComputerEngine, type ComputerEngine } from '../features/computer-use/engine.ts';
-import { findInstalledMacApp, type FindInstalledApp } from '../features/computer-use/installed.ts';
+import { findInstalledApp, type FindInstalledApp } from '../features/computer-use/installed.ts';
 import { normalizeAppId } from '../features/computer-use/policy.ts';
 import {
   HelperSupervisor,
@@ -413,8 +413,7 @@ export async function createComputerMcpServer(options: ComputerMcpOptions = {}):
   }
 
   const scopedDriver = scopeDriverLayer(baseDriver, allowedApps, deniedApps);
-  const rawFindInstalled =
-    options.findInstalled ?? (process.platform === 'darwin' ? findInstalledMacApp : async () => undefined);
+  const rawFindInstalled = options.findInstalled ?? findInstalledApp;
   const engine = createComputerEngine(scopedDriver, {
     ...(ownedSupervisor ? { supervisor: ownedSupervisor } : {}),
     ...(options.now ? { now: options.now } : {}),
@@ -451,7 +450,38 @@ export async function createComputerMcpServer(options: ComputerMcpOptions = {}):
       tools: toolSpecs.map((t) => ({ name: t.name, description: t.description, inputSchema: t.parameters })),
     }),
     serveStdio: (opts) => serveStdio(target, opts),
-    serveHttp: (opts) => serveHttp(target, opts),
+    serveHttp: (opts) =>
+      serveHttp(target, {
+        ...opts,
+        ...(opts?.previewFrame
+          ? {}
+          : ownedSupervisor
+            ? {
+                previewFrame: async (req) => {
+                  const apps = await ownedSupervisor!.request('apps');
+                  const list = Array.isArray(apps) ? apps : [];
+                  const match = list.find((a) => {
+                    if (!a || typeof a !== 'object') return false;
+                    const rec = a as Record<string, unknown>;
+                    const id = String(rec.app_id ?? '');
+                    const name = String(rec.name ?? '');
+                    return matchesAllowedApp({ id, name }, [req.app]);
+                  }) as Record<string, unknown> | undefined;
+                  const resolved = match
+                    ? { id: String(match.app_id ?? req.app), name: String(match.name ?? req.app) }
+                    : { id: req.app, name: req.app };
+                  if (!isAppPermitted(resolved, allowedApps, deniedApps)) {
+                    throw new Error(`App "${req.app}" is not allowed for preview.`);
+                  }
+                  return ownedSupervisor!.previewFrame(`preview:${resolved.id}`, resolved.id, {
+                    ...(req.windowId !== undefined ? { windowId: req.windowId } : {}),
+                    ...(req.maxSide !== undefined ? { maxSide: req.maxSide } : {}),
+                    ...(req.ifChangedHash !== undefined ? { ifChangedHash: req.ifChangedHash } : {}),
+                  });
+                },
+              }
+            : {}),
+      }),
     close: () =>
       (closing ??= (async () => {
         try {

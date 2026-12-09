@@ -129,6 +129,8 @@ pub fn encode_capture(
         window_id,
         captured_bounds: bounds,
         capture_backend: Some(backend.to_string()),
+        frame_hash: None,
+        unchanged: false,
     })
 }
 

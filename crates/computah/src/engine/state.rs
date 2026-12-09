@@ -1,6 +1,6 @@
 //! Shared `EngineInner` state, foreground watchdog lifecycle, and Escape abort handler.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Instant;
@@ -22,6 +22,8 @@ pub(super) struct EngineInner {
     /// outside `leases` so a stale unlease callback can never wipe a newly leased PID.
     pub(super) pid_lifecycle: Mutex<()>,
     pub(super) event_sink: Mutex<Option<EventSink>>,
+    pub(super) extra_event_sinks: Mutex<Vec<(u64, EventSink)>>,
+    pub(super) next_event_sink_id: AtomicU64,
     pub(super) pending_events: Mutex<Vec<AsyncEvent>>,
     pub(super) last_activity: Mutex<Instant>,
     pub(super) fg_watchdog: Mutex<Option<Watchdog>>,
@@ -47,11 +49,38 @@ impl EngineInner {
     }
 
     pub(super) fn emit_event(&self, event: AsyncEvent) {
-        let sink = self.event_sink.lock().ok().and_then(|g| g.clone());
-        if let Some(cb) = sink {
-            cb(event);
-        } else if let Ok(mut pending) = self.pending_events.lock() {
-            pending.push(event);
+        let primary = self.event_sink.lock().ok().and_then(|g| g.clone());
+        let extras: Vec<EventSink> = self
+            .extra_event_sinks
+            .lock()
+            .ok()
+            .map(|g| g.iter().map(|(_, cb)| Arc::clone(cb)).collect())
+            .unwrap_or_default();
+        if primary.is_none() && extras.is_empty() {
+            if let Ok(mut pending) = self.pending_events.lock() {
+                pending.push(event);
+            }
+            return;
+        }
+        if let Some(cb) = primary {
+            cb(event.clone());
+        }
+        for cb in extras {
+            cb(event.clone());
+        }
+    }
+
+    pub(super) fn add_event_sink(&self, sink: EventSink) -> u64 {
+        let id = self.next_event_sink_id.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Ok(mut guard) = self.extra_event_sinks.lock() {
+            guard.push((id, sink));
+        }
+        id
+    }
+
+    pub(super) fn remove_event_sink(&self, id: u64) {
+        if let Ok(mut guard) = self.extra_event_sinks.lock() {
+            guard.retain(|(existing, _)| *existing != id);
         }
     }
 

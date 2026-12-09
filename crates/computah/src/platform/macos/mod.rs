@@ -62,6 +62,18 @@ pub fn frontmost_pid() -> Option<u32> {
     cf_helpers::frontmost_application_pid()
 }
 
+/// Kernel-recorded responsible PID for the current process (or self PID if unavailable).
+#[must_use]
+pub fn current_responsible_pid() -> u32 {
+    cf_helpers::responsible_pid_for(std::process::id()).unwrap_or_else(std::process::id)
+}
+
+/// True when macOS attributes TCC grants directly to this process (e.g. `.app` bundle or `--disclaim`).
+#[must_use]
+pub fn is_self_responsible() -> bool {
+    cf_helpers::is_responsible_self()
+}
+
 #[derive(Default)]
 struct ForegroundSlot {
     active: Option<(String, ForegroundGuard)>,

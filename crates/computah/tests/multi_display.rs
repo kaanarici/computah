@@ -199,6 +199,8 @@ impl SurfaceDriver for MultiDisplayDriver {
             captured_bounds: bounds,
             capture_backend: Some("test_multidisplay".to_string()),
             data_url: "data:image/jpeg;base64,/9j/".to_string(),
+            frame_hash: None,
+            unchanged: false,
         })
     }
     fn perform_action(&self, ctx: &ActionContext<'_>) -> ActionEffect {

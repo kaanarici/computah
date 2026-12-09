@@ -32,6 +32,15 @@ use crate::tree::{AxTree, project_query, render_tree, resolve_char_budget, summa
 use self::state::EngineInner;
 use self::validate::{elapsed_ms, resolve_app, violation_to_error};
 
+fn fnv1a_64_hex(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
 pub struct ComputerEngine {
     inner: Arc<EngineInner>,
 }
@@ -45,6 +54,8 @@ impl ComputerEngine {
             leases: Mutex::new(LeaseManager::new()),
             pid_lifecycle: Mutex::new(()),
             event_sink: Mutex::new(None),
+            extra_event_sinks: Mutex::new(Vec::new()),
+            next_event_sink_id: std::sync::atomic::AtomicU64::new(0),
             pending_events: Mutex::new(Vec::new()),
             last_activity: Mutex::new(Instant::now()),
             fg_watchdog: Mutex::new(None),
@@ -80,6 +91,16 @@ impl ComputerEngine {
         if let Ok(mut guard) = self.inner.event_sink.lock() {
             *guard = Some(sink);
         }
+    }
+
+    /// Register an additional push-event subscriber (used by multi-client Unix socket daemons).
+    pub fn add_event_sink(&self, sink: Arc<dyn Fn(AsyncEvent) + Send + Sync>) -> u64 {
+        self.inner.add_event_sink(sink)
+    }
+
+    /// Unregister an additional push-event subscriber.
+    pub fn remove_event_sink(&self, id: u64) {
+        self.inner.remove_event_sink(id);
     }
 
     /// Drain queued async events when no live sink is attached.
@@ -524,7 +545,7 @@ impl ComputerEngine {
             },
         };
         let max_side = req.max_side.unwrap_or(MAX_PREVIEW_SCREENSHOT_SIDE).clamp(128, MAX_PREVIEW_SCREENSHOT_SIDE);
-        let img =
+        let mut img =
             self.inner.driver.capture_window_with_quality(lease.app.pid, window_id, max_side, PREVIEW_JPEG_QUALITY)?;
         // `-3817`, Escape, or a stop may have revoked the lease while pixels were captured: discard them.
         let still_live = self
@@ -538,6 +559,12 @@ impl ComputerEngine {
                 format!("lease {} was revoked during preview capture; pixels discarded", lease.lease_id),
             ));
         }
+        let hash = fnv1a_64_hex(img.data_url.as_bytes());
+        if req.if_changed_hash.as_deref() == Some(hash.as_str()) {
+            img.data_url.clear();
+            img.unchanged = true;
+        }
+        img.frame_hash = Some(hash);
         Ok(img)
     }
 

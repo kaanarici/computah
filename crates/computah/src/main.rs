@@ -33,7 +33,7 @@ fn main() -> ExitCode {
     if matches!(filtered.first().copied(), Some("--help" | "-h")) {
         drop(writeln!(
             io::stdout(),
-            "computah {} — The native computer use driver.\n\nUsage:\n  computah                           Run NDJSON stdio driver daemon\n  computah --self-test               Print OS capabilities and permissions JSON\n  computah <method> [--json <obj>]   Run one RPC method and exit\n  computah --disclaim [args...]      macOS TCC self-disclaim re-exec\n\nMethods: health, self_test, displays, apps, windows, start, observe, screenshot, act, foreground, release_foreground, stop, shutdown",
+            "computah {} — The native computer use driver.\n\nUsage:\n  computah                             Run NDJSON stdio driver daemon\n  computah --serve-socket <path>       Run shared multi-client Unix socket daemon\n  computah --no-shared-daemon          Disable macOS shared-daemon auto-bridge\n  computah --self-test                 Print OS capabilities and permissions JSON\n  computah <method> [--json <obj>]     Run one RPC method and exit\n  computah --disclaim [args...]        macOS TCC self-disclaim re-exec\n\nMethods: health, self_test, displays, apps, windows, start, observe, screenshot, act, foreground, release_foreground, stop, shutdown",
             env!("CARGO_PKG_VERSION")
         ));
         return ExitCode::SUCCESS;
@@ -44,8 +44,46 @@ fn main() -> ExitCode {
     }
 
     #[cfg(unix)]
+    let serve_socket_path: Option<String> = {
+        let mut found = None;
+        let mut iter = filtered.iter();
+        while let Some(&arg) = iter.next() {
+            if arg == "--serve-socket" {
+                found = iter.next().map(|s| (*s).to_string());
+                break;
+            }
+            if let Some(val) = arg.strip_prefix("--serve-socket=") {
+                found = Some(val.to_string());
+                break;
+            }
+        }
+        found
+    };
+    #[cfg(target_os = "macos")]
+    let no_shared_daemon = filtered.contains(&"--no-shared-daemon");
+    let positional: Vec<&str> = {
+        let mut out = Vec::new();
+        let mut skip_next = false;
+        for &arg in &filtered {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            if arg == "--serve-socket" {
+                skip_next = true;
+                continue;
+            }
+            if arg.starts_with("--serve-socket=") || arg == "--no-shared-daemon" {
+                continue;
+            }
+            out.push(arg);
+        }
+        out
+    };
+
+    #[cfg(unix)]
     let wait_for_signal =
-        match unix_signals(filtered.first().is_none_or(|arg| arg.starts_with('-') && *arg != "--self-test")) {
+        match unix_signals(positional.first().is_none_or(|arg| arg.starts_with('-') && *arg != "--self-test")) {
             Ok(waiter) => waiter,
             Err(err) => {
                 drop(writeln!(io::stderr(), "computah signal setup error: {err}"));
@@ -56,11 +94,29 @@ fn main() -> ExitCode {
     let wait_for_signal = None;
 
     let env = StartupEnv::capture();
+
+    // On macOS, transparently bridge multiple unbundled CLI helpers spawned under the same
+    // responsible app onto one shared Unix-socket daemon so `ScreenCaptureKit` / `replayd` never
+    // wedges concurrent clients.
+    #[cfg(target_os = "macos")]
+    if serve_socket_path.is_none()
+        && positional.is_empty()
+        && !no_shared_daemon
+        && should_use_macos_shared_daemon(&env)
+        && let Some(stream) = connect_or_spawn_macos_shared_daemon()
+    {
+        if let Err(err) = computah::proxy_stdio_to_unix_socket(stream) {
+            drop(writeln!(io::stderr(), "computah shared-daemon proxy error: {err}"));
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+
     let driver = create_native_driver(&env);
     let journal: Arc<dyn NonReplayableJournal> = Arc::new(AtomicFileJournal::new(env.resolve_journal_dir()));
     let engine = ComputerEngine::new(driver, journal);
 
-    if filtered.first().copied() == Some("--self-test") {
+    if positional.first().copied() == Some("--self-test") {
         let report = engine.self_test();
         match serde_json::to_string(&report) {
             Ok(json) => {
@@ -77,11 +133,20 @@ fn main() -> ExitCode {
     let idle_secs = env.idle_exit_secs.unwrap_or(DEFAULT_IDLE_EXIT_SECS);
     let server = NdjsonServer::new(engine).with_idle_exit_secs(idle_secs);
 
+    #[cfg(unix)]
+    if let Some(ref sock_path) = serve_socket_path {
+        if let Err(err) = server.run_unix_socket_daemon(std::path::Path::new(sock_path), wait_for_signal) {
+            drop(writeln!(io::stderr(), "computah socket daemon error: {err}"));
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+
     // One-shot CLI mode: `computah <method> [--json <params>]`
-    if let Some(&cmd) = filtered.first()
+    if let Some(&cmd) = positional.first()
         && !cmd.starts_with('-')
     {
-        let payload = match parse_cli_json_arg(&filtered[1..]) {
+        let payload = match parse_cli_json_arg(&positional[1..]) {
             Ok(v) => v,
             Err(err) => {
                 drop(writeln!(io::stderr(), "{err}"));
@@ -104,6 +169,70 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(target_os = "macos")]
+fn should_use_macos_shared_daemon(env: &StartupEnv) -> bool {
+    !env.shared_daemon_disabled
+        && env.foreground_lock_path.is_none()
+        && env.idle_exit_secs.is_none_or(|secs| secs >= 30)
+        && !computah::platform::macos::is_self_responsible()
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn connect_or_spawn_macos_shared_daemon() -> Option<std::os::unix::net::UnixStream> {
+    use std::fs::OpenOptions;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant, UNIX_EPOCH};
+
+    let exe = std::env::current_exe().ok()?;
+    let mtime_secs = std::fs::metadata(&exe)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // SAFETY: `getuid()` is always safe and side-effect-free.
+    let uid = unsafe { libc::getuid() };
+    let resp_pid = computah::platform::macos::current_responsible_pid();
+    let sock_path = std::env::temp_dir().join(format!("computah-daemon-{uid}-{resp_pid}-{mtime_secs}.sock"));
+
+    if let Ok(stream) = UnixStream::connect(&sock_path) {
+        return Some(stream);
+    }
+
+    let lock_path = std::env::temp_dir().join(format!("computah-daemon-{uid}-{resp_pid}-{mtime_secs}.lock"));
+    let lock_file = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&lock_path).ok()?;
+    // SAFETY: `lock_file` is an open file descriptor owned by this function.
+    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return None;
+    }
+    if let Ok(stream) = UnixStream::connect(&sock_path) {
+        return Some(stream);
+    }
+    drop(std::fs::remove_file(&sock_path));
+
+    let mut cmd = Command::new(&exe);
+    cmd.arg("--serve-socket")
+        .arg(&sock_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if cmd.spawn().is_err() {
+        return None;
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(2_500);
+    while Instant::now() < deadline {
+        if let Ok(stream) = UnixStream::connect(&sock_path) {
+            return Some(stream);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    None
 }
 
 // A detached, blocked writer must not hold Rust's shared stdout lock when main returns.

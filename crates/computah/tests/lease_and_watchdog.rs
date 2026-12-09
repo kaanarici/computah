@@ -421,7 +421,7 @@ fn regression_blocklist_non_app_binaries_signing_ids_and_privacy_filters() -> Re
     if let Ok(mut perms) = d.perms.lock() {
         perms.screen_locked = true;
     }
-    let prev = e.preview(&PreviewRequest { lease_id, window_id: Some(42), max_side: None });
+    let prev = e.preview(&PreviewRequest { lease_id, window_id: Some(42), max_side: None, if_changed_hash: None });
     assert_eq!(prev.err().and_then(|err| err.refusal), Some(RefusalCode::ScreenLocked));
     Ok(())
 }

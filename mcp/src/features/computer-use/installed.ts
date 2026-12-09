@@ -187,3 +187,143 @@ export async function findInstalledMacApp(query: string): Promise<AppInfo | unde
   const hit = new Set(byName.map((b) => b.id)).size === 1 ? byName[0] : undefined;
   return hit && { id: hit.id, name: hit.names[0]!, signer: 'unverified', running: false };
 }
+
+/** Parse one FreeDesktop `.desktop` file's `[Desktop Entry]` section into an installable candidate. */
+export function parseDesktopEntry(
+  desktopFileName: string,
+  content: string,
+): { readonly id: string; readonly name: string; readonly aliases: readonly string[] } | undefined {
+  let inDesktopEntry = false;
+  let typeVal = '';
+  let hidden = false;
+  let noDisplay = false;
+  let name = '';
+  let execCmd = '';
+  let wmClass = '';
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    if (line.startsWith('[') && line.endsWith(']')) {
+      inDesktopEntry = line === '[Desktop Entry]';
+      continue;
+    }
+    if (!inDesktopEntry) continue;
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    const val = line.slice(eq + 1).trim();
+    if (key === 'Type') typeVal = val;
+    else if (key === 'Hidden' && val.toLowerCase() === 'true') hidden = true;
+    else if (key === 'NoDisplay' && val.toLowerCase() === 'true') noDisplay = true;
+    else if (key === 'Name' && !name) name = val;
+    else if (key === 'Exec' && !execCmd) execCmd = val;
+    else if (key === 'StartupWMClass' && !wmClass) wmClass = val;
+  }
+  if (hidden || noDisplay || (typeVal && typeVal !== 'Application') || !name) return undefined;
+  const stem = basename(desktopFileName, '.desktop');
+  const firstToken = execCmd
+    .replace(/^env\s+(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*/i, '')
+    .trim()
+    .split(/\s+/)[0]
+    ?.replace(/^["']|["']$/g, '');
+  const execBase = firstToken ? basename(firstToken) : '';
+  const id = execBase || stem;
+  const aliases = [id, stem, name, wmClass].filter((s) => s.length > 0);
+  return { id, name, aliases };
+}
+
+/**
+ * Resolve an installed Linux desktop app from standard XDG `.desktop` directories (bounded wall-clock budget).
+ */
+export async function findInstalledLinuxApp(
+  query: string,
+  dirsOverride?: readonly string[],
+): Promise<AppInfo | undefined> {
+  const wanted = normalizeAppId(query);
+  if (!wanted) return undefined;
+  const deadline = Date.now() + TOTAL_SCAN_BUDGET_MS;
+  const home = homedir();
+  const dirs = dirsOverride ?? [
+    join(home, '.local', 'share', 'applications'),
+    '/usr/local/share/applications',
+    '/usr/share/applications',
+    '/var/lib/flatpak/exports/share/applications',
+    '/var/lib/snapd/desktop/applications',
+  ];
+  const files: string[] = [];
+  for (const dir of dirs) {
+    if (Date.now() >= deadline) break;
+    if (!(await isRealDirectory(dir))) continue;
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (!entry.isSymbolicLink() && entry.isFile() && entry.name.endsWith('.desktop')) {
+        files.push(join(dir, entry.name));
+      }
+    }
+  }
+  const matches: { readonly id: string; readonly name: string }[] = [];
+  for (let i = 0; i < files.length && Date.now() < deadline; i += READS_AT_ONCE) {
+    const batch = files.slice(i, i + READS_AT_ONCE);
+    const parsed = await Promise.all(
+      batch.map(async (filePath) => {
+        const text = await readFile(filePath, 'utf8').catch(() => undefined);
+        return text ? parseDesktopEntry(basename(filePath), text) : undefined;
+      }),
+    );
+    for (const entry of parsed) {
+      if (!entry) continue;
+      if (entry.aliases.some((alias) => normalizeAppId(alias) === wanted)) {
+        matches.push({ id: entry.id, name: entry.name });
+      }
+    }
+  }
+  const uniqueIds = new Set(matches.map((m) => normalizeAppId(m.id)));
+  if (uniqueIds.size !== 1) return undefined;
+  const hit = matches[0]!;
+  return { id: hit.id, name: hit.name, signer: 'unverified', running: false };
+}
+
+const WELL_KNOWN_WINDOWS_APPS: Readonly<Record<string, { readonly id: string; readonly name: string }>> = {
+  notepad: { id: 'notepad.exe', name: 'Notepad' },
+  calculator: { id: 'calc.exe', name: 'Calculator' },
+  calc: { id: 'calc.exe', name: 'Calculator' },
+  paint: { id: 'mspaint.exe', name: 'Paint' },
+  mspaint: { id: 'mspaint.exe', name: 'Paint' },
+  explorer: { id: 'explorer.exe', name: 'File Explorer' },
+  'file explorer': { id: 'explorer.exe', name: 'File Explorer' },
+  'windows terminal': { id: 'wt.exe', name: 'Windows Terminal' },
+  terminal: { id: 'wt.exe', name: 'Windows Terminal' },
+  cmd: { id: 'cmd.exe', name: 'Command Prompt' },
+  powershell: { id: 'powershell.exe', name: 'PowerShell' },
+  edge: { id: 'msedge.exe', name: 'Microsoft Edge' },
+  'microsoft edge': { id: 'msedge.exe', name: 'Microsoft Edge' },
+  chrome: { id: 'chrome.exe', name: 'Google Chrome' },
+  'google chrome': { id: 'chrome.exe', name: 'Google Chrome' },
+  firefox: { id: 'firefox.exe', name: 'Firefox' },
+  code: { id: 'Code.exe', name: 'Visual Studio Code' },
+  'visual studio code': { id: 'Code.exe', name: 'Visual Studio Code' },
+};
+
+/** Resolve a Windows app by explicit `.exe` / AUMID or well-known system/browser display name. */
+export async function findInstalledWindowsApp(query: string): Promise<AppInfo | undefined> {
+  const trimmed = query.trim();
+  const wanted = normalizeAppId(trimmed);
+  if (!wanted) return undefined;
+  const known = WELL_KNOWN_WINDOWS_APPS[wanted];
+  if (known) return { id: known.id, name: known.name, signer: 'unverified', running: false };
+  if (/^[a-z0-9._-]+\.exe$/i.test(trimmed)) {
+    return { id: trimmed, name: trimmed.replace(/\.exe$/i, ''), signer: 'unverified', running: false };
+  }
+  if (/^[A-Za-z0-9._-]+![A-Za-z0-9._-]+$/.test(trimmed)) {
+    return { id: trimmed, name: trimmed, signer: 'unverified', running: false };
+  }
+  return undefined;
+}
+
+/** Platform-dispatched installed-app lookup for closed apps (`app.open()`). */
+export async function findInstalledApp(query: string): Promise<AppInfo | undefined> {
+  if (process.platform === 'darwin') return findInstalledMacApp(query);
+  if (process.platform === 'linux') return findInstalledLinuxApp(query);
+  if (process.platform === 'win32') return findInstalledWindowsApp(query);
+  return undefined;
+}
