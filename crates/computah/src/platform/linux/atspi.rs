@@ -496,6 +496,34 @@ pub(super) fn children(conn: &Connection, o: &Obj) -> Vec<Obj> {
     children_bounded(conn, o).0
 }
 
+/// Safe bounded child fetch for `ATSPI_STATE_MANAGES_DESCENDANTS` virtual containers (e.g.
+/// LibreOffice Calc's 17-billion-cell spreadsheet or huge GTK treeviews): NEVER calls `GetChildren`
+/// (which forces the toolkit's GUI thread to materialize every virtual cell at once and hangs it).
+/// Small virtual containers (`<= 64` children) are read via `GetChildAtIndex`; larger virtual
+/// containers report `clipped = true` without hanging the app.
+pub(super) fn managed_children_bounded(conn: &Connection, o: &Obj) -> (Vec<Obj>, bool) {
+    const MAX_MANAGED_CHILDREN: i32 = 64;
+    let Some(count) = prop::<i32>(conn, o, ACCESSIBLE, "ChildCount") else {
+        return (Vec::new(), false);
+    };
+    if count <= 0 {
+        return (Vec::new(), false);
+    }
+    if count > MAX_MANAGED_CHILDREN {
+        return (Vec::new(), true);
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    for idx in 0..count {
+        if let Some((bus, path)) = call::<(String, OwnedObjectPath)>(conn, o, ACCESSIBLE, "GetChildAtIndex", &(idx,)) {
+            let path_str = path.as_str();
+            if !bus.is_empty() && !path_str.is_empty() && path_str != NULL_PATH {
+                out.push(Obj::new(bus, path_str));
+            }
+        }
+    }
+    (out, false)
+}
+
 /// Returns up to `MAX_CHILDREN` children plus `clipped == true` if the remote list exceeded `MAX_CHILDREN`.
 pub(super) fn children_bounded(conn: &Connection, o: &Obj) -> (Vec<Obj>, bool) {
     let kids: Vec<(String, OwnedObjectPath)> = call(conn, o, ACCESSIBLE, "GetChildren", &()).unwrap_or_default();
@@ -1266,9 +1294,14 @@ impl<'a> Walk<'a> {
             return;
         }
 
-        let (kids, clipped) = if let Some(c) = self.cache.nodes.get(&key).filter(|c| {
-            !c.states.has(state::STALE) && !c.states.has(state::TRANSIENT) && !c.states.has(state::MANAGES_DESCENDANTS)
-        }) && c.child_count >= 0
+        let (kids, clipped) = if st.has(state::MANAGES_DESCENDANTS) {
+            if self.budget_exhausted() { (Vec::new(), false) } else { managed_children_bounded(conn, o) }
+        } else if let Some(c) = self
+            .cache
+            .nodes
+            .get(&key)
+            .filter(|c| !c.states.has(state::STALE) && !c.states.has(state::TRANSIENT))
+            && c.child_count >= 0
         {
             let expected = c.child_count as usize;
             if expected == 0 {

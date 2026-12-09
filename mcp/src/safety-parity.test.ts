@@ -216,6 +216,13 @@ test('safety parity: REPL sandbox isolation, default readback=none, and selectTe
       code: `await computer.click("e999", { app: "TextEdit" });`,
     });
     assert.equal(stale.isError, true);
+
+    // 4. Runaway infinite loops are interrupted cleanly by the QuickJS interrupt budget
+    const spin = await server.target.engine.runTool(1, 'repl', {
+      code: `while (true) {}`,
+    });
+    assert.equal(spin.isError, true);
+    assert.match(spin.text, /interrupt budget|timed out/i);
   } finally {
     await server.close();
   }

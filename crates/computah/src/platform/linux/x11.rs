@@ -98,6 +98,7 @@ struct Atoms {
     active: Atom,
     wm_check: Atom,
     frame_extents: Atom,
+    cm_selection: Atom,
 }
 
 /// Owned Xlib `Display*` (closed on drop when still live) plus probed extension support and per-display I/O error latch.
@@ -236,6 +237,7 @@ impl XConn {
             active: conn.intern("_NET_ACTIVE_WINDOW"),
             wm_check: conn.intern("_NET_SUPPORTING_WM_CHECK"),
             frame_extents: conn.intern("_NET_FRAME_EXTENTS"),
+            cm_selection: conn.intern(&format!("_NET_WM_CM_S{}", conn.screen)),
         };
         if conn.is_dead() {
             return Err(format!("X11 display {display} disconnected during startup"));
@@ -1525,41 +1527,20 @@ impl XConn {
         }
     }
 
-    /// Trigger a client repaint (synthetic `Expose`) and wait up to `timeout` for XDamage to confirm
-    /// the client actually painted into `w`'s backing pixmap (subtracting the initial non-empty damage
-    /// created by `XDamageCreate` first so stale pre-redirect pixels never false-trigger).
-    pub(crate) fn prove_repaint(&mut self, w: u64, timeout: Duration) -> bool {
-        if self.is_dead() {
+    /// True when an EWMH compositing manager (`_NET_WM_CM_S<screen>`) already holds a live offscreen
+    /// backing pixmap for `w`'s top-level window (so `w` has been composited offscreen without any
+    /// occluder pixel contamination before our own `XCompositeRedirectWindow`).
+    pub(crate) fn is_already_composited(&self, w: u64) -> bool {
+        if self.is_dead() || !self.composite || self.selection_owner(self.atoms.cm_selection) == 0 {
             return false;
         }
-        let Some(dmg_api) = self.libs.damage.as_ref().filter(|_| self.damage_event_base.is_some()) else {
-            return false;
-        };
-        let Some(attrs) = self.attributes(w) else {
-            self.redirected.remove(&w);
-            return false;
-        };
-        let mut damage: XId = 0;
-        let created = self.trapped(|| {
-            // SAFETY: live Display; BadDrawable/BadMatch are trapped.
-            damage = unsafe { (dmg_api.create)(self.d(), w, XDAMAGE_REPORT_NON_EMPTY) };
-        });
-        if !created || damage == 0 {
-            if last_x_error() == BAD_WINDOW {
-                self.redirected.remove(&w);
-            }
-            return false;
-        }
-        // Clear initial non-empty damage from XDamageCreate and drain its initial event BEFORE Expose.
-        let _ = self.trapped(|| {
-            // SAFETY: `damage` is a live XDamage handle on this Display; `0` = None region.
-            unsafe { (dmg_api.subtract)(self.d(), damage, 0, 0) };
-        });
-        self.refresh_redirects();
+        self.top_level(w).and_then(|top| self.window_pixmap(top)).is_some()
+    }
 
+    fn send_synthetic_expose(&self, w: u64, width: c_int, height: c_int) {
         // Send a synthetic Expose covering the full window (and viewable direct child subwindows for
-        // multi-subwindow toolkits such as LibreOffice VCL) without server-side XClearArea writes.
-        let mut expose_targets: Vec<(u64, c_int, c_int)> = vec![(w, attrs.width.max(1), attrs.height.max(1))];
+        // multi-subwindow toolkits) without server-side XClearArea writes.
+        let mut expose_targets: Vec<(u64, c_int, c_int)> = vec![(w, width.max(1), height.max(1))];
         if let Some((_, kids)) = self.tree(w) {
             for kid in kids.into_iter().take(8) {
                 if let Some(ka) = self.attributes(kid)
@@ -1570,7 +1551,7 @@ impl XConn {
                 }
             }
         }
-        for (target_win, width, height) in expose_targets {
+        for (target_win, tw, th) in expose_targets {
             let exp = XExposeEvent {
                 kind: EXPOSE,
                 serial: 0,
@@ -1579,8 +1560,8 @@ impl XConn {
                 window: target_win,
                 x: 0,
                 y: 0,
-                width,
-                height,
+                width: tw,
+                height: th,
                 count: 0,
             };
             let mut expose_ev = XEvent { words: [0; 24] };
@@ -1592,10 +1573,34 @@ impl XConn {
             });
         }
         self.flush();
+    }
 
-        let deadline = Instant::now() + timeout;
+    fn wait_for_damage(
+        &mut self,
+        w: u64,
+        damage: XId,
+        send_expose_after: Option<Duration>,
+        width: c_int,
+        height: c_int,
+        timeout: Duration,
+    ) -> bool {
+        let Some(dmg_api) = self.libs.damage.as_ref().filter(|_| self.damage_event_base.is_some()) else {
+            return false;
+        };
+        let start = Instant::now();
+        let deadline = start + timeout;
+        let expose_at = send_expose_after.map(|d| start + d);
+        let mut expose_sent = expose_at.is_none();
+        if expose_at == Some(start) {
+            self.send_synthetic_expose(w, width, height);
+            expose_sent = true;
+        }
         let mut damaged = false;
         while !damaged && !self.is_dead() && Instant::now() < deadline {
+            if !expose_sent && expose_at.is_some_and(|at| Instant::now() >= at) {
+                self.send_synthetic_expose(w, width, height);
+                expose_sent = true;
+            }
             // SAFETY: live Display.
             while unsafe { (self.x().pending)(self.d()) } > 0 {
                 if self.is_dead() {
@@ -1629,6 +1634,124 @@ impl XConn {
             unsafe { (dmg_api.destroy)(self.d(), damage) };
         });
         damaged
+    }
+
+    /// Atomically redirect `w` offscreen and arm `XDamage` in a single unflushed X11 request batch
+    /// before `XSync`, capturing the client's real server-`Expose` repaint (e.g. GTK3/LibreOffice
+    /// which repaints in ~10 ms upon redirection and ignores synthetic `send_event == 1` `Expose`).
+    /// Returns `Err(())` if redirection itself was rejected by the X server, or `Ok(repainted)`.
+    pub(crate) fn redirect_and_prove_repaint(&mut self, w: u64, size: (i32, i32), timeout: Duration) -> Result<bool, ()> {
+        if self.is_dead() {
+            return Err(());
+        }
+        let Some(comp) = self.libs.composite.as_ref().filter(|_| self.composite) else { return Err(()) };
+        if self.redirected.len() >= MAX_REDIRECTED_WINDOWS {
+            self.refresh_redirects();
+            let dead: Vec<Window> = self.redirected.keys().copied().filter(|&k| self.attributes(k).is_none()).collect();
+            for k in dead {
+                self.redirected.remove(&k);
+            }
+        }
+        let dmg_api = self.libs.damage.as_ref().filter(|_| self.damage_event_base.is_some());
+        let mut damage: XId = 0;
+        let ok = self.trapped(|| {
+            // SAFETY: live Display; BadAccess/BadWindow are trapped.
+            unsafe { (comp.redirect_window)(self.d(), w, COMPOSITE_REDIRECT_AUTOMATIC) };
+            // SAFETY: live Display; selecting StructureNotify on another client's window is permitted.
+            unsafe { (self.x().select_input)(self.d(), w, STRUCTURE_NOTIFY_MASK) };
+            if let Some(dmg) = dmg_api {
+                // SAFETY: live Display; pipelined immediately after redirect BEFORE XSync so the
+                // client's real server-Expose repaint cannot beat XDamageCreate.
+                damage = unsafe { (dmg.create)(self.d(), w, XDAMAGE_REPORT_RAW_RECTANGLES) };
+                if damage != 0 {
+                    // SAFETY: `damage` was just created on this live Display; `0` = None region.
+                    unsafe { (dmg.subtract)(self.d(), damage, 0, 0) };
+                }
+            }
+        });
+        if !ok {
+            if last_x_error() == BAD_WINDOW {
+                self.redirected.remove(&w);
+            }
+            return Err(());
+        }
+        self.redirected.insert(w, Redirect { size, dirty: false, proven: false });
+        if damage == 0 {
+            return Ok(false);
+        }
+        // Drain queued events after XSync while counting DamageNotify events for `w`:
+        // XDamageCreate emits at most 1 initial event; a 2nd event already proves a live client paint!
+        let mut initial_damage_seen = 0usize;
+        for _ in 0..4096 {
+            if self.is_dead() {
+                break;
+            }
+            // SAFETY: live Display.
+            if unsafe { (self.x().pending)(self.d()) } <= 0 || self.io_failed() {
+                break;
+            }
+            let mut event = XEvent { words: [0; 24] };
+            // SAFETY: `event` is a live 192-byte buffer; the Display is live.
+            unsafe { (self.x().next_event)(self.d(), &mut event) };
+            if self.io_failed() {
+                break;
+            }
+            if self.process_event(&event, Some(w)) {
+                initial_damage_seen += 1;
+            }
+        }
+        if initial_damage_seen >= 2 {
+            // Client already repainted before XSync returned; settle briefly and destroy `damage`.
+            if !self.is_dead() {
+                let settle = Instant::now() + Duration::from_millis(40);
+                while Instant::now() < settle && !self.is_dead() {
+                    let _ = self.wait_readable(10);
+                    self.refresh_redirects();
+                }
+            }
+            if let Some(dmg) = dmg_api {
+                let _ = self.trapped(|| {
+                    // SAFETY: `damage` was created on this live Display and destroyed once here.
+                    unsafe { (dmg.destroy)(self.d(), damage) };
+                });
+            }
+            return Ok(true);
+        }
+        Ok(self.wait_for_damage(w, damage, Some(Duration::from_millis(150)), size.0, size.1, timeout))
+    }
+
+    /// Trigger a client repaint (synthetic `Expose`) and wait up to `timeout` for XDamage to confirm
+    /// the client actually painted into `w`'s backing pixmap (subtracting the initial non-empty damage
+    /// created by `XDamageCreate` first so stale pre-redirect pixels never false-trigger).
+    pub(crate) fn prove_repaint(&mut self, w: u64, timeout: Duration) -> bool {
+        if self.is_dead() {
+            return false;
+        }
+        let Some(dmg_api) = self.libs.damage.as_ref().filter(|_| self.damage_event_base.is_some()) else {
+            return false;
+        };
+        let Some(attrs) = self.attributes(w) else {
+            self.redirected.remove(&w);
+            return false;
+        };
+        let mut damage: XId = 0;
+        let created = self.trapped(|| {
+            // SAFETY: live Display; BadDrawable/BadMatch are trapped.
+            damage = unsafe { (dmg_api.create)(self.d(), w, XDAMAGE_REPORT_NON_EMPTY) };
+        });
+        if !created || damage == 0 {
+            if last_x_error() == BAD_WINDOW {
+                self.redirected.remove(&w);
+            }
+            return false;
+        }
+        // Clear initial non-empty damage from XDamageCreate and drain its initial event BEFORE Expose.
+        let _ = self.trapped(|| {
+            // SAFETY: `damage` is a live XDamage handle on this Display; `0` = None region.
+            unsafe { (dmg_api.subtract)(self.d(), damage, 0, 0) };
+        });
+        self.refresh_redirects();
+        self.wait_for_damage(w, damage, Some(Duration::ZERO), attrs.width, attrs.height, timeout)
     }
 
     /// Name the composite backing pixmap of `w` (fails with BadMatch when `w` is not redirected).

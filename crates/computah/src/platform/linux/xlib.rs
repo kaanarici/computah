@@ -56,6 +56,7 @@ pub(super) const COMPOSITE_REDIRECT_AUTOMATIC: c_int = 0;
 pub(super) const ICONIC_STATE: u64 = 3;
 pub(super) const MAX_PROPERTY_LONGS: c_long = 1 << 16;
 pub(super) const XRES_CLIENT_ID_PID_MASK: c_uint = 2;
+pub(super) const XDAMAGE_REPORT_RAW_RECTANGLES: c_int = 0;
 pub(super) const XDAMAGE_REPORT_NON_EMPTY: c_int = 3;
 pub(super) const XI_ALL_MASTER_DEVICES: c_int = 1;
 pub(super) const XI_RAW_KEY_PRESS: c_int = 13;

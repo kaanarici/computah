@@ -241,20 +241,25 @@ pub(super) fn list_windows(filter_pid: Option<u32>) -> Result<Vec<WindowInfo>, D
     Ok(out)
 }
 
-/// Look up one window via Apple-documented `kCGWindowListOptionAll`, fast-filtering by exact
-/// `window_id` and `pid` via zero-alloc interned `CFString` keys before parsing bounds/title/alpha.
+/// Look up one window directly via `kCGWindowListOptionIncludingWindow` (O(1) single-window
+/// WindowServer query rather than copying the entire desktop window list).
 fn lookup_window_by_id(
     pid: u32,
     window_id: u64,
     layer_ok: impl Fn(i32) -> bool,
 ) -> Result<Option<WindowInfo>, DriverError> {
-    if window_id == 0 {
+    let Ok(wid_u32) = u32::try_from(window_id) else {
+        return Ok(None);
+    };
+    if wid_u32 == 0 {
         return Ok(None);
     }
-    let options = K_CG_WINDOW_LIST_OPTION_ALL | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS;
-    // SAFETY: `CGWindowListCopyWindowInfo` returns an owned (+1) CFArrayRef of window dictionaries.
-    let arr = CfRef::from_owned(unsafe { CGWindowListCopyWindowInfo(options, 0) })
-        .ok_or_else(|| DriverError::new("CGWindowListCopyWindowInfo returned null"))?;
+    // SAFETY: `CGWindowListCopyWindowInfo` returns an owned (+1) CFArrayRef with at most one entry
+    // for `wid_u32`.
+    let arr = CfRef::from_owned(unsafe {
+        CGWindowListCopyWindowInfo(K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW, wid_u32)
+    })
+    .ok_or_else(|| DriverError::new("CGWindowListCopyWindowInfo returned null"))?;
 
     // SAFETY: `arr` is an owned CFArrayRef of CFDictionaryRef window records.
     unsafe {
@@ -262,18 +267,9 @@ fn lookup_window_by_id(
             return Ok(None);
         }
         let count = CFArrayGetCount(arr.as_ptr());
-        let mut first_on_screen_for_pid: Option<u64> = None;
         for i in 0..count {
             let dict = CFArrayGetValueAtIndex(arr.as_ptr(), i);
             if dict.is_null() {
-                continue;
-            }
-            let Some(owner_pid) = cf_number_i64(cf_dict_get(dict, "kCGWindowOwnerPID"))
-                .and_then(|v| u32::try_from(v).ok())
-            else {
-                continue;
-            };
-            if owner_pid != pid {
                 continue;
             }
             let Some(wid) = cf_number_i64(cf_dict_get(dict, "kCGWindowNumber"))
@@ -281,22 +277,10 @@ fn lookup_window_by_id(
             else {
                 continue;
             };
-            let layer =
-                cf_number_i64(cf_dict_get(dict, "kCGWindowLayer")).and_then(|v| i32::try_from(v).ok()).unwrap_or(0);
-            if first_on_screen_for_pid.is_none()
-                && layer == 0
-                && cf_bool(cf_dict_get(dict, "kCGWindowIsOnscreen")).unwrap_or(false)
-            {
-                first_on_screen_for_pid = Some(wid);
-            }
             if wid != window_id {
                 continue;
             }
-            if let Some(mut win) = parse_window_dict(dict, Some(pid), &layer_ok) {
-                win.focused = first_on_screen_for_pid == Some(window_id) && win.on_screen;
-                return Ok(Some(win));
-            }
-            return Ok(None);
+            return Ok(parse_window_dict(dict, Some(pid), &layer_ok));
         }
     }
     Ok(None)
@@ -614,18 +598,27 @@ fn capture_via_skylight(pid: u32, wid: u32, bounds: Rect) -> Option<CfRef> {
     let cap_fn = spis.sls_hw_capture_window_list?;
 
     let above = query_above_window_records(wid);
-    let sheets = super::ax::attached_sheet_window_ids(pid, u64::from(wid));
     let mut ids = collect_composited_window_ids(wid, pid, bounds, &above);
-    // Also include same-PID attached AXSheets (which can reside at layer == 0) intersecting `bounds`.
-    for rec in &above {
-        if rec.window_id != wid
+    // Only incur an AX IPC round-trip for attached AXSheets if an intersecting same-PID window
+    // actually sits above `wid` and was not already included as a `layer > 0` overlay.
+    let has_sheet_candidate = above.iter().any(|rec| {
+        rec.window_id != wid
             && rec.owner_pid == pid
-            && sheets.contains(&u64::from(rec.window_id))
             && bounds.intersects(&rec.bounds)
             && !ids.contains(&rec.window_id)
-        {
-            let insert_pos = ids.len().saturating_sub(1);
-            ids.insert(insert_pos, rec.window_id);
+    });
+    if has_sheet_candidate {
+        let sheets = super::ax::attached_sheet_window_ids(pid, u64::from(wid));
+        for rec in &above {
+            if rec.window_id != wid
+                && rec.owner_pid == pid
+                && sheets.contains(&u64::from(rec.window_id))
+                && bounds.intersects(&rec.bounds)
+                && !ids.contains(&rec.window_id)
+            {
+                let insert_pos = ids.len().saturating_sub(1);
+                ids.insert(insert_pos, rec.window_id);
+            }
         }
     }
     let bounds_by_id: HashMap<u32, Rect> = above.iter().map(|r| (r.window_id, r.bounds)).collect();

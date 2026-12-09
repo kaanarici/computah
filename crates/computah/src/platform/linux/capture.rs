@@ -216,25 +216,57 @@ fn composite_pixels(conn: &mut XConn, xid: u64, geo: &Geometry) -> Result<Vec<u8
         Some(r) if r.proven && !r.dirty && r.size == size => false,
         Some(_) => true,
         None => {
-            let occluded_before = conn.occluders(xid, geo.bounds).is_none_or(|o| !o.is_empty());
-            if !conn.redirect(xid, size) {
-                return Err(DriverError::refused(
-                    RefusalCode::SurfaceIdentityUnproven,
-                    format!("XCompositeRedirectWindow({xid:#x}) was rejected by the X server"),
-                ));
-            }
-            if !occluded_before && conn.occluders(xid, geo.bounds).is_some_and(|o| o.is_empty()) {
-                // Initial backing pixmap copied an unobstructed window (no foreign pixels possible).
+            let already_composited = conn.is_already_composited(xid);
+            let occluded_before = !already_composited && conn.occluders(xid, geo.bounds).is_none_or(|o| !o.is_empty());
+            if already_composited {
+                if !conn.redirect(xid, size) {
+                    return Err(DriverError::refused(
+                        RefusalCode::SurfaceIdentityUnproven,
+                        format!("XCompositeRedirectWindow({xid:#x}) was rejected by the X server"),
+                    ));
+                }
+                // Desktop compositor already held a live offscreen pixmap for top_level(xid);
+                // our backing pixmap initialized cleanly from it with zero occluder contamination.
                 conn.set_redirect_state(xid, Redirect { size, dirty: false, proven: true });
                 false
+            } else if !occluded_before {
+                if !conn.redirect(xid, size) {
+                    return Err(DriverError::refused(
+                        RefusalCode::SurfaceIdentityUnproven,
+                        format!("XCompositeRedirectWindow({xid:#x}) was rejected by the X server"),
+                    ));
+                }
+                if conn.occluders(xid, geo.bounds).is_some_and(|o| o.is_empty()) {
+                    // Initial backing pixmap copied an unobstructed window (no foreign pixels possible).
+                    conn.set_redirect_state(xid, Redirect { size, dirty: false, proven: true });
+                    false
+                } else {
+                    true
+                }
             } else {
-                true
+                // Occluded on a non-composited desktop: atomically redirect and arm XDamage before
+                // XSync so the client's server-Expose repaint is never missed.
+                let repainted = conn.redirect_and_prove_repaint(xid, size, REPAINT_SETTLE).map_err(|()| {
+                    DriverError::refused(
+                        RefusalCode::SurfaceIdentityUnproven,
+                        format!("XCompositeRedirectWindow({xid:#x}) was rejected by the X server"),
+                    )
+                })?;
+                let occluded_now = conn.occluders(xid, geo.bounds).is_none_or(|o| !o.is_empty());
+                if !repainted && occluded_now {
+                    return Err(DriverError::refused(
+                        RefusalCode::CoveredTarget,
+                        "client did not confirm repaint of newly redirected occluded window; refusing first capture",
+                    ));
+                }
+                conn.set_redirect_state(xid, Redirect { size, dirty: false, proven: true });
+                false
             }
         }
     };
     if needs_proof {
-        let occluded_now = conn.occluders(xid, geo.bounds).is_none_or(|o| !o.is_empty());
-        let repainted = conn.prove_repaint(xid, REPAINT_SETTLE);
+        let occluded_now = !conn.is_already_composited(xid) && conn.occluders(xid, geo.bounds).is_none_or(|o| !o.is_empty());
+        let repainted = if occluded_now { conn.prove_repaint(xid, REPAINT_SETTLE) } else { true };
         if !repainted && occluded_now {
             return Err(DriverError::refused(
                 RefusalCode::CoveredTarget,

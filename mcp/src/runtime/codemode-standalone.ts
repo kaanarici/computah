@@ -5,17 +5,26 @@ type ExecuteOptions = Parameters<Sandbox['execute']>[1];
 export async function createLumenCodeModeSandbox(
   { namespaces: _namespaces, ...options }: SandboxOptions & { readonly namespaces?: readonly 'computer'[] },
 ): Promise<Sandbox> {
-  const [{ CodemodeSandbox }, { CODE_MODE_MEMORY_LIMIT_BYTES, prepareCodeModeScript }] = await Promise.all([
-    import('@earendil-works/pi-codemode'),
-    import('./code-mode-helpers.ts'),
-  ]);
+  const [{ loadQuickJSWasm }, { InlineCodemodeSandbox }, { CODE_MODE_MEMORY_LIMIT_BYTES, prepareCodeModeScript }] =
+    await Promise.all([
+      import('@earendil-works/pi-codemode'),
+      import('@earendil-works/pi-codemode/portable'),
+      import('./code-mode-helpers.ts'),
+    ]);
 
-  class StandaloneSandbox extends CodemodeSandbox {
+  const wasm = loadQuickJSWasm();
+
+  class StandaloneSandbox extends InlineCodemodeSandbox {
     override execute(code: string, executeOptions?: ExecuteOptions): ReturnType<Sandbox['execute']> {
       const prepared = prepareCodeModeScript(code);
       return super.execute(prepared.code, executeOptions);
     }
   }
 
-  return new StandaloneSandbox({ memoryLimitBytes: CODE_MODE_MEMORY_LIMIT_BYTES, ...options });
+  return new StandaloneSandbox({
+    wasm,
+    memoryLimitBytes: CODE_MODE_MEMORY_LIMIT_BYTES,
+    interruptBudget: 50_000,
+    ...options,
+  }) as unknown as Sandbox;
 }
