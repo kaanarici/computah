@@ -73,6 +73,7 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
   let installClient: InstallClient | undefined;
   let uninstallClient: InstallClient | undefined;
   let applyInstall = false;
+  let evalMode = false;
   let evalCode: string | undefined;
   let evalFile: string | undefined;
   let evalStdin = false;
@@ -94,12 +95,11 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
       }
       uninstallClient = target;
     } else if (arg === 'eval' && i === 0) {
-      const next = argv[i + 1];
-      if (next && !next.startsWith('-')) {
-        evalCode = argv[++i];
-      } else if (!next) {
-        evalStdin = true;
-      }
+      evalMode = true;
+    } else if (arg === '--' && evalMode && evalCode === undefined && evalFile === undefined) {
+      const val = argv[++i];
+      if (val === undefined) throw new Error('eval -- requires a script argument');
+      evalCode = val;
     } else if (arg === '--file' || arg === '-f') {
       const val = argv[++i];
       if (!val || !val.trim()) throw new Error('--file requires a script file path');
@@ -184,9 +184,15 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
         ].join('\n') + '\n',
       );
       process.exit(0);
+    } else if (evalMode && !arg.startsWith('-') && evalCode === undefined && evalFile === undefined) {
+      evalCode = arg;
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
+  }
+
+  if (evalMode && evalCode === undefined && evalFile === undefined) {
+    evalStdin = true;
   }
 
   if (helperSsh) {
@@ -327,13 +333,14 @@ async function main() {
     return;
   }
   if (args.installClient) {
+    const installOpts = {
+      ...(args.allowedApps ? { allowedApps: args.allowedApps } : {}),
+      ...(args.deniedApps ? { deniedApps: args.deniedApps } : {}),
+      ...(args.scrubCards ? { scrubCards: true } : {}),
+    };
     const out = args.applyInstall
-      ? applyInstallConfig(args.installClient, {
-          ...(args.allowedApps ? { allowedApps: args.allowedApps } : {}),
-        })
-      : renderInstallInstructions(args.installClient, {
-          ...(args.allowedApps ? { allowedApps: args.allowedApps } : {}),
-        });
+      ? applyInstallConfig(args.installClient, installOpts)
+      : renderInstallInstructions(args.installClient, installOpts);
     process.stdout.write(`${out}\n`);
     return;
   }

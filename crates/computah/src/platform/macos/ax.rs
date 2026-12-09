@@ -26,9 +26,9 @@ use super::surface::{SurfaceContext, resolve_surface_root};
 
 use super::ax_filters::{
     CheckedState, apply_deadline_timeout, batch_bool, batch_i64, batch_i64_checked, batch_optional_label_checked,
-    batch_ref, batch_string_checked, cf_array_to_ax_elements, choose_label, copy_ax_checked_state,
-    copy_ax_element_array_paged, copy_ax_ui_element, extract_batch_children, is_hidden_spinner, is_sharing_indicator,
-    read_secondary_actions, should_read_secondary_actions,
+    batch_ref, batch_string_checked, batch_subrole_checked, cf_array_to_ax_elements, choose_label,
+    copy_ax_checked_state, copy_ax_element_array_paged, copy_ax_ui_element, extract_batch_children, is_hidden_spinner,
+    is_sharing_indicator, read_secondary_actions, should_read_secondary_actions,
 };
 pub(super) use super::ax_filters::{
     copy_ax_bool_or_int, copy_ax_checked_state as read_checked_state, copy_ax_element, copy_ax_f64, copy_ax_string,
@@ -774,16 +774,10 @@ impl AxWalker<'_> {
             self.mark_incomplete("accessibility attributes unavailable");
             return;
         };
-        let raw_role_res = batch_string_checked(&batch, 0);
-        let subrole_res = batch_string_checked(&batch, 1);
+        let (raw_role, subrole, role_unclassified, secure) = classify_batch_role_security(&batch);
         let title_res = batch_optional_label_checked(&batch, 2);
         let desc_res = batch_optional_label_checked(&batch, 3);
         let help_res = batch_optional_label_checked(&batch, 8);
-        let raw_role_nonblank =
-            raw_role_res.as_ref().ok().and_then(|v| v.as_deref()).map(str::trim).filter(|s| !s.is_empty());
-        let role_unclassified = raw_role_res.is_err() || raw_role_nonblank.is_none();
-        let raw_role = raw_role_nonblank.unwrap_or("AXUnknown").to_string();
-        let subrole = subrole_res.as_ref().ok().and_then(|v| v.clone());
         let title = title_res.as_ref().ok().and_then(|v| v.clone());
         let desc = desc_res.as_ref().ok().and_then(|v| v.clone());
         let help = help_res.as_ref().ok().and_then(|v| v.clone());
@@ -812,10 +806,6 @@ impl AxWalker<'_> {
             Some("AXSecureTextField") => "AXSecureTextField".to_string(),
             _ => raw_role,
         };
-        let secure = role_unclassified
-            || subrole_res.is_err()
-            || is_password_node(&role, false)
-            || subrole.as_deref().is_some_and(|s| is_password_node(s, false));
         let label_sensitive_target = is_text_input_role(&role) || is_value_bearing_role(&role);
         let (placeholder_res, num_chars) = if label_sensitive_target && !secure {
             if let Some(meta_batch) =
@@ -1083,6 +1073,25 @@ impl AxWalker<'_> {
             self.incomplete_reason = Some(reason.to_string());
         }
     }
+}
+
+fn classify_batch_role_security(batch: &CfRef) -> (String, Option<String>, bool, bool) {
+    let raw_role_res = batch_string_checked(batch, 0);
+    let raw_role_nonblank =
+        raw_role_res.as_ref().ok().and_then(|v| v.as_deref()).map(str::trim).filter(|s| !s.is_empty());
+    let role_unclassified = raw_role_res.is_err() || raw_role_nonblank.is_none();
+    let subrole_res = batch_subrole_checked(batch, 1, raw_role_nonblank);
+    let raw_role = raw_role_nonblank.unwrap_or("AXUnknown").to_string();
+    let subrole = subrole_res.as_ref().ok().and_then(|v| v.clone());
+    let effective_role = match subrole.as_deref() {
+        Some("AXSecureTextField") => "AXSecureTextField",
+        _ => raw_role.as_str(),
+    };
+    let secure = role_unclassified
+        || subrole_res.is_err()
+        || is_password_node(effective_role, false)
+        || subrole.as_deref().is_some_and(|s| is_password_node(s, false));
+    (raw_role, subrole, role_unclassified, secure)
 }
 
 fn is_web_structural_role(role: &str) -> bool {
@@ -1455,6 +1464,80 @@ mod tests {
         // Index 1 was the oldest unreferenced entry and should have been evicted (gets a brand new ID).
         let reassigned_oldest = table.id_for(&refs[1].0, &mut walk3);
         assert_ne!(reassigned_oldest, refs[1].1, "oldest unreferenced entry should be evicted first");
+        Ok(())
+    }
+
+    fn make_ax_error_sentinel(code: i32) -> Result<CfRef, &'static str> {
+        use super::super::ffi::{AXValueCreate, K_AX_VALUE_AXERROR_TYPE};
+        // SAFETY: `code` is a valid stack `i32` matching `kAXValueAXErrorType`.
+        CfRef::from_owned(unsafe { AXValueCreate(K_AX_VALUE_AXERROR_TYPE, (&raw const code).cast()) })
+            .ok_or("AXError sentinel")
+    }
+
+    fn make_role_subrole_batch(role: Result<&str, i32>, subrole: Result<&str, i32>) -> Result<CfRef, &'static str> {
+        let role_ref = match role {
+            Ok(s) => cf_string(s).ok_or("role cf_string")?,
+            Err(code) => make_ax_error_sentinel(code)?,
+        };
+        let subrole_ref = match subrole {
+            Ok(s) => cf_string(s).ok_or("subrole cf_string")?,
+            Err(code) => make_ax_error_sentinel(code)?,
+        };
+        let ptrs = [role_ref.as_ptr(), subrole_ref.as_ptr()];
+        cf_array_from_refs(&ptrs).ok_or("batch array")
+    }
+
+    #[test]
+    fn ax_button_appkit_subrole_error_is_not_marked_secure() -> Result<(), &'static str> {
+        use super::super::ffi::{K_AX_ERROR_ATTRIBUTE_UNSUPPORTED, K_AX_ERROR_FAILURE, K_AX_ERROR_NOT_IMPLEMENTED};
+
+        for code in [K_AX_ERROR_FAILURE, K_AX_ERROR_NOT_IMPLEMENTED, K_AX_ERROR_ATTRIBUTE_UNSUPPORTED] {
+            let batch = make_role_subrole_batch(Ok("AXButton"), Err(code))?;
+            let (raw_role, subrole, unclassified, secure) = classify_batch_role_security(&batch);
+            assert_eq!(raw_role, "AXButton");
+            assert_eq!(subrole, None);
+            assert!(!unclassified);
+            assert!(!secure, "AXButton with AXSubrole error {code} must not be marked secure");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn text_value_unknown_and_ipc_errors_still_fail_closed_as_secure() -> Result<(), &'static str> {
+        use super::super::ffi::{
+            K_AX_ERROR_CANNOT_COMPLETE, K_AX_ERROR_FAILURE, K_AX_ERROR_INVALID_UI_ELEMENT, K_AX_ERROR_NOT_IMPLEMENTED,
+        };
+
+        for role in ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXWebArea", "AXUnknown", ""] {
+            for code in [K_AX_ERROR_FAILURE, K_AX_ERROR_NOT_IMPLEMENTED] {
+                let batch = make_role_subrole_batch(Ok(role), Err(code))?;
+                let (_, _, _, secure) = classify_batch_role_security(&batch);
+                assert!(secure, "role {role:?} with AXSubrole error {code} must fail closed as secure");
+            }
+        }
+        let missing_role = make_role_subrole_batch(Err(K_AX_ERROR_FAILURE), Err(K_AX_ERROR_FAILURE))?;
+        assert!(classify_batch_role_security(&missing_role).3);
+
+        // IPC / invalid element errors must still fail closed even on AXButton.
+        for code in [K_AX_ERROR_CANNOT_COMPLETE, K_AX_ERROR_INVALID_UI_ELEMENT] {
+            let batch = make_role_subrole_batch(Ok("AXButton"), Err(code))?;
+            assert!(classify_batch_role_security(&batch).3, "AXButton with IPC error {code} must fail closed");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_secure_subroles_always_fail_closed_as_secure() -> Result<(), &'static str> {
+        for (role, subrole) in [
+            ("AXTextField", "AXSecureTextField"),
+            ("AXButton", "AXSecureTextField"),
+            ("AXButton", "AXSecureCustom"),
+        ] {
+            let batch = make_role_subrole_batch(Ok(role), Ok(subrole))?;
+            let (_, parsed_subrole, _, secure) = classify_batch_role_security(&batch);
+            assert_eq!(parsed_subrole.as_deref(), Some(subrole));
+            assert!(secure, "{role}/{subrole} must fail closed as secure");
+        }
         Ok(())
     }
 }

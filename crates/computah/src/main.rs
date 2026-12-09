@@ -105,7 +105,7 @@ fn main() -> ExitCode {
         && should_use_macos_shared_daemon(&env)
         && let Some(stream) = connect_or_spawn_macos_shared_daemon()
     {
-        if let Err(err) = computah::proxy_stdio_to_unix_socket(stream) {
+        if let Err(err) = computah::proxy_stdio_to_unix_socket(stream, wait_for_signal) {
             drop(writeln!(io::stderr(), "computah shared-daemon proxy error: {err}"));
             return ExitCode::FAILURE;
         }

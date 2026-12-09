@@ -17,7 +17,12 @@ import { findInstalledLinuxApp, findInstalledWindowsApp } from '../features/comp
 import { createComputah } from '../index.ts';
 import { parseCliArgs } from './computer-use-mcp-cli.ts';
 import { COMPUTER_MCP_INSTRUCTIONS, createComputerMcpServer, matchesAllowedApp } from './computer-use-mcp.ts';
-import { applyInstallConfig, applyUninstallConfig } from './install-client.ts';
+import {
+  applyInstallConfig,
+  applyUninstallConfig,
+  renderInstallInstructions,
+  resolvePortableNodePath,
+} from './install-client.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -1383,4 +1388,153 @@ test('findInstalledLinuxApp (.desktop scan) and findInstalledWindowsApp (.exe/AU
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('parseCliArgs handles eval flags in any order, eval stdin with flags, and rejects invalid args', () => {
+  const stdinJson = parseCliArgs(['eval', '--json']);
+  assert.equal(stdinJson.evalStdin, true);
+  assert.equal(stdinJson.evalCode, undefined);
+  assert.equal(stdinJson.json, true);
+
+  const stdinScoped = parseCliArgs(['eval', '--app', 'Calculator', '--deny-app', 'Mail', '--scrub-cards', '--json']);
+  assert.equal(stdinScoped.evalStdin, true);
+  assert.deepEqual(stdinScoped.allowedApps, ['Calculator']);
+  assert.deepEqual(stdinScoped.deniedApps, ['Mail']);
+  assert.equal(stdinScoped.scrubCards, true);
+  assert.equal(stdinScoped.json, true);
+
+  const flagsBeforeCode = parseCliArgs(['eval', '--app', 'Calculator', 'return await computer.listApps();']);
+  assert.equal(flagsBeforeCode.evalCode, 'return await computer.listApps();');
+  assert.equal(flagsBeforeCode.evalStdin, undefined);
+  assert.deepEqual(flagsBeforeCode.allowedApps, ['Calculator']);
+
+  const codeBeforeFlags = parseCliArgs(['eval', 'return 1 + 1;', '--app', 'Calculator', '--json']);
+  assert.equal(codeBeforeFlags.evalCode, 'return 1 + 1;');
+  assert.equal(codeBeforeFlags.evalStdin, undefined);
+  assert.deepEqual(codeBeforeFlags.allowedApps, ['Calculator']);
+  assert.equal(codeBeforeFlags.json, true);
+
+  const fileAfterFlag = parseCliArgs(['eval', '--json', '-f', 'script.js']);
+  assert.equal(fileAfterFlag.evalFile, 'script.js');
+  assert.equal(fileAfterFlag.evalStdin, undefined);
+  assert.equal(fileAfterFlag.json, true);
+
+  assert.throws(() => parseCliArgs(['eval', '--unknown-flag']), /Unknown argument/);
+  assert.throws(() => parseCliArgs(['eval', 'return 1;', 'extra']), /Unknown argument/);
+  assert.throws(() => parseCliArgs(['eval', '-f', 'a.js', 'return 1;']), /Unknown argument/);
+});
+
+test('install client preserves repeatable --deny-app, --scrub-cards, and avoids Homebrew Cellar node paths', () => {
+  const home = mkdtempSync(join(tmpdir(), 'computah-install-flags-'));
+  try {
+    const fakeBrew = join(home, 'brew');
+    const fakeBrewPosix = fakeBrew.replace(/\\/g, '/');
+    const fakeCellarNode = `${fakeBrewPosix}/Cellar/node/26.13.0_2/bin/node`;
+    const fakeStableNode = `${fakeBrewPosix}/bin/node`;
+    mkdirSync(join(fakeBrew, 'bin'), { recursive: true });
+    writeFileSync(join(fakeBrew, 'bin', 'node'), '');
+
+    const rendered = renderInstallInstructions('cursor', {
+      entryPath: '/tmp/computah-cli.js',
+      allowedApps: ['Calculator'],
+      deniedApps: ['System Settings', 'Mail'],
+      scrubCards: true,
+      nodePath: fakeCellarNode,
+    });
+    const jsonStart = rendered.indexOf('{');
+    const parsed = JSON.parse(rendered.slice(jsonStart)) as { computah: { command: string; args: string[] } };
+    assert.deepEqual(parsed.computah.args, [
+      '/tmp/computah-cli.js',
+      '--app',
+      'Calculator',
+      '--deny-app',
+      'System Settings',
+      '--deny-app',
+      'Mail',
+      '--scrub-cards',
+    ]);
+    assert.equal(parsed.computah.command, fakeStableNode);
+
+    const claudeOut = renderInstallInstructions('claude', {
+      entryPath: '/tmp/computah-cli.js',
+      allowedApps: ['Calculator'],
+      deniedApps: ['System Settings'],
+      scrubCards: true,
+      nodePath: fakeCellarNode,
+    });
+    assert.match(claudeOut, /--deny-app "System Settings" --scrub-cards/);
+    assert.ok(claudeOut.includes(fakeStableNode));
+
+    applyInstallConfig('cursor', {
+      homeDir: home,
+      entryPath: '/tmp/computah-cli.js',
+      allowedApps: ['Calculator'],
+      deniedApps: ['System Settings', 'Mail'],
+      scrubCards: true,
+      nodePath: fakeCellarNode,
+    });
+    const cursorCfg = JSON.parse(readFileSync(join(home, '.cursor', 'mcp.json'), 'utf8')) as {
+      mcpServers: { computah: { command: string; args: string[] } };
+    };
+    assert.deepEqual(cursorCfg.mcpServers.computah.args, [
+      '/tmp/computah-cli.js',
+      '--app',
+      'Calculator',
+      '--deny-app',
+      'System Settings',
+      '--deny-app',
+      'Mail',
+      '--scrub-cards',
+    ]);
+    assert.equal(cursorCfg.mcpServers.computah.command, fakeStableNode);
+
+    applyInstallConfig('codex', {
+      homeDir: home,
+      entryPath: '/tmp/computah-cli.js',
+      deniedApps: ['System Settings'],
+      scrubCards: true,
+      nodePath: fakeCellarNode,
+    });
+    const codexCfg = readFileSync(join(home, '.codex', 'config.toml'), 'utf8');
+    assert.match(codexCfg, /"--deny-app","System Settings","--scrub-cards"/);
+    assert.ok(codexCfg.includes(JSON.stringify(fakeStableNode)));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('resolvePortableNodePath normalizes Homebrew Cellar paths without breaking non-Cellar binaries', () => {
+  assert.equal(
+    resolvePortableNodePath(
+      '/opt/homebrew/Cellar/node/26.13.0_2/bin/node',
+      (p) => p === '/opt/homebrew/bin/node',
+    ),
+    '/opt/homebrew/bin/node',
+  );
+  assert.equal(
+    resolvePortableNodePath(
+      '/opt/homebrew/Cellar/node/26.13.0_2/bin/node',
+      (p) => p === '/opt/homebrew/opt/node/bin/node',
+    ),
+    '/opt/homebrew/opt/node/bin/node',
+  );
+  assert.equal(
+    resolvePortableNodePath(
+      '/usr/local/Cellar/node/22.12.0/bin/node',
+      (p) => p === '/usr/local/bin/node',
+    ),
+    '/usr/local/bin/node',
+  );
+  assert.equal(
+    resolvePortableNodePath(
+      '/opt/homebrew/Cellar/node@22/22.14.0/bin/node',
+      (p) => p === '/opt/homebrew/bin/node' || p === '/opt/homebrew/opt/node@22/bin/node',
+    ),
+    '/opt/homebrew/opt/node@22/bin/node',
+  );
+  assert.equal(
+    resolvePortableNodePath('/opt/homebrew/Cellar/node/26.13.0_2/bin/node', () => false),
+    '/opt/homebrew/Cellar/node/26.13.0_2/bin/node',
+  );
+  assert.equal(resolvePortableNodePath('/usr/bin/node', () => true), '/usr/bin/node');
 });
