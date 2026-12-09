@@ -20,6 +20,27 @@ use super::ffi::{AXUIElementRef, CfRef};
 const MAX_SURFACE_SEARCH_NODES: usize = 256;
 const MAX_CHILDREN_PER_NODE: usize = 64;
 
+/// Resolve the application's `AXMenuBar` directly when no visible window exists on the current Space.
+pub(super) fn resolve_windowless_menubar(
+    pid: u32,
+    app_el: AXUIElementRef,
+    deadline: Instant,
+) -> Result<SurfaceRoot, DriverError> {
+    if !apply_deadline_timeout(app_el, deadline) {
+        return Err(DriverError::new("observe deadline exceeded before reading AXMenuBar"));
+    }
+    let bar = copy_ax_ui_element(app_el, "AXMenuBar")
+        .filter(|b| same_pid(b.as_ptr(), pid))
+        .ok_or_else(|| DriverError::new("target application exposes no accessible AXMenuBar"))?;
+    Ok(SurfaceRoot {
+        element: bar,
+        root_kind: RootKind::Menu,
+        window_id: 0,
+        title: "Menu Bar".to_string(),
+        bounds: Rect::default(),
+    })
+}
+
 /// Context describing the bound application and window for resolving an `ObserveSurface`.
 pub(super) struct SurfaceContext<'a> {
     pub(super) pid: u32,

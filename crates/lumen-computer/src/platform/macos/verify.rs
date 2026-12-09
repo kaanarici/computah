@@ -943,6 +943,23 @@ fn set_window_frame(pid: u32, window_id: u64, target: Rect) -> ActionEffect {
         let _ = unsafe { AXUIElementSetAttributeValue(win_el.as_ptr(), pos_attr.as_ptr(), pos_val.as_ptr()) };
     }
     let after = read_element_bounds(win_el.as_ptr());
+    if let Some(ax_after) = after {
+        // macOS WindowServer commits AXPosition/AXSize asynchronously (~15-40 ms); wait briefly
+        // until CGWindowList reflects the updated frame so immediate `windows()` / `screenshot()`
+        // calls never observe stale pre-move coordinates.
+        let settle_deadline = std::time::Instant::now() + std::time::Duration::from_millis(160);
+        while std::time::Instant::now() < settle_deadline {
+            if check_fence().is_err() {
+                break;
+            }
+            if let Ok(Some(cg)) = super::capture::find_window_by_id(pid, window_id)
+                && !cg.bounds.moved_beyond(&ax_after, 2.0)
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
     match (before, after) {
         (Some(b), Some(a)) if !a.moved_beyond(&target, 2.0) && b.moved_beyond(&a, 0.5) => {
             ActionEffect::confirmed_one(ReadbackEvidence::WindowStateChanged {

@@ -671,6 +671,7 @@ type FeatureRuntime = {
   readonly findInstalled: FindInstalledApp;
   readonly fallbackGlobalState: State;
   readonly reads: WeakMap<Database, Map<number, Map<string, Read>>>;
+  readonly lastSelectedText: WeakMap<Database, Map<number, { readonly appId: string; readonly nodeId: string }>>;
   readonly appMetaById: Map<string, AppInfo>;
   readonly queue: Semaphore.Semaphore;
   readonly authority: Semaphore.Semaphore;
@@ -793,6 +794,10 @@ function resolveApp(rt: FeatureRuntime, name: string | undefined, installed = fa
         rt.appMetaById.set(closed.id, closed);
         return closed;
       }
+    }
+    if (name && byName.length === 0) {
+      const blockedWhy = blocked({ id: name.trim(), name: name.trim(), signer: 'unverified', running: false });
+      if (blockedWhy) return yield* fail('blocked', { app: plain(name, 60), why: blockedWhy });
     }
     const choices = byName.length > 1 ? `Several apps are called that: ${byName.map((a) => a.id).join(', ')}.` : '';
     return yield* fail('unknown-app', { app: plain(name ?? '', 60), apps: choices });
@@ -1826,17 +1831,36 @@ function runSteps(
     let attemptedWindow: WindowId | undefined;
     const outcomes: Json[] = [];
     let effect: string | undefined;
+    const selMap =
+      rt.lastSelectedText.get(call.db) ??
+      (() => {
+        const m = new Map<number, { readonly appId: string; readonly nodeId: string }>();
+        rt.lastSelectedText.set(call.db, m);
+        return m;
+      })();
     for (const s of steps) {
       attemptedWindow = s.read?.windowId;
+      const prevSel = selMap.get(call.conversationId);
+      const effectiveStep: Step =
+        s.step.verb === 'type' &&
+        s.step.mode === undefined &&
+        prevSel &&
+        prevSel.appId === app.id &&
+        s.node?.id === prevSel.nodeId
+          ? { ...s.step, mode: 'keys' }
+          : s.step;
       const r = yield* Effect.result(
         useDriver(
           rt,
           (d) => {
-            if (s.step.verb === 'press') {
-              const why = keyRefused(s.step.value ?? '', isForegroundForApp(rt, call.db, app.id, call.conversationId));
+            if (effectiveStep.verb === 'press') {
+              const why = keyRefused(
+                effectiveStep.value ?? '',
+                isForegroundForApp(rt, call.db, app.id, call.conversationId),
+              );
               if (why) return Effect.fail(new DriverError({ message: why }));
             }
-            return d.act(app.id, s.step, { ...meta, actionId: `${call.callId}:${done + 1}` });
+            return d.act(app.id, effectiveStep, { ...meta, actionId: `${call.callId}:${done + 1}` });
           },
           allowed,
         ),
@@ -1850,10 +1874,20 @@ function runSteps(
         failure = `step ${done + 1} (${s.what}) failed: ${r.failure.message}`;
         break;
       }
+      if (effectiveStep.verb === 'select_text' && s.node) {
+        selMap.set(call.conversationId, { appId: app.id, nodeId: s.node.id });
+      } else {
+        selMap.delete(call.conversationId);
+      }
       const outcome = r.success;
       effect = outcome.effect;
-      lastSummary = outcome.summary
-        ? secretScrubberFor(call.db).scrub(call.conversationId, outcome.summary, { scope: 'computer' })
+      const rawSummary =
+        outcome.summary ??
+        (outcome.effect === 'confirmed' && outcome.evidence.kind === 'window_state_changed'
+          ? outcome.evidence.detail
+          : undefined);
+      lastSummary = rawSummary
+        ? secretScrubberFor(call.db).scrub(call.conversationId, rawSummary, { scope: 'computer' })
         : '';
       outcomes.push({
         effect: outcome.effect,
@@ -2185,6 +2219,15 @@ function runStopAction(rt: FeatureRuntime, call: ToolCall, appFilter: string | u
       Effect.gen(function* () {
         const supervisor = rt.supervisor;
         const fg = ownedForeground(rt, call.db, call.conversationId);
+        const canonicalFilter = appFilter ? canonicalAppId(rt, appFilter) : undefined;
+        const matchesFilter = (target: {
+          readonly targetApp?: string;
+          readonly bundleId?: string;
+          readonly displayName?: string;
+        }) =>
+          !appFilter ||
+          matchesAppIdentifier(target, appFilter) ||
+          (canonicalFilter !== undefined && matchesAppIdentifier(target, canonicalFilter));
         const leases =
           supervisor
             ?.activeLeases()
@@ -2192,10 +2235,10 @@ function runStopAction(rt: FeatureRuntime, call: ToolCall, appFilter: string | u
               (lease) =>
                 lease.sessionKey ===
                   helperSession(rt, call.db, call.conversationId, lease.bundleId ?? lease.targetApp) &&
-                (!appFilter || matchesAppIdentifier(lease, appFilter)),
+                matchesFilter(lease),
             ) ?? [];
         for (const lease of leases) yield* Effect.promise(() => supervisor!.stopLease(lease.leaseId));
-        const endingForeground = fg?.active && (!appFilter || matchesAppIdentifier(fg, appFilter));
+        const endingForeground = fg?.active && matchesFilter(fg);
         if (endingForeground) {
           if (supervisor) yield* Effect.promise(() => supervisor.endForeground());
           rt.activeForeground = null;
@@ -2654,6 +2697,7 @@ export const makeFeature = (driver: Layer.Layer<Driver>, options: MakeFeatureOpt
       options.findInstalled ?? (process.platform === 'darwin' ? findInstalledMacApp : async () => undefined),
     fallbackGlobalState: memoryState(),
     reads: new WeakMap(),
+    lastSelectedText: new WeakMap(),
     appMetaById: new Map(),
     queue: Semaphore.makeUnsafe(1),
     authority: Semaphore.makeUnsafe(1),

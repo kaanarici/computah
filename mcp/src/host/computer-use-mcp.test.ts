@@ -65,16 +65,18 @@ test('matchesAllowedApp enforces exact cross-OS app scoping and never matches Wa
   assert.equal(matchesAllowedApp({ id: 'com.apple.finder', name: 'Finder' }, ['SampleApp']), false);
 });
 
-test('parseCliArgs parses repeatable --app, --transport, --helper, --print-manifest, and LUMEN_ALLOWED_APPS', () => {
+test('parseCliArgs parses repeatable --app, --transport, --helper, --print-manifest, --doctor, and LUMEN_ALLOWED_APPS', () => {
   assert.deepEqual(parseCliArgs(['--app', 'SampleApp', '--app', 'SheetPad', '--helper', '/opt/lumen-computer']), {
     transport: 'stdio',
     allowedApps: ['SampleApp', 'SheetPad'],
     helperPath: '/opt/lumen-computer',
     printManifest: false,
+    doctor: false,
   });
-  assert.deepEqual(parseCliArgs(['--http', '--print-manifest']), {
+  assert.deepEqual(parseCliArgs(['--http', '--print-manifest', '--doctor']), {
     transport: 'http',
     printManifest: true,
+    doctor: true,
   });
   assert.throws(() => parseCliArgs(['--unknown-flag']), /Unknown argument/);
   assert.throws(() => parseCliArgs(['--transport', 'ws']), /Invalid --transport/);

@@ -129,6 +129,7 @@ export async function findInstalledMacApp(query: string): Promise<AppInfo | unde
     '/System/Applications',
     '/System/Applications/Utilities',
     '/System/Cryptexes/App/System/Applications',
+    '/System/Library/CoreServices/Applications',
     '/Applications',
     '/Applications/Utilities',
     join(homedir(), 'Applications'),

@@ -1,6 +1,7 @@
 import { realpathSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Effect } from 'effect';
+import { HelperSupervisor, resolveInstalledHelperPathSync } from '../features/computer-use/supervisor.ts';
 import { createComputerMcpServer } from './computer-use-mcp.ts';
 
 type CliArgs = {
@@ -8,6 +9,7 @@ type CliArgs = {
   readonly allowedApps?: readonly string[];
   readonly helperPath?: string;
   readonly printManifest: boolean;
+  readonly doctor: boolean;
 };
 
 function parseAllowedAppsEnv(): readonly string[] | undefined {
@@ -33,6 +35,7 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
   let hasAppFlag = false;
   let helperPath: string | undefined = process.env.LUMEN_COMPUTER_BIN?.trim() || undefined;
   let printManifest = false;
+  let doctor = false;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -55,9 +58,11 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
       helperPath = val.trim();
     } else if (arg === '--print-manifest') {
       printManifest = true;
+    } else if (arg === '--doctor') {
+      doctor = true;
     } else if (arg === '--help' || arg === '-h') {
       process.stderr.write(
-        'Usage: node computer-use-mcp-cli.ts [--transport stdio|http] [--app <name-or-bundle-id>]... [--helper <path>] [--print-manifest]\n',
+        'Usage: node computer-use-mcp-cli.ts [--transport stdio|http] [--app <name-or-bundle-id>]... [--helper <path>] [--print-manifest] [--doctor]\n',
       );
       process.exit(0);
     } else {
@@ -71,11 +76,69 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
     ...(allowedApps !== undefined ? { allowedApps } : {}),
     ...(helperPath !== undefined ? { helperPath } : {}),
     printManifest,
+    doctor,
   };
+}
+
+async function runDoctor(helperPathOverride?: string): Promise<void> {
+  const binaryPath = helperPathOverride ?? resolveInstalledHelperPathSync();
+  const report: Record<string, unknown> = {
+    platform: process.platform,
+    arch: process.arch,
+    node: process.version,
+    helperBinary: binaryPath ?? null,
+  };
+  if (!binaryPath) {
+    report.ok = false;
+    report.nextSteps = ['Build the native driver first: cargo build --release'];
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    process.exitCode = 1;
+    return;
+  }
+  const supervisor = new HelperSupervisor({ command: binaryPath });
+  try {
+    const status = await supervisor.request('status', {});
+    const displays = await supervisor.request('displays', {});
+    const statusObj = status && typeof status === 'object' && !Array.isArray(status) ? status : {};
+    const perms =
+      'permissions' in statusObj &&
+      statusObj.permissions &&
+      typeof statusObj.permissions === 'object' &&
+      !Array.isArray(statusObj.permissions)
+        ? (statusObj.permissions as Record<string, unknown>)
+        : {};
+    const missing: string[] = [];
+    if (process.platform === 'darwin') {
+      if (perms.accessibility_trusted === false) {
+        missing.push('Grant Accessibility: System Settings -> Privacy & Security -> Accessibility');
+      }
+      if (perms.screen_recording_trusted === false) {
+        missing.push('Grant Screen Recording: System Settings -> Privacy & Security -> Screen & System Audio Recording');
+      }
+      if (perms.input_monitoring_trusted === false) {
+        missing.push(
+          'Optional (for foreground Escape lock): System Settings -> Privacy & Security -> Input Monitoring',
+        );
+      }
+    }
+    report.ok = missing.filter((m) => !m.startsWith('Optional')).length === 0;
+    report.status = statusObj;
+    report.displayCount = Array.isArray(displays) ? displays.length : 0;
+    report.displays = displays;
+    if (missing.length > 0) report.nextSteps = missing;
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    if (!report.ok) process.exitCode = 1;
+  } finally {
+    await supervisor.shutdown().catch(() => undefined);
+  }
 }
 
 async function main() {
   const args = parseCliArgs(process.argv.slice(2));
+  if (args.doctor) {
+    await runDoctor(args.helperPath);
+    return;
+  }
   const server = await createComputerMcpServer({
     ...(args.allowedApps !== undefined ? { allowedApps: args.allowedApps } : {}),
     ...(args.helperPath !== undefined ? { helperPath: args.helperPath } : {}),

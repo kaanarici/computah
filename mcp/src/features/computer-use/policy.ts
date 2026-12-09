@@ -10,7 +10,10 @@ const BLOCKED: readonly [RegExp, string][] = [
     /^(me\.proton\.pass(?:\.|$)|com\.nordpass(?:\.|$)|in\.sinew\.enpass-desktop$|com\.mcguill\.strongbox(?:\.|$)|com\.1password\.|com\.agilebits\.|com\.bitwarden\.|com\.apple\.keychainaccess$|com\.apple\.Passwords$|com\.lastpass\.|com\.dashlane\.|org\.keepassxc\.keepassxc$)/i,
     'a password manager',
   ],
-  [/^(1password|1password-cli|bitwarden|lastpass|dashlane|keepassxc|keychainaccess|passwords)$/i, 'a password manager'],
+  [
+    /^(1password|1password-cli|bitwarden|lastpass|dashlane|keepassxc|keychain\s*access|passwords)$/i,
+    'a password manager',
+  ],
   [
     /^(com\.apple\.authenticationservices(?:\.|$)|com\.apple\.passbookuiservice$|com\.apple\.tcc(?:\.|$)|com\.apple\.systempreferences|com\.apple\.SystemSettings|com\.apple\.SecurityAgent|com\.apple\.CoreAuthA|com\.apple\.AuthorizationHost|com\.apple\.LocalAuthenticationUIAgent|com\.apple\.security\.|com\.apple\.Settings|com\.apple\.DiskUtility|com\.apple\.loginwindow$|com\.apple\.ScreenSaver\.Engine$)/i,
     'system settings and security',

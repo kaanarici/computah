@@ -371,39 +371,50 @@ pub(super) fn walk_surface(
     let deadline = Instant::now() + Duration::from_secs_f64(deadline_secs);
 
     // Pick matching AXWindow strictly via `_AXUIElementGetWindow` under the shared deadline.
-    let (win_el, resolved_wid) = select_target_window(app_el.as_ptr(), requested_window_id, explicit_window, deadline)?;
+    // `ObserveSurface::Menubar` belongs to the application (`AXMenuBar`), so when no visible
+    // window exists on the current macOS Space (e.g. closed windows or Fullscreen Space) we can
+    // still observe the menu bar to open a new window via File -> New Window.
+    let window_target = match select_target_window(app_el.as_ptr(), requested_window_id, explicit_window, deadline) {
+        Ok(found) => Some(found),
+        Err(_) if surface == ObserveSurface::Menubar && requested_window_id.is_none() => None,
+        Err(err) => return Err(err),
+    };
     if !is_live() {
         return Err(DriverError::refused(RefusalCode::LeaseRevoked, "lease revoked during window selection"));
     }
     let chromium_ax_enabled = maybe_enable_chromium_ax(pid, app_el.as_ptr(), deadline, is_live, &mut on_chromium_ax);
 
-    let live_info = find_nonnegative_layer_window_by_id(pid, resolved_wid).ok().flatten();
-    let win_title = if apply_deadline_timeout(win_el.as_ptr(), deadline) {
-        copy_ax_string(win_el.as_ptr(), "AXTitle")
-    } else {
-        None
-    }
-    .or_else(|| live_info.as_ref().map(|w| w.title.clone()))
-    .unwrap_or_default();
-    let win_bounds = live_info
-        .map(|w| w.bounds)
-        .or_else(|| {
-            apply_deadline_timeout(win_el.as_ptr(), deadline).then(|| read_element_bounds(win_el.as_ptr())).flatten()
-        })
+    let root = if let Some((win_el, resolved_wid)) = window_target {
+        let live_info = find_nonnegative_layer_window_by_id(pid, resolved_wid).ok().flatten();
+        let win_title = if apply_deadline_timeout(win_el.as_ptr(), deadline) {
+            copy_ax_string(win_el.as_ptr(), "AXTitle")
+        } else {
+            None
+        }
+        .or_else(|| live_info.as_ref().map(|w| w.title.clone()))
         .unwrap_or_default();
-    let root = resolve_surface_root(
-        &SurfaceContext {
-            pid,
-            app_el: app_el.as_ptr(),
-            win_el: &win_el,
-            window_id: resolved_wid,
-            explicit_window,
-            win_title: &win_title,
-            win_bounds,
-            deadline,
-        },
-        surface,
-    )?;
+        let win_bounds = live_info
+            .map(|w| w.bounds)
+            .or_else(|| {
+                apply_deadline_timeout(win_el.as_ptr(), deadline).then(|| read_element_bounds(win_el.as_ptr())).flatten()
+            })
+            .unwrap_or_default();
+        resolve_surface_root(
+            &SurfaceContext {
+                pid,
+                app_el: app_el.as_ptr(),
+                win_el: &win_el,
+                window_id: resolved_wid,
+                explicit_window,
+                win_title: &win_title,
+                win_bounds,
+                deadline,
+            },
+            surface,
+        )?
+    } else {
+        super::surface::resolve_windowless_menubar(pid, app_el.as_ptr(), deadline)?
+    };
 
     let batch_keys =
         build_batch_attr_array(whole).ok_or_else(|| DriverError::new("failed to allocate AX attribute batch array"))?;
