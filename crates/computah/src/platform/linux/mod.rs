@@ -149,7 +149,7 @@ impl LinuxForegroundGuard {
         let fg_id = foreground_id.to_string();
 
         let handle = thread::Builder::new()
-            .name("lumen-cu-x11-esc".to_string())
+            .name("computah-x11-esc".to_string())
             .spawn(move || {
                 struct DoneSignal(Arc<(Mutex<bool>, Condvar)>);
                 impl Drop for DoneSignal {
@@ -222,7 +222,7 @@ impl LinuxForegroundGuard {
                         stop_clone.store(true, Ordering::Release);
                         if let Some(cb) = on_escape.clone() {
                             let id = fg_id.clone();
-                            drop(thread::Builder::new().name("lumen-cu-escape".to_string()).spawn(move || cb(id)));
+                            drop(thread::Builder::new().name("computah-escape".to_string()).spawn(move || cb(id)));
                         }
                         break;
                     }
@@ -998,7 +998,7 @@ impl SurfaceDriver for LinuxDriver {
                     }
                     if Instant::now() >= probe_until {
                         // Detach a lightweight reaper so the running GUI app never becomes a zombie.
-                        drop(thread::Builder::new().name("lumen-cu-reaper".to_string()).spawn(move || {
+                        drop(thread::Builder::new().name("computah-reaper".to_string()).spawn(move || {
                             drop(child.wait());
                         }));
                         return Ok(());

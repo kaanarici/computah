@@ -181,7 +181,7 @@ extern "C" fn foreground_hid_tap_cb(
         if let Some(cb) = ctx.on_escape.clone() {
             let fg_id = ctx.foreground_id.clone();
             // Release the reservation off the tap thread so the tap never stalls.
-            drop(thread::Builder::new().name("lumen-cu-escape".to_string()).spawn(move || cb(fg_id)));
+            drop(thread::Builder::new().name("computah-escape".to_string()).spawn(move || cb(fg_id)));
         }
         return ptr::null_mut();
     }
@@ -276,7 +276,7 @@ impl ForegroundGuard {
         };
 
         let handle = thread::Builder::new()
-            .name("lumen-cu-hid-tap".to_string())
+            .name("computah-hid-tap".to_string())
             .spawn(move || {
                 let tap_ctx = Box::new(TapContext {
                     self_pid,

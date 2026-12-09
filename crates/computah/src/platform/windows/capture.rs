@@ -167,7 +167,7 @@ fn paint_window_bounded(hwnd: HWND, width: u32, height: u32, flags: PrintWindowF
     let raw_flags = flags.0;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
-        .name("lumen-win-capture".to_string())
+        .name("computah-win-capture".to_string())
         .spawn(move || {
             let hwnd = HWND(raw_hwnd as *mut c_void);
             let res = (|| -> Result<Option<Vec<u8>>, DriverError> {

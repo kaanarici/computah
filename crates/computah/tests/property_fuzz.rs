@@ -123,8 +123,8 @@ fn fuzz_key_chord_normalization_idempotence_and_bypass_resistance() {
 
     // 1. Blocked chords must NEVER be bypassed by modifier reordering, aliasing, casing, or whitespace.
     let blocked_specs: &[(&[usize], &[&str])] = &[
-        (&[3], &["q", "Q", "tab", "Tab", "space", " "]),
-        (&[1], &["f4", "F4"]),
+        (&[3], &["tab", "Tab", "space", " "]),
+        (&[0, 3], &["q", "Q", "power"]),
         (&[0, 1], &["delete", "Del", "DELETE"]),
         (&[2, 3], &["backspace", "delete", "Del"]),
     ];
@@ -232,8 +232,7 @@ fn fuzz_blocked_apps_exe_and_case_bypass_resistance() {
         "keepassxc",
         "keychainaccess",
         "com.apple.keychainaccess",
-        "com.apple.systempreferences",
-        "systemsettings",
+        "securityagent",
         "consent",
         "credentialuibroker",
         "logonui",
@@ -386,7 +385,7 @@ fn fuzz_engine_lease_snapshot_security_invariants() {
         match op {
             // 0: Attempt to start a blocked app (must ALWAYS fail closed).
             0 => {
-                let blocked = if rng.bool() { "com.1password.1password" } else { "app.lumen.desktop" };
+                let blocked = if rng.bool() { "com.1password.1password" } else { "com.apple.keychainaccess" };
                 let res = engine.start(&StartRequest {
                     session_id: format!("s-{step}"),
                     app_id: Some(blocked.to_string()),

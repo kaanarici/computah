@@ -14,13 +14,13 @@ use computah::{ActionKind, ActionTarget, DeliveryMode, ElementTarget, MouseButto
 
 #[test]
 fn policy_blocks_sensitive_apps_chords_and_strips_bidi_spoofing() {
-    // Safety floor: Lumen, password managers, OS auth/security/settings stay hard-blocked.
-    assert!(blocked_app_reason("app.lumen.desktop").is_some());
+    // Safety floor: computah itself, password managers, and OS auth/lock prompts stay hard-blocked.
+    assert!(blocked_app_reason("computah").is_some());
     assert!(blocked_app_reason("com.1password.1password").is_some());
-    assert!(blocked_app_reason("com.apple.SystemSettings").is_some());
     assert!(blocked_app_reason("com.apple.SecurityAgent").is_some());
     assert!(blocked_app_reason("com.apple.keychainaccess").is_some());
-    // Lumen policy: browsers, editors, terminals, and normal apps are NOT hard-blocked.
+    // Normal apps (including System Settings, browsers, editors, terminals) are NOT hard-blocked.
+    assert!(blocked_app_reason("com.apple.SystemSettings").is_none());
     assert!(blocked_app_reason("com.google.Chrome").is_none());
     assert!(blocked_app_reason("com.apple.Safari").is_none());
     assert!(blocked_app_reason("com.apple.Terminal").is_none());
@@ -28,8 +28,10 @@ fn policy_blocks_sensitive_apps_chords_and_strips_bidi_spoofing() {
     assert!(blocked_app_reason("com.apple.Notes").is_none());
 
     assert_eq!(normalize_key_chord("Super_L + Shift_L + a").ok().as_deref(), Some("shift+cmd+a"));
-    assert!(refused_key_chord("Super_L+q").is_some());
-    assert!(refused_key_chord("Alt+F4").is_some());
+    assert!(refused_key_chord("Control+Super_L+q").is_some());
+    assert!(refused_key_chord("Ctrl+Alt+Delete").is_some());
+    assert!(refused_key_chord("Super_L+q").is_none());
+    assert!(refused_key_chord("Alt+F4").is_none());
     assert!(refused_key_chord("Super_L+k").is_none());
     assert!(refused_key_chord("Super_L+l").is_none());
     assert!(refused_key_chord("Super_L+backspace").is_none());

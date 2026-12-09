@@ -18,6 +18,8 @@ import {
 type CliArgs = {
   readonly transport: 'stdio' | 'http';
   readonly allowedApps?: readonly string[];
+  readonly deniedApps?: readonly string[];
+  readonly scrubCards?: boolean;
   readonly helperPath?: string;
   readonly printManifest: boolean;
   readonly doctor: boolean;
@@ -26,8 +28,8 @@ type CliArgs = {
   readonly applyInstall?: boolean;
 };
 
-function parseAllowedAppsEnv(): readonly string[] | undefined {
-  const raw = (process.env.COMPUTAH_ALLOWED_APPS ?? process.env.LUMEN_ALLOWED_APPS)?.trim();
+function parseAppListEnv(envName: string): readonly string[] | undefined {
+  const raw = process.env[envName]?.trim();
   if (!raw) return undefined;
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -40,15 +42,18 @@ function parseAllowedAppsEnv(): readonly string[] | undefined {
       .map((s) => s.trim())
       .filter(Boolean);
   }
-  throw new Error('COMPUTAH_ALLOWED_APPS must be a JSON string array or comma-separated list');
+  throw new Error(`${envName} must be a JSON string array or comma-separated list`);
 }
 
 export function parseCliArgs(argv: readonly string[]): CliArgs {
   let transport: 'stdio' | 'http' = 'stdio';
   const apps: string[] = [];
+  const denied: string[] = [];
   let hasAppFlag = false;
+  let hasDenyFlag = false;
   let allApps = false;
-  let helperPath: string | undefined = (process.env.COMPUTAH_BIN ?? process.env.LUMEN_COMPUTER_BIN)?.trim() || undefined;
+  let scrubCards = process.env.COMPUTAH_SCRUB_CARDS === '1';
+  let helperPath: string | undefined = process.env.COMPUTAH_BIN?.trim() || undefined;
   let printManifest = false;
   let doctor = false;
   let json = false;
@@ -82,6 +87,13 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
       if (!val || !val.trim()) throw new Error('--app requires a non-empty app name or bundle ID');
       hasAppFlag = true;
       apps.push(val.trim());
+    } else if (arg === '--deny-app') {
+      const val = argv[++i];
+      if (!val || !val.trim()) throw new Error('--deny-app requires a non-empty app name or bundle ID');
+      hasDenyFlag = true;
+      denied.push(val.trim());
+    } else if (arg === '--scrub-cards') {
+      scrubCards = true;
     } else if (arg === '--all-apps') {
       allApps = true;
     } else if (arg === '--helper') {
@@ -101,7 +113,9 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
           '',
           'Options:',
           '  --app <name|bundleId>   Allow a specific app (repeatable)',
+          '  --deny-app <name|id>    Deny a specific app (repeatable)',
           '  --all-apps              Allow all non-blocked apps',
+          '  --scrub-cards           Redact Luhn payment card numbers and pause screenshots',
           '  --transport stdio|http  MCP transport (default: stdio)',
           '  --helper <path>         Path to native computah binary',
           '  --doctor, doctor        Check binary, permissions, displays, and live read',
@@ -116,10 +130,13 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
     }
   }
 
-  const allowedApps = allApps ? undefined : hasAppFlag ? apps : parseAllowedAppsEnv();
+  const allowedApps = allApps ? undefined : hasAppFlag ? apps : parseAppListEnv('COMPUTAH_ALLOWED_APPS');
+  const deniedApps = hasDenyFlag ? denied : parseAppListEnv('COMPUTAH_DENY_APPS');
   return {
     transport,
     ...(allowedApps !== undefined ? { allowedApps } : {}),
+    ...(deniedApps !== undefined ? { deniedApps } : {}),
+    ...(scrubCards ? { scrubCards: true } : {}),
     ...(helperPath !== undefined ? { helperPath } : {}),
     printManifest,
     doctor,
@@ -252,6 +269,8 @@ async function main() {
   }
   const server = await createComputerMcpServer({
     ...(args.allowedApps !== undefined ? { allowedApps: args.allowedApps } : {}),
+    ...(args.deniedApps !== undefined ? { deniedApps: args.deniedApps } : {}),
+    ...(args.scrubCards ? { scrubCards: true } : {}),
     ...(args.helperPath !== undefined ? { helperPath: args.helperPath } : {}),
   });
 

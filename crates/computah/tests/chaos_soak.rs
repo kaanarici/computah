@@ -460,7 +460,7 @@ impl Scratch {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let nonce = check(SystemTime::now().duration_since(UNIX_EPOCH)).as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "lumen-chaos-{}-{nonce}-{}",
+            "computah-chaos-{}-{nonce}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Relaxed)
         ));
@@ -973,7 +973,7 @@ impl Standalone {
     fn spawn(home: &Path, args: &[&str]) -> Self {
         #[allow(clippy::disallowed_methods, reason = "optional cross-compiled test binary override")]
         let bin = std::env::var("COMPUTAH_TEST_BIN")
-            .or_else(|_| std::env::var("LUMEN_TEST_BIN"))
+            .or_else(|_| std::env::var("COMPUTAH_TEST_BIN"))
             .unwrap_or_else(|_| env!("CARGO_BIN_EXE_computah").to_string());
         let mut child = check(
             Command::new(bin)

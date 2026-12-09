@@ -164,7 +164,7 @@ impl SurfaceDriver for MenuAndSurfaceDriver {
                 bounds: Rect { x: 100.0, y: 100.0, width: 800.0, height: 600.0 },
                 nodes: vec![
                     AxNode { children: vec![2, 3, 4, 5, 6, 7], ..ax_node(1, None, 0, "AXMenuBar", "Menu Bar") },
-                    menu_item(2, "Quit Notes", Some("Super_L+Q")),
+                    menu_item(2, "Lock Screen", Some("Control_L+Super_L+Q")),
                     menu_item(3, "Copy", None),
                     menu_item(4, "Empty Trash", None),
                     menu_item(5, "Custom Action", Some("Super_L+V")),

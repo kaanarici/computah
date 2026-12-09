@@ -11,16 +11,14 @@ function makeFakeApp(id: string, name: string): AppInfo {
   return { id, name, signer: 'test', running: true };
 }
 
-test('safety parity: blocked apps cover password managers and system security', () => {
+test('safety parity: blocked apps cover password managers and OS auth/lock prompts (not System Settings)', () => {
   for (const app of [
     makeFakeApp('com.apple.keychainaccess', 'Keychain Access'),
     makeFakeApp('Keychain Access', 'Keychain Access'),
     makeFakeApp('com.apple.Passwords', 'Passwords'),
-    makeFakeApp('com.apple.systempreferences', 'System Settings'),
     makeFakeApp('com.1password.1password', '1Password'),
     makeFakeApp('com.bitwarden.desktop', 'Bitwarden'),
     makeFakeApp('SecurityAgent', 'SecurityAgent'),
-    makeFakeApp('SystemSettings.exe', 'Settings'),
     makeFakeApp('consent.exe', 'Consent UI'),
     makeFakeApp('gnome-keyring', 'GNOME Keyring'),
     makeFakeApp('gnome-keyring#1234', 'GNOME Keyring'),
@@ -30,6 +28,8 @@ test('safety parity: blocked apps cover password managers and system security', 
   ]) {
     assert.ok(blocked(app), `expected ${app.id} to be blocked`);
   }
+  assert.equal(blocked(makeFakeApp('com.apple.systempreferences', 'System Settings')), undefined);
+  assert.equal(blocked(makeFakeApp('SystemSettings.exe', 'Settings')), undefined);
   assert.equal(blocked(makeFakeApp('com.apple.TextEdit', 'TextEdit')), undefined);
   assert.equal(blocked(makeFakeApp('com.google.Chrome', 'Google Chrome')), undefined);
   assert.equal(blocked(makeFakeApp('lighthouse-desk#1001', 'Copperfield Mail')), undefined);
@@ -47,11 +47,13 @@ test('safety parity: person-tier fields refuse password, OTP, CVV, and payment i
   assert.equal(classify(app, { role: 'text_field', label: 'Search query', secure: false, sensitive: false }, 'type').tier, 'free');
 });
 
-test('safety parity: destructive chords always refused; clipboard chords refused only in background', () => {
-  for (const chord of ['cmd+q', 'cmd+tab', 'cmd+space', 'alt+f4', 'ctrl+alt+delete']) {
+test('safety parity: OS lock/session chords always refused; app quit allowed; clipboard chords refused only in background', () => {
+  for (const chord of ['ctrl+cmd+q', 'cmd+tab', 'cmd+space', 'ctrl+alt+delete']) {
     assert.ok(keyRefused(chord, false), `expected ${chord} refused in background`);
     assert.ok(keyRefused(chord, true), `expected ${chord} refused in foreground`);
   }
+  assert.equal(keyRefused('cmd+q', false), undefined);
+  assert.equal(keyRefused('alt+f4', false), undefined);
   for (const chord of ['cmd+c', 'cmd+x', 'cmd+v', 'Command+V']) {
     assert.ok(keyRefused(chord, false, 'darwin'), `expected ${chord} refused in background on darwin`);
     assert.equal(keyRefused(chord, true, 'darwin'), undefined, `expected ${chord} allowed in foreground`);

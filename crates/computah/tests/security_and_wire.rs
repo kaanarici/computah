@@ -21,7 +21,7 @@ fn security_guards_block_apps_passwords_secure_input_lock_chords_and_titlebar() 
     let driver = HarnessDriver::new();
     let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
 
-    for blocked_id in ["com.1password.1password", "app.lumen.desktop"] {
+    for blocked_id in ["com.1password.1password", "com.apple.keychainaccess"] {
         let err = engine
             .start(&StartRequest {
                 session_id: "s".to_string(),
@@ -79,7 +79,7 @@ fn security_guards_block_apps_passwords_secure_input_lock_chords_and_titlebar() 
         permission_fingerprint: None,
         delivery_mode: None,
         tool_call_id: None,
-        kind: ActionKind::PressKey { chord: "Super_L+q".to_string(), target: None },
+        kind: ActionKind::PressKey { chord: "Control_L+Super_L+q".to_string(), target: None },
     });
     assert_eq!(r_chord.effect.refusal_code(), Some(RefusalCode::BlockedKeyChord));
 

@@ -2,7 +2,7 @@ type Sandbox = import('@earendil-works/pi-codemode').CodemodeSandbox;
 type SandboxOptions = ConstructorParameters<typeof import('@earendil-works/pi-codemode').CodemodeSandbox>[0];
 type ExecuteOptions = Parameters<Sandbox['execute']>[1];
 
-export async function createLumenCodeModeSandbox(
+export async function createCodeModeSandbox(
   { namespaces: _namespaces, ...options }: SandboxOptions & { readonly namespaces?: readonly 'computer'[] },
 ): Promise<Sandbox> {
   const [{ loadQuickJSWasm }, { InlineCodemodeSandbox }, { CODE_MODE_MEMORY_LIMIT_BYTES, prepareCodeModeScript }] =

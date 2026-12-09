@@ -2,8 +2,8 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import assert from 'node:assert/strict';
 
-const BINARY = process.env.COMPUTAH_HELPER_BIN || process.env.LUMEN_HELPER_BIN || './target/release/computah';
-const LOCK = process.env.COMPUTAH_E2E_LOCK || process.env.LUMEN_E2E_LOCK || '/tmp/computah-ci-linux-fg.lock';
+const BINARY = process.env.COMPUTAH_HELPER_BIN || './target/release/computah';
+const LOCK = process.env.COMPUTAH_E2E_LOCK || '/tmp/computah-ci-linux-fg.lock';
 
 function startHelper(tag) {
   const proc = spawn(BINARY, [], {

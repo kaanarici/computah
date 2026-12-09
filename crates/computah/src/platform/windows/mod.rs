@@ -159,7 +159,7 @@ impl EscapeMonitor {
         let thread_state = Arc::clone(&state);
         let (tx, rx) = mpsc::sync_channel::<Result<u32, String>>(1);
         let handle = thread::Builder::new()
-            .name("lumen-win-escape-hook".to_string())
+            .name("computah-win-escape-hook".to_string())
             .spawn(move || {
                 // Force creation of this thread's message queue before signaling ready.
                 let mut msg = MSG::default();
@@ -206,7 +206,7 @@ impl EscapeMonitor {
                     if let Some(cb) = on_escape {
                         let fg_id = thread_state.foreground_id.clone();
                         // Run callback on a fresh thread so `leave_foreground` can join cleanly without deadlock.
-                        drop(thread::Builder::new().name("lumen-win-escape-cb".to_string()).spawn(move || cb(fg_id)));
+                        drop(thread::Builder::new().name("computah-win-escape-cb".to_string()).spawn(move || cb(fg_id)));
                     }
                 }
             })

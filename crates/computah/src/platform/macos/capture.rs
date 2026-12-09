@@ -993,8 +993,8 @@ mod tests {
         assert!(!is_selectable_cg_window("", false, 1.0, Rect { x: 0.0, y: 669.0, width: 64.0, height: 64.0 }));
         // Real minimized user window (larger than 64x64 or titled)
         assert!(is_selectable_cg_window("", false, 1.0, Rect { x: 0.0, y: 0.0, width: 1440.0, height: 900.0 }));
-        assert!(is_selectable_cg_window("Lumen", false, 1.0, Rect { x: 0.0, y: 0.0, width: 64.0, height: 64.0 }));
+        assert!(is_selectable_cg_window("DemoApp", false, 1.0, Rect { x: 0.0, y: 0.0, width: 64.0, height: 64.0 }));
         // Real visible window
-        assert!(is_selectable_cg_window("Lumen", true, 1.0, Rect { x: 120.0, y: 60.0, width: 1440.0, height: 900.0 }));
+        assert!(is_selectable_cg_window("DemoApp", true, 1.0, Rect { x: 120.0, y: 60.0, width: 1440.0, height: 900.0 }));
     }
 }

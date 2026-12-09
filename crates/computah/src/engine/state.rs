@@ -79,7 +79,7 @@ impl EngineInner {
             *guard = Some((foreground_id.clone(), Arc::clone(&cancel)));
         }
         let weak = Arc::downgrade(self);
-        drop(thread::Builder::new().name("lumen-cu-fg-watchdog".to_string()).spawn(move || {
+        drop(thread::Builder::new().name("computah-fg-watchdog".to_string()).spawn(move || {
             let (lock, cvar) = &*cancel;
             let Ok(guard) = lock.lock() else {
                 return;

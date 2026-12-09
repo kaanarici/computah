@@ -144,8 +144,8 @@ impl HarnessDriver {
                     hidden: false,
                 },
                 AppInfo {
-                    app_id: "app.lumen.desktop".to_string(),
-                    name: "Lumen".to_string(),
+                    app_id: "com.apple.keychainaccess".to_string(),
+                    name: "Keychain Access".to_string(),
                     pid: 5003,
                     bundle_path: None,
                     code_identity: None,

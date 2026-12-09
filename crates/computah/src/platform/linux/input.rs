@@ -1424,7 +1424,7 @@ impl ClipboardRestoreHolder {
         let ready_clone = Arc::clone(&ready);
 
         let handle = thread::Builder::new()
-            .name("lumen-cu-clip-restore".to_string())
+            .name("computah-clip-restore".to_string())
             .spawn(move || {
                 struct DoneSignal(Arc<(Mutex<bool>, Condvar)>);
                 impl Drop for DoneSignal {

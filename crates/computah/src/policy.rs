@@ -26,15 +26,11 @@ pub struct PolicyVerdict {
 }
 
 const BLOCKED_PREFIXES: &[(&str, &str)] = &[
-    ("app.lumen.", "Lumen itself cannot be controlled by the agent"),
-    ("dev.lumen.", "Lumen itself cannot be controlled by the agent"),
     ("com.1password.", "password manager"),
     ("com.agilebits.", "password manager"),
     ("com.bitwarden.", "password manager"),
     ("com.lastpass.", "password manager"),
     ("com.dashlane.", "password manager"),
-    ("com.apple.systempreferences", "system settings and security"),
-    ("com.apple.systemsettings", "system settings and security"),
     ("com.apple.securityagent", "system security prompt"),
     ("com.apple.coreautha", "system authentication prompt"),
     ("com.apple.authorizationhost", "system authorization prompt"),
@@ -43,8 +39,6 @@ const BLOCKED_PREFIXES: &[(&str, &str)] = &[
     ("com.apple.passbookuiservice", "system payment authentication"),
     ("com.apple.tcc.", "system privacy permission prompt"),
     ("com.apple.security.", "system security service"),
-    ("com.apple.settings", "system settings and security"),
-    ("com.apple.diskutility", "system disk administration"),
     ("me.proton.pass.", "password manager"),
     ("com.nordpass.", "password manager"),
     ("com.mcguill.strongbox.", "password manager"),
@@ -66,8 +60,6 @@ const BLOCKED_EXACT: &[(&str, &str)] = &[
     ("keychainaccess", "password manager"),
     ("passwords", "password manager"),
     ("computah", "Computah itself cannot be controlled by the agent"),
-    ("lumen", "Lumen itself cannot be controlled by the agent"),
-    ("lumen-computer", "Lumen itself cannot be controlled by the agent"),
     // Cross-OS password managers & OS auth/security prompts (macOS / Windows / Linux)
     ("org.keepassxc.keepassxc", "password manager"),
     ("keepassxc", "password manager"),
@@ -82,7 +74,6 @@ const BLOCKED_EXACT: &[(&str, &str)] = &[
     ("credentialuibroker", "system authentication prompt"),
     ("logonui", "system login window"),
     ("lockapp", "system lock screen"),
-    ("systemsettings", "system settings and security"),
     ("polkit-gnome-authentication-agent-1", "system authentication prompt"),
     ("polkit-kde-authentication-agent-1", "system authentication prompt"),
     ("gnome-keyring", "password manager"),
@@ -167,7 +158,6 @@ const SENSITIVE_FIELD_PATTERNS: &[&str] = &[
 ];
 
 const BLOCKED_CHORDS: &[&str] = &[
-    "cmd+q",
     "ctrl+cmd+q",
     "shift+cmd+q",
     "alt+shift+cmd+q",
@@ -175,7 +165,6 @@ const BLOCKED_CHORDS: &[&str] = &[
     "cmd+tab",
     "cmd+space",
     "ctrl+cmd+power",
-    "alt+f4",
     "ctrl+alt+delete",
     // Finder Empty Trash / Delete Immediately chords stay globally refused.
     "shift+cmd+backspace",
@@ -314,7 +303,6 @@ pub fn is_apple_menu_label(label: &str) -> bool {
 const BLOCKED_MENU_EXACT: &[&str] = &[
     "apple",
     "\u{f8ff}",
-    "quit",
     "force quit",
     "log out",
     "lock screen",
@@ -327,7 +315,7 @@ const BLOCKED_MENU_EXACT: &[&str] = &[
     "delete immediately",
 ];
 
-const BLOCKED_MENU_PREFIXES: &[&str] = &["quit ", "force quit ", "log out ", "restart ", "shut down "];
+const BLOCKED_MENU_PREFIXES: &[&str] = &["force quit ", "log out ", "restart ", "shut down "];
 
 const BLOCKED_BG_MENU_EXACT: &[&str] = &[
     "copy",

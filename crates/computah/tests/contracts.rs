@@ -140,7 +140,7 @@ fn non_replayable_write_failure_refuses_input_and_atomic_journal_persists() -> R
     assert!(refused.non_replayable_id.is_none());
     assert_eq!(driver.dispatched(), 0);
 
-    let tmp_dir: PathBuf = std::env::temp_dir().join(format!("lumen-cu-journal-test-{}", std::process::id()));
+    let tmp_dir: PathBuf = std::env::temp_dir().join(format!("computah-journal-test-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&tmp_dir));
     let journal = Arc::new(AtomicFileJournal::new(tmp_dir.clone()));
     let good_engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>, journal);

@@ -167,7 +167,7 @@ export class Driver extends Context.Service<
     readonly act: (app: string, step: Step, meta?: CallMeta) => Effect.Effect<ActionOutcome, DriverError>;
     readonly screenshot: (app: string, meta?: CallMeta) => Effect.Effect<Shot, DriverError>;
   }
->()('lumen/computer-use/Driver') {}
+>()('computah/Driver') {}
 
 const none = () => Effect.fail(new DriverError({ message: 'no desktop driver is installed in this build' }));
 

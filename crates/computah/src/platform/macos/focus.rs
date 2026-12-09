@@ -275,7 +275,7 @@ impl BackgroundFocusScope {
         let target_pid = self.target_pid;
         let target_window_id = self.target_window_id;
         let handle = thread::Builder::new()
-            .name("lumen-cu-popup-zguard".to_string())
+            .name("computah-popup-zguard".to_string())
             .spawn(move || {
                 while !stop_bg.load(Ordering::Acquire) {
                     if shared.user_took_over.load(Ordering::Acquire) {

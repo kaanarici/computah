@@ -119,7 +119,7 @@ extern "C" fn stream_did_stop_with_error(
     };
     // Off the SCK callback queue: detach this exact stream's slot, revoke the lease BEFORE waiting
     // up to 500 ms for native SCStream teardown on "Stop Sharing" (`-3817`), then stop the stream.
-    drop(thread::Builder::new().name("lumen-cu-share-stop".to_string()).spawn(move || {
+    drop(thread::Builder::new().name("computah-share-stop".to_string()).spawn(move || {
         let freed = entry.slots.upgrade().and_then(|slots| {
             let mut guard = slots.lock().ok()?;
             let ours = guard.get(&entry.lease_id).is_some_and(|slot| Arc::ptr_eq(&slot.cancelled, &entry.token));
@@ -145,7 +145,7 @@ fn sharing_delegate_class() -> Option<*mut c_void> {
             let Some(super_cls) = objc_class("NSObject") else {
                 return 0;
             };
-            let Ok(name) = CString::new("LumenSharingStreamDelegate") else {
+            let Ok(name) = CString::new("ComputahSharingStreamDelegate") else {
                 return 0;
             };
             let existing = objc_getClass(name.as_ptr());
@@ -246,7 +246,7 @@ impl SharingIndicatorManager {
         let streams = Arc::clone(&self.streams);
         let on_stopped = Arc::clone(&self.on_stopped);
 
-        drop(thread::Builder::new().name("lumen-cu-indicator".to_string()).spawn(move || {
+        drop(thread::Builder::new().name("computah-indicator".to_string()).spawn(move || {
             if cancelled.load(Ordering::Acquire) {
                 return;
             }

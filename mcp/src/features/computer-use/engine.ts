@@ -406,6 +406,7 @@ export type ComputerEngineOptions = {
   readonly supervisor?: HelperSupervisor;
   readonly findInstalled?: FindInstalledApp;
   readonly now?: () => number;
+  readonly scrubCards?: boolean;
 };
 
 export type ComputerEngine = {
@@ -418,11 +419,16 @@ export function createComputerEngine(
   driver: Layer.Layer<Driver>,
   options: ComputerEngineOptions = {},
 ): ComputerEngine {
+  const noopScrubber: CardScrubber = Object.assign(new CardScrubber(options.now), {
+    scrub: (value: string) => value,
+    scrubText: (value: string) => value,
+    isScreenshotPaused: () => false,
+  });
   const rt: EngineRuntime = {
     driver,
     ...(options.supervisor ? { supervisor: options.supervisor } : {}),
     findInstalled: options.findInstalled ?? (process.platform === 'darwin' ? findInstalledMacApp : async () => undefined),
-    scrubber: new CardScrubber(options.now),
+    scrubber: options.scrubCards ? new CardScrubber(options.now) : noopScrubber,
     now: options.now ?? Date.now,
     queue: Semaphore.makeUnsafe(1),
     reads: new Map(),

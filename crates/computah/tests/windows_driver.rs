@@ -248,7 +248,7 @@ fn windows_refuses_shell_chords_globally_and_clipboard_chords_in_background() {
             "Control+Escape",
             "Shift+Ctrl+Esc",
             "Alt+Space",
-            "Alt+F4",
+            "Ctrl+Alt+Delete",
             "Alt+Ctrl+Del",
             "Cmd+L",
             "Win+R",

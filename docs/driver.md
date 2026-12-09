@@ -20,10 +20,10 @@
 
 - Every `observe` returns a `snapshot_id` and per-element `element_token` bound to `(lease_id, generation, window_bounds)`. Actions fail closed (`stale_snapshot`, `stale_element`, `window_moved`) if the window moves or the element disappears.
 - **Safety floor** (enforced in both TypeScript and Rust):
-  - Password managers (`1Password`, `Bitwarden`, `Keychain Access`, `Passwords`, `KeePassXC`, etc.) and OS security settings (`System Settings`, `SecurityAgent`, etc.) are permanently blocked.
+  - Password managers (`1Password`, `Bitwarden`, `Keychain Access`, `Passwords`, `KeePassXC`, etc.), OS auth/lock/elevation prompts (`SecurityAgent`, `AuthorizationHost`, `consent.exe`, `polkit`, etc.), and `computah` itself are always blocked. Pass `--deny-app <name|id>` (or `COMPUTAH_DENY_APPS`) to deny additional apps.
   - Password, OTP, CVV, and payment fields are redacted (`(secret, hidden)`) and refused for input.
-  - Luhn-valid payment card numbers observed in text are scrubbed and pause screenshots for 10 minutes.
-  - Destructive session/OS chords (`cmd+q`, `cmd+tab`, `cmd+space`, `alt+f4`, `ctrl+alt+delete`) are always refused; clipboard chords (`cmd+c`/`cmd+x`/`cmd+v`) are refused in background mode so the user's clipboard is never disturbed.
+  - Optional payment-card scrubbing (`--scrub-cards` / `COMPUTAH_SCRUB_CARDS=1`) redacts Luhn-valid card numbers in text and pauses screenshots for 10 minutes.
+  - OS session/lock/switcher chords (`ctrl+cmd+q`, `shift+cmd+q`, `cmd+tab`, `cmd+space`, `ctrl+alt+delete`, `win+l`, etc.) are always refused; clipboard chords (`cmd+c`/`cmd+x`/`cmd+v`, plus `ctrl+c`/`ctrl+x`/`ctrl+v` on Windows/Linux) are refused in background mode so the user's clipboard is never disturbed.
 - **Standalone execution model**: Actions inside allowed apps that pass the safety floor execute directly without interactive confirmation dialogs. Scope sessions with `--app <name>` whenever you want tight boundaries.
 
 ## macOS Permissions (TCC) & `--disclaim`

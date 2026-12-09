@@ -239,14 +239,14 @@ impl NdjsonServer {
         let control = Arc::new(LiveControl::default());
         if let Some(wait) = wait_for_signal {
             let control = Arc::clone(&control);
-            thread::Builder::new().name("lumen-cu-signal".into()).spawn(move || {
+            thread::Builder::new().name("computah-signal".into()).spawn(move || {
                 wait();
                 control.request_stop(StopReason::Signal);
             })?;
         }
         let stdin_control = Arc::clone(&control);
         // A blocked process-stdin read owns no engine state and is deliberately not joined.
-        thread::Builder::new().name("lumen-cu-stdin".into()).spawn(move || {
+        thread::Builder::new().name("computah-stdin".into()).spawn(move || {
             let mut reader = input();
             while stdin_control.wait_for_input_slot() {
                 let line = read_bounded_line(&mut reader, MAX_NDJSON_LINE_BYTES);
@@ -277,7 +277,7 @@ impl NdjsonServer {
         let writer_control = Arc::clone(&control);
         let writer_done = Arc::new(Completion::default());
         let on_writer_exit = NotifyOnDrop(Arc::clone(&writer_done));
-        let writer_handle = thread::Builder::new().name("lumen-cu-writer".into()).spawn(move || {
+        let writer_handle = thread::Builder::new().name("computah-writer".into()).spawn(move || {
             let _done = on_writer_exit;
             let mut writer = writer;
             let result = catch_driver_panic(|| writer_queue.write_frames(&mut writer))
@@ -299,7 +299,7 @@ impl NdjsonServer {
         let worker_output = Arc::clone(&output);
         let worker_done = Arc::new(Completion::default());
         let on_worker_exit = NotifyOnDrop(Arc::clone(&worker_done));
-        let worker_handle = thread::Builder::new().name("lumen-cu-worker".into()).spawn(move || {
+        let worker_handle = thread::Builder::new().name("computah-worker".into()).spawn(move || {
             let _done = on_worker_exit;
             while let Ok(job) = data_rx.recv() {
                 if !worker_output.wait_for_data_slot(&job.in_flight.0.shutting_down) {
@@ -322,7 +322,7 @@ impl NdjsonServer {
         let monitor_server = Arc::clone(&server);
         let monitor_done = Arc::new(Completion::default());
         let on_monitor_exit = NotifyOnDrop(Arc::clone(&monitor_done));
-        let monitor = thread::Builder::new().name("lumen-cu-monitor".into()).spawn(move || {
+        let monitor = thread::Builder::new().name("computah-monitor".into()).spawn(move || {
             let _done = on_monitor_exit;
             monitor_server.monitor(&monitor_control);
         });

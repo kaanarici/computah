@@ -72,7 +72,7 @@ fn live_macos_self_test_snake_case_disclaim_and_nonzero_cli_exit() -> Result<(),
 
     let spoofed = Command::new(bin_path())
         .env("COMPUTAH_DISCLAIMED", "1")
-        .env("LUMEN_COMPUTER_DISCLAIMED", "1")
+        .env("COMPUTAH_DISCLAIMED", "1")
         .arg("--self-test")
         .output()
         .map_err(|e| format!("failed to run spoofed --self-test: {e}"))?;
@@ -628,7 +628,7 @@ fn live_macos_skylight_vs_sck_capture_ax_20_vs_22_and_zero_focus_steal_benchmark
 
 #[test]
 fn live_macos_ndjson_stdio_fast_apps_and_shutdown() -> Result<(), String> {
-    let journal_dir = std::env::temp_dir().join(format!("lumen-cu-live-ndjson-{}", std::process::id()));
+    let journal_dir = std::env::temp_dir().join(format!("computah-live-ndjson-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&journal_dir));
 
     let mut child = Command::new(bin_path())

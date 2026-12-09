@@ -4,8 +4,8 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import assert from 'node:assert/strict';
 
-const BINARY = process.env.COMPUTAH_HELPER_BIN || process.env.LUMEN_HELPER_BIN || '.\\target\\release\\computah.exe';
-const LOCK = process.env.COMPUTAH_E2E_LOCK || process.env.LUMEN_E2E_LOCK || join(tmpdir(), 'computah-ci-win-fg.lock');
+const BINARY = process.env.COMPUTAH_HELPER_BIN || '.\\target\\release\\computah.exe';
+const LOCK = process.env.COMPUTAH_E2E_LOCK || join(tmpdir(), 'computah-ci-win-fg.lock');
 
 function startHelper(tag) {
   const proc = spawn(BINARY, [], {

@@ -29,7 +29,7 @@ Supported methods: `health`, `status`, `displays`, `apps`, `windows`, `start`, `
 
 ## Environment Variables
 
-Read once at startup (`StartupEnv::capture` in `src/platform/mod.rs`; legacy `LUMEN_COMPUTER_*` aliases are also accepted):
+Read once at startup (`StartupEnv::capture` in `src/platform/mod.rs`):
 
 - `COMPUTAH_JOURNAL_DIR`: override write-ahead journal directory.
 - `COMPUTAH_FOREGROUND_LOCK`: override cross-agent foreground lockfile path.

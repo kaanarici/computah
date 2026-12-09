@@ -759,9 +759,9 @@ mod tests {
 
     #[test]
     fn blocked_virtual_key_beats_benign_printable_cmd_char() {
-        // CmdChar = "a" (benign), CmdVirtualKey = 0x0C (ANSI 'q'), mods = 0 (Cmd+Q)
-        let selected = select_menu_shortcut("AXMenuItem", Some("a"), Some(0), Some(0x0C), None);
-        assert_eq!(selected.as_deref(), Some("Super_L+q"));
+        // CmdChar = "a" (benign), CmdVirtualKey = 0x0C (ANSI 'q'), mods = 4 (Control+Cmd+Q = Lock Screen)
+        let selected = select_menu_shortcut("AXMenuItem", Some("a"), Some(4), Some(0x0C), None);
+        assert_eq!(selected.as_deref(), Some("Control_L+Super_L+q"));
         // Globally blocked Empty Trash (shift+cmd+backspace, vk=0x33, mods=1) beats clipboard-only shift+cmd+v
         let trash = select_menu_shortcut("AXMenuItem", Some("v"), Some(1), Some(0x33), None);
         assert_eq!(trash.as_deref(), Some("Shift_L+Super_L+backspace"));

@@ -587,7 +587,7 @@ if sys.argv[1] == 'occluder':
     win = Gtk.Window(title='Occluder')
     win.set_default_size(w, h); win.add(solid(0, 0, 1)); win.move(x, y); win.show_all()
 else:
-    win = Gtk.Window(title='Lumen Linux E2E')
+    win = Gtk.Window(title='Computah Linux E2E')
     win.set_default_size(600, 420); win.move(20, 20)
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4); box.set_margin_top(40)
     btn = Gtk.Button(label='Press Me'); btn.connect('clicked', lambda b: out('CLICKED'))
@@ -780,7 +780,7 @@ Gtk.main()
         let deadline = Instant::now() + Duration::from_secs(10);
         let window = loop {
             let windows = driver.list_windows(Some(pid)).map_err(|e| e.message)?;
-            if let Some(w) = windows.iter().find(|w| w.title == "Lumen Linux E2E") {
+            if let Some(w) = windows.iter().find(|w| w.title == "Computah Linux E2E") {
                 break w.clone();
             }
             if Instant::now() > deadline {
@@ -941,7 +941,7 @@ Gtk.main()
                 max_duration_ms: None,
             })
             .map_err(|e| format!("foreground: {e:?}"))?;
-        let text = "Hi Lumen é€";
+        let text = "Hi Computah é€";
         let eff =
             s.act(DeliveryMode::Foreground, ActionKind::TypeText { text: text.into(), target: Some(target(&entry)) })?;
         assert!(
@@ -1339,7 +1339,7 @@ Gtk.main()
         // Canonical symlink target enforcement: symlink with benign name pointing to a blocked binary
         // (`keepassxc`) or disallowed wrapper (`python3`) MUST be refused before spawning!
         use std::os::unix::fs::{PermissionsExt, symlink};
-        let unique = format!("lumen-exec-test-{}-{}", std::process::id(), Instant::now().elapsed().as_nanos());
+        let unique = format!("computah-exec-test-{}-{}", std::process::id(), Instant::now().elapsed().as_nanos());
         let tmp = std::env::temp_dir().join(unique);
         std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
         let make_exec = |name: &str| -> Result<std::path::PathBuf, String> {
@@ -1350,7 +1350,7 @@ Gtk.main()
         };
         let keepass = make_exec("keepassxc")?;
         let py = make_exec("python3.12")?;
-        let good = make_exec("lumen-safe-tool")?;
+        let good = make_exec("computah-safe-tool")?;
 
         let link_kp = tmp.join("innocent-notes");
         symlink(&keepass, &link_kp).map_err(|e| e.to_string())?;
@@ -1366,11 +1366,11 @@ Gtk.main()
 
         // Relative path refused; bare name outside trusted dirs refused; benign binary resolves canonically.
         assert_eq!(
-            resolve_and_verify_executable_in_dirs("./lumen-safe-tool", &trusted).err().and_then(|e| e.refusal),
+            resolve_and_verify_executable_in_dirs("./computah-safe-tool", &trusted).err().and_then(|e| e.refusal),
             Some(RefusalCode::InvalidAction)
         );
-        assert!(resolve_and_verify_executable_in_dirs("lumen-safe-tool", &[]).is_err());
-        let ok = resolve_and_verify_executable_in_dirs("lumen-safe-tool", &trusted).map_err(|e| e.message)?;
+        assert!(resolve_and_verify_executable_in_dirs("computah-safe-tool", &[]).is_err());
+        let ok = resolve_and_verify_executable_in_dirs("computah-safe-tool", &trusted).map_err(|e| e.message)?;
         assert_eq!(ok, std::fs::canonicalize(&good).map_err(|e| e.to_string())?);
 
         drop(std::fs::remove_dir_all(&tmp));
@@ -1428,7 +1428,7 @@ Gtk.main()
     #[test]
     fn dbus_connect_deadline_bounds_stalled_unix_socket() -> TestResult {
         use std::os::unix::net::UnixListener;
-        let sock_path = std::env::temp_dir().join(format!("lumen-stalled-dbus-{}.sock", std::process::id()));
+        let sock_path = std::env::temp_dir().join(format!("computah-stalled-dbus-{}.sock", std::process::id()));
         drop(std::fs::remove_file(&sock_path));
         let listener = UnixListener::bind(&sock_path).map_err(|e| e.to_string())?;
         // Accept one connection and hold it open silently (simulating a wedged dbus-daemon).

@@ -9,7 +9,7 @@ Agents read accessibility trees, click/type/scroll/select text, move windows acr
 Requires **Node.js 24+** and **Rust 1.89+** (prebuilt release binaries are configured in `.github/workflows/release.yml`).
 
 ```bash
-git clone https://github.com/kaanaricioglu/computah.git && cd computah
+git clone https://github.com/kaanarici/computah.git && cd computah
 cargo build --release
 (cd mcp && npm install && npm run build)
 ```
@@ -36,10 +36,11 @@ node mcp/dist/host/computer-use-mcp-cli.js install cursor --apply
 node mcp/dist/host/computer-use-mcp-cli.js install opencode --apply
 ```
 
-Scope a session to specific apps with repeatable `--app`:
+Scope a session to specific apps with repeatable `--app`, block additional apps with `--deny-app` (or `COMPUTAH_DENY_APPS`), or enable optional payment-card screenshot scrubbing with `--scrub-cards` (`COMPUTAH_SCRUB_CARDS=1`):
 
 ```bash
 node mcp/dist/host/computer-use-mcp-cli.js --app Notes --app Calculator
+node mcp/dist/host/computer-use-mcp-cli.js --deny-app "System Settings" --scrub-cards
 ```
 
 Give your agent [SKILL.md](SKILL.md) as its operating guide.
@@ -112,10 +113,10 @@ All verification below was **self-run by the authors** on real OS environments (
 
 ## Safety Floor & Threat Model
 
-- **Always blocked apps**: Password managers (`1Password`, `Bitwarden`, `Keychain Access`, `Passwords`, `KeePassXC`, `LastPass`, `Dashlane`, `Proton Pass`, `gnome-keyring`, etc.), OS security settings (`System Settings`, `SystemSettings.exe`, `consent.exe`, `SecurityAgent`, `AuthorizationHost`, etc.), and `computah` itself.
+- **Always blocked apps**: Password managers (`1Password`, `Bitwarden`, `Keychain Access`, `Passwords`, `KeePassXC`, `LastPass`, `Dashlane`, `Proton Pass`, `gnome-keyring`, etc.), OS authentication/lock/elevation prompts (`SecurityAgent`, `AuthorizationHost`, `consent.exe`, `CredentialUIBroker`, `polkit`, etc.), and `computah` itself. Add extra app blocks with repeatable `--deny-app <name|id>` or `COMPUTAH_DENY_APPS`.
 - **Always blocked fields**: Password, passcode, PIN, OTP/verification code, CVV, credit card, and secret/API key inputs are redacted (`(secret, hidden)`) and refused for input.
-- **Payment card scrubbing**: Luhn-valid 12–19 digit payment card numbers observed in text are redacted (`[redacted card]`) and pause screenshots for 10 minutes.
-- **Blocked key chords**: Destructive OS/session shortcuts (`cmd+q`, `cmd+tab`, `cmd+space`, `alt+f4`, `ctrl+alt+delete`, etc.) are always blocked. Clipboard shortcuts (`cmd+c`/`cmd+x`/`cmd+v` on all platforms, plus `ctrl+c`/`ctrl+x`/`ctrl+v` on Windows and Linux; `ctrl+c` stays allowed on macOS) are blocked in background mode so your clipboard is never disturbed.
+- **Optional payment card scrubbing**: Pass `--scrub-cards` (or `COMPUTAH_SCRUB_CARDS=1`) to redact Luhn-valid 12–19 digit card numbers (`[redacted card]`) and pause screenshots for 10 minutes when a card number appears in text.
+- **Blocked key chords**: OS session/lock/switcher shortcuts (`ctrl+cmd+q`, `shift+cmd+q`, `cmd+tab`, `cmd+space`, `ctrl+alt+delete`, `win+l`, etc.) are always blocked. Clipboard shortcuts (`cmd+c`/`cmd+x`/`cmd+v` on all platforms, plus `ctrl+c`/`ctrl+x`/`ctrl+v` on Windows and Linux; `ctrl+c` stays allowed on macOS) are blocked in background mode so your clipboard is never disturbed.
 - **Snapshot pinning**: Every element ref and screenshot coordinate is pinned to `(lease_id, snapshot_id, generation, window_bounds)` and fails closed if the window moves or changes underneath.
 - **Direct execution in scope**: In standalone MCP mode, actions inside allowed apps that pass the safety floor execute directly without interactive confirmation prompts. Use `--app <name>` to restrict sessions to only the apps you want an agent to touch.
 

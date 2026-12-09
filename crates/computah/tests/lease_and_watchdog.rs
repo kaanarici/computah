@@ -391,7 +391,7 @@ fn regression_blocklist_non_app_binaries_signing_ids_and_privacy_filters() -> Re
         assert!(blocked_app_reason(id).is_some(), "expected {id} to be blocked");
     }
     for allowed in ["WindowsTerminal.exe", "com.google.Chrome", "com.apple.Terminal", "com.microsoft.VSCode"] {
-        assert!(blocked_app_reason(allowed).is_none(), "expected {allowed} to be allowed under Lumen safety floor");
+        assert!(blocked_app_reason(allowed).is_none(), "expected {allowed} to be allowed under computah safety floor");
     }
 
     let disguised = AppInfo {
@@ -410,7 +410,7 @@ fn regression_blocklist_non_app_binaries_signing_ids_and_privacy_filters() -> Re
     let e = ComputerEngine::with_memory_journal(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
     let visible_apps = e.list_apps().map_err(|err| err.message)?;
     assert!(visible_apps.iter().all(|a| blocked_app_info_reason(a).is_none()));
-    assert!(!visible_apps.iter().any(|a| a.app_id.contains("1password") || a.app_id.contains("lumen")));
+    assert!(!visible_apps.iter().any(|a| a.app_id.contains("1password") || a.app_id.contains("keychainaccess")));
 
     let blocked_wins =
         e.list_windows(&WindowsRequest { pid: Some(5002), ..WindowsRequest::default() }).map_err(|err| err.message)?;

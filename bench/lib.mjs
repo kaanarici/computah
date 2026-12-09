@@ -211,7 +211,7 @@ export function startMcpClient(extraArgs = []) {
       return rpc('initialize', {
         protocolVersion: '2025-06-18',
         capabilities: {},
-        clientInfo: { name: 'lumen-bench', version: '0.1.0' },
+        clientInfo: { name: 'computah-bench', version: '0.1.0' },
       });
     },
     async repl(code) {

@@ -378,7 +378,7 @@ impl MutationTap {
         };
 
         let handle = thread::Builder::new()
-            .name("lumen-cu-focus-guard".to_string())
+            .name("computah-focus-guard".to_string())
             .spawn(move || {
                 let ctx = Box::new(FocusTapContext {
                     self_pid,

@@ -36,4 +36,4 @@ For multi-step sessions over stdio NDJSON, spawn `computah` with no arguments an
 
 ## Safety floor
 
-Never try to bypass refused actions. Password managers, OS security settings, password/OTP/CVV fields, destructive chords (`cmd+q`, `alt+f4`), and background clipboard shortcuts are refused by the native driver.
+Never try to bypass refused actions. Password managers, OS authentication/lock/UAC prompts, password/OTP/CVV fields, OS lock/logout/switcher chords, and background clipboard shortcuts are refused by the native driver.

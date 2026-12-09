@@ -1230,7 +1230,7 @@ mod tests {
 
     #[test]
     fn reopened_journal_migrates_legacy_and_discards_only_uncommitted_tail() -> Result<(), String> {
-        let dir = TempJournal(std::env::temp_dir().join(format!("lumen-journal-test-{}", generate_boot_id())));
+        let dir = TempJournal(std::env::temp_dir().join(format!("computah-journal-test-{}", generate_boot_id())));
         fs::create_dir(&dir.0).map_err(|e| e.to_string())?;
         let mut marker = NonReplayableMarker {
             marker_id: "legacy".into(),
@@ -1280,7 +1280,7 @@ mod tests {
 
     #[test]
     fn journal_retention_is_bounded_and_durable_across_reopen() -> Result<(), String> {
-        let dir = TempJournal(std::env::temp_dir().join(format!("lumen-journal-test-{}", generate_boot_id())));
+        let dir = TempJournal(std::env::temp_dir().join(format!("computah-journal-test-{}", generate_boot_id())));
         let journal = AtomicFileJournal::new(dir.0.clone());
         let mut marker = NonReplayableMarker {
             marker_id: String::new(),

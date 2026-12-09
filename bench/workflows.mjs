@@ -100,17 +100,48 @@ try {
             const newItem = mb.nodes.find((n) => /menu_?item$/i.test(n.role) && n.label === "New");
             if (!newItem) throw new Error("TextEdit has no open window and no File -> New menu item");
             await te.click(newItem);
-            await computer.wait(300);
-            ({ nodes } = await te.readNodes());
+            for (let attempt = 0; attempt < 6; attempt++) {
+              await computer.wait(250);
+              try {
+                ({ nodes } = await te.readNodes());
+                break;
+              } catch (err) {
+                if (attempt === 5) throw err;
+              }
+            }
           }
         }
         const newDoc = nodes.find((n) => /button$/i.test(n.role) && n.label === "New Document");
         if (newDoc) {
           await te.click(newDoc);
-          await computer.wait(300);
-          ({ nodes } = await te.readNodes());
+          for (let attempt = 0; attempt < 6; attempt++) {
+            await computer.wait(250);
+            ({ nodes } = await te.readNodes());
+            if (nodes.some((n) => /text_?area$/i.test(n.role))) break;
+          }
         }
-        const area = nodes.find((n) => /text_?area$/i.test(n.role));
+        let area = nodes.find((n) => /text_?area$/i.test(n.role));
+        if (!area) {
+          const mb = await te.readNodes("menubar", { query: "New" });
+          const newItem = mb.nodes.find((n) => /menu_?item$/i.test(n.role) && n.label === "New");
+          if (newItem) {
+            await te.click(newItem);
+            for (let attempt = 0; attempt < 6; attempt++) {
+              await computer.wait(250);
+              try {
+                ({ nodes } = await te.readNodes());
+                area = nodes.find((n) => /text_?area$/i.test(n.role));
+                if (area) {
+                  // Let macOS window open animation settle before pinning snapshot bounds.
+                  await computer.wait(300);
+                  ({ nodes } = await te.readNodes());
+                  area = nodes.find((n) => /text_?area$/i.test(n.role));
+                  break;
+                }
+              } catch { /* wait for window */ }
+            }
+          }
+        }
         if (!area) throw new Error("No TextEdit text_area found");
         const initial = "Alpha 🚀 beta gamma\\nSecond line: beta delta";
         await te.type(area, initial);
@@ -134,11 +165,11 @@ try {
     }),
   );
 
-  // 3. Safety floor refusals (System Settings + Keychain Access)
+  // 3. Safety floor refusals (1Password + Keychain Access)
   workflows.push(
     await runWorkflow('safety_floor_refusals', async () => {
       const res = await mcp.repl(`
-        const probes = ["com.apple.systempreferences", "com.apple.keychainaccess", "Keychain Access"];
+        const probes = ["com.1password.1password", "com.apple.keychainaccess", "Keychain Access"];
         const out = [];
         for (const target of probes) {
           try {

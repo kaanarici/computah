@@ -268,7 +268,7 @@ mod tests {
             let cls1 = objc_class("NSObject").ok_or("NSObject class missing")?;
             let cls2 = objc_class("NSObject").ok_or("NSObject class missing on second lookup")?;
             assert_eq!(cls1, cls2);
-            assert!(objc_class("LumenNonexistentClassForCacheTest").is_none());
+            assert!(objc_class("ComputahNonexistentClassForCacheTest").is_none());
 
             let sel1 = objc_sel("init").ok_or("init selector missing")?;
             let sel2 = objc_sel("init").ok_or("init selector missing on second lookup")?;

@@ -11,14 +11,14 @@ const BLOCKED: readonly [RegExp, string][] = [
     'a password manager',
   ],
   [
-    /^(com\.apple\.authenticationservices(?:\.|$)|com\.apple\.passbookuiservice$|com\.apple\.tcc(?:\.|$)|com\.apple\.systempreferences|com\.apple\.SystemSettings|com\.apple\.SecurityAgent|com\.apple\.CoreAuthA|com\.apple\.AuthorizationHost|com\.apple\.LocalAuthenticationUIAgent|com\.apple\.security\.|com\.apple\.Settings|com\.apple\.DiskUtility|com\.apple\.loginwindow$|com\.apple\.ScreenSaver\.Engine$)/i,
-    'system settings and security',
+    /^(com\.apple\.authenticationservices(?:\.|$)|com\.apple\.passbookuiservice$|com\.apple\.tcc(?:\.|$)|com\.apple\.SecurityAgent|com\.apple\.CoreAuthA|com\.apple\.AuthorizationHost|com\.apple\.LocalAuthenticationUIAgent|com\.apple\.security\.|com\.apple\.loginwindow$|com\.apple\.ScreenSaver\.Engine$)/i,
+    'system security and authentication',
   ],
   [
-    /^(securityagent|coreautha|authorizationhost|localauthenticationuiagent|authtrampoline|loginwindow|screensaverengine|consent|credentialuibroker|logonui|lockapp|systemsettings|polkit-gnome-authentication-agent-1|polkit-kde-authentication-agent-1)$/i,
-    'system settings and security',
+    /^(securityagent|coreautha|authorizationhost|localauthenticationuiagent|authtrampoline|loginwindow|screensaverengine|consent|credentialuibroker|logonui|lockapp|polkit-gnome-authentication-agent-1|polkit-kde-authentication-agent-1)$/i,
+    'system security and authentication',
   ],
-  [/^(computah|lumen-computer|lumen)$/i, 'the driver itself cannot be automated'],
+  [/^computah$/i, 'the driver itself cannot be automated'],
 ];
 
 /** Why an app is off limits, or undefined. */
@@ -49,7 +49,6 @@ export function classify(
 
 // Globally refused destructive session / OS chords; clipboard chords are refused in background mode only.
 const CHORDS = new Set([
-  'cmd+q',
   'ctrl+cmd+q',
   'shift+cmd+q',
   'alt+shift+cmd+q',
@@ -57,7 +56,6 @@ const CHORDS = new Set([
   'cmd+tab',
   'cmd+space',
   'ctrl+cmd+power',
-  'alt+f4',
   'ctrl+alt+delete',
   'shift+cmd+backspace',
   'shift+cmd+delete',

@@ -37,8 +37,7 @@ pub struct StartupEnv {
 impl StartupEnv {
     /// Capture process environment variables in one single startup boundary function.
     ///
-    /// Does NOT read spoofable test flags (`LUMEN_XVFB`, `LUMEN_WESTON_HEADLESS`,
-    /// `LUMEN_XCOMPOSITE`, `LUMEN_LIBEI`, or `LUMEN_COMPUTER_DISCLAIMED`).
+    /// Does NOT read spoofable test flags.
     #[must_use]
     #[allow(clippy::disallowed_methods, reason = "single startup environment boundary")]
     pub fn capture() -> Self {
@@ -48,19 +47,11 @@ impl StartupEnv {
         let xdg_current_desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
         let at_spi_bus_address = std::env::var("AT_SPI_BUS_ADDRESS").ok();
 
-        let first_env = |primary: &str, legacy: &str| {
-            std::env::var(primary)
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| std::env::var(legacy).ok().filter(|s| !s.trim().is_empty()))
-        };
-        let journal_dir = first_env("COMPUTAH_JOURNAL_DIR", "LUMEN_COMPUTER_JOURNAL_DIR").map(PathBuf::from);
-        let foreground_lock_path =
-            first_env("COMPUTAH_FOREGROUND_LOCK", "LUMEN_COMPUTER_FOREGROUND_LOCK").map(PathBuf::from);
-        let foreground_lock_wait_ms = first_env("COMPUTAH_FOREGROUND_WAIT_MS", "LUMEN_COMPUTER_FOREGROUND_WAIT_MS")
-            .and_then(|s| s.parse::<u64>().ok());
-        let idle_exit_secs =
-            first_env("COMPUTAH_IDLE_EXIT_SECS", "LUMEN_COMPUTER_IDLE_EXIT_SECS").and_then(|s| s.parse::<u64>().ok());
+        let non_empty = |key: &str| std::env::var(key).ok().filter(|s| !s.trim().is_empty());
+        let journal_dir = non_empty("COMPUTAH_JOURNAL_DIR").map(PathBuf::from);
+        let foreground_lock_path = non_empty("COMPUTAH_FOREGROUND_LOCK").map(PathBuf::from);
+        let foreground_lock_wait_ms = non_empty("COMPUTAH_FOREGROUND_WAIT_MS").and_then(|s| s.parse::<u64>().ok());
+        let idle_exit_secs = non_empty("COMPUTAH_IDLE_EXIT_SECS").and_then(|s| s.parse::<u64>().ok());
         let home_dir = std::env::var("HOME").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from);
         let xdg_state_home = std::env::var("XDG_STATE_HOME").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from);
         let local_app_data = std::env::var("LOCALAPPDATA").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from);

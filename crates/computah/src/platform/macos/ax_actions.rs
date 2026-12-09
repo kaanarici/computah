@@ -918,7 +918,7 @@ pub(super) fn perform_select_option(
         }
         if let Some(el_owned) = CfRef::retain_borrowed(el) {
             opener_thread = thread::Builder::new()
-                .name("lumen-cu-popup-open".to_string())
+                .name("computah-popup-open".to_string())
                 .spawn(move || {
                     for action_name in ["AXShowMenu", "AXPress"] {
                         let Some(cf_act) = cf_string(action_name) else {

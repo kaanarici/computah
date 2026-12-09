@@ -135,7 +135,7 @@ mod tests {
 
     fn unique_lock_path(tag: &str) -> std::path::PathBuf {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        std::env::temp_dir().join(format!("lumen-fg-lease-test-{tag}-{}-{nanos}.lock", std::process::id()))
+        std::env::temp_dir().join(format!("computah-fg-lease-test-{tag}-{}-{nanos}.lock", std::process::id()))
     }
 
     #[test]

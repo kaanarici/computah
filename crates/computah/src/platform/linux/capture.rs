@@ -319,6 +319,6 @@ pub(super) fn wayland_screencast_refusal(session: Option<&Connection>) -> Driver
     };
     DriverError::refused(
         RefusalCode::SurfaceIdentityUnproven,
-        format!("Wayland window capture refused: {detail}; Lumen never substitutes a cropped desktop grab"),
+        format!("Wayland window capture refused: {detail}; computah never substitutes a cropped desktop grab"),
     )
 }

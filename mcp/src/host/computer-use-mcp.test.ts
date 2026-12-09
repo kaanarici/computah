@@ -319,7 +319,7 @@ test('MCP computer-use adapter: serveStdio exposes only repl, forwards screensho
     jsonrpc: '2.0',
     id: 3,
     method: 'resources/read',
-    params: { uri: 'lumen://state/task' },
+    params: { uri: 'computah://state/task' },
   }))!;
   assert.equal(resRead.error?.code, -32002);
 
@@ -392,12 +392,12 @@ test('MCP computer-use adapter: serveStdio exposes only repl, forwards screensho
   }))!;
   assert.equal(passRes.result?.isError, true);
 
-  // Destructive cmd+q chord STILL refused by safety floor!
+  // Destructive OS lock chord STILL refused by safety floor!
   const quitRes = (await send({
     jsonrpc: '2.0',
     id: 9,
     method: 'tools/call',
-    params: { name: 'repl', arguments: { code: 'return await computer.getApp("SampleApp").press("cmd+q");' } },
+    params: { name: 'repl', arguments: { code: 'return await computer.getApp("SampleApp").press("ctrl+cmd+q");' } },
   }))!;
   assert.equal(quitRes.result?.isError, true);
 
@@ -512,7 +512,7 @@ test('computer-use-mcp-cli.ts --print-manifest emits exact deterministic manifes
   const replSpec = printed.tools[0]!;
   assert.match(replSpec.description, /readNodes\(/);
   assert.match(replSpec.description, /find\(/);
-  assert.match(printed.instructions, /readback: "full"/);
+  assert.match(printed.instructions, /background mode by default/i);
   assert.match(printed.instructions, /foreground\(\)/);
 
   const server = await createComputerMcpServer({

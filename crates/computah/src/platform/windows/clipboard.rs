@@ -205,7 +205,7 @@ extern "system" fn owner_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) ->
 
 fn make_owner(render: &Render<'_>) -> Option<HWND> {
     static REGISTERED: OnceLock<bool> = OnceLock::new();
-    let name = w!("LumenComputerPasteOwner");
+    let name = w!("ComputahPasteOwner");
     // SAFETY: Registers our process-local window class and creates a message-only window on this thread.
     unsafe {
         let module = GetModuleHandleW(PCWSTR::null());

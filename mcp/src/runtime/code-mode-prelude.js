@@ -13,13 +13,13 @@ const { computer } = (function (__tools) {
 
   function denyBlocked(label, prop) {
     if (typeof prop === "string" && BLOCKED.has(prop)) {
-      throw new TypeError("Blocked access to " + label + "." + prop + " on Lumen code mode helper.");
+      throw new TypeError("Blocked access to " + label + "." + prop + " on code mode helper.");
     }
   }
 
   function readonlyTrap(label) {
     return () => {
-      throw new TypeError(label + " is a frozen read-only Lumen code mode helper.");
+      throw new TypeError(label + " is a frozen read-only code mode helper.");
     };
   }
 
@@ -93,7 +93,7 @@ const { computer } = (function (__tools) {
 
   function callTool(name, args) {
     if (!(name in __tools)) {
-      throw new TypeError("Lumen tool \"" + name + "\" is not available in this chat.");
+      throw new TypeError("Tool \"" + name + "\" is not available in this session.");
     }
     return __tools[name](args === undefined ? {} : args);
   }

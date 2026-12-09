@@ -248,7 +248,7 @@ fn connect_with_timeout(
     }
     let flag = Arc::clone(in_flight);
     let (tx, rx) = mpsc::sync_channel(1);
-    let spawned = thread::Builder::new().name("lumen-cu-dbus-conn".to_string()).spawn(move || {
+    let spawned = thread::Builder::new().name("computah-dbus-conn".to_string()).spawn(move || {
         let res = connect();
         flag.store(false, Ordering::Release);
         drop(tx.send(res));

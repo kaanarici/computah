@@ -251,7 +251,7 @@ test('Radar canonical NDJSON schema: structured errors, async push events, --sel
   assert.equal(parseHelperPushEvent({ type: 'result', request_id: 'req-1', ok: true }), undefined);
 
   // 3. Packaged binary discovery (Zero-Ambient-Binary Law: no env var required, no ambient PATH).
-  const dir = mkdtempSync(join(tmpdir(), 'lumen-helper-discover-'));
+  const dir = mkdtempSync(join(tmpdir(), 'computah-helper-discover-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const serviceDir = join(dir, 'service-dist');
   const bundledBin = join(serviceDir, 'Computah.app', 'Contents', 'MacOS', 'computah');
@@ -269,7 +269,7 @@ test('Radar canonical NDJSON schema: structured errors, async push events, --sel
   assert.ok(candidates.includes(bundledBin));
   assert.ok(candidates.includes(join(serviceDir, 'computah')));
   assert.ok(candidates.includes(join(dir, 'repo', 'target', 'release', 'computah')));
-  assert.ok(candidates.includes(join(dir, 'repo', 'target', 'release', 'lumen-computer')));
+  assert.ok(candidates.includes(join(dir, 'repo', 'target', 'release', 'computah')));
   assert.equal(
     resolveInstalledHelperPathSync({
       homeDir: join(dir, 'empty-home'),
@@ -359,7 +359,7 @@ test('Radar canonical NDJSON schema: structured errors, async push events, --sel
 });
 
 test('P1-2: helper closing stdin / triggering EPIPE never crashes service with unhandled error', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'lumen-helper-epipe-'));
+  const dir = mkdtempSync(join(tmpdir(), 'computah-helper-epipe-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   // Child immediately destroys stdin and exits so a large stdin write hits EPIPE/broken pipe.
   const helperScript = writeHelperScript(
@@ -395,7 +395,7 @@ test('P1-2: helper closing stdin / triggering EPIPE never crashes service with u
 });
 
 test('P1-5: chatty helper writing 128 KiB to stderr never deadlocks pipe and caps retained stderr to 4 KiB', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'lumen-helper-stderr-'));
+  const dir = mkdtempSync(join(tmpdir(), 'computah-helper-stderr-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const helperScript = writeHelperScript(
     dir,
@@ -438,7 +438,7 @@ test('P1-5: chatty helper writing 128 KiB to stderr never deadlocks pipe and cap
 });
 
 test('P2-11: O(n) chunked Buffer NDJSON framing handles multi-MiB frames and split multi-byte UTF-8 across chunks', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'lumen-helper-framing-'));
+  const dir = mkdtempSync(join(tmpdir(), 'computah-helper-framing-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const helperScript = writeHelperScript(
     dir,
@@ -477,7 +477,7 @@ test(
   'P2-9: stageHelperBundle verifies codesign + Team ID BEFORE xattr, guards with exclusive lock, swaps symlink atomically, and surfaces rollback errors',
   { skip: process.platform === 'win32' },
   async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'lumen-stage-'));
+  const dir = mkdtempSync(join(tmpdir(), 'computah-stage-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const sourceBundle = join(dir, 'src.app');
   mkdirSync(join(sourceBundle, 'Contents', 'MacOS'), { recursive: true });
@@ -621,7 +621,7 @@ test(
 });
 
 test('foreground starts a lease before the first observe and sends its ID to the helper', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'lumen-foreground-first-'));
+  const dir = mkdtempSync(join(tmpdir(), 'computah-foreground-first-'));
   const helper = writeHelperScript(dir, 'helper.cjs', STANDARD_HELPER_JS);
   const sup = new HelperSupervisor({ command: process.execPath, args: [helper] });
   t.after(async () => {
@@ -662,7 +662,7 @@ test('window-center scroll uses snapshot pixels rather than the window screen or
 });
 
 test('a late foreground grant is released with its exact reservation and lease IDs', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'lumen-late-foreground-'));
+  const dir = mkdtempSync(join(tmpdir(), 'computah-late-foreground-'));
   const helper = writeHelperScript(
     dir,
     'helper.cjs',
@@ -724,7 +724,7 @@ test('a late foreground grant is released with its exact reservation and lease I
 });
 
 test('Rust-style user stops require fresh approval and fence every lease request', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'lumen-permission-wire-'));
+  const dir = mkdtempSync(join(tmpdir(), 'computah-permission-wire-'));
   const script = writeHelperScript(
     dir,
     'permissions.cjs',
@@ -842,7 +842,7 @@ test('Rust-style user stops require fresh approval and fence every lease request
 });
 
 test('P2-10 & crash-resume: wildcard stop lookup, keepalives do not reset idle timer, shutdown stops leases, SIGKILL respawns cleanly', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'lumen-helper-lifecycle-'));
+  const dir = mkdtempSync(join(tmpdir(), 'computah-helper-lifecycle-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const helperScript = writeHelperScript(dir, 'helper.cjs', STANDARD_HELPER_JS);
   const clock = makeFakeClock();
@@ -946,7 +946,7 @@ test('P2-10 & crash-resume: wildcard stop lookup, keepalives do not reset idle t
 });
 
 test('Rust computah wire contract: apps, start, observe elements, JPEG data_url screenshot, and ActionKind act', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'lumen-rust-wire-'));
+  const dir = mkdtempSync(join(tmpdir(), 'computah-rust-wire-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const rustLikeHelper = writeHelperScript(
     dir,
@@ -1076,7 +1076,7 @@ test('Rust computah wire contract: apps, start, observe elements, JPEG data_url 
 });
 
 test('Track C wire parity: clearedBefore forces one disable_diffing resync then resumes diffing, ActionKind::Paste, and optional capture_backend', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'lumen-trackc-wire-'));
+  const dir = mkdtempSync(join(tmpdir(), 'computah-trackc-wire-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const wireHelper = writeHelperScript(
     dir,
@@ -1264,7 +1264,7 @@ test('Track C wire parity: clearedBefore forces one disable_diffing resync then 
 });
 
 test('Track C wire parity: only full observes reset the compaction baseline, a stale paste target throws, and typed codes survive', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'lumen-trackc-parity-'));
+  const dir = mkdtempSync(join(tmpdir(), 'computah-trackc-parity-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const helper = writeHelperScript(
     dir,
@@ -1370,7 +1370,7 @@ test('Track C wire parity: only full observes reset the compaction baseline, a s
 });
 
 test('open on a closed app: the helper is asked to launch it, else macOS opens it hidden by bundle id, and the lease starts once it runs', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'lumen-launch-'));
+  const dir = mkdtempSync(join(tmpdir(), 'computah-launch-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const marker = join(dir, 'notes-running');
   const starts = join(dir, 'starts.jsonl');
@@ -1465,7 +1465,7 @@ test('open on a closed app: the helper is asked to launch it, else macOS opens i
 });
 
 test('open on a closed app never swallows structured refusals, user Stop, or invalid bundle ids into /usr/bin/open', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'lumen-launch-refuse-'));
+  const dir = mkdtempSync(join(tmpdir(), 'computah-launch-refuse-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const helperScript = writeHelperScript(
     dir,
@@ -1539,7 +1539,7 @@ test('open on a closed app never swallows structured refusals, user Stop, or inv
 });
 
 test('P0-1/P0-2/P0-3: canonical Rust ObserveResponse elements[] parsing and stale-ref snapshot pinning in makeHelperDriver', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'lumen-sup-rust-contract-'));
+  const dir = mkdtempSync(join(tmpdir(), 'computah-sup-rust-contract-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const actLog = join(dir, 'acts.jsonl');
   const helperScript = writeHelperScript(
@@ -1741,7 +1741,7 @@ test('buildActionKind combines press modifiers into press_key chord without dupl
 });
 
 test('supervisor forwards whole on observe, parses image dims, and hands off same-chat foreground cleanly', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'lumen-sup-overhaul-'));
+  const dir = mkdtempSync(join(tmpdir(), 'computah-sup-overhaul-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const script = join(dir, 'helper.cjs');
   writeFileSync(
@@ -1857,7 +1857,7 @@ test('helperEnv forwards OS display/accessibility vars on Linux and Windows whil
 });
 
 test('supervisor recovers stale lease after app relaunch on windows/observe/foreground and fails closed on act', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'lumen-sup-relaunch-'));
+  const dir = mkdtempSync(join(tmpdir(), 'computah-sup-relaunch-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const script = join(dir, 'helper.cjs');
   writeFileSync(
@@ -1921,7 +1921,7 @@ test('supervisor recovers stale lease after app relaunch on windows/observe/fore
           result = [
             {
               window_id: 100 + leaseSeq,
-              title: 'Lumen #' + leaseSeq,
+              title: 'DemoApp #' + leaseSeq,
               bounds: { x: 120, y: 60, width: 1440, height: 900 },
               focused: true,
               selectable: true,
@@ -1934,7 +1934,7 @@ test('supervisor recovers stale lease after app relaunch on windows/observe/fore
             generation: leaseSeq,
             snapshot_id: 'snap-' + leaseSeq,
             window_id: 100 + leaseSeq,
-            title: 'Lumen #' + leaseSeq,
+            title: 'DemoApp #' + leaseSeq,
             bounds: { x: 120, y: 60, width: 1440, height: 900 },
             scale_x: 1,
             scale_y: 1,
@@ -1951,37 +1951,37 @@ test('supervisor recovers stale lease after app relaunch on windows/observe/fore
   );
   const supervisor = new HelperSupervisor({ command: process.execPath, args: [script] });
   t.after(() => supervisor.close());
-  const sessionKey = 'conv:1:lumen-89f788f667d230f0';
+  const sessionKey = 'conv:1:demoapp-89f788f667d230f0';
 
   // 1. Initial observe binds lease-1.
   const obs1 = (await supervisor.observe({
-    targetApp: 'lumen-89f788f667d230f0',
+    targetApp: 'demoapp-89f788f667d230f0',
     sessionKey,
     ensureLease: true,
   })) as { lease_id: string; title: string };
   assert.equal(obs1.lease_id, 'lease-1');
-  assert.equal(obs1.title, 'Lumen #1');
+  assert.equal(obs1.title, 'DemoApp #1');
 
   // 2. App relaunches: windows() must invalidate lease-1, start lease-2, and return new window.
   await supervisor.request('health', { simulate_relaunch: true });
-  const wins = await supervisor.windows({ targetApp: 'lumen-89f788f667d230f0', sessionKey });
+  const wins = await supervisor.windows({ targetApp: 'demoapp-89f788f667d230f0', sessionKey });
   assert.equal(wins.length, 1);
-  assert.equal(wins[0]?.title, 'Lumen #2');
+  assert.equal(wins[0]?.title, 'DemoApp #2');
 
   // 3. App relaunches again: observe() must recover with lease-3 and disable_diffing=true.
   await supervisor.request('health', { simulate_relaunch: true });
   const obs3 = (await supervisor.observe({
-    targetApp: 'lumen-89f788f667d230f0',
+    targetApp: 'demoapp-89f788f667d230f0',
     sessionKey,
     ensureLease: true,
   })) as { lease_id: string; title: string };
   assert.equal(obs3.lease_id, 'lease-3');
-  assert.equal(obs3.title, 'Lumen #3');
+  assert.equal(obs3.title, 'DemoApp #3');
 
   // 4. App relaunches again: beginForeground() must recover with lease-4.
   await supervisor.request('health', { simulate_relaunch: true });
   const fg = await supervisor.beginForeground({
-    targetApp: 'lumen-89f788f667d230f0',
+    targetApp: 'demoapp-89f788f667d230f0',
     sessionKey,
     action: 'focus',
   });
@@ -1990,7 +1990,7 @@ test('supervisor recovers stale lease after app relaunch on windows/observe/fore
   // 5. App relaunches again: act() MUST fail closed without retrying, and clear stale lease so next observe() attaches cleanly.
   await supervisor.request('health', { simulate_relaunch: true });
   const actReceipt = await supervisor.act({
-    targetApp: 'lumen-89f788f667d230f0',
+    targetApp: 'demoapp-89f788f667d230f0',
     sessionKey,
     params: { snapshot_id: 'snap-3', kind: { action: 'click', target: { kind: 'point', x: 10, y: 10 } } },
   });
@@ -1999,12 +1999,12 @@ test('supervisor recovers stale lease after app relaunch on windows/observe/fore
   assert.equal(supervisor.activeLeases().length, 0);
 
   const obs5 = (await supervisor.observe({
-    targetApp: 'lumen-89f788f667d230f0',
+    targetApp: 'demoapp-89f788f667d230f0',
     sessionKey,
     ensureLease: true,
   })) as { lease_id: string; title: string };
   assert.equal(obs5.lease_id, 'lease-5');
-  assert.equal(obs5.title, 'Lumen #5');
+  assert.equal(obs5.title, 'DemoApp #5');
 
   const health = (await supervisor.request('health', {})) as {
     seen: { method: string; params: Record<string, Json> }[];

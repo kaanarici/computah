@@ -122,7 +122,7 @@ fn lazy_provider_class() -> Option<*mut c_void> {
             let Some(super_cls) = objc_class("NSObject") else {
                 return 0;
             };
-            let Ok(cls_name) = CString::new("LumenLazyPasteProvider") else {
+            let Ok(cls_name) = CString::new("ComputahLazyPasteProvider") else {
                 return 0;
             };
             let existing = super::objc_rt::objc_getClass(cls_name.as_ptr());
@@ -729,7 +729,7 @@ impl LazyItem {
     fn prepare(text: &str) -> Option<Self> {
         let _pool = AutoreleasePool::new();
         let cls_provider = lazy_provider_class()?;
-        // SAFETY: Allocates `LumenLazyPasteProvider` & `NSPasteboardItem` and configures the promise.
+        // SAFETY: Allocates `ComputahLazyPasteProvider` & `NSPasteboardItem` and configures the promise.
         unsafe {
             let cls_item = objc_class("NSPasteboardItem")?;
             let cls_array = objc_class("NSArray")?;
