@@ -1002,6 +1002,71 @@ impl XConn {
         if self.io_failed() || status != 0 { 0 } else { state.group }
     }
 
+    /// True when XKB reports Caps Lock (`LockMask`, bit 1) active on the core keyboard.
+    pub(crate) fn xkb_caps_lock_active(&self) -> bool {
+        const LOCK_MASK: u8 = 1 << 1;
+        if self.is_dead() {
+            return false;
+        }
+        let Some(get_state) = self.libs.xkb_get_state else {
+            return false;
+        };
+        // SAFETY: all-zero bytes are valid for `XkbStateRec` (integers only).
+        let mut state: XkbStateRec = unsafe { std::mem::zeroed() };
+        // SAFETY: live Display and valid stack `XkbStateRec`.
+        let status = unsafe { get_state(self.d(), XKB_USE_CORE_KBD, &mut state) };
+        !self.io_failed() && status == 0 && (state.locked_mods & LOCK_MASK) != 0
+    }
+
+    /// Enumerate active monitors via RandR 1.5 `XRRGetMonitors` when available.
+    /// Returns `(x, y, width, height, is_primary)` tuples, or an empty `Vec` if unavailable.
+    pub(crate) fn randr_monitors(&self) -> Vec<(Rect, bool)> {
+        if self.is_dead() {
+            return Vec::new();
+        }
+        let Some(rr) = self.libs.xrandr.as_ref() else {
+            return Vec::new();
+        };
+        let (mut ev, mut err, mut major, mut minor) = (0, 0, 0, 0);
+        // SAFETY: live Display and valid stack out-params.
+        let present = unsafe { (rr.query_extension)(self.d(), &mut ev, &mut err) } != 0;
+        if !present || self.is_dead() {
+            return Vec::new();
+        }
+        // SAFETY: live Display and valid stack out-params; XRRGetMonitors requires RandR >= 1.5.
+        let ok = unsafe { (rr.query_version)(self.d(), &mut major, &mut minor) } != 0;
+        if !ok || self.is_dead() || (major, minor) < (1, 5) {
+            return Vec::new();
+        }
+        let mut count: c_int = 0;
+        // SAFETY: live Display and root window; `get_active = 1` returns only active monitors.
+        let ptr = unsafe { (rr.get_monitors)(self.d(), self.root, 1, &mut count) };
+        if ptr.is_null() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if count > 0 {
+            // SAFETY: `XRRGetMonitors` returned non-null for `count` contiguous `XRRMonitorInfo` structs.
+            let slice = unsafe { std::slice::from_raw_parts(ptr, count as usize) };
+            for m in slice {
+                if m.width > 0 && m.height > 0 {
+                    out.push((
+                        Rect {
+                            x: f64::from(m.x),
+                            y: f64::from(m.y),
+                            width: f64::from(m.width),
+                            height: f64::from(m.height),
+                        },
+                        m.primary != 0,
+                    ));
+                }
+            }
+        }
+        // SAFETY: `ptr` was allocated by `XRRGetMonitors`.
+        unsafe { (rr.free_monitors)(ptr) };
+        out
+    }
+
     /// XKB keysym at `(keycode, group, level)` (`None` if `XkbKeycodeToKeysym` is unavailable).
     pub(crate) fn xkb_keysym(&self, keycode: u8, group: u8, level: u8) -> Option<u64> {
         if keycode == 0 || self.is_dead() {

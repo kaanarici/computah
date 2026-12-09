@@ -962,13 +962,29 @@ impl<'a> Walk<'a> {
         depth: usize,
         index_in_parent: usize,
     ) -> Option<u32> {
-        if self.nodes.len() >= MAX_NODES || depth > MAX_DEPTH || self.budget_exhausted() {
+        let mut out = Vec::with_capacity(1);
+        self.visit_into(o, parent_id, depth, 0, index_in_parent, false, &mut out);
+        out.into_iter().next()
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "internal recursive AT-SPI2 walker state")]
+    fn visit_into(
+        &mut self,
+        o: &Obj,
+        parent_id: Option<u32>,
+        depth: usize,
+        raw_depth: usize,
+        index_in_parent: usize,
+        in_web_doc: bool,
+        out_ids: &mut Vec<u32>,
+    ) {
+        if self.nodes.len() >= MAX_NODES || depth > MAX_DEPTH || raw_depth > MAX_DEPTH * 2 || self.budget_exhausted() {
             self.complete = false;
-            return None;
+            return;
         }
         let key = (o.bus.clone(), o.path.clone());
         if !self.visited.insert(key.clone()) {
-            return None;
+            return;
         }
 
         let conn = self.conn;
@@ -983,7 +999,7 @@ impl<'a> Walk<'a> {
             mapped.to_string()
         } else {
             if self.budget_exhausted() {
-                return None;
+                return;
             }
             role_name(conn, o)
         };
@@ -992,7 +1008,7 @@ impl<'a> Walk<'a> {
             plain_label(cached_name, 120)
         } else {
             if self.budget_exhausted() {
-                return None;
+                return;
             }
             name(conn, o).map(|s| plain_label(&s, 120)).unwrap_or_default()
         };
@@ -1001,7 +1017,7 @@ impl<'a> Walk<'a> {
             cached_ifaces.clone()
         } else {
             if self.budget_exhausted() {
-                return None;
+                return;
             }
             interfaces(conn, o)
         };
@@ -1013,7 +1029,7 @@ impl<'a> Walk<'a> {
             cached_states
         } else {
             if self.budget_exhausted() {
-                return None;
+                return;
             }
             states(conn, o).unwrap_or_default()
         };
@@ -1022,97 +1038,143 @@ impl<'a> Walk<'a> {
         let value_bearing = supports_editable || is_text_input_role(&role);
         let sensitive = value_bearing && is_sensitive_field_label(&label);
 
-        // Never trust a cached `GetItems` role to authorize `GetText` on an editable/text-input
-        // field (GTK3 can toggle entry visibility after `GetItems`): verify live numeric `GetRole`.
-        let mut live_role_verified_non_password = false;
-        if !is_password && !sensitive && value_bearing && has(".Text") {
-            if self.budget_exhausted() {
-                return None;
-            }
-            match live_role(conn, o) {
-                Some((id, live_name)) if id == ROLE_PASSWORD_TEXT || is_password_node(&live_name, false) => {
-                    is_password = true;
-                    role = live_name;
-                }
-                Some((_, live_name)) => {
-                    role = live_name;
-                    live_role_verified_non_password = true;
-                }
-                None => {
-                    // Fail closed: cannot verify live role, so do not read text.
-                    live_role_verified_non_password = false;
-                }
-            }
-        }
+        // Collapse unlabeled, non-interactive DOM layout wrappers (and leaf static-text nodes
+        // whose label duplicates their parent's label) inside web documents BEFORE querying
+        // `GetExtents` over D-Bus, saving both node budget and IPC round-trips.
+        let plain_flags = !is_password
+            && !sensitive
+            && !value_bearing
+            && !supports_action
+            && !supports_editable
+            && !st.has(state::FOCUSED)
+            && !st.has(state::SELECTED)
+            && st.checked(&role).is_none()
+            && st.expanded().is_none();
+        let dup_parent_text = in_web_doc
+            && plain_flags
+            && matches!(role.as_str(), "static" | "label")
+            && !label.is_empty()
+            && parent_id.is_some_and(|pid| {
+                self.nodes
+                    .iter()
+                    .rev()
+                    .find(|n| n.id == pid)
+                    .is_some_and(|p| p.label.trim() == label.trim())
+            });
+        let skippable_web_wrapper = in_web_doc
+            && plain_flags
+            && ((matches!(
+                role.as_str(),
+                "section"
+                    | "panel"
+                    | "filler"
+                    | "group"
+                    | "grouping"
+                    | "paragraph"
+                    | "table"
+                    | "table row"
+                    | "table cell"
+                    | "list"
+            ) && label.is_empty())
+                || dup_parent_text);
 
-        let bounds = if has(".Component") {
-            if self.budget_exhausted() {
-                return None;
-            }
-            extents(conn, o)
-        } else {
+        let emitted = if skippable_web_wrapper {
             None
-        };
-
-        let secondary_actions = if supports_action && !is_password {
-            if self.budget_exhausted() {
-                return None;
-            }
-            action_names(conn, o)
         } else {
-            Vec::new()
-        };
-
-        let (value, value_total_chars) =
-            if !is_password && !sensitive && value_bearing && has(".Text") && live_role_verified_non_password {
+            // Never trust a cached `GetItems` role to authorize `GetText` on an editable/text-input
+            // field (GTK3 can toggle entry visibility after `GetItems`): verify live numeric `GetRole`.
+            let mut live_role_verified_non_password = false;
+            if !is_password && !sensitive && value_bearing && has(".Text") {
                 if self.budget_exhausted() {
-                    return None;
+                    return;
                 }
-                match call::<String>(conn, o, "org.a11y.atspi.Text", "GetText", &(0i32, 4096i32)) {
-                    Some(text) if !text.is_empty() => {
-                        let count = if Instant::now() < self.deadline {
-                            prop::<i32>(conn, o, "org.a11y.atspi.Text", "CharacterCount")
-                                .and_then(|c| usize::try_from(c).ok())
-                                .unwrap_or_else(|| text.chars().count())
-                        } else {
-                            self.complete = false;
-                            text.chars().count()
-                        };
-                        (Some(text), Some(count))
+                match live_role(conn, o) {
+                    Some((id, live_name)) if id == ROLE_PASSWORD_TEXT || is_password_node(&live_name, false) => {
+                        is_password = true;
+                        role = live_name;
                     }
-                    _ => (None, None),
+                    Some((_, live_name)) => {
+                        role = live_name;
+                        live_role_verified_non_password = true;
+                    }
+                    None => {
+                        // Fail closed: cannot verify live role, so do not read text.
+                        live_role_verified_non_password = false;
+                    }
                 }
+            }
+
+            let bounds = if has(".Component") {
+                if self.budget_exhausted() {
+                    return;
+                }
+                extents(conn, o)
             } else {
-                (None, None)
+                None
             };
 
-        let id = self.id_table.id_for(&o.bus, &o.path, parent_id, &role, index_in_parent, &mut self.used_ids);
-        let idx = self.nodes.len();
-        self.nodes.push(AxNode {
-            id,
-            parent_id,
-            depth,
-            flags: AxFlags {
-                enabled: st.has(state::ENABLED) || st.has(state::SENSITIVE),
-                focused: st.has(state::FOCUSED),
-                selected: st.has(state::SELECTED),
-                settable: supports_editable && !is_password && !sensitive,
-                checked: st.checked(&role),
-                secure: is_password,
-                sensitive,
-                expanded: st.expanded(),
-                ..AxFlags::default()
-            },
-            role,
-            label,
-            value,
-            value_total_chars,
-            bounds,
-            shortcut: None,
-            secondary_actions,
-            children: Vec::new(),
-        });
-        self.refs.insert(id, AtSpiRef { obj: o.clone(), is_password, supports_action, supports_editable });
+            let secondary_actions = if supports_action && !is_password {
+                if self.budget_exhausted() {
+                    return;
+                }
+                action_names(conn, o)
+            } else {
+                Vec::new()
+            };
+
+            let (value, value_total_chars) =
+                if !is_password && !sensitive && value_bearing && has(".Text") && live_role_verified_non_password {
+                    if self.budget_exhausted() {
+                        return;
+                    }
+                    match call::<String>(conn, o, "org.a11y.atspi.Text", "GetText", &(0i32, 4096i32)) {
+                        Some(text) if !text.is_empty() => {
+                            let count = if Instant::now() < self.deadline {
+                                prop::<i32>(conn, o, "org.a11y.atspi.Text", "CharacterCount")
+                                    .and_then(|c| usize::try_from(c).ok())
+                                    .unwrap_or_else(|| text.chars().count())
+                            } else {
+                                self.complete = false;
+                                text.chars().count()
+                            };
+                            (Some(text), Some(count))
+                        }
+                        _ => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
+
+            let id = self.id_table.id_for(&o.bus, &o.path, parent_id, &role, index_in_parent, &mut self.used_ids);
+            let idx = self.nodes.len();
+            self.nodes.push(AxNode {
+                id,
+                parent_id,
+                depth,
+                flags: AxFlags {
+                    enabled: st.has(state::ENABLED) || st.has(state::SENSITIVE),
+                    focused: st.has(state::FOCUSED),
+                    selected: st.has(state::SELECTED),
+                    settable: supports_editable && !is_password && !sensitive,
+                    checked: st.checked(&role),
+                    secure: is_password,
+                    sensitive,
+                    expanded: st.expanded(),
+                    ..AxFlags::default()
+                },
+                role: role.clone(),
+                label,
+                value,
+                value_total_chars,
+                bounds,
+                shortcut: None,
+                secondary_actions,
+                children: Vec::new(),
+            });
+            self.refs.insert(id, AtSpiRef { obj: o.clone(), is_password, supports_action, supports_editable });
+            out_ids.push(id);
+            Some((id, idx))
+        };
 
         let (kids, clipped) = if let Some(c) = self.cache.nodes.get(&key).filter(|c| {
             !c.states.has(state::STALE) && !c.states.has(state::TRANSIENT) && !c.states.has(state::MANAGES_DESCENDANTS)
@@ -1140,20 +1202,28 @@ impl<'a> Walk<'a> {
             self.complete = false;
         }
 
+        let (next_parent, next_depth) = match emitted {
+            Some((id, _)) => (Some(id), depth + 1),
+            None => (parent_id, depth),
+        };
+        let child_in_web = in_web_doc || matches!(role.as_str(), "document web" | "document frame");
         let mut child_ids = Vec::new();
         for (child_idx, child) in kids.into_iter().enumerate() {
             if self.nodes.len() >= MAX_NODES || self.budget_exhausted() {
                 self.complete = false;
                 break;
             }
-            if let Some(cid) = self.visit(&child, Some(id), depth + 1, child_idx) {
-                child_ids.push(cid);
+            if emitted.is_some() {
+                self.visit_into(&child, next_parent, next_depth, raw_depth + 1, child_idx, child_in_web, &mut child_ids);
+            } else {
+                self.visit_into(&child, next_parent, next_depth, raw_depth + 1, child_idx, child_in_web, out_ids);
             }
         }
-        if let Some(node) = self.nodes.get_mut(idx) {
+        if let Some((_, idx)) = emitted
+            && let Some(node) = self.nodes.get_mut(idx)
+        {
             node.children = child_ids;
         }
-        Some(id)
     }
 }
 

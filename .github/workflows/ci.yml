@@ -88,76 +88,7 @@ jobs:
           " >/tmp/gtk.log 2>&1 &
             APP_PID=$!
             sleep 2
-            node -e "
-              import { spawn } from \"node:child_process\";
-              import { createInterface } from \"node:readline\";
-              import assert from \"node:assert/strict\";
-              const LOCK = \"/tmp/lumen-ci-linux-fg.lock\";
-              function helper(tag) {
-                const p = spawn(\"./target/release/lumen-computer\", [], {
-                  stdio: [\"pipe\", \"pipe\", \"pipe\"],
-                  env: { ...process.env, LUMEN_COMPUTER_FOREGROUND_LOCK: LOCK, LUMEN_COMPUTER_FOREGROUND_WAIT_MS: \"150\" },
-                });
-                const rl = createInterface({ input: p.stdout });
-                const map = new Map();
-                rl.on(\"line\", (line) => {
-                  const m = JSON.parse(line);
-                  const fn = map.get(m.request_id);
-                  if (fn) { map.delete(m.request_id); fn(m); }
-                });
-                let n = 0;
-                return {
-                  proc: p,
-                  call(method, params = {}) {
-                    const request_id = tag + \"-\" + (++n);
-                    return new Promise((res, rej) => {
-                      const t = setTimeout(() => rej(new Error(\"timeout \" + method)), 10000);
-                      map.set(request_id, (v) => { clearTimeout(t); res(v); });
-                      p.stdin.write(JSON.stringify({ request_id, method, params }) + \"\\n\");
-                    });
-                  },
-                };
-              }
-              const a = helper(\"A\"), b = helper(\"B\");
-              try {
-                const displays = await a.call(\"displays\");
-                assert.equal(displays.ok, true);
-                assert.ok(displays.result.length >= 1, \"expected >=1 X11 display\");
-                const apps = await a.call(\"apps\");
-                const gtk = apps.result.find((x) => x.pid === Number(process.env.APP_PID)) ?? apps.result[0];
-                assert.ok(gtk, \"expected GTK app in apps()\");
-                const la = await a.call(\"start\", { session_id: \"ci-a\", target_app: gtk.app_id });
-                const lb = await b.call(\"start\", { session_id: \"ci-b\", target_app: gtk.app_id });
-                assert.equal(la.ok, true);
-                assert.equal(lb.ok, true);
-                const obs = await a.call(\"observe\", { lease_id: la.result.lease_id, include_screenshot: true });
-                assert.equal(obs.ok, true);
-                const btn = obs.result.elements.find((e) => String(e.label).includes(\"Increment Counter\"));
-                assert.ok(btn, \"expected Increment Counter button in AT-SPI2 tree\");
-                const click = await a.call(\"act\", {
-                  lease_id: la.result.lease_id,
-                  snapshot_id: obs.result.snapshot_id,
-                  kind: { action: \"click\", target: { kind: \"element\", element_id: btn.element_id, element_token: btn.element_token }, button: \"left\", click_count: 1, modifiers: [] },
-                });
-                assert.equal(click.ok, true, JSON.stringify(click));
-                const obs2 = await a.call(\"observe\", { lease_id: la.result.lease_id, disable_diffing: true });
-                assert.ok(String(obs2.result.tree_markdown ?? \"\").includes(\"Clicks: 1\"), \"expected Clicks: 1 after click\");
-                const fga = await a.call(\"foreground\", { lease_id: la.result.lease_id, reason: \"ci-a\", duration_ms: 5000 });
-                assert.equal(fga.ok, true);
-                const fgb1 = await b.call(\"foreground\", { lease_id: lb.result.lease_id, reason: \"ci-b\", duration_ms: 5000 });
-                assert.equal(fgb1.ok, false);
-                assert.equal(fgb1.error.code, \"foreground_busy\");
-                a.proc.kill(\"SIGKILL\");
-                await new Promise((r) => a.proc.once(\"exit\", r));
-                const fgb2 = await b.call(\"foreground\", { lease_id: lb.result.lease_id, reason: \"ci-b-takeover\", duration_ms: 2000 });
-                assert.equal(fgb2.ok, true);
-                await b.call(\"release_foreground\", { foreground_id: fgb2.result.foreground_id });
-                await b.call(\"shutdown\");
-              } finally {
-                a.proc.kill(\"SIGKILL\");
-                b.proc.kill(\"SIGKILL\");
-              }
-            "
+            APP_PID=$APP_PID node tests/e2e/linux-live.mjs
             kill $APP_PID $OB_PID $XVFB_PID 2>/dev/null || true
           '
       - name: MCP typecheck & tests
@@ -187,70 +118,11 @@ jobs:
         run: |
           $np = Start-Process notepad.exe -PassThru
           Start-Sleep -Seconds 2
-          node -e '
-            import { spawn } from "node:child_process";
-            import { createInterface } from "node:readline";
-            import { join } from "node:path";
-            import { tmpdir } from "node:os";
-            import assert from "node:assert/strict";
-            const LOCK = join(tmpdir(), "lumen-ci-win-fg.lock");
-            function helper(tag) {
-              const p = spawn(".\\target\\release\\lumen-computer.exe", [], {
-                stdio: ["pipe", "pipe", "pipe"],
-                env: { ...process.env, LUMEN_COMPUTER_FOREGROUND_LOCK: LOCK, LUMEN_COMPUTER_FOREGROUND_WAIT_MS: "200" },
-              });
-              const rl = createInterface({ input: p.stdout });
-              const map = new Map();
-              rl.on("line", (line) => {
-                const m = JSON.parse(line);
-                const fn = map.get(m.request_id);
-                if (fn) { map.delete(m.request_id); fn(m); }
-              });
-              let n = 0;
-              return {
-                proc: p,
-                call(method, params = {}) {
-                  const request_id = tag + "-" + (++n);
-                  return new Promise((res, rej) => {
-                    const t = setTimeout(() => rej(new Error("timeout " + method)), 12000);
-                    map.set(request_id, (v) => { clearTimeout(t); res(v); });
-                    p.stdin.write(JSON.stringify({ request_id, method, params }) + "\n");
-                  });
-                },
-              };
-            }
-            const a = helper("A"), b = helper("B");
-            try {
-              const displays = await a.call("displays");
-              assert.equal(displays.ok, true);
-              assert.ok(displays.result.length >= 1, "expected >=1 Windows display");
-              const apps = await a.call("apps");
-              const notepad = apps.result.find((x) => String(x.name).toLowerCase().includes("notepad"));
-              assert.ok(notepad, "expected Notepad in apps()");
-              const la = await a.call("start", { session_id: "win-a", target_app: notepad.app_id });
-              const lb = await b.call("start", { session_id: "win-b", target_app: notepad.app_id });
-              assert.equal(la.ok, true);
-              assert.equal(lb.ok, true);
-              const obs = await a.call("observe", { lease_id: la.result.lease_id, include_screenshot: true });
-              assert.equal(obs.ok, true, JSON.stringify(obs));
-              assert.ok(obs.result.elements.length > 0, "expected UIA elements in Notepad");
-              const fga = await a.call("foreground", { lease_id: la.result.lease_id, reason: "win-a", duration_ms: 5000 });
-              assert.equal(fga.ok, true, JSON.stringify(fga));
-              const fgb1 = await b.call("foreground", { lease_id: lb.result.lease_id, reason: "win-b", duration_ms: 5000 });
-              assert.equal(fgb1.ok, false);
-              assert.equal(fgb1.error.code, "foreground_busy");
-              a.proc.kill();
-              await new Promise((r) => a.proc.once("exit", r));
-              const fgb2 = await b.call("foreground", { lease_id: lb.result.lease_id, reason: "win-b-takeover", duration_ms: 2000 });
-              assert.equal(fgb2.ok, true, JSON.stringify(fgb2));
-              await b.call("release_foreground", { foreground_id: fgb2.result.foreground_id });
-              await b.call("shutdown");
-            } finally {
-              a.proc.kill();
-              b.proc.kill();
-            }
-          '
-          Stop-Process -Id $np.Id -Force -ErrorAction SilentlyContinue
+          try {
+            node tests/e2e/windows-live.mjs
+          } finally {
+            Stop-Process -Id $np.Id -Force -ErrorAction SilentlyContinue
+          }
       - name: MCP typecheck & tests
         working-directory: mcp
         run: |

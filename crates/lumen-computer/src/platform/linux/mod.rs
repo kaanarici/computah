@@ -864,6 +864,21 @@ impl SurfaceDriver for LinuxDriver {
     }
 
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, DriverError> {
+        let monitors = self.with_x(|c| c.randr_monitors()).unwrap_or_default();
+        if !monitors.is_empty() {
+            let has_primary = monitors.iter().any(|(_, primary)| *primary);
+            return Ok(monitors
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (bounds, primary))| DisplayInfo {
+                    display_id: u32::try_from(idx + 1).unwrap_or(u32::MAX),
+                    bounds,
+                    visible_bounds: bounds,
+                    scale: 1.0,
+                    is_main: if has_primary { primary } else { idx == 0 },
+                })
+                .collect());
+        }
         let Some(geom) = self.with_x(|c| c.geometry(c.root())).flatten() else {
             return Ok(Vec::new());
         };

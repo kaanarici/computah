@@ -247,6 +247,21 @@ pub(super) struct XIRawEventHeader {
 }
 
 #[repr(C)]
+pub(super) struct XRRMonitorInfo {
+    pub(super) name: Atom,
+    pub(super) primary: c_int,
+    pub(super) automatic: c_int,
+    pub(super) noutput: c_int,
+    pub(super) x: c_int,
+    pub(super) y: c_int,
+    pub(super) width: c_int,
+    pub(super) height: c_int,
+    pub(super) mwidth: c_int,
+    pub(super) mheight: c_int,
+    pub(super) outputs: *mut XId,
+}
+
+#[repr(C)]
 pub(super) struct XkbStateRec {
     pub(super) group: c_uchar,
     pub(super) locked_group: c_uchar,
@@ -415,6 +430,13 @@ x_api!(XDamageApi from "libXdamage.so.1" {
     destroy = "XDamageDestroy": fn(*mut XDisplay, XId);
 });
 
+x_api!(XRandRApi from "libXrandr.so.2" {
+    query_extension = "XRRQueryExtension": fn(*mut XDisplay, *mut c_int, *mut c_int) -> c_int;
+    query_version = "XRRQueryVersion": fn(*mut XDisplay, *mut c_int, *mut c_int) -> c_int;
+    get_monitors = "XRRGetMonitors": fn(*mut XDisplay, Window, c_int, *mut c_int) -> *mut XRRMonitorInfo;
+    free_monitors = "XRRFreeMonitors": fn(*mut XRRMonitorInfo);
+});
+
 fn open_library(soname: &str) -> Result<*mut c_void, String> {
     let name = CString::new(soname).map_err(|_| format!("invalid library name {soname}"))?;
     // SAFETY: `name` is NUL-terminated. The handle is intentionally never closed so every resolved symbol
@@ -451,6 +473,7 @@ pub(super) struct XLibs {
     pub(super) xres: Option<XResApi>,
     pub(super) damage: Option<XDamageApi>,
     pub(super) xi2: Option<XInput2Api>,
+    pub(super) xrandr: Option<XRandRApi>,
 }
 
 static LIBS: OnceLock<Result<XLibs, String>> = OnceLock::new();
@@ -510,6 +533,7 @@ pub(super) fn libs() -> Result<&'static XLibs, String> {
             xres: XResApi::load().ok(),
             damage: XDamageApi::load().ok(),
             xi2: XInput2Api::load().ok(),
+            xrandr: XRandRApi::load().ok(),
         })
     })
     .as_ref()

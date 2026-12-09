@@ -479,10 +479,22 @@ impl SurfaceDriver for WindowsDriver {
 
     fn list_apps(&self) -> Result<Vec<AppInfo>, DriverError> {
         let windows = self.list_windows(None)?;
-        let mut by_pid: HashMap<u32, AppInfo> = HashMap::new();
+        let mut by_key: HashMap<(u32, Option<String>), AppInfo> = HashMap::new();
         for win in windows {
-            let entry = by_pid.entry(win.pid).or_insert_with(|| {
-                let identity = query_process_identity(win.pid);
+            let identity = query_process_identity(win.pid);
+            let exe_stem = identity
+                .as_ref()
+                .and_then(|(path, _)| Path::new(path).file_stem())
+                .and_then(|n| n.to_str())
+                .map(ToString::to_string);
+            // UWP / WinUI apps share a single `ApplicationFrameHost.exe` process; expose each
+            // titled window under its own display name while keeping the host PID/identity intact.
+            let uwp_title = exe_stem
+                .as_deref()
+                .filter(|s| s.eq_ignore_ascii_case("ApplicationFrameHost"))
+                .and_then(|_| (!win.title.is_empty()).then(|| win.title.clone()));
+            let key = (win.pid, uwp_title.clone());
+            let entry = by_key.entry(key).or_insert_with(|| {
                 let code_identity = identity.as_ref().map(|(path, creation)| format!("{path}@{creation}"));
                 let exe_path = identity.map(|(path, _)| path);
                 let exe_file = exe_path
@@ -490,14 +502,13 @@ impl SurfaceDriver for WindowsDriver {
                     .and_then(|p| Path::new(p).file_name())
                     .and_then(|n| n.to_str())
                     .map(ToString::to_string);
-                let exe_stem = exe_path
-                    .as_deref()
-                    .and_then(|p| Path::new(p).file_stem())
-                    .and_then(|n| n.to_str())
-                    .map(ToString::to_string);
-                let app_id = exe_file.unwrap_or_else(|| format!("pid-{}", win.pid));
-                let name = exe_stem
-                    .filter(|s| !s.is_empty())
+                let app_id = if let Some(ref title) = uwp_title {
+                    format!("uwp:{}", title.to_ascii_lowercase().replace(' ', "-"))
+                } else {
+                    exe_file.unwrap_or_else(|| format!("pid-{}", win.pid))
+                };
+                let name = uwp_title
+                    .or_else(|| exe_stem.filter(|s| !s.is_empty()))
                     .or_else(|| (!win.title.is_empty()).then(|| win.title.clone()))
                     .unwrap_or_else(|| format!("process-{}", win.pid));
                 AppInfo {
@@ -513,7 +524,7 @@ impl SurfaceDriver for WindowsDriver {
             entry.active |= win.focused;
             entry.hidden &= win.minimized;
         }
-        let mut apps: Vec<AppInfo> = by_pid.into_values().collect();
+        let mut apps: Vec<AppInfo> = by_key.into_values().collect();
         apps.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(apps)
     }

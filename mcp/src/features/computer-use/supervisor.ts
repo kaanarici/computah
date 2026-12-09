@@ -389,6 +389,7 @@ export class HelperSupervisor {
       const child = spawn(this.#command, spawnArgs, {
         env: helperEnv(),
         stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
       });
       this.#child = child;
       this.#stdoutChunks = [];

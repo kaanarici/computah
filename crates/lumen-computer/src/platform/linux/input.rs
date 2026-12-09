@@ -955,6 +955,12 @@ fn scroll(
     Ok(ActionEffect::unverifiable(format!("XTest scroll {direction:?} x{notches} at ({x}, {y})")))
 }
 
+/// When Caps Lock is active on X11, ASCII letters invert their Shift level.
+#[must_use]
+pub fn effective_shift_for_caps_lock(shifted: bool, ch: char, caps_lock_active: bool) -> bool {
+    if caps_lock_active && ch.is_ascii_alphabetic() { !shifted } else { shifted }
+}
+
 fn type_text(t: &XTarget<'_>, raw: &str) -> Result<ActionEffect, ActionEffect> {
     let text = raw.replace("\r\n", "\n");
     if text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
@@ -962,6 +968,7 @@ fn type_text(t: &XTarget<'_>, raw: &str) -> Result<ActionEffect, ActionEffect> {
     }
     ensure_keyboard_focus(t)?;
     let shift = shift_keycode(t.conn);
+    let caps_lock = t.conn.xkb_caps_lock_active();
     let mut held = Held::new(t.conn);
     let mut scratch: Option<ScratchKeyGuard<'_>> = None;
     let mut typed = 0usize;
@@ -982,7 +989,7 @@ fn type_text(t: &XTarget<'_>, raw: &str) -> Result<ActionEffect, ActionEffect> {
             )));
         }
         let sym = char_keysym(c);
-        let (code, shifted) = match keycode_for(t.conn, sym) {
+        let (code, raw_shifted) = match keycode_for(t.conn, sym) {
             Some(found) => found,
             None => {
                 if scratch.is_none() {
@@ -1008,6 +1015,7 @@ fn type_text(t: &XTarget<'_>, raw: &str) -> Result<ActionEffect, ActionEffect> {
                 (guard.code, false)
             }
         };
+        let shifted = effective_shift_for_caps_lock(raw_shifted, c, caps_lock);
         if !t.conn.focus_within(t.xid) {
             return Err(fail_or_partial(refused(
                 RefusalCode::CoveredTarget,

@@ -646,10 +646,20 @@ export function createComputerEngine(
 
         if (p.action === 'open') {
           yield* useDriver(rt, (d) => d.open(app.id, meta), allowed).pipe(Effect.mapError(failed));
-          const opened = yield* readUntil(rt, app, 10_000, meta, () => true, allowed).pipe(Effect.mapError(failed));
+          const waitMs = app.running ? 1_500 : 10_000;
+          const opened = yield* readUntil(rt, app, waitMs, meta, () => true, allowed).pipe(Effect.mapError(failed));
           if (!opened.tree) {
+            const menubar = yield* Effect.result(
+              readTree(rt, app, 'menubar', { ...meta, disableDiffing: true }, allowed),
+            );
+            if (menubar._tag === 'Success') {
+              return {
+                text: `Opened ${app.name}, but it has no open windows yet (use its menubar e.g. File -> New / New Window, or foreground + shortcut).\n${menubar.success.text}`,
+                details: menubar.success.details,
+              } satisfies ToolResult;
+            }
             return yield* fail('failed', {
-              message: opened.last?.message ?? `${app.name} showed no window within 10 s`,
+              message: opened.last?.message ?? `${app.name} showed no window within ${Math.round(waitMs / 1000)} s`,
             });
           }
           const recorded = recordRead(rt.reads, () => (++rt.readSeq).toString(16), app, 'window', opened.tree, (s) =>

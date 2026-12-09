@@ -57,7 +57,7 @@ await te.selectText(editor, "beta", { prefix: "line: ", suffix: " delta" });
 await te.type(editor, "OMEGA"); // automatically uses keys mode to replace only the selection
 ```
 
-See [docs/driver.md](docs/driver.md) for the full cross-OS architecture, wire protocol, and macOS `--disclaim` TCC model.
+See [SKILL.md](SKILL.md) for the agent-facing quick reference and [docs/driver.md](docs/driver.md) for the full cross-OS architecture, wire protocol, and macOS `--disclaim` TCC model.
 
 ## Measured Latency (macOS Apple Silicon, Release Build)
 
@@ -87,7 +87,7 @@ node bench/compare.mjs bench/results/baseline-primitives.json bench/results/cand
 |---|---|---|---|---|---|
 | **macOS 15+** | AXUIElement (batched + Chromium AX) | AX actions + targeted `CGEvent` | SkyLight / `ScreenCaptureKit` | Active displays + `Size->Pos` commit settle | `flock` + `CGEventTap` Escape abort |
 | **Windows 10 1903+ / 11** | UI Automation (`CUIAutomation8` cache) | UIA patterns (`Invoke`/`Toggle`/`Value`/`Scroll`/`TextPattern`) + legacy `PostMessageW` | `PrintWindow(PW_RENDERFULLCONTENT)` | `PerMonitorAwareV2` + `GetDpiForMonitor` | Handle-bound `LockFileEx` + `WH_KEYBOARD_LL` Escape abort |
-| **Linux (X11 / Xvfb)** | AT-SPI2 over `zbus` | AT-SPI2 actions + `EditableText` + `ScrollTo` | XComposite backing pixmap | X11 root geometry + EWMH | `flock` + XTest + Escape abort |
+| **Linux (X11 / Xvfb)** | AT-SPI2 over `zbus` | AT-SPI2 actions + `EditableText` + `ScrollTo` | XComposite backing pixmap | XRandR 1.5 monitors + EWMH | `flock` + XTest + Escape abort |
 
 ## Safety Floor & Threat Model
 

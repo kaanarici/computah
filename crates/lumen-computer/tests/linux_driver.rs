@@ -398,8 +398,8 @@ mod linux_native {
         resolve_and_verify_executable_in_dirs,
     };
     use lumen_computer::platform::linux::input::{
-        char_keysym, chord_keysyms, is_restorable_clipboard_targets, key_keysym, resolve_chord_modifiers,
-        resolve_keysym_in_levels,
+        char_keysym, chord_keysyms, effective_shift_for_caps_lock, is_restorable_clipboard_targets, key_keysym,
+        resolve_chord_modifiers, resolve_keysym_in_levels,
     };
     use lumen_computer::platform::linux::window::frame_request;
     use lumen_computer::platform::planner::LinuxEnvSnapshot;
@@ -412,6 +412,16 @@ mod linux_native {
     };
 
     use super::{TestResult, decode_data_url};
+
+    #[test]
+    fn caps_lock_inverts_shift_only_for_ascii_letters() {
+        assert!(!effective_shift_for_caps_lock(false, 'a', false));
+        assert!(effective_shift_for_caps_lock(false, 'a', true));
+        assert!(!effective_shift_for_caps_lock(true, 'A', true));
+        assert!(!effective_shift_for_caps_lock(false, '5', true));
+        assert!(effective_shift_for_caps_lock(true, '!', true));
+        assert!(!effective_shift_for_caps_lock(false, 'ü', true));
+    }
 
     #[test]
     fn zpixmap_decoding_honours_masks_and_byte_order() {

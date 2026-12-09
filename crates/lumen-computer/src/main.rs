@@ -30,6 +30,19 @@ fn main() -> ExitCode {
 
     let filtered: Vec<&str> = args.iter().map(String::as_str).filter(|a| *a != "--disclaim").collect();
 
+    if matches!(filtered.first().copied(), Some("--help" | "-h")) {
+        drop(writeln!(
+            io::stdout(),
+            "lumen-computer {}\n\nUsage:\n  lumen-computer                           Run NDJSON stdio driver daemon\n  lumen-computer --self-test               Print OS capabilities and permissions JSON\n  lumen-computer <method> [--json <obj>]   Run one RPC method and exit\n  lumen-computer --disclaim [args...]      macOS TCC self-disclaim re-exec\n\nMethods: health, self_test, displays, apps, windows, start, observe, screenshot, act, foreground, release_foreground, stop, shutdown",
+            env!("CARGO_PKG_VERSION")
+        ));
+        return ExitCode::SUCCESS;
+    }
+    if matches!(filtered.first().copied(), Some("--version" | "-V")) {
+        drop(writeln!(io::stdout(), "lumen-computer {}", env!("CARGO_PKG_VERSION")));
+        return ExitCode::SUCCESS;
+    }
+
     #[cfg(unix)]
     let wait_for_signal =
         match unix_signals(filtered.first().is_none_or(|arg| arg.starts_with('-') && *arg != "--self-test")) {

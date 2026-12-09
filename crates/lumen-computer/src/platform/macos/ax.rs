@@ -56,7 +56,7 @@ pub const WHOLE_WALK_DEADLINE_SECS: f64 = 4.0;
 pub const MAX_WALK_NODES: usize = 1_500;
 pub const MAX_WALK_DEPTH: usize = 48;
 pub const LONG_TEXT_THRESHOLD: i64 = 4_096;
-pub const MAX_WEB_PREDICATE_RESULTS: i32 = 800;
+pub const MAX_WEB_PREDICATE_RESULTS: i32 = 2_500;
 const MAX_PERSISTENT_IDS_PER_WINDOW: usize = 1_500;
 const HARD_MAX_PERSISTENT_IDS_PER_WINDOW: usize = MAX_PERSISTENT_IDS_PER_WINDOW * 2;
 
@@ -618,43 +618,59 @@ impl AxWalker<'_> {
     }
 
     fn visit(&mut self, el: &CfRef, parent_id: Option<u32>, depth: usize, parent_is_menubar: bool) -> Option<u32> {
+        let mut out = Vec::with_capacity(1);
+        self.visit_into(el, parent_id, depth, 0, parent_is_menubar, false, &mut out);
+        out.into_iter().next()
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "internal recursive AX walker state")]
+    fn visit_into(
+        &mut self,
+        el: &CfRef,
+        parent_id: Option<u32>,
+        depth: usize,
+        raw_depth: usize,
+        parent_is_menubar: bool,
+        in_web_area: bool,
+        out_ids: &mut Vec<u32>,
+    ) {
         if !self.mark_visited(el) {
-            return None;
+            return;
         }
         if !(self.is_live)() {
             self.exhausted = true;
             self.mark_incomplete("lease revoked during walk");
-            return None;
+            return;
         }
         if self.nodes.len() >= self.max_nodes {
             self.exhausted = true;
             self.mark_incomplete("node budget (1500) reached");
-            return None;
+            return;
         }
         if self.estimated_chars >= self.max_chars {
             self.exhausted = true;
             self.mark_incomplete("character budget reached");
-            return None;
+            return;
         }
         if Instant::now() >= self.deadline {
             self.exhausted = true;
             self.mark_incomplete("walk wall-clock deadline reached");
-            return None;
+            return;
         }
-        if depth > MAX_WALK_DEPTH {
+        if depth > MAX_WALK_DEPTH || raw_depth > MAX_WALK_DEPTH * 2 {
             self.mark_incomplete("maximum depth reached");
-            return None;
+            return;
         }
 
         if !apply_deadline_timeout(el.as_ptr(), self.deadline) {
             self.exhausted = true;
             self.mark_incomplete("walk wall-clock deadline reached");
-            return None;
+            return;
         }
 
         let Some(batch) = copy_multiple_attributes(el.as_ptr(), self.batch_keys.as_ptr()) else {
             self.mark_incomplete("accessibility attributes unavailable");
-            return None;
+            return;
         };
         let raw_role_res = batch_string_checked(&batch, 0);
         let subrole_res = batch_string_checked(&batch, 1);
@@ -677,7 +693,7 @@ impl AxWalker<'_> {
                     || desc_res.is_err()
                     || is_blocked_menubar_labels(title.as_deref(), desc.as_deref())))
         {
-            return None;
+            return;
         }
         let enabled = batch_bool(&batch, 4).unwrap_or(true);
         let focused = batch_bool(&batch, 5).unwrap_or(false);
@@ -776,6 +792,54 @@ impl AxWalker<'_> {
         let secondary_actions =
             if should_read_secondary_actions(&role) { read_secondary_actions(el.as_ptr()) } else { Vec::new() };
 
+        // Collapse unlabeled, non-interactive DOM layout wrappers (and whitespace-only or
+        // parent-duplicate leaf static text) inside web areas so real links, inputs, headings,
+        // and content aren't crowded out of the budget.
+        let value_blank = value.as_deref().is_none_or(|v| v.trim().is_empty());
+        let plain_flags = !secure
+            && !sensitive
+            && !focused
+            && !selected
+            && !settable
+            && !scrollable
+            && !busy
+            && checked.is_none()
+            && expanded.is_none()
+            && shortcut.is_none()
+            && secondary_actions.is_empty();
+        let dup_parent_static_text = in_web_area
+            && role == "AXStaticText"
+            && plain_flags
+            && parent_id.is_some_and(|pid| {
+                let text = if !label.is_empty() { label.trim() } else { value.as_deref().unwrap_or("").trim() };
+                !text.is_empty()
+                    && self
+                        .nodes
+                        .iter()
+                        .rev()
+                        .find(|n| n.id == pid)
+                        .is_some_and(|p| p.label.trim() == text)
+            });
+        let skippable_web_wrapper = in_web_area
+            && plain_flags
+            && (((is_web_structural_role(&role) || role == "AXStaticText") && label.is_empty() && value_blank)
+                || dup_parent_static_text);
+        if skippable_web_wrapper {
+            if !dup_parent_static_text {
+                let (child_elements, children_complete) = extract_batch_children(&batch, &role);
+                if !children_complete {
+                    self.mark_incomplete("accessibility child coverage incomplete");
+                }
+                for child in child_elements {
+                    self.visit_into(&child, parent_id, depth, raw_depth + 1, false, true, out_ids);
+                    if self.exhausted {
+                        break;
+                    }
+                }
+            }
+            return;
+        }
+
         let id = self.id_table.id_for(el, self.used_ids);
         if focused {
             self.focused_id = Some(id);
@@ -814,11 +878,9 @@ impl AxWalker<'_> {
 
         // For AXWebArea, prefer `AXUIElementsForSearchPredicate` (deduplicated via `visited`!).
         let (mut child_elements, children_complete) = if role == "AXWebArea" {
-            let remaining =
-                i32::try_from(self.max_nodes.saturating_sub(self.nodes.len()).min(MAX_WEB_PREDICATE_RESULTS as usize))
-                    .unwrap_or(100);
+            let limit = if self.nodes.len() < self.max_nodes { MAX_WEB_PREDICATE_RESULTS } else { 0 };
             let mut via_predicate =
-                if remaining > 0 { web_area_search_predicate(el.as_ptr(), remaining) } else { Vec::new() };
+                if limit > 0 { web_area_search_predicate(el.as_ptr(), limit) } else { Vec::new() };
             let mut fallback_children =
                 if via_predicate.is_empty() { extract_batch_children(&batch, &role) } else { (Vec::new(), true) };
             // If an `AXWebArea` exposes 0 children and manual accessibility wasn't enabled yet
@@ -831,8 +893,8 @@ impl AxWalker<'_> {
             {
                 self.chromium_ax_enabled = true;
                 enable_chromium_ax_attrs(self.app_el, self.deadline, self.is_live, self.on_chromium_ax);
-                if remaining > 0 {
-                    via_predicate = web_area_search_predicate(el.as_ptr(), remaining);
+                if limit > 0 {
+                    via_predicate = web_area_search_predicate(el.as_ptr(), limit);
                 }
                 if via_predicate.is_empty() {
                     fallback_children = (copy_ax_element_array_paged(el.as_ptr(), "AXChildren", 64), true);
@@ -841,7 +903,7 @@ impl AxWalker<'_> {
             if via_predicate.is_empty() {
                 fallback_children
             } else {
-                let below_limit = via_predicate.len() < remaining as usize;
+                let below_limit = via_predicate.len() < limit as usize;
                 (via_predicate, below_limit)
             }
         } else {
@@ -856,11 +918,10 @@ impl AxWalker<'_> {
         }
 
         let child_is_menubar = role == "AXMenuBar";
+        let child_in_web = in_web_area || role == "AXWebArea";
         let mut child_ids = Vec::with_capacity(child_elements.len());
         for child in child_elements {
-            if let Some(cid) = self.visit(&child, Some(id), depth + 1, child_is_menubar) {
-                child_ids.push(cid);
-            }
+            self.visit_into(&child, Some(id), depth + 1, raw_depth + 1, child_is_menubar, child_in_web, &mut child_ids);
             if self.exhausted {
                 break;
             }
@@ -868,7 +929,7 @@ impl AxWalker<'_> {
         if let Some(node) = self.nodes.get_mut(node_idx) {
             node.children = child_ids;
         }
-        Some(id)
+        out_ids.push(id);
     }
 
     fn mark_incomplete(&mut self, reason: &str) {
@@ -877,6 +938,21 @@ impl AxWalker<'_> {
             self.incomplete_reason = Some(reason.to_string());
         }
     }
+}
+
+fn is_web_structural_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXGroup"
+            | "AXGenericElement"
+            | "AXList"
+            | "AXRow"
+            | "AXCell"
+            | "AXColumn"
+            | "AXTable"
+            | "AXSplitGroup"
+            | "AXLayoutArea"
+    )
 }
 
 fn is_expandable_role(role: &str, subrole: Option<&str>) -> bool {

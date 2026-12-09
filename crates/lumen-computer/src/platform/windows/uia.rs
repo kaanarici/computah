@@ -811,25 +811,40 @@ impl<'a> TreeWalk<'a> {
         path: &mut Vec<i32>,
         children_cached: bool,
     ) -> Option<u32> {
+        let mut out = Vec::with_capacity(1);
+        self.visit_into(el, parent_id, depth, path, children_cached, false, &mut out);
+        out.into_iter().next()
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "internal recursive UIA walker state")]
+    fn visit_into(
+        &mut self,
+        el: &IUIAutomationElement,
+        parent_id: Option<u32>,
+        depth: usize,
+        path: &mut Vec<i32>,
+        children_cached: bool,
+        in_web_doc: bool,
+        out_ids: &mut Vec<u32>,
+    ) {
         if self.nodes.len() >= WINDOWS_UIA_CACHE_SPEC.max_nodes
             || depth > WINDOWS_UIA_CACHE_SPEC.max_depth
+            || path.len() > WINDOWS_UIA_CACHE_SPEC.max_depth * 2
             || Instant::now() >= self.deadline
         {
             self.complete = false;
-            return None;
+            return;
         }
         // SAFETY: Reads only element data prefetched by the bounded cache request.
-        let (id, index, protected) = unsafe {
+        let (emitted, protected, control_type) = unsafe {
             if el.CachedProcessId().ok().map(|v| v as u32) != Some(self.pid) {
                 self.complete = false;
-                return None;
+                return;
             }
             let cached_rid = runtime_id::cached(el);
             if !self.cycle.enter(cached_rid.as_deref()) {
-                return None;
+                return;
             }
-            let id = self.id_table.id_for(cached_rid.as_deref(), &mut self.used_ids);
-            let index = self.nodes.len();
             let name = el.CachedName().ok().map(|s| plain_label(&s.to_string(), usize::MAX));
             let label = name.as_deref().map_or_else(String::new, |name| plain_label(name, 120));
             let role = el.CachedControlType().ok();
@@ -868,79 +883,127 @@ impl<'a> TreeWalk<'a> {
             let expanded = expand.as_ref().and_then(|p| p.CachedExpandCollapseState().ok()).and_then(|state| {
                 if state == ExpandCollapseState_PartiallyExpanded { Some(true) } else { expand_state(state) }
             });
-            let pinned = (!protected).then(|| cached_rid.zip(el.CachedAutomationId().ok())).flatten();
-            let secondary_actions = [("invoke", invoke), ("select", select.is_some())]
-                .into_iter()
-                .filter(|&(_, supported)| supported && pinned.is_some())
-                .map(|(name, _)| name.to_string())
-                .collect();
-            if let Some((runtime_id, automation_id)) = pinned {
-                self.metas.insert(
+            // Collapse unlabeled, non-interactive DOM layout wrappers (and leaf static-text nodes
+            // whose text already equals their parent's label) inside web documents.
+            let plain_flags = !protected
+                && !focused
+                && !settable
+                && !scroll
+                && !selected
+                && checked.is_none()
+                && expanded.is_none()
+                && !invoke
+                && toggle.is_none()
+                && select.is_none()
+                && shortcut.is_none();
+            let dup_parent_text = in_web_doc
+                && control_type == UIA_TextControlTypeId
+                && plain_flags
+                && !label.is_empty()
+                && value_text.as_deref().is_none_or(|s| s.trim().is_empty() || s.trim() == label.trim())
+                && parent_id.is_some_and(|pid| {
+                    self.nodes
+                        .iter()
+                        .rev()
+                        .find(|n| n.id == pid)
+                        .is_some_and(|p| p.label.trim() == label.trim())
+                });
+            let skippable_web_wrapper = in_web_doc
+                && plain_flags
+                && ((is_web_structural_control(control_type)
+                    && label.is_empty()
+                    && value_text.as_deref().is_none_or(|s| s.trim().is_empty()))
+                    || dup_parent_text);
+            if skippable_web_wrapper {
+                (None, false, control_type)
+            } else {
+                let id = self.id_table.id_for(cached_rid.as_deref(), &mut self.used_ids);
+                let index = self.nodes.len();
+                let pinned = (!protected).then(|| cached_rid.zip(el.CachedAutomationId().ok())).flatten();
+                let secondary_actions = [("invoke", invoke), ("select", select.is_some())]
+                    .into_iter()
+                    .filter(|&(_, supported)| supported && pinned.is_some())
+                    .map(|(name, _)| name.to_string())
+                    .collect();
+                if let Some((runtime_id, automation_id)) = pinned {
+                    self.metas.insert(
+                        id,
+                        CachedWinElement {
+                            is_password: secure,
+                            supports_invoke: invoke,
+                            supports_value: settable,
+                            supports_toggle: toggle.is_some(),
+                            supports_scroll: scroll,
+                            supports_select: select.is_some(),
+                            runtime_id,
+                            control_type,
+                            automation_id: automation_id.to_string(),
+                            path: path.clone(),
+                        },
+                    );
+                }
+                self.nodes.push(AxNode {
                     id,
-                    CachedWinElement {
-                        is_password: secure,
-                        supports_invoke: invoke,
-                        supports_value: settable,
-                        supports_toggle: toggle.is_some(),
-                        supports_scroll: scroll,
-                        supports_select: select.is_some(),
-                        runtime_id,
-                        control_type,
-                        automation_id: automation_id.to_string(),
-                        path: path.clone(),
+                    parent_id,
+                    depth,
+                    label,
+                    bounds,
+                    shortcut,
+                    secondary_actions,
+                    role: if secure { "password" } else { role_name(control_type) }.to_string(),
+                    value: value_text,
+                    value_total_chars: None,
+                    children: Vec::new(),
+                    flags: AxFlags {
+                        enabled,
+                        focused,
+                        settable,
+                        secure,
+                        sensitive,
+                        scrollable: scroll,
+                        selected,
+                        checked,
+                        expanded,
+                        ..AxFlags::default()
                     },
-                );
+                });
+                (Some((id, index)), protected, control_type)
             }
-            self.nodes.push(AxNode {
-                id,
-                parent_id,
-                depth,
-                label,
-                bounds,
-                shortcut,
-                secondary_actions,
-                role: if secure { "password" } else { role_name(control_type) }.to_string(),
-                value: value_text,
-                value_total_chars: None,
-                children: Vec::new(),
-                flags: AxFlags {
-                    enabled,
-                    focused,
-                    settable,
-                    secure,
-                    sensitive,
-                    scrollable: scroll,
-                    selected,
-                    checked,
-                    expanded,
-                    ..AxFlags::default()
-                },
-            });
-            (id, index, protected)
         };
 
+        if let Some((id, _)) = emitted {
+            out_ids.push(id);
+        }
         if protected {
-            return Some(id);
+            return;
         }
         if Instant::now() >= self.deadline || self.nodes.len() >= WINDOWS_UIA_CACHE_SPEC.max_nodes {
             self.complete = false;
-            return Some(id);
+            return;
         }
         let (children, count) = match cached_children(el, self.cache, children_cached) {
             Ok(Some(result)) => result,
-            Ok(None) => return Some(id),
+            Ok(None) => return,
             Err(err) => {
                 if is_disconnected_error(&err) {
                     invalidate_uia();
                 }
                 self.complete = false;
-                return Some(id);
+                return;
             }
         };
-        if depth >= WINDOWS_UIA_CACHE_SPEC.max_depth && count > 0 {
+        let (next_parent, next_depth) = match emitted {
+            Some((id, _)) => (Some(id), depth + 1),
+            None => (parent_id, depth),
+        };
+        if (next_depth > WINDOWS_UIA_CACHE_SPEC.max_depth || path.len() >= WINDOWS_UIA_CACHE_SPEC.max_depth * 2)
+            && count > 0
+        {
             self.complete = false;
-            return Some(id);
+            return;
         }
+        let child_in_web = in_web_doc || control_type == UIA_DocumentControlTypeId;
+        let mut child_ids = Vec::new();
         for child in 0..count {
             if Instant::now() >= self.deadline || self.nodes.len() >= WINDOWS_UIA_CACHE_SPEC.max_nodes {
                 self.complete = false;
@@ -949,15 +1012,19 @@ impl<'a> TreeWalk<'a> {
             // SAFETY: Child index is within the cached array length.
             if let Ok(element) = unsafe { children.GetElement(child) } {
                 path.push(child);
-                if let Some(child_id) = self.visit(&element, Some(id), depth + 1, path, false) {
-                    self.nodes[index].children.push(child_id);
+                if emitted.is_some() {
+                    self.visit_into(&element, next_parent, next_depth, path, false, child_in_web, &mut child_ids);
+                } else {
+                    self.visit_into(&element, next_parent, next_depth, path, false, child_in_web, out_ids);
                 }
                 path.pop();
             } else {
                 self.complete = false;
             }
         }
-        Some(id)
+        if let Some((_, index)) = emitted {
+            self.nodes[index].children = child_ids;
+        }
     }
 }
 
@@ -985,6 +1052,18 @@ pub(super) fn cached_children(
         let count = children.Length()?;
         Ok(Some((children, count)))
     }
+}
+
+#[allow(non_upper_case_globals, reason = "Win32 UIA SDK constant names")]
+fn is_web_structural_control(id: UIA_CONTROLTYPE_ID) -> bool {
+    matches!(
+        id,
+        UIA_GroupControlTypeId
+            | UIA_PaneControlTypeId
+            | UIA_TableControlTypeId
+            | UIA_ListControlTypeId
+            | UIA_CustomControlTypeId
+    )
 }
 
 #[allow(non_upper_case_globals, reason = "Win32 UIA SDK constant names")]
