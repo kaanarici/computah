@@ -21,14 +21,14 @@ pub use engine::ComputerEngine;
 pub use lease::{AtomicFileJournal, LeaseManager, MemoryJournal, NonReplayableJournal, NonReplayableMarker};
 pub use platform::{StartupEnv, create_native_driver};
 pub use protocol::{
-    ActRequest, ActionKind, ActionTarget, AppInfo, AsyncEvent, CapturedImage, CommandEnvelope,
-    DEFAULT_FOREGROUND_DURATION_MS, DEFAULT_IDLE_EXIT_SECS, DeliveryMode, DisplayInfo, ElementSummary, ElementTarget,
-    EndForegroundRequest, ForegroundRequest, HEARTBEAT_TIMEOUT_SECS, HealthReport, KeepaliveRequest,
-    MAX_FOREGROUND_DURATION_MS, MAX_NDJSON_LINE_BYTES, MouseButton, OBSERVE_JPEG_QUALITY, ObserveRequest,
-    ObserveResponse, ObserveSurface, PREVIEW_JPEG_QUALITY, PROTOCOL_VERSION, PermissionStatus, PlatformCapabilities,
-    PreviewRequest, Rect, RootKind, ScrollDirection, SelfTestReport, ServerMessage, ShutdownResponse, StartRequest,
-    StatusResponse, StopRequest, TextSelectionMode, TreeOutputMode, UpdatePermissionsRequest,
-    UpdatePermissionsResponse, WindowInfo, WindowOperation, WindowsRequest,
+    ActRequest, ActionKind, ActionTarget, AppInfo, AsyncEvent, CapturedImage, CommandEnvelope, CreateDisplayRequest,
+    CreateDisplayResponse, DEFAULT_FOREGROUND_DURATION_MS, DEFAULT_IDLE_EXIT_SECS, DeliveryMode, DisplayInfo,
+    ElementSummary, ElementTarget, EndForegroundRequest, ForegroundRequest, HEARTBEAT_TIMEOUT_SECS, HealthReport,
+    KeepaliveRequest, MAX_FOREGROUND_DURATION_MS, MAX_NDJSON_LINE_BYTES, MouseButton, OBSERVE_JPEG_QUALITY,
+    ObserveRequest, ObserveResponse, ObserveSurface, PREVIEW_JPEG_QUALITY, PROTOCOL_VERSION, PermissionStatus,
+    PlatformCapabilities, PreviewRequest, Rect, RemoveDisplayRequest, RemoveDisplayResponse, RootKind, ScrollDirection,
+    SelfTestReport, ServerMessage, ShutdownResponse, StartRequest, StatusResponse, StopRequest, TextSelectionMode,
+    TreeOutputMode, UpdatePermissionsRequest, UpdatePermissionsResponse, WindowInfo, WindowOperation, WindowsRequest,
 };
 pub use receipt::{ActionEffect, ActionReceipt, NonEmptyEvidence, ReadbackEvidence, ReceiptError, RefusalCode};
 pub use server::NdjsonServer;

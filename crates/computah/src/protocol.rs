@@ -257,6 +257,56 @@ pub struct DisplayInfo {
     pub is_main: bool,
 }
 
+fn default_virtual_width() -> u32 {
+    1920
+}
+
+fn default_virtual_height() -> u32 {
+    1080
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateDisplayRequest {
+    #[serde(default = "default_virtual_width")]
+    pub width: u32,
+    #[serde(default = "default_virtual_height")]
+    pub height: u32,
+    #[serde(default = "default_true")]
+    pub hi_dpi: bool,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+impl Default for CreateDisplayRequest {
+    fn default() -> Self {
+        Self {
+            width: default_virtual_width(),
+            height: default_virtual_height(),
+            hi_dpi: default_true(),
+            name: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CreateDisplayResponse {
+    pub display: DisplayInfo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveDisplayRequest {
+    pub display_id: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveDisplayResponse {
+    pub removed: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WindowInfo {
     #[serde(with = "window_id_wire")]

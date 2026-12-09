@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import shutil
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -68,6 +70,7 @@ class ComputahClient:
         self._timeout = timeout
         self._verify_protocol = verify_protocol
         self._proc: subprocess.Popen[str] | None = None
+        self._stdout_queue: queue.Queue[str | None] = queue.Queue()
         self._lock = threading.Lock()
         self._req_seq = 0
         self._events: list[dict[str, Any]] = []
@@ -89,7 +92,7 @@ class ComputahClient:
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        self._proc = subprocess.Popen(
+        proc = subprocess.Popen(
             [self._binary],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -99,19 +102,36 @@ class ComputahClient:
             bufsize=1,
             creationflags=creationflags,
         )
+        self._proc = proc
+        q: queue.Queue[str | None] = queue.Queue()
+        self._stdout_queue = q
+
+        def _pump_stdout(stream: Any, out_q: queue.Queue[str | None]) -> None:
+            try:
+                for raw_line in stream:
+                    out_q.put(raw_line)
+            except Exception:
+                pass
+            finally:
+                out_q.put(None)
+
+        if proc.stdout is not None:
+            t = threading.Thread(target=_pump_stdout, args=(proc.stdout, q), daemon=True)
+            t.start()
+
         self._protocol_verified = False
         if self._verify_protocol:
             info = self._request_locked("status", {})
             ver = info.get("protocol_version") if isinstance(info, dict) else None
             if ver != EXPECTED_PROTOCOL_VERSION:
-                self.close()
+                self._kill_locked()
                 raise ComputahError(
                     f"helper protocol version {ver!r} is incompatible with this SDK "
                     f"(expected {EXPECTED_PROTOCOL_VERSION})",
                     code="protocol_mismatch",
                 )
             self._protocol_verified = True
-        return self._proc
+        return proc
 
     def _request_locked(self, method: str, params: dict[str, Any]) -> Any:
         proc = self._proc
@@ -128,9 +148,24 @@ class ComputahClient:
             self._kill_locked()
             raise ComputahError(f"failed writing request to helper: {exc}", code="io_error") from exc
 
+        deadline = time.monotonic() + max(0.05, float(self._timeout))
         while True:
-            raw = proc.stdout.readline()
-            if not raw:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._kill_locked()
+                raise ComputahError(
+                    f"computah RPC {method!r} timed out after {self._timeout}s",
+                    code="timeout",
+                )
+            try:
+                raw = self._stdout_queue.get(timeout=remaining)
+            except queue.Empty:
+                self._kill_locked()
+                raise ComputahError(
+                    f"computah RPC {method!r} timed out after {self._timeout}s",
+                    code="timeout",
+                ) from None
+            if raw is None or not raw:
                 stderr_tail = ""
                 if proc.stderr is not None:
                     try:

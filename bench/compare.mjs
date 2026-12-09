@@ -51,6 +51,11 @@ if (base.suite === 'primitives' && cand.suite === 'primitives') {
       `${bw.name.padEnd(28)}  ${bw.passed ? 'PASS' : 'FAIL'} ${String(bw.ms).padStart(6)}ms   ${cw.passed ? 'PASS' : 'FAIL'} ${String(cw.ms).padStart(6)}ms   ${passDrop ? 'FAIL' : slow ? 'SLOW' : 'OK'}`,
     );
   }
+} else {
+  process.stderr.write(
+    `Incompatible or unrecognized benchmark suites: baseline=${JSON.stringify(base?.suite)} candidate=${JSON.stringify(cand?.suite)}\n`,
+  );
+  process.exit(2);
 }
 
 process.exit(regressed ? 1 : 0);

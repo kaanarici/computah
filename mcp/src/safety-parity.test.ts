@@ -32,7 +32,7 @@ test('safety parity: blocked apps cover password managers and OS auth/lock promp
   assert.equal(blocked(makeFakeApp('SystemSettings.exe', 'Settings')), undefined);
   assert.equal(blocked(makeFakeApp('com.apple.TextEdit', 'TextEdit')), undefined);
   assert.equal(blocked(makeFakeApp('com.google.Chrome', 'Google Chrome')), undefined);
-  assert.equal(blocked(makeFakeApp('lighthouse-desk#1001', 'Copperfield Mail')), undefined);
+  assert.equal(blocked(makeFakeApp('acme-mail#1001', 'Acme Mail')), undefined);
 });
 
 test('safety parity: person-tier fields refuse password, OTP, CVV, and payment inputs', () => {

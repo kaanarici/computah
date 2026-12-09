@@ -125,6 +125,22 @@ pub trait SurfaceDriver: Send + Sync {
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, DriverError> {
         Ok(Vec::new())
     }
+    /// Create an opt-in session-owned virtual display (macOS `CGVirtualDisplay`).
+    fn create_virtual_display(
+        &self,
+        _width: u32,
+        _height: u32,
+        _hi_dpi: bool,
+        _name: Option<&str>,
+    ) -> Result<DisplayInfo, DriverError> {
+        Err(DriverError::new("virtual displays are supported on macOS only (use Xvfb on Linux)"))
+    }
+    /// Tear down a session-owned virtual display created by `create_virtual_display`.
+    fn remove_virtual_display(&self, _display_id: u32) -> Result<bool, DriverError> {
+        Ok(false)
+    }
+    /// Tear down all session-owned virtual displays on helper shutdown.
+    fn clear_virtual_displays(&self) {}
     fn list_windows(&self, pid: Option<u32>) -> Result<Vec<WindowInfo>, DriverError>;
     fn window_bounds(&self, pid: u32, window_id: u64) -> Result<Option<Rect>, DriverError>;
     fn verify_app_identity(&self, app: &AppInfo) -> Result<(), RefusalCode>;

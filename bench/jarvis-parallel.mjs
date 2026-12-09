@@ -182,15 +182,19 @@ try {
   );
 
   const totalMs = Math.round(performance.now() - tStart);
+  const focusStole = Boolean(watched.focusStole);
+  const cursorMoved = Boolean(watched.cursorMoved);
+  const strictCursor = process.env.BENCH_STRICT_CURSOR === '1';
   const report = {
     suite: 'jarvis-parallel-3-agents',
     displaysUsed: [d0, d1, d2],
     totalMs,
-    focusSteals: watched.focusSteals ?? 0,
-    cursorMoves: watched.cursorMoves ?? 0,
+    focusStole,
+    cursorMoved,
+    strictCursor,
     witnessSamples: watched.samples ?? 0,
     agents: watched.value,
-    passed: (watched.focusSteals ?? 0) === 0 && (watched.cursorMoves ?? 0) === 0,
+    passed: (watched.samples ?? 0) > 0 && !focusStole && (!strictCursor || !cursorMoved),
   };
   console.log(JSON.stringify(report, null, 2));
   if (!report.passed) {

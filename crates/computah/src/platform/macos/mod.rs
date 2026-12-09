@@ -26,6 +26,7 @@ mod sck;
 mod surface;
 pub mod tap_list;
 mod verify;
+pub mod virtual_display;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -211,6 +212,7 @@ pub struct MacOsDriver {
     make_key: MakeKeyState,
     foreground: Mutex<ForegroundSlot>,
     indicator: SharingIndicatorManager,
+    virtual_displays: virtual_display::VirtualDisplayRegistry,
     escaped: EscapeLatch,
     escape_callback: Mutex<Option<EscapeCallback>>,
 }
@@ -229,6 +231,7 @@ impl MacOsDriver {
             make_key: MakeKeyState::new(),
             foreground: Mutex::new(ForegroundSlot::default()),
             indicator: SharingIndicatorManager::new(),
+            virtual_displays: virtual_display::VirtualDisplayRegistry::default(),
             escaped: Arc::default(),
             escape_callback: Mutex::new(None),
         }
@@ -238,6 +241,7 @@ impl MacOsDriver {
 impl Drop for MacOsDriver {
     fn drop(&mut self) {
         self.indicator.stop_all();
+        self.virtual_displays.remove_all();
         focus::reset_all_synthetic_focus();
     }
 }
@@ -337,11 +341,30 @@ impl SurfaceDriver for MacOsDriver {
         capture::list_displays()
     }
 
+    fn create_virtual_display(
+        &self,
+        width: u32,
+        height: u32,
+        hi_dpi: bool,
+        name: Option<&str>,
+    ) -> Result<DisplayInfo, DriverError> {
+        self.virtual_displays.create(width, height, hi_dpi, name)
+    }
+
+    fn remove_virtual_display(&self, display_id: u32) -> Result<bool, DriverError> {
+        Ok(self.virtual_displays.remove(display_id))
+    }
+
+    fn clear_virtual_displays(&self) {
+        self.virtual_displays.remove_all();
+    }
+
     fn list_windows(&self, pid: Option<u32>) -> Result<Vec<WindowInfo>, DriverError> {
         let mut windows = capture::list_windows(pid)?;
         if let Some(target_pid) = pid {
             ax::classify_offscreen_windows(target_pid, &mut windows);
         }
+        windows.sort_by(|a, b| b.on_screen.cmp(&a.on_screen).then(b.focused.cmp(&a.focused)));
         Ok(windows)
     }
 

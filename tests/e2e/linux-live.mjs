@@ -79,20 +79,26 @@ try {
   const notes = (obs2.result.elements ?? []).find(
     (e) => String(e.label).includes('Notes') || String(e.role).toLowerCase().includes('text'),
   );
-  if (notes) {
-    const typed = await a.call('act', {
-      lease_id: la.result.lease_id,
-      snapshot_id: obs2.result.snapshot_id,
-      kind: {
-        action: 'type_text',
-        target: { kind: 'element', element_id: notes.element_id, element_token: notes.element_token },
-        text: 'Line one\nLine two',
-        clear_first: true,
-        newline_mode: 'enter',
-      },
-    });
-    assert.equal(typed.ok, true, JSON.stringify(typed));
-  }
+  assert.ok(notes, `expected Notes text widget in AT-SPI2 tree, got ${JSON.stringify(obs2.result.elements)}`);
+  const typed = await a.call('act', {
+    lease_id: la.result.lease_id,
+    snapshot_id: obs2.result.snapshot_id,
+    kind: {
+      action: 'type_text',
+      target: { kind: 'element', element_id: notes.element_id, element_token: notes.element_token },
+      text: 'Line one\nLine two',
+      clear_first: true,
+      newline_mode: 'enter',
+    },
+  });
+  assert.equal(typed.ok, true, JSON.stringify(typed));
+  const obs3 = await a.call('observe', { lease_id: la.result.lease_id, disable_diffing: true });
+  assert.equal(obs3.ok, true, JSON.stringify(obs3));
+  const tree3 = String(obs3.result.tree_markdown ?? '');
+  assert.ok(
+    tree3.includes('Line one') && tree3.includes('Line two'),
+    `expected multiline text readback in AT-SPI2 tree, got: ${tree3}`,
+  );
 
   const fga = await a.call('foreground', { lease_id: la.result.lease_id, reason: 'ci-a', duration_ms: 5000 });
   assert.equal(fga.ok, true, JSON.stringify(fga));

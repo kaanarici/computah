@@ -24,7 +24,7 @@
     "bin"
   ],
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.build.json && cp src/runtime/code-mode-prelude.js dist/runtime/code-mode-prelude.js && mkdir -p dist/features/computer-use/prompts/tools && cp src/features/computer-use/prompts/tools/computer.md dist/features/computer-use/prompts/tools/computer.md && chmod +x dist/host/computer-use-mcp-cli.js",
+    "build": "node -e \"const fs=require('fs');fs.rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json && node -e \"const fs=require('fs');fs.mkdirSync('dist/runtime',{recursive:true});fs.copyFileSync('src/runtime/code-mode-prelude.js','dist/runtime/code-mode-prelude.js');fs.mkdirSync('dist/features/computer-use/prompts/tools',{recursive:true});fs.copyFileSync('src/features/computer-use/prompts/tools/computer.md','dist/features/computer-use/prompts/tools/computer.md');if(process.platform!=='win32')fs.chmodSync('dist/host/computer-use-mcp-cli.js',0o755)\"",
     "start": "node dist/host/computer-use-mcp-cli.js",
     "doctor": "node dist/host/computer-use-mcp-cli.js doctor",
     "test": "node --test --test-timeout=60000 src/safety-parity.test.ts src/host/computer-use-mcp.test.ts src/features/computer-use/supervisor.test.ts",

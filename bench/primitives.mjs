@@ -41,39 +41,40 @@ try {
   const initRes = await mcp.init();
   const results = [];
 
+  const checkedNative = async (method, params = {}) => {
+    const res = await native.call(method, params);
+    if (!res.msg?.ok) {
+      throw new Error(`native.${method} failed: ${JSON.stringify(res.msg)}`);
+    }
+    return res.ms;
+  };
+
   // Native direct primitives
-  results.push(await measureBg('native.displays', async () => (await native.call('displays')).ms));
-  results.push(await measureBg('native.apps', async () => (await native.call('apps')).ms));
+  results.push(await measureBg('native.displays', () => checkedNative('displays')));
+  results.push(await measureBg('native.apps', () => checkedNative('apps')));
 
   // Ensure Calculator is open via MCP for read/click/screenshot benchmarks
   const openCalc = await mcp.repl(`const c = computer.getApp("Calculator"); await c.open(); return (await c.readNodes()).nodes.length;`);
   if (openCalc.isError) throw new Error(`open Calculator failed: ${openCalc.text}`);
 
   const appsResp = await native.call('apps');
+  if (!appsResp.msg?.ok) throw new Error(`native.apps failed: ${JSON.stringify(appsResp.msg)}`);
   const calc = (appsResp.msg.result ?? []).find((a) => a.app_id === 'com.apple.calculator');
-  if (calc) {
-    const leaseResp = await native.call('start', { session_id: 'bench-native', app_id: calc.app_id });
-    const leaseId = leaseResp.msg.result?.lease_id;
-    if (leaseId) {
-      results.push(
-        await measureBg('native.windows.calc', async () => (await native.call('windows', { lease_id: leaseId })).ms),
-      );
-      results.push(
-        await measureBg(
-          'native.observe.calc',
-          async () => (await native.call('observe', { lease_id: leaseId, disable_diffing: true })).ms,
-        ),
-      );
-      results.push(
-        await measureBg(
-          'native.screenshot.calc',
-          async () =>
-            (await native.call('observe', { lease_id: leaseId, include_screenshot: true, disable_diffing: true })).ms,
-        ),
-      );
-      await native.call('stop', { lease_id: leaseId });
-    }
-  }
+  if (!calc) throw new Error('Calculator not found in native.apps after open()');
+  const leaseResp = await native.call('start', { session_id: 'bench-native', app_id: calc.app_id });
+  if (!leaseResp.msg?.ok) throw new Error(`native.start failed: ${JSON.stringify(leaseResp.msg)}`);
+  const leaseId = leaseResp.msg.result?.lease_id;
+  if (!leaseId) throw new Error('native.start returned no lease_id');
+  results.push(await measureBg('native.windows.calc', () => checkedNative('windows', { lease_id: leaseId })));
+  results.push(
+    await measureBg('native.observe.calc', () => checkedNative('observe', { lease_id: leaseId, disable_diffing: true })),
+  );
+  results.push(
+    await measureBg('native.screenshot.calc', () =>
+      checkedNative('observe', { lease_id: leaseId, include_screenshot: true, disable_diffing: true }),
+    ),
+  );
+  await native.call('stop', { lease_id: leaseId });
 
   // MCP end-to-end primitives (includes JSON-RPC + QuickJS VM + helper IPC)
   results.push(

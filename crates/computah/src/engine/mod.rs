@@ -19,12 +19,12 @@ use crate::lease::{
 };
 use crate::policy::blocked_app_info_reason;
 use crate::protocol::{
-    AppInfo, AsyncEvent, CapturedImage, DEFAULT_FOREGROUND_DURATION_MS, DisplayInfo, EndForegroundRequest,
-    EndForegroundResponse, ForegroundRequest, ForegroundResponse, KeepaliveRequest, KeepaliveResponse,
-    MAX_FOREGROUND_DURATION_MS, MAX_OBSERVE_SCREENSHOT_SIDE, MAX_PREVIEW_SCREENSHOT_SIDE, OBSERVE_JPEG_QUALITY,
-    ObserveRequest, ObserveResponse, ObserveSurface, PREVIEW_JPEG_QUALITY, PROTOCOL_VERSION, PermissionStatus,
-    PreviewRequest, SelfTestReport, StartRequest, StartResponse, StatusResponse, StopRequest, StopResponse,
-    TreeOutputMode, WindowInfo, WindowsRequest,
+    AppInfo, AsyncEvent, CapturedImage, CreateDisplayRequest, CreateDisplayResponse, DEFAULT_FOREGROUND_DURATION_MS,
+    DisplayInfo, EndForegroundRequest, EndForegroundResponse, ForegroundRequest, ForegroundResponse, KeepaliveRequest,
+    KeepaliveResponse, MAX_FOREGROUND_DURATION_MS, MAX_OBSERVE_SCREENSHOT_SIDE, MAX_PREVIEW_SCREENSHOT_SIDE,
+    OBSERVE_JPEG_QUALITY, ObserveRequest, ObserveResponse, ObserveSurface, PREVIEW_JPEG_QUALITY, PROTOCOL_VERSION,
+    PermissionStatus, PreviewRequest, RemoveDisplayRequest, RemoveDisplayResponse, SelfTestReport, StartRequest,
+    StartResponse, StatusResponse, StopRequest, StopResponse, TreeOutputMode, WindowInfo, WindowsRequest,
 };
 use crate::receipt::RefusalCode;
 use crate::tree::{AxTree, project_query, render_tree, resolve_char_budget, summarize_elements};
@@ -147,6 +147,7 @@ impl ComputerEngine {
         if let Some(fg) = foreground {
             self.inner.driver.leave_foreground(&fg.foreground_id);
         }
+        self.inner.driver.clear_virtual_displays();
     }
 
     #[must_use]
@@ -201,6 +202,18 @@ impl ComputerEngine {
     pub fn list_displays(&self) -> Result<Vec<DisplayInfo>, DriverError> {
         self.inner.touch_activity();
         self.inner.driver.list_displays()
+    }
+
+    pub fn create_display(&self, req: &CreateDisplayRequest) -> Result<CreateDisplayResponse, DriverError> {
+        self.inner.touch_activity();
+        let display = self.inner.driver.create_virtual_display(req.width, req.height, req.hi_dpi, req.name.as_deref())?;
+        Ok(CreateDisplayResponse { display })
+    }
+
+    pub fn remove_display(&self, req: &RemoveDisplayRequest) -> Result<RemoveDisplayResponse, DriverError> {
+        self.inner.touch_activity();
+        let removed = self.inner.driver.remove_virtual_display(req.display_id)?;
+        Ok(RemoveDisplayResponse { removed })
     }
 
     /// List running apps, filtering out blocked security/password/system apps for privacy.

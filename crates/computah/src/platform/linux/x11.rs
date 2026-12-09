@@ -842,6 +842,41 @@ impl XConn {
         )
     }
 
+    /// Viewable InputOutput `override_redirect` popups (tooltips, dropdowns, context menus) owned
+    /// by `pid`, stacked above `w`'s top-level in back-to-front painter's order, intersecting `rect`.
+    pub(crate) fn same_pid_overlays(&self, w: u64, pid: u32, rect: Rect) -> Vec<(u64, Rect)> {
+        let Some(top) = self.top_level(w) else {
+            return Vec::new();
+        };
+        let Some((_, stack)) = self.tree(self.root) else {
+            return Vec::new();
+        };
+        let Some(idx) = stack.iter().position(|c| *c == top) else {
+            return Vec::new();
+        };
+        stack
+            .get(idx + 1..)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|&c| {
+                let a = self.attributes(c)?;
+                if a.map_state != IS_VIEWABLE || a.class != INPUT_OUTPUT || a.override_redirect == 0 {
+                    return None;
+                }
+                if a.width <= 0 || a.height <= 0 || self.window_pid(c) != Some(pid) {
+                    return None;
+                }
+                let bounds = Rect {
+                    x: f64::from(a.x),
+                    y: f64::from(a.y),
+                    width: f64::from(a.width),
+                    height: f64::from(a.height),
+                };
+                bounds.intersects(&rect).then_some((c, bounds))
+            })
+            .collect()
+    }
+
     /// True when `w`'s top-level is the topmost non-override-redirect viewable root child.
     pub(crate) fn is_topmost(&self, w: u64) -> bool {
         let (Some(top), Some((_, stack))) = (self.top_level(w), self.tree(self.root)) else { return false };

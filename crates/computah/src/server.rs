@@ -21,10 +21,11 @@ use serde_json::Value;
 use crate::driver::DriverError;
 use crate::engine::ComputerEngine;
 use crate::protocol::{
-    ActRequest, AsyncEvent, CommandEnvelope, DEFAULT_IDLE_EXIT_SECS, EndForegroundRequest, ForegroundRequest,
-    HEARTBEAT_TIMEOUT_SECS, HealthReport, KeepaliveRequest, MAX_NDJSON_LINE_BYTES, ObserveRequest, PROTOCOL_VERSION,
-    PreviewRequest, ProtocolError, ServerMessage, ShutdownResponse, StartRequest, StopRequest,
-    UpdatePermissionsRequest, UpdatePermissionsResponse, WindowsRequest, canonical_command_name,
+    ActRequest, AsyncEvent, CommandEnvelope, CreateDisplayRequest, DEFAULT_IDLE_EXIT_SECS, EndForegroundRequest,
+    ForegroundRequest, HEARTBEAT_TIMEOUT_SECS, HealthReport, KeepaliveRequest, MAX_NDJSON_LINE_BYTES, ObserveRequest,
+    PROTOCOL_VERSION, PreviewRequest, ProtocolError, RemoveDisplayRequest, ServerMessage, ShutdownResponse,
+    StartRequest, StopRequest, UpdatePermissionsRequest, UpdatePermissionsResponse, WindowsRequest,
+    canonical_command_name,
 };
 use crate::receipt::RefusalCode;
 
@@ -122,6 +123,18 @@ impl NdjsonServer {
             }
             "status" => (sink.ok(&self.engine.status()), false),
             "displays" => (sink.result(self.engine.list_displays()), false),
+            "create_display" => (
+                sink.result(
+                    parse_or_default::<CreateDisplayRequest>(params).and_then(|req| self.engine.create_display(&req)),
+                ),
+                false,
+            ),
+            "remove_display" => (
+                sink.result(
+                    parse_payload::<RemoveDisplayRequest>(params).and_then(|req| self.engine.remove_display(&req)),
+                ),
+                false,
+            ),
             "apps" => (sink.result(self.engine.list_apps()), false),
             "windows" => (sink.result(parse_or_default::<WindowsRequest>(params).and_then(|req| self.engine.list_windows(&req))), false),
             "start" => (sink.result(parse_payload::<StartRequest>(params).and_then(|req| self.engine.start(&req))), false),

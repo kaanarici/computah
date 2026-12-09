@@ -173,6 +173,45 @@ pub(super) struct GrabbedX11Pixels {
     pub backend: &'static str,
 }
 
+/// Composite an RGB8 overlay (`ov_w x ov_h` at `ov_bounds`) onto a base RGB8 image (`base_w x base_h`
+/// at `base_bounds`), clipping cleanly to the base image bounds.
+pub fn blit_rgb_overlay(
+    base: &mut [u8],
+    base_w: usize,
+    base_h: usize,
+    base_bounds: Rect,
+    overlay: &[u8],
+    ov_w: usize,
+    ov_h: usize,
+    ov_bounds: Rect,
+) {
+    if base_w == 0 || base_h == 0 || ov_w == 0 || ov_h == 0 {
+        return;
+    }
+    if base.len() < base_w.saturating_mul(base_h).saturating_mul(3)
+        || overlay.len() < ov_w.saturating_mul(ov_h).saturating_mul(3)
+    {
+        return;
+    }
+    let dx = (ov_bounds.x - base_bounds.x).round() as isize;
+    let dy = (ov_bounds.y - base_bounds.y).round() as isize;
+    let src_x0 = (-dx).max(0) as usize;
+    let src_y0 = (-dy).max(0) as usize;
+    let dst_x0 = dx.max(0) as usize;
+    let dst_y0 = dy.max(0) as usize;
+    if src_x0 >= ov_w || src_y0 >= ov_h || dst_x0 >= base_w || dst_y0 >= base_h {
+        return;
+    }
+    let copy_w = (ov_w - src_x0).min(base_w - dst_x0);
+    let copy_h = (ov_h - src_y0).min(base_h - dst_y0);
+    let row_bytes = copy_w * 3;
+    for row in 0..copy_h {
+        let src_off = ((src_y0 + row) * ov_w + src_x0) * 3;
+        let dst_off = ((dst_y0 + row) * base_w + dst_x0) * 3;
+        base[dst_off..dst_off + row_bytes].copy_from_slice(&overlay[src_off..src_off + row_bytes]);
+    }
+}
+
 /// Grab exactly `xid`'s own pixels while holding the X11 connection; call `encode_capture` afterward
 /// outside the X11 lock so concurrent AT-SPI2 / window queries never block on PNG encoding.
 pub(super) fn grab_x11_pixels(
@@ -183,7 +222,7 @@ pub(super) fn grab_x11_pixels(
 ) -> Result<GrabbedX11Pixels, DriverError> {
     let before = live_geometry(conn, xid, pid)?;
     let (w, h) = (before.bounds.width as u32, before.bounds.height as u32);
-    let (rgb, backend) = if conn.has_composite() {
+    let (mut rgb, backend) = if conn.has_composite() {
         (composite_pixels(conn, xid, &before)?, "xcomposite")
     } else if verified_xvfb {
         direct_pixels_guard(conn, xid, &before)?;
@@ -196,6 +235,25 @@ pub(super) fn grab_x11_pixels(
             "X server lacks XComposite; direct window reads are only trusted on a verified Xvfb display",
         ));
     };
+    // Composite same-PID viewable override-redirect popups (tooltips, menus, popovers) back-to-front
+    // onto the window image so agents can read hover tooltips and dropdown menus without exposing
+    // pixels from any other application.
+    for (ov_xid, ov_bounds) in conn.same_pid_overlays(xid, pid, before.bounds) {
+        let (ow, oh) = (ov_bounds.width as u32, ov_bounds.height as u32);
+        if ow == 0 || oh == 0 {
+            continue;
+        }
+        let ov_rgb = if conn.has_composite()
+            && let Some(pixmap) = conn.window_pixmap(ov_xid)
+        {
+            conn.read_rgb(pixmap.pixmap, 0, 0, ow, oh, ov_xid)
+        } else {
+            conn.read_rgb(ov_xid, 0, 0, ow, oh, ov_xid)
+        };
+        if let Ok(ov_pixels) = ov_rgb {
+            blit_rgb_overlay(&mut rgb, w as usize, h as usize, before.bounds, &ov_pixels, ow as usize, oh as usize, ov_bounds);
+        }
+    }
     let after = live_geometry(conn, xid, pid)?;
     if before.bounds.moved_beyond(&after.bounds, WINDOW_MOVED_TOLERANCE_PT) {
         return Err(moved());
