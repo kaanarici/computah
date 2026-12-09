@@ -1,19 +1,21 @@
 import { randomBytes } from 'node:crypto';
-import { openNodeSqliteDatabase as openSqlite } from '@earendil-works/chord/sqlite/node';
 import { Effect, Layer, Schema } from 'effect';
-import { defaultAgentState } from '../contracts/conversation.ts';
-import type { CallOp, LumenTool, RuntimeEngine, ToolCall, ToolResult, ToolSpec } from '../contracts/engine.ts';
-import type { Gate, GateCall } from '../contracts/gates.ts';
-import { HostError } from '../contracts/host.ts';
 import type { Json, JsonSchema } from '../contracts/json.ts';
-import type { Database } from '../contracts/sql.ts';
-import { serveHttp, serveStdio, type StdioOptions } from '../domain/agent-mcp.ts';
-import type { McpEngine, Target } from '../domain/agent-resources.ts';
+import {
+  McpToolError,
+  serveHttp,
+  serveStdio,
+  type McpEngine,
+  type StdioOptions,
+  type Target,
+  type ToolImage,
+  type ToolResult,
+  type ToolSpec,
+} from '../domain/agent-mcp.ts';
 import { Driver, DriverError, NoDriver, type AppInfo } from '../features/computer-use/driver.ts';
-import { makeFeature } from '../features/computer-use/feature.ts';
+import { createComputerEngine, type ComputerEngine } from '../features/computer-use/engine.ts';
 import { findInstalledMacApp, type FindInstalledApp } from '../features/computer-use/installed.ts';
 import { normalizeAppId } from '../features/computer-use/policy.ts';
-import { stateFor } from '../features/computer-use/state.ts';
 import {
   HelperSupervisor,
   makeHelperDriver,
@@ -21,13 +23,9 @@ import {
 } from '../features/computer-use/supervisor.ts';
 import { createLumenCodeModeSandbox } from '../runtime/codemode-standalone.ts';
 
-const CONVERSATION_ID = 1;
-const DEFAULT_HEADLESS_INTERIM_MS = 120_000;
 const REPL_TOOL_NAME = 'repl';
 
 type JsonArgs = { readonly [key: string]: Json };
-type ToolImage = { data: string; mimeType: string };
-type StoredCard = { readonly card: string; readonly answer: { readonly allow: boolean } };
 
 const JsonArgsSchema = Schema.Record(Schema.String, Schema.MutableJson);
 const decodeJsonArgs = Schema.decodeUnknownOption(JsonArgsSchema);
@@ -77,6 +75,19 @@ const REPL_PARAMETERS: JsonSchema = {
   additionalProperties: false,
 };
 
+const NON_MUTATING_ACTIONS = new Set([
+  'displays',
+  'apps',
+  'open',
+  'windows',
+  'read',
+  'wait',
+  'screenshot',
+  'foreground',
+  'end_foreground',
+  'stop',
+]);
+
 function stripAppSuffix(raw: string): string {
   return raw.replace(/\.(?:app|exe)$/i, '');
 }
@@ -121,7 +132,6 @@ function scopeDriverLayer(
   if (allowedApps === undefined) return innerLayer;
   const knownByNormId = new Map<string, AppInfo>();
   const emptyApps: readonly AppInfo[] = [];
-
   const remember = (apps: readonly AppInfo[]) => {
     for (const app of apps) knownByNormId.set(normalizeAppId(app.id), app);
   };
@@ -188,149 +198,41 @@ function scopeFindInstalled(
 }
 
 function formatReplValue(value: Json): string {
-  if (typeof value === 'string') return value;
-  return JSON.stringify(value, null, 2) ?? String(value);
+  return typeof value === 'string' ? value : (JSON.stringify(value, null, 2) ?? String(value));
 }
 
-function isComputerApprovalCard(cardKey: string): boolean {
-  return (
-    cardKey.startsWith('computer-use:') ||
-    cardKey.startsWith('computer-action:') ||
-    cardKey.startsWith('computer-foreground:')
-  );
-}
-
-function createScopedCallOp(allowedApps: readonly string[] | undefined): CallOp {
-  const cards = new Map<string, StoredCard>();
-  return async (op, args) => {
-    if (op === 'sandbox.allows') {
-      return { allowed: args.kind === 'computer' };
-    }
-    if (op === 'approvals.ask') {
-      const cardKey = typeof args.card === 'string' ? args.card : '';
-      const rawData = decodeJsonArgs(args.data);
-      const data = rawData._tag === 'Some' ? rawData.value : undefined;
-      const appId = typeof data?.bundleId === 'string' ? data.bundleId : typeof data?.app === 'string' ? data.app : '';
-      const appName =
-        typeof data?.targetApp === 'string' ? data.targetApp : typeof data?.name === 'string' ? data.name : appId;
-      const inScope =
-        isComputerApprovalCard(cardKey) &&
-        (allowedApps === undefined ||
-          (Boolean(appId || appName) &&
-            matchesAllowedApp({ id: appId || appName, name: appName || appId }, allowedApps)));
-      const answer = { allow: inScope };
-      if (cardKey) cards.set(cardKey, { card: cardKey, answer });
-      return { answer };
-    }
-    if (op === 'approvals.list') {
-      return { cards: [...cards.values()] };
-    }
-    return {};
-  };
-}
-
-type ComputerRunner = (args: JsonArgs, callKey?: string) => Promise<ToolResult>;
-
-function createComputerRunner(params: {
-  readonly computerTool: LumenTool;
-  readonly computerGate: Gate;
-  readonly db: Database;
-  readonly callOp: CallOp;
-  readonly getEngine: () => RuntimeEngine;
-  readonly now?: () => number;
-}): ComputerRunner {
-  let callSeq = 0;
-  return async (args, callKey) => {
-    const callId = `cu-${++callSeq}-${randomBytes(4).toString('hex')}`;
-    const taskId = 1;
-    const gateCall: GateCall = {
-      conversationId: CONVERSATION_ID,
-      taskId,
-      callId,
-      tool: params.computerTool.name,
-      args,
-      nested: false,
-      woken: false,
-      agent: defaultAgentState(),
-      db: params.db,
-      call: params.callOp,
-    };
-    const decision = params.computerGate.before
-      ? await params.computerGate.before(gateCall)
-      : ({ kind: 'allow' } as const);
-    if (decision.kind === 'deny') {
-      return { text: decision.text, isError: true };
-    }
-    if (decision.kind === 'ask') {
-      return { text: `Refused: approval required (${decision.card.title}).`, isError: true };
-    }
-    const toolCall: ToolCall = {
-      conversationId: CONVERSATION_ID,
-      callId,
-      taskId,
-      key: callKey ?? callId,
-      woken: false,
-      db: params.db,
-      engine: params.getEngine(),
-      call: params.callOp,
-      ...(params.now ? { now: params.now } : {}),
-      memo: async (_name, candidate) => candidate,
-      readSignal: async () => undefined,
-      output: () => {},
-    };
-    // SAFETY: `computerTool` is the feature's `defineLumenTool<Json>` whose `execute` decodes `args` with `Schema`.
-    const out = await params.computerTool.execute(args as never, toolCall);
-    if ('park' in out) {
-      return { text: `Refused: interactive wait (${out.park.card ?? out.park.key}) is unavailable.`, isError: true };
-    }
-    return out;
-  };
-}
-
-const NON_MUTATING_ACTIONS = new Set([
-  'displays',
-  'apps',
-  'open',
-  'windows',
-  'read',
-  'wait',
-  'screenshot',
-  'foreground',
-  'end_foreground',
-  'stop',
-]);
-
-function createReplRunner(computerTool: LumenTool, runComputer: ComputerRunner) {
+function createReplRunner(engine: ComputerEngine) {
   const replStore = new Map<string, Json>();
   let sandboxPromise: ReturnType<typeof createLumenCodeModeSandbox> | undefined;
   let activeReplImages: ToolImage[] | undefined;
   let lastObserveText: string | undefined;
   let replChain = Promise.resolve();
+  let callSeq = 0;
+
+  const invokeComputer = async (args: JsonArgs) => {
+    const callId = `cu-${++callSeq}-${randomBytes(4).toString('hex')}`;
+    const res = await engine.execute(args, callId);
+    if (res.images && res.images.length > 0 && activeReplImages) {
+      activeReplImages.push(...res.images);
+    }
+    if (!res.isError && (args.action === 'screenshot' || args.action === 'read') && res.text) {
+      lastObserveText = res.text;
+    }
+    if (res.isError) throw new Error(res.text);
+    return res;
+  };
 
   const getSandbox = () => {
-    const invokeComputer = async (args: JsonArgs) => {
-      const res = await runComputer(args);
-      if (res.images && res.images.length > 0 && activeReplImages) {
-        activeReplImages.push(...res.images);
-      }
-      if (!res.isError && (args.action === 'screenshot' || args.action === 'read') && res.text) {
-        lastObserveText = res.text;
-      }
-      if (res.isError) throw new Error(res.text);
-      return res;
-    };
     sandboxPromise ??= createLumenCodeModeSandbox({
       namespaces: ['computer'],
       tools: [
         {
           name: 'computer',
           description: MCP_COMPUTER_TOOL_DESCRIPTION,
-          inputSchema: computerTool.parameters,
+          inputSchema: engine.parameters,
           execute: async (rawArgs) => {
             const parsed = decodeJsonArgs(rawArgs);
-            if (parsed._tag !== 'Some') {
-              throw new Error('computer tool arguments must be a JSON object');
-            }
+            if (parsed._tag !== 'Some') throw new Error('computer tool arguments must be a JSON object');
             const args = parsed.value;
             const effective =
               typeof args.action === 'string' &&
@@ -348,9 +250,7 @@ function createReplRunner(computerTool: LumenTool, runComputer: ComputerRunner) 
           name: '__computerStructured',
           execute: async (rawArgs) => {
             const parsed = decodeJsonArgs(rawArgs);
-            if (parsed._tag !== 'Some') {
-              throw new Error('computer tool arguments must be a JSON object');
-            }
+            if (parsed._tag !== 'Some') throw new Error('computer tool arguments must be a JSON object');
             const res = await invokeComputer(parsed.value);
             return { text: res.text, details: res.details ?? null };
           },
@@ -371,7 +271,6 @@ function createReplRunner(computerTool: LumenTool, runComputer: ComputerRunner) 
       activeReplImages = collectedImages;
       lastObserveText = undefined;
       const sentinel = `__lumen_repl_${randomBytes(8).toString('hex')}`;
-      // Catch runtime throws inside the script so QuickJS still flushes `store()` writes from earlier lines.
       const wrapped = [
         'try {',
         `  const __lumenVal = await (async () => {\n${code}\n  })();`,
@@ -400,11 +299,7 @@ function createReplRunner(computerTool: LumenTool, runComputer: ComputerRunner) 
       if (!res.ok) {
         const errLine = res.error.name ? `${res.error.name}: ${res.error.message}` : res.error.message;
         textParts.push(errLine);
-        return {
-          text: textParts.join('\n'),
-          isError: true,
-          ...(collectedImages.length > 0 ? { images: collectedImages } : {}),
-        };
+        return { text: textParts.join('\n'), isError: true, ...(collectedImages.length > 0 ? { images: collectedImages } : {}) };
       }
 
       const nextSet = decodeJsonArgs(res.storeWrites.set);
@@ -422,11 +317,7 @@ function createReplRunner(computerTool: LumenTool, runComputer: ComputerRunner) 
           const name = typeof envelope.name === 'string' && envelope.name ? envelope.name : undefined;
           const msg = typeof envelope.message === 'string' ? envelope.message : String(envelope.message ?? '');
           textParts.push(name ? `${name}: ${msg}` : msg);
-          return {
-            text: textParts.join('\n'),
-            isError: true,
-            ...(collectedImages.length > 0 ? { images: collectedImages } : {}),
-          };
+          return { text: textParts.join('\n'), isError: true, ...(collectedImages.length > 0 ? { images: collectedImages } : {}) };
         }
         if (envelope.value !== undefined) {
           returnValue = envelope.value;
@@ -437,11 +328,8 @@ function createReplRunner(computerTool: LumenTool, runComputer: ComputerRunner) 
         textParts.push(decodedVal._tag === 'Some' ? formatReplValue(decodedVal.value) : String(res.value));
       }
 
-      if (hasReturnValue && returnValue !== undefined) {
-        textParts.push(formatReplValue(returnValue));
-      } else if (textParts.length === 0 && fallbackObserveText) {
-        textParts.push(fallbackObserveText);
-      }
+      if (hasReturnValue && returnValue !== undefined) textParts.push(formatReplValue(returnValue));
+      else if (textParts.length === 0 && fallbackObserveText) textParts.push(fallbackObserveText);
       return {
         text: textParts.join('\n') || 'ok',
         isError: false,
@@ -467,25 +355,16 @@ function createReplRunner(computerTool: LumenTool, runComputer: ComputerRunner) 
 }
 
 type ComputerMcpOptions = {
-  /** Explicit driver layer (defaults to `makeHelperDriver` with `helperPath` / installed `lumen-computer`). */
   readonly driver?: Layer.Layer<Driver>;
-  /** Explicit helper supervisor (closed when the adapter closes if owned). */
   readonly supervisor?: HelperSupervisor;
-  /** Explicit path to the compiled `lumen-computer` helper binary. */
   readonly helperPath?: string;
-  /** Optional allowlist of app names or bundle IDs (`driver_settings.allowed_apps`). */
   readonly allowedApps?: readonly string[];
-  /** Custom installed-app finder for closed apps. */
   readonly findInstalled?: FindInstalledApp;
-  /** Clock override for deterministic tests. */
   readonly now?: () => number;
-  /** MCP interim timeout in ms (defaults to 120s for headless sessions). */
-  readonly interimMs?: number;
 };
 
 type ComputerMcpServer = {
   readonly target: Target;
-  readonly db: Database;
   readonly allowedApps: readonly string[] | undefined;
   readonly manifest: () => Promise<{
     readonly instructions: string;
@@ -501,16 +380,11 @@ type ComputerMcpServer = {
 };
 
 /**
- * Creates a standalone, computer-use-only Lumen MCP server reusing `domain/agent-mcp.ts`, `features/computer-use/feature.ts`,
- * and Lumen's QuickJS Code Mode sandbox (`namespaces: ['computer']`). Exposes ONLY `repl` with strict
- * `allowed_apps` scoping and zero shell, file, browser, or network tool leaks.
+ * Creates a standalone computer-use MCP server exposing only `repl` (QuickJS sandbox with frozen `computer` global).
  */
 export async function createComputerMcpServer(options: ComputerMcpOptions = {}): Promise<ComputerMcpServer> {
   const allowedApps =
     options.allowedApps !== undefined ? options.allowedApps.map((s) => s.trim()).filter(Boolean) : undefined;
-  const db = await openSqlite(':memory:');
-  const st = await stateFor(db);
-  await st.setEnabled(true);
 
   let ownedSupervisor = options.supervisor;
   let baseDriver: Layer.Layer<Driver>;
@@ -531,81 +405,48 @@ export async function createComputerMcpServer(options: ComputerMcpOptions = {}):
   const scopedDriver = scopeDriverLayer(baseDriver, allowedApps);
   const rawFindInstalled =
     options.findInstalled ?? (process.platform === 'darwin' ? findInstalledMacApp : async () => undefined);
-  const feature = makeFeature(scopedDriver, {
+  const engine = createComputerEngine(scopedDriver, {
     ...(ownedSupervisor ? { supervisor: ownedSupervisor } : {}),
     ...(options.now ? { now: options.now } : {}),
     findInstalled: scopeFindInstalled(rawFindInstalled, allowedApps),
   });
 
-  const computerTool = feature.tools?.[0];
-  const computerGate = feature.gates?.[0];
-  if (!computerTool || !computerGate) {
-    throw new Error('computer-use feature did not register its tool and gate');
-  }
-
   const toolSpecs: readonly ToolSpec[] = [
     { name: REPL_TOOL_NAME, description: REPL_TOOL_DESCRIPTION, parameters: REPL_PARAMETERS },
   ];
+  const repl = createReplRunner(engine);
 
-  const callOp = createScopedCallOp(allowedApps);
-  let engineRef!: McpEngine;
-  const runComputer = createComputerRunner({
-    computerTool,
-    computerGate,
-    db,
-    callOp,
-    // SAFETY: `computerTool.execute` only accesses `engine.turn?.(conversationId)` which `engineRef` implements.
-    getEngine: () => engineRef as RuntimeEngine,
-    ...(options.now ? { now: options.now } : {}),
-  });
-  const repl = createReplRunner(computerTool, runComputer);
-
-  engineRef = {
+  const mcpEngine: McpEngine = {
     toolCatalog: async () => [...toolSpecs],
-    runTool: async (_conversationId, name, args) => {
+    runTool: async (_sessionId, name, args) => {
       const parsed = decodeJsonArgs(args);
       const safeArgs: JsonArgs = parsed._tag === 'Some' ? parsed.value : {};
       if (name === REPL_TOOL_NAME) return repl.run(safeArgs);
-      throw new HostError('refused', `Unknown tool "${name}". Only "repl" is available.`);
-    },
-    abandonTool: async () => {},
-    turn: async () => null,
-    read: async () => undefined,
-    write: async () => {
-      throw new HostError('refused', 'write is not available in the computer-use MCP server');
+      throw new McpToolError('refused', `Unknown tool "${name}". Only "repl" is available.`);
     },
   };
 
   const target: Target = {
-    engine: engineRef,
-    db,
-    conversationId: CONVERSATION_ID,
+    engine: mcpEngine,
     instructions: COMPUTER_MCP_INSTRUCTIONS,
-    resources: false,
   };
-  const interimMs = options.interimMs ?? DEFAULT_HEADLESS_INTERIM_MS;
   let closing: Promise<void> | undefined;
 
   return {
     target,
-    db,
     allowedApps,
     manifest: async () => ({
       instructions: COMPUTER_MCP_INSTRUCTIONS,
       tools: toolSpecs.map((t) => ({ name: t.name, description: t.description, inputSchema: t.parameters })),
     }),
-    serveStdio: (opts) => serveStdio(target, { interimMs, ...opts }),
-    serveHttp: () => serveHttp(target, { interimMs }),
+    serveStdio: (opts) => serveStdio(target, opts),
+    serveHttp: () => serveHttp(target),
     close: () =>
       (closing ??= (async () => {
         try {
-          await feature.close?.();
+          await engine.close();
         } finally {
-          try {
-            await repl.close();
-          } finally {
-            db.close();
-          }
+          await repl.close();
         }
       })()),
   };

@@ -1,4 +1,4 @@
-const { browser, web, machine, computer } = (function (__tools) {
+const { computer } = (function (__tools) {
   "use strict";
   const BLOCKED = new Set([
     "__proto__",
@@ -101,150 +101,6 @@ const { browser, web, machine, computer } = (function (__tools) {
   function mergeOpts(base, extra) {
     return Object.assign({}, extra && typeof extra === "object" ? extra : null, base);
   }
-
-  function isRef(v) {
-    return typeof v === "number" || typeof v === "string";
-  }
-
-  function webFetch(urlOrOpts, opts) {
-    const args = typeof urlOrOpts === "string" ? mergeOpts({ url: urlOrOpts }, opts) : mergeOpts({}, urlOrOpts);
-    return callTool("web", args);
-  }
-
-  const web = freezeNamespace(
-    {
-      'fetch': webFetch,
-      search(queryOrOpts) {
-        const args = typeof queryOrOpts === "string" ? { query: queryOrOpts } : mergeOpts({}, queryOrOpts);
-        return callTool("web", args);
-      },
-    },
-    "web",
-  );
-
-  const browser = freezeNamespace(
-    {
-      open(urlOrOpts, opts) {
-        const args =
-          typeof urlOrOpts === "string"
-            ? mergeOpts({ action: "open", url: urlOrOpts }, opts)
-            : mergeOpts({ action: "open" }, urlOrOpts);
-        return callTool("browser", args);
-      },
-      snapshot(opts) {
-        return callTool("browser", mergeOpts({ action: "read" }, opts));
-      },
-      click(refOrOpts, opts) {
-        const args = isRef(refOrOpts)
-          ? mergeOpts({ action: "click", ref: refOrOpts }, opts)
-          : mergeOpts({ action: "click" }, refOrOpts);
-        return callTool("browser", args);
-      },
-      doubleClick(refOrOpts, opts) {
-        const args = isRef(refOrOpts)
-          ? mergeOpts({ action: "double-click", ref: refOrOpts }, opts)
-          : mergeOpts({ action: "double-click" }, refOrOpts);
-        return callTool("browser", args);
-      },
-      rightClick(refOrOpts, opts) {
-        const args = isRef(refOrOpts)
-          ? mergeOpts({ action: "right-click", ref: refOrOpts }, opts)
-          : mergeOpts({ action: "right-click" }, refOrOpts);
-        return callTool("browser", args);
-      },
-      hover(refOrOpts, opts) {
-        const args = isRef(refOrOpts)
-          ? mergeOpts({ action: "hover", ref: refOrOpts }, opts)
-          : mergeOpts({ action: "hover" }, refOrOpts);
-        return callTool("browser", args);
-      },
-      fill(refOrOpts, value, opts) {
-        const args = isRef(refOrOpts)
-          ? mergeOpts({ action: "type", ref: refOrOpts, text: value }, opts)
-          : mergeOpts({ action: "type" }, refOrOpts);
-        return callTool("browser", args);
-      },
-      type(refOrOpts, value, opts) {
-        const args = isRef(refOrOpts)
-          ? mergeOpts({ action: "type", ref: refOrOpts, text: value }, opts)
-          : mergeOpts({ action: "type" }, refOrOpts);
-        return callTool("browser", args);
-      },
-      press(refOrOpts, key, opts) {
-        const args = isRef(refOrOpts)
-          ? mergeOpts({ action: "press", ref: refOrOpts, key }, opts)
-          : mergeOpts({ action: "press" }, refOrOpts);
-        return callTool("browser", args);
-      },
-      select(refOrOpts, value, opts) {
-        const args = isRef(refOrOpts)
-          ? mergeOpts({ action: "select", ref: refOrOpts, value }, opts)
-          : mergeOpts({ action: "select" }, refOrOpts);
-        return callTool("browser", args);
-      },
-      scroll(refOrOpts, deltaY, opts) {
-        const args = isRef(refOrOpts)
-          ? mergeOpts({ action: "scroll", ref: refOrOpts, deltaY }, opts)
-          : mergeOpts({ action: "scroll" }, refOrOpts);
-        return callTool("browser", args);
-      },
-      drag(refOrOpts, to, opts) {
-        const args = isRef(refOrOpts)
-          ? mergeOpts({ action: "drag", ref: refOrOpts, to }, opts)
-          : mergeOpts({ action: "drag" }, refOrOpts);
-        return callTool("browser", args);
-      },
-      screenshot(opts) {
-        return callTool("browser", mergeOpts({ action: "screenshot" }, opts));
-      },
-      'fetch': function (urlOrOpts, opts) {
-        return callTool("browser", typeof urlOrOpts === "string"
-          ? mergeOpts({ action: "fetch", url: urlOrOpts }, opts)
-          : mergeOpts({ action: "fetch" }, urlOrOpts));
-      },
-      download(urlOrOpts, saveTo, opts) {
-        const args =
-          typeof urlOrOpts === "string"
-            ? mergeOpts({ action: "download", url: urlOrOpts, saveTo }, opts)
-            : mergeOpts({ action: "download" }, urlOrOpts);
-        return callTool("browser", args);
-      },
-      navigate(actionOrOpts, opts) {
-        const args =
-          typeof actionOrOpts === "string"
-            ? mergeOpts({ action: actionOrOpts }, opts)
-            : mergeOpts({}, actionOrOpts);
-        return callTool("browser", args);
-      },
-      wait(textOrOpts, opts) {
-        const args =
-          typeof textOrOpts === "string"
-            ? mergeOpts({ action: "wait", text: textOrOpts }, opts)
-            : mergeOpts({ action: "wait" }, textOrOpts);
-        return callTool("browser", args);
-      },
-      tabs() {
-        return callTool("browser", { action: "list" });
-      },
-    },
-    "browser",
-  );
-
-  const machine = freezeNamespace(
-    {
-      start(opts) {
-        return callTool("machine", mergeOpts({ action: "start" }, opts));
-      },
-      run(machineOrOpts, command, opts) {
-        const args =
-          typeof machineOrOpts === "string"
-            ? mergeOpts({ action: "run", machine: machineOrOpts, command }, opts)
-            : mergeOpts({ action: "run" }, machineOrOpts);
-        return callTool("machine", args);
-      },
-    },
-    "machine",
-  );
 
   function parseNodes(text) {
     if (typeof text !== "string" || !text) return [];
@@ -907,5 +763,5 @@ const { browser, web, machine, computer } = (function (__tools) {
     "computer",
   );
 
-  return Object.freeze({ browser, web, machine, computer });
+  return Object.freeze({ computer });
 })(tools);

@@ -3,7 +3,7 @@ type SandboxOptions = ConstructorParameters<typeof import('@earendil-works/pi-co
 type ExecuteOptions = Parameters<Sandbox['execute']>[1];
 
 export async function createLumenCodeModeSandbox(
-  { namespaces, ...options }: SandboxOptions & { readonly namespaces: readonly 'computer'[] },
+  { namespaces: _namespaces, ...options }: SandboxOptions & { readonly namespaces?: readonly 'computer'[] },
 ): Promise<Sandbox> {
   const [{ CodemodeSandbox }, { CODE_MODE_MEMORY_LIMIT_BYTES, prepareCodeModeScript }] = await Promise.all([
     import('@earendil-works/pi-codemode'),
@@ -12,15 +12,8 @@ export async function createLumenCodeModeSandbox(
 
   class StandaloneSandbox extends CodemodeSandbox {
     override execute(code: string, executeOptions?: ExecuteOptions): ReturnType<Sandbox['execute']> {
-      const prepared = prepareCodeModeScript(code, { namespaces });
-      return prepared.ok
-        ? super.execute(prepared.code, executeOptions)
-        : Promise.resolve({
-            ok: false,
-            error: { kind: 'script', name: 'CodeModeLintError', message: prepared.message },
-            output: [],
-            calls: [],
-          });
+      const prepared = prepareCodeModeScript(code);
+      return super.execute(prepared.code, executeOptions);
     }
   }
 

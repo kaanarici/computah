@@ -1,7 +1,12 @@
+#!/usr/bin/env node
 import { realpathSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Effect } from 'effect';
-import { HelperSupervisor, resolveInstalledHelperPathSync } from '../features/computer-use/supervisor.ts';
+import {
+  HelperSupervisor,
+  resolveInstalledHelperPathSync,
+  shouldDisclaimHelper,
+} from '../features/computer-use/supervisor.ts';
 import { createComputerMcpServer } from './computer-use-mcp.ts';
 
 type CliArgs = {
@@ -10,6 +15,7 @@ type CliArgs = {
   readonly helperPath?: string;
   readonly printManifest: boolean;
   readonly doctor: boolean;
+  readonly json?: boolean;
 };
 
 function parseAllowedAppsEnv(): readonly string[] | undefined {
@@ -33,13 +39,19 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
   let transport: 'stdio' | 'http' = 'stdio';
   const apps: string[] = [];
   let hasAppFlag = false;
+  let allApps = false;
   let helperPath: string | undefined = process.env.LUMEN_COMPUTER_BIN?.trim() || undefined;
   let printManifest = false;
   let doctor = false;
+  let json = false;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
-    if (arg === '--stdio') {
+    if (arg === 'doctor' && i === 0) {
+      doctor = true;
+    } else if (arg === 'mcp' && i === 0) {
+      continue;
+    } else if (arg === '--stdio') {
       transport = 'stdio';
     } else if (arg === '--http') {
       transport = 'http';
@@ -52,6 +64,8 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
       if (!val || !val.trim()) throw new Error('--app requires a non-empty app name or bundle ID');
       hasAppFlag = true;
       apps.push(val.trim());
+    } else if (arg === '--all-apps') {
+      allApps = true;
     } else if (arg === '--helper') {
       const val = argv[++i];
       if (!val || !val.trim()) throw new Error('--helper requires a path to lumen-computer');
@@ -60,9 +74,22 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
       printManifest = true;
     } else if (arg === '--doctor') {
       doctor = true;
+    } else if (arg === '--json') {
+      json = true;
     } else if (arg === '--help' || arg === '-h') {
       process.stderr.write(
-        'Usage: node computer-use-mcp-cli.ts [--transport stdio|http] [--app <name-or-bundle-id>]... [--helper <path>] [--print-manifest] [--doctor]\n',
+        [
+          'Usage: lumen-computer [mcp|doctor] [options]',
+          '',
+          'Options:',
+          '  --app <name|bundleId>   Allow a specific app (repeatable)',
+          '  --all-apps              Allow all non-blocked apps',
+          '  --transport stdio|http  MCP transport (default: stdio)',
+          '  --helper <path>         Path to native lumen-computer binary',
+          '  --doctor, doctor        Check binary, permissions, displays, and live read',
+          '  --json                  Machine-readable JSON output for doctor',
+          '  --print-manifest        Print deterministic MCP manifest JSON',
+        ].join('\n') + '\n',
       );
       process.exit(0);
     } else {
@@ -70,35 +97,82 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
     }
   }
 
-  const allowedApps = hasAppFlag ? apps : parseAllowedAppsEnv();
+  const allowedApps = allApps ? undefined : hasAppFlag ? apps : parseAllowedAppsEnv();
   return {
     transport,
     ...(allowedApps !== undefined ? { allowedApps } : {}),
     ...(helperPath !== undefined ? { helperPath } : {}),
     printManifest,
     doctor,
+    ...(json ? { json: true } : {}),
   };
 }
 
-async function runDoctor(helperPathOverride?: string): Promise<void> {
+function formatDoctorHuman(report: Record<string, unknown>, missing: readonly string[]): string {
+  const ok = report.ok === true;
+  const mark = (pass: boolean) => (pass ? 'PASS' : 'FAIL');
+  const lines: string[] = [
+    `lumen-computer doctor (${String(report.platform)}/${String(report.arch)}, Node ${String(report.node)})`,
+    `[${mark(Boolean(report.helperBinary))}] Native driver: ${report.helperBinary ?? 'not found'}`,
+  ];
+  if (report.platform === 'darwin' && report.helperBinary) {
+    const disclaimed = report.tccSelfDisclaim === true;
+    lines.push(
+      `[INFO] macOS TCC attribution: ${
+        disclaimed
+          ? 'helper .app bundle (--disclaim active; permissions stay attached across updates)'
+          : 'parent terminal / host app (use a signed Lumen Computer.app bundle for persistent standalone permissions)'
+      }`,
+    );
+  }
+  const status = report.status as Record<string, unknown> | undefined;
+  const perms = status?.permissions as Record<string, unknown> | undefined;
+  if (perms) {
+    lines.push(`[${mark(perms.accessibility_trusted !== false)}] Accessibility permission`);
+    lines.push(`[${mark(perms.screen_recording_trusted !== false)}] Screen recording / capture`);
+    if (report.platform === 'darwin') {
+      const im = perms.input_monitoring_trusted === true;
+      lines.push(`[${im ? 'PASS' : 'INFO'}] Input Monitoring (optional; enables hardware Escape foreground lock)`);
+    }
+  }
+  if (typeof report.displayCount === 'number') {
+    lines.push(`[${mark(report.displayCount > 0)}] Displays detected: ${report.displayCount}`);
+  }
+  if (typeof report.runningApps === 'number') {
+    lines.push(`[${mark(report.runningApps > 0)}] Live app probe: ${report.runningApps} running app(s)`);
+  }
+  if (missing.length > 0) {
+    lines.push('', 'Next steps:');
+    for (const step of missing) lines.push(`  - ${step}`);
+  }
+  lines.push('', ok ? 'Ready.' : 'Setup incomplete.');
+  return `${lines.join('\n')}\n`;
+}
+
+async function runDoctor(helperPathOverride: string | undefined, asJson: boolean): Promise<void> {
   const binaryPath = helperPathOverride ?? resolveInstalledHelperPathSync();
   const report: Record<string, unknown> = {
     platform: process.platform,
     arch: process.arch,
     node: process.version,
     helperBinary: binaryPath ?? null,
+    tccSelfDisclaim: binaryPath ? shouldDisclaimHelper(binaryPath) : false,
   };
   if (!binaryPath) {
+    const missing = ['Build or install the native driver first: cargo build --release'];
     report.ok = false;
-    report.nextSteps = ['Build the native driver first: cargo build --release'];
-    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    report.nextSteps = missing;
+    process.stdout.write(asJson ? `${JSON.stringify(report, null, 2)}\n` : formatDoctorHuman(report, missing));
     process.exitCode = 1;
     return;
   }
   const supervisor = new HelperSupervisor({ command: binaryPath });
   try {
-    const status = await supervisor.request('status', {});
-    const displays = await supervisor.request('displays', {});
+    const [status, displays, apps] = await Promise.all([
+      supervisor.request('status', {}),
+      supervisor.request('displays', {}),
+      supervisor.request('apps', {}),
+    ]);
     const statusObj = status && typeof status === 'object' && !Array.isArray(status) ? status : {};
     const perms =
       'permissions' in statusObj &&
@@ -110,14 +184,18 @@ async function runDoctor(helperPathOverride?: string): Promise<void> {
     const missing: string[] = [];
     if (process.platform === 'darwin') {
       if (perms.accessibility_trusted === false) {
-        missing.push('Grant Accessibility: System Settings -> Privacy & Security -> Accessibility');
+        missing.push(
+          'Grant Accessibility: open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"',
+        );
       }
       if (perms.screen_recording_trusted === false) {
-        missing.push('Grant Screen Recording: System Settings -> Privacy & Security -> Screen & System Audio Recording');
+        missing.push(
+          'Grant Screen Recording: open "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"',
+        );
       }
       if (perms.input_monitoring_trusted === false) {
         missing.push(
-          'Optional (for foreground Escape lock): System Settings -> Privacy & Security -> Input Monitoring',
+          'Optional (foreground Escape lock): open "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"',
         );
       }
     }
@@ -125,8 +203,9 @@ async function runDoctor(helperPathOverride?: string): Promise<void> {
     report.status = statusObj;
     report.displayCount = Array.isArray(displays) ? displays.length : 0;
     report.displays = displays;
+    report.runningApps = Array.isArray(apps) ? apps.length : 0;
     if (missing.length > 0) report.nextSteps = missing;
-    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    process.stdout.write(asJson ? `${JSON.stringify(report, null, 2)}\n` : formatDoctorHuman(report, missing));
     if (!report.ok) process.exitCode = 1;
   } finally {
     await supervisor.shutdown().catch(() => undefined);
@@ -136,7 +215,7 @@ async function runDoctor(helperPathOverride?: string): Promise<void> {
 async function main() {
   const args = parseCliArgs(process.argv.slice(2));
   if (args.doctor) {
-    await runDoctor(args.helperPath);
+    await runDoctor(args.helperPath, args.json === true);
     return;
   }
   const server = await createComputerMcpServer({
@@ -150,19 +229,19 @@ async function main() {
     stop();
     void server.close().catch(() => {
       process.exitCode = 1;
-      process.stderr.write('lumen computer-use mcp: shutdown failed\n');
+      process.stderr.write('lumen-computer mcp: shutdown failed\n');
     });
   };
   const onStdoutError = (err: NodeJS.ErrnoException) => {
     if (err.code !== 'EPIPE' && err.code !== 'ERR_STREAM_DESTROYED') {
       process.exitCode = 1;
-      process.stderr.write('lumen computer-use mcp: stdout failed\n');
+      process.stderr.write('lumen-computer mcp: stdout failed\n');
     }
     close();
   };
   const onUnhandledRejection = () => {
     process.exitCode = 1;
-    process.stderr.write('lumen computer-use mcp: unexpected rejection, shutting down\n');
+    process.stderr.write('lumen-computer mcp: unexpected rejection, shutting down\n');
     close();
   };
   process.stdout.on('error', onStdoutError);
@@ -180,13 +259,11 @@ async function main() {
     }
     const scopeLabel =
       args.allowedApps === undefined
-        ? 'unrestricted (all non-blocked apps)'
+        ? 'all non-blocked apps'
         : args.allowedApps.length === 0
           ? 'none (empty allowlist)'
           : args.allowedApps.join(', ');
-    process.stderr.write(
-      `lumen computer-use mcp: headless pre-authorized mode active (scope: ${scopeLabel})\n`,
-    );
+    process.stderr.write(`lumen-computer mcp ready (scope: ${scopeLabel})\n`);
     if (args.transport === 'stdio') {
       await server.serveStdio({ signal: abort.signal });
       return;
@@ -227,7 +304,7 @@ function isMainEntrypoint(): boolean {
 
 if (isMainEntrypoint()) {
   main().catch((err) => {
-    process.stderr.write(`lumen computer-use mcp error: ${err instanceof Error ? err.message : String(err)}\n`);
+    process.stderr.write(`lumen-computer mcp error: ${err instanceof Error ? err.message : String(err)}\n`);
     process.exitCode = 1;
   });
 }

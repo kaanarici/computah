@@ -1,4 +1,14 @@
-import type { ControlPlaceKind, ForegroundControl, WirePermissionState } from '../../contracts/computer-use.ts';
+export type WirePermissionState = 'granted' | 'denied' | 'not_determined' | 'unknown' | 'unsupported';
+export type ControlPlaceKind = 'local' | 'remote';
+export type ForegroundControl = {
+  readonly active: boolean;
+  readonly targetApp?: string;
+  readonly bundleId?: string;
+  readonly place?: string;
+  readonly placeKind?: ControlPlaceKind;
+  readonly conversation?: number;
+  readonly action?: string;
+};
 import type { Json } from '../../contracts/json.ts';
 
 /** Exact NDJSON stdio RPC methods spoken by the `lumen-computer` helper. */
