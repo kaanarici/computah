@@ -7,8 +7,8 @@ use computah::platform::planner::{
     plan_windows_action, plan_windows_capture,
 };
 use computah::policy::{
-    PolicyTier, blocked_app_reason, classify_action, normalize_key_chord, plain_label, refused_key_chord,
-    refused_key_chord_in_mode,
+    blocked_app_reason, is_password_node, is_sensitive_field_label, normalize_key_chord, plain_label,
+    refused_key_chord, refused_key_chord_in_mode,
 };
 use computah::{ActionKind, ActionTarget, DeliveryMode, ElementTarget, MouseButton, Rect, RefusalCode};
 
@@ -43,16 +43,13 @@ fn policy_blocks_sensitive_apps_chords_and_strips_bidi_spoofing() {
     let spoofed = "Save \u{202E}txt.exe\u{202C}\u{200B}  Draft";
     assert_eq!(plain_label(spoofed, 80), "Save txt.exe Draft");
 
-    assert_eq!(classify_action("com.apple.mail", "Mail", "AXButton", "Send", false, false).tier, PolicyTier::Ask);
-    assert_eq!(classify_action("com.example.app", "App", "AXButton", "Checkout", false, false).tier, PolicyTier::Ask);
-    assert_eq!(
-        classify_action("com.example.app", "App", "AXTextField", "One-Time Code", false, false).tier,
-        PolicyTier::PersonOnly
-    );
-    assert_eq!(classify_action("com.example.app", "App", "AXButton", "Next", false, false).tier, PolicyTier::Free);
-    assert_eq!(classify_action("com.example.app", "App", "AXButton", "Submit", false, false).tier, PolicyTier::Free);
-    assert_eq!(classify_action("com.example.app", "App", "AXButton", "Confirm", false, false).tier, PolicyTier::Free);
-    assert_eq!(classify_action("com.example.app", "App", "AXButton", "Allow", false, false).tier, PolicyTier::Free);
+    assert!(is_password_node("AXSecureTextField", false));
+    assert!(is_password_node("AXTextField", true));
+    assert!(!is_password_node("AXTextField", false));
+    assert!(is_sensitive_field_label("One-Time Code"));
+    assert!(is_sensitive_field_label("Credit Card Number"));
+    assert!(!is_sensitive_field_label("Search query"));
+    assert!(!is_sensitive_field_label("Submit"));
 }
 
 #[test]

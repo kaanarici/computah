@@ -3,27 +3,7 @@
 //! Apps are matched by canonical bundle ID or executable identity rather than display name,
 //! preventing look-alike window titles from inheriting permissions.
 
-use serde::{Deserialize, Serialize};
-
 use crate::protocol::{AppInfo, DeliveryMode};
-
-/// Sensitivity classification for a candidate action.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PolicyTier {
-    /// Allowed inside an authorized app lease.
-    Free,
-    /// Sensitive or potentially irreversible mutation requiring explicit owner confirmation.
-    Ask,
-    /// Must remain strictly under human control (passwords, payments, blocked system UI).
-    PersonOnly,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PolicyVerdict {
-    pub tier: PolicyTier,
-    pub reason: String,
-}
 
 const BLOCKED_PREFIXES: &[(&str, &str)] = &[
     ("com.1password.", "password manager"),
@@ -79,48 +59,6 @@ const BLOCKED_EXACT: &[(&str, &str)] = &[
     ("gnome-keyring", "password manager"),
     ("seahorse", "password manager"),
     ("kwalletmanager5", "password manager"),
-];
-
-const SENSITIVE_APPS: &[&str] = &[
-    "com.apple.mail",
-    "com.apple.mobilesms",
-    "com.apple.ichat",
-    "com.tinyspeck.slackmacgap",
-    "com.microsoft.outlook",
-    "com.microsoft.teams",
-    "com.microsoft.teams2",
-    "ru.keepcoder.telegram",
-    "net.whatsapp.whatsapp",
-    "com.hnc.discord",
-    "com.apple.appstore",
-    "com.apple.ibooksx",
-    "com.apple.music",
-    "com.apple.facetime",
-    "us.zoom.xos",
-    "slack",
-    "discord",
-    "thunderbird",
-];
-
-const IRREVERSIBLE_WORDS: &[&str] = &[
-    "send",
-    "reply",
-    "forward",
-    "post",
-    "publish",
-    "share",
-    "delete",
-    "erase",
-    "trash",
-    "buy",
-    "purchase",
-    "pay",
-    "checkout",
-    "subscribe",
-    "transfer",
-    "sign out",
-    "log out",
-    "uninstall",
 ];
 
 const SENSITIVE_FIELD_PATTERNS: &[&str] = &[
@@ -226,13 +164,6 @@ pub fn blocked_app_info_reason(app: &AppInfo) -> Option<&'static str> {
         return Some(reason);
     }
     None
-}
-
-/// Returns true if the application belongs to the sensitive-app tier.
-#[must_use]
-pub fn is_sensitive_app(app_id: &str) -> bool {
-    let lower = app_id.trim().to_ascii_lowercase();
-    SENSITIVE_APPS.contains(&lower.as_str())
 }
 
 /// Returns true if a node is a password or secure input field.
@@ -379,54 +310,6 @@ pub fn blocked_menu_item_reason_in_mode(
 #[must_use]
 pub fn blocked_menu_item_reason(role: &str, label: &str, shortcut: Option<&str>) -> Option<&'static str> {
     blocked_menu_item_reason_in_mode(role, label, shortcut, DeliveryMode::Foreground)
-}
-
-/// Classify a node interaction for policy enforcement.
-#[must_use]
-pub fn classify_action(
-    app_id: &str,
-    app_name: &str,
-    role: &str,
-    label: &str,
-    secure_flag: bool,
-    is_scroll: bool,
-) -> PolicyVerdict {
-    if is_password_node(role, secure_flag) {
-        return PolicyVerdict { tier: PolicyTier::PersonOnly, reason: "password or secure input field".to_string() };
-    }
-    if is_sensitive_field_label(label) {
-        return PolicyVerdict {
-            tier: PolicyTier::PersonOnly,
-            reason: "payment, secret, or one-time verification field".to_string(),
-        };
-    }
-    if is_sensitive_app(app_id) && !is_scroll {
-        return PolicyVerdict {
-            tier: PolicyTier::Ask,
-            reason: format!("acts in {app_name}, which can reach external people or accounts"),
-        };
-    }
-    if !is_scroll && has_irreversible_verb(label) {
-        return PolicyVerdict {
-            tier: PolicyTier::Ask,
-            reason: format!("action \"{}\" may be irreversible", plain_label(label, 48)),
-        };
-    }
-    PolicyVerdict { tier: PolicyTier::Free, reason: String::new() }
-}
-
-fn has_irreversible_verb(label: &str) -> bool {
-    let lower = label.to_ascii_lowercase();
-    for phrase in IRREVERSIBLE_WORDS {
-        if phrase.contains(' ') {
-            if lower.contains(phrase) {
-                return true;
-            }
-        } else if lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == *phrase) {
-            return true;
-        }
-    }
-    false
 }
 
 /// Normalize a key chord string (supporting X11 keysyms like `Super_L+a`, W3C `Arrow*` names,

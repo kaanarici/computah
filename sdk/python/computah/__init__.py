@@ -301,13 +301,38 @@ class ComputahClient:
             params["foreground_id"] = foreground_id
         return self.request("end_foreground", params)
 
-    def preview(self, lease_id: str, *, window_id: int | str | None = None, max_side: int | None = None) -> dict[str, Any]:
+    def preview(
+        self,
+        lease_id: str,
+        *,
+        window_id: int | str | None = None,
+        max_side: int | None = None,
+        if_changed_hash: str | None = None,
+    ) -> dict[str, Any]:
         params: dict[str, Any] = {"lease_id": lease_id}
         if window_id is not None:
             params["window_id"] = window_id
         if max_side is not None:
             params["max_side"] = max_side
+        if if_changed_hash is not None:
+            params["if_changed_hash"] = if_changed_hash
         return self.request("preview", params)
+
+    def create_display(
+        self,
+        *,
+        width: int = 1920,
+        height: int = 1080,
+        hi_dpi: bool = True,
+        name: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"width": width, "height": height, "hi_dpi": hi_dpi}
+        if name is not None:
+            params["name"] = name
+        return self.request("create_display", params)
+
+    def remove_display(self, display_id: int) -> dict[str, Any]:
+        return self.request("remove_display", {"display_id": display_id})
 
     def stop(self, lease_id: str, *, reason: str = "done") -> dict[str, Any]:
         return self.request("stop", {"lease_id": lease_id, "reason": reason})

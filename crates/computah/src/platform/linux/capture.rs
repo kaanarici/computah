@@ -173,18 +173,18 @@ pub(super) struct GrabbedX11Pixels {
     pub backend: &'static str,
 }
 
-/// Composite an RGB8 overlay (`ov_w x ov_h` at `ov_bounds`) onto a base RGB8 image (`base_w x base_h`
+/// Composite an RGB8 overlay (`ov_size` at `ov_bounds`) onto a base RGB8 image (`base_size`
 /// at `base_bounds`), clipping cleanly to the base image bounds.
 pub fn blit_rgb_overlay(
     base: &mut [u8],
-    base_w: usize,
-    base_h: usize,
+    base_size: (usize, usize),
     base_bounds: Rect,
     overlay: &[u8],
-    ov_w: usize,
-    ov_h: usize,
+    ov_size: (usize, usize),
     ov_bounds: Rect,
 ) {
+    let (base_w, base_h) = base_size;
+    let (ov_w, ov_h) = ov_size;
     if base_w == 0 || base_h == 0 || ov_w == 0 || ov_h == 0 {
         return;
     }
@@ -251,7 +251,14 @@ pub(super) fn grab_x11_pixels(
             conn.read_rgb(ov_xid, 0, 0, ow, oh, ov_xid)
         };
         if let Ok(ov_pixels) = ov_rgb {
-            blit_rgb_overlay(&mut rgb, w as usize, h as usize, before.bounds, &ov_pixels, ow as usize, oh as usize, ov_bounds);
+            blit_rgb_overlay(
+                &mut rgb,
+                (w as usize, h as usize),
+                before.bounds,
+                &ov_pixels,
+                (ow as usize, oh as usize),
+                ov_bounds,
+            );
         }
     }
     let after = live_geometry(conn, xid, pid)?;
