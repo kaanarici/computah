@@ -1,0 +1,1625 @@
+//! Action dispatch: AT-SPI2 semantic actions with live state read-back, and XTest pointer/keyboard
+//! injection whose pressed buttons, modifiers, and temporary keymap entries are always released by RAII.
+
+use std::collections::HashSet;
+use std::ffi::c_ulong;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use zbus::blocking::Connection;
+
+use super::atspi::{self, Obj, StateSet, call, state};
+use super::x11::{SelectionEvent, XConn, new_wake_pipe, signal_wake_pipe};
+use crate::driver::RevocationFence;
+use crate::platform::planner::{drag_duration_secs, smootherstep};
+use crate::policy::{is_password_node, is_sensitive_field_label, normalize_key_chord};
+use crate::protocol::{ActionKind, MouseButton, ScrollDirection};
+use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode};
+
+const XK_SHIFT_L: u64 = 0xffe1;
+const XK_SHIFT_R: u64 = 0xffe2;
+const XK_CONTROL_L: u64 = 0xffe3;
+const XK_ESCAPE: u64 = 0xff1b;
+const CLICK_GAP: Duration = Duration::from_millis(40);
+const KEY_GAP: Duration = Duration::from_millis(3);
+const REMAP_SETTLE: Duration = Duration::from_millis(15);
+const STATE_POLL: Duration = Duration::from_millis(40);
+const STATE_DEADLINE: Duration = Duration::from_millis(1200);
+const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_millis(300);
+const CLIPBOARD_SERVE_TIMEOUT: Duration = Duration::from_millis(600);
+const CLIPBOARD_POST_TRANSFER_GRACE: Duration = Duration::from_millis(60);
+const MAX_CLIPBOARD_BACKUP_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CLIPBOARD_TARGETS_BYTES: usize = 256 * 1024;
+const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
+const SYNTHETIC_ESCAPE_WINDOW_MS: u64 = 250;
+const ACTION_IFACE: &str = "org.a11y.atspi.Action";
+
+/// Coordinates self-originated synthetic `PressKey("escape")` injection with the non-grabbing
+/// Escape abort monitor so synthetic Escape never self-aborts while physical/other-client Escape
+/// triggers immediate foreground revocation.
+pub(super) struct SelfEscapeGate {
+    epoch: Instant,
+    active_count: AtomicU32,
+    expected_synthetic: AtomicU32,
+    last_synthetic_ms: AtomicU64,
+}
+
+impl Default for SelfEscapeGate {
+    fn default() -> Self {
+        Self {
+            epoch: Instant::now(),
+            active_count: AtomicU32::new(0),
+            expected_synthetic: AtomicU32::new(0),
+            last_synthetic_ms: AtomicU64::new(0),
+        }
+    }
+}
+
+pub(super) struct SyntheticEscapeGuard<'a> {
+    gate: &'a SelfEscapeGate,
+}
+
+impl Drop for SyntheticEscapeGuard<'_> {
+    fn drop(&mut self) {
+        self.gate.last_synthetic_ms.store(self.gate.now_ms(), Ordering::Release);
+        self.gate.active_count.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl SelfEscapeGate {
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX).max(1)
+    }
+
+    pub(super) fn begin_synthetic_escape(&self) -> SyntheticEscapeGuard<'_> {
+        self.active_count.fetch_add(1, Ordering::AcqRel);
+        self.last_synthetic_ms.store(self.now_ms(), Ordering::Release);
+        self.expected_synthetic.fetch_add(1, Ordering::AcqRel);
+        SyntheticEscapeGuard { gate: self }
+    }
+
+    /// Consume one expected synthetic Escape press observed via `XI_RawKeyPress`.
+    /// Returns `true` if the press matches our own in-flight synthetic Escape (suppress abort),
+    /// or `false` if it originated from a user or external client (trigger abort!).
+    pub(super) fn consume_raw_escape(&self) -> bool {
+        let active = self.active_count.load(Ordering::Acquire) > 0;
+        let last = self.last_synthetic_ms.load(Ordering::Acquire);
+        let age_ok = last != 0 && self.now_ms().saturating_sub(last) <= SYNTHETIC_ESCAPE_WINDOW_MS;
+        if !active && !age_ok {
+            self.expected_synthetic.store(0, Ordering::Release);
+            return false;
+        }
+        let mut cur = self.expected_synthetic.load(Ordering::Acquire);
+        while cur > 0 {
+            match self.expected_synthetic.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return true,
+                Err(next) => cur = next,
+            }
+        }
+        active
+    }
+
+    /// Suppression check for the `XQueryKeymap` polling fallback when XInput2 is unavailable.
+    pub(super) fn is_poll_suppressed(&self) -> bool {
+        if self.active_count.load(Ordering::Acquire) > 0 {
+            return true;
+        }
+        let last = self.last_synthetic_ms.load(Ordering::Acquire);
+        last != 0 && self.now_ms().saturating_sub(last) <= 100
+    }
+}
+
+/// Which AT-SPI2 state `set_checked` / `set_expanded` drives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stateful {
+    Checked,
+    Expanded,
+}
+
+fn refused(code: RefusalCode, reason: impl Into<String>) -> ActionEffect {
+    ActionEffect::refused(code, reason)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Keysym mapping
+// ---------------------------------------------------------------------------------------------
+
+/// X11 keysym of a canonical policy modifier (`ctrl`, `alt`, `shift`, `cmd`).
+#[must_use]
+pub fn modifier_keysym(canonical: &str) -> Option<u64> {
+    match canonical {
+        "ctrl" => Some(0xffe3),
+        "alt" => Some(0xffe9),
+        "shift" => Some(XK_SHIFT_L),
+        "cmd" => Some(0xffeb),
+        _ => None,
+    }
+}
+
+/// X11 keysym of a normalized policy key name (letters, digits, ANSI punctuation, navigation, editing, F1-F12).
+#[must_use]
+pub fn key_keysym(key: &str) -> Option<u64> {
+    if let [b] = key.as_bytes()
+        && (b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'=' | b'[' | b']' | b'\\' | b';' | b'\'' | b',' | b'.' | b'/' | b'`'))
+    {
+        return Some(u64::from(b.to_ascii_lowercase()));
+    }
+    let sym = match key {
+        "return" => 0xff0d,
+        "tab" => 0xff09,
+        "escape" => 0xff1b,
+        "space" => 0x20,
+        "backspace" => 0xff08,
+        "delete" => 0xffff,
+        "left" => 0xff51,
+        "up" => 0xff52,
+        "right" => 0xff53,
+        "down" => 0xff54,
+        "home" => 0xff50,
+        "end" => 0xff57,
+        "pageup" => 0xff55,
+        "pagedown" => 0xff56,
+        f => {
+            let n: u64 = f.strip_prefix('f')?.parse().ok()?;
+            if !(1..=12).contains(&n) {
+                return None;
+            }
+            0xffbe + n - 1
+        }
+    };
+    Some(sym)
+}
+
+/// Normalize `chord` through policy and map it to `(modifier keysyms, key keysym)`.
+pub fn chord_keysyms(chord: &str) -> Result<(Vec<u64>, u64), String> {
+    let normalized = normalize_key_chord(chord)?;
+    let mut parts: Vec<&str> = normalized.split('+').collect();
+    let key = parts.pop().ok_or("empty key chord")?;
+    let mods = parts
+        .iter()
+        .map(|m| modifier_keysym(m).ok_or_else(|| format!("modifier \"{m}\" has no X11 keysym")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let sym = key_keysym(key).ok_or_else(|| format!("key \"{key}\" is not dispatchable on X11"))?;
+    Ok((mods, sym))
+}
+
+/// Compute the full list of modifier keycodes for a chord, automatically including `shift_code`
+/// when the base key requires Shift on the active keyboard layout (without duplicating Shift).
+pub fn resolve_chord_modifiers(mod_codes: &[u8], shift_code: u8, needs_shift: bool) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(mod_codes.len() + usize::from(needs_shift));
+    for &code in mod_codes {
+        if !out.contains(&code) {
+            out.push(code);
+        }
+    }
+    if needs_shift {
+        if shift_code == 0 {
+            return Err("keyboard has no Shift keycode for shifted chord".to_string());
+        }
+        if !out.contains(&shift_code) {
+            out.push(shift_code);
+        }
+    }
+    Ok(out)
+}
+
+/// Resolve whether `sym` matches `active_group`'s unshifted (`Some(false)`) or shifted (`Some(true)`)
+/// level inside a flat `XGetKeyboardMapping` keysym slice (`[g0_l0, g0_l1, g1_l0, g1_l1, ...]`).
+#[must_use]
+pub fn resolve_keysym_in_levels(sym: u64, active_group: u8, syms: &[u64]) -> Option<bool> {
+    let base = usize::from(active_group) * 2;
+    let l0 = syms.get(base).copied().unwrap_or(0);
+    let l1 = syms.get(base + 1).copied().unwrap_or(0);
+    if l0 == sym {
+        return Some(false);
+    }
+    if l1 == sym {
+        return Some(true);
+    }
+    if (u64::from(b'A')..=u64::from(b'Z')).contains(&sym) && l0 == sym + 32 && l1 == 0 {
+        // Standard X11 implicit-case mapping: a single lowercase ASCII keysym shifts to uppercase.
+        return Some(true);
+    }
+    // If the active group slot is unpopulated (`0, 0`), X11 falls back to group 0.
+    if active_group != 0 && l0 == 0 && l1 == 0 {
+        return resolve_keysym_in_levels(sym, 0, syms);
+    }
+    None
+}
+
+/// True when every advertised X11 `CLIPBOARD` target is plain text or standard selection metadata,
+/// meaning we can snapshot and losslessly restore the user's clipboard after foreground paste.
+/// Any rich/binary format (images, HTML, file URI lists, custom MIME types) fails closed (`false`).
+#[must_use]
+pub fn is_restorable_clipboard_targets(target_names: &[&str]) -> bool {
+    if target_names.is_empty() {
+        return false;
+    }
+    let mut has_text = false;
+    for &name in target_names {
+        let lower = name.trim().to_ascii_lowercase();
+        let is_meta =
+            matches!(lower.as_str(), "targets" | "timestamp" | "multiple" | "save_targets" | "delete" | "atom");
+        let is_text = matches!(
+            lower.as_str(),
+            "utf8_string"
+                | "string"
+                | "text"
+                | "compound_text"
+                | "text/plain"
+                | "text/plain;charset=utf-8"
+                | "text/plain;charset=utf8"
+                | "text/plain;charset=us-ascii"
+                | "text/plain;charset=iso-8859-1"
+        );
+        if is_text {
+            has_text = true;
+        } else if !is_meta {
+            return false;
+        }
+    }
+    has_text
+}
+
+/// Keysym for one typed character: Latin-1 keysyms equal their code point; everything else uses the
+/// X11 Unicode keysym range `0x01000000 | codepoint`.
+#[must_use]
+pub fn char_keysym(c: char) -> u64 {
+    match c {
+        '\n' | '\r' => 0xff0d,
+        '\t' => 0xff09,
+        ' '..='~' | '\u{a0}'..='\u{ff}' => u64::from(u32::from(c)),
+        _ => 0x0100_0000 | u64::from(u32::from(c)),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// AT-SPI2 semantic dispatch
+// ---------------------------------------------------------------------------------------------
+
+/// Dispatch-time re-check of the live node: requires a LIVE numeric `GetRole` response (failing
+/// closed if `GetRole` fails or returns `ROLE_PASSWORD_TEXT` / any password role), requires
+/// `ENABLED|SENSITIVE`, and refuses sensitive labels on editable targets.
+fn live_guard(conn: &Connection, o: &Obj, editable: bool) -> Result<(String, StateSet), ActionEffect> {
+    let (role_id, role) = atspi::live_role(conn, o)
+        .ok_or_else(|| refused(RefusalCode::StaleElement, "target AT-SPI2 node failed live GetRole verification"))?;
+    if role_id == atspi::ROLE_PASSWORD_TEXT || is_password_node(&role, false) {
+        return Err(refused(RefusalCode::PasswordField, "target AT-SPI2 node is a password field at dispatch time"));
+    }
+    let st = atspi::states(conn, o)
+        .ok_or_else(|| refused(RefusalCode::StaleElement, "target AT-SPI2 node no longer answers GetState"))?;
+    if !(st.has(state::ENABLED) || st.has(state::SENSITIVE)) {
+        return Err(refused(RefusalCode::InvalidAction, "target AT-SPI2 node is disabled"));
+    }
+    if editable && atspi::name(conn, o).is_some_and(|n| is_sensitive_field_label(&n)) {
+        return Err(refused(RefusalCode::SensitiveField, "editable target is labelled as a payment/OTP/secret field"));
+    }
+    Ok((role, st))
+}
+
+fn action_index(conn: &Connection, o: &Obj, wanted: &[&str]) -> Option<i32> {
+    let names = atspi::action_names(conn, o);
+    wanted.iter().find_map(|w| names.iter().position(|n| n.eq_ignore_ascii_case(w))).and_then(|i| i32::try_from(i).ok())
+}
+
+fn do_action(conn: &Connection, o: &Obj, index: i32, fence: &RevocationFence) -> Result<bool, ActionEffect> {
+    fence.check()?;
+    call::<bool>(conn, o, ACTION_IFACE, "DoAction", &(index,))
+        .ok_or_else(|| refused(RefusalCode::BackgroundUnavailable, format!("AT-SPI2 DoAction({index}) failed")))
+}
+
+/// Poll live state until `pred` holds or the deadline passes (toolkits often apply actions on idle).
+fn poll_state(conn: &Connection, o: &Obj, pred: impl Fn(StateSet) -> bool) -> Option<StateSet> {
+    let deadline = Instant::now() + STATE_DEADLINE;
+    loop {
+        let st = atspi::states(conn, o);
+        if st.is_some_and(&pred) || Instant::now() >= deadline {
+            return st;
+        }
+        thread::sleep(STATE_POLL);
+    }
+}
+
+/// Default (`None`) or named AT-SPI2 action; checkable targets are confirmed by a live state flip.
+pub(super) fn invoke_action(
+    conn: &Connection,
+    o: &Obj,
+    action_name: Option<&str>,
+    element_id: u32,
+    fence: &RevocationFence,
+) -> ActionEffect {
+    let (role, st) = match live_guard(conn, o, false) {
+        Ok(ok) => ok,
+        Err(eff) => return eff,
+    };
+    let index = match action_name {
+        None => 0,
+        Some(wanted) => match action_index(conn, o, &[wanted]) {
+            Some(i) => i,
+            None => {
+                return refused(
+                    RefusalCode::InvalidAction,
+                    format!("AT-SPI2 element does not expose named action \"{wanted}\""),
+                );
+            }
+        },
+    };
+    let before = st.checked(&role).filter(|_| action_name.is_none());
+    match do_action(conn, o, index, fence) {
+        Err(eff) => eff,
+        Ok(false) => ActionEffect::suspected_noop(format!("AT-SPI2 DoAction({index}) returned false")),
+        Ok(true) => match before {
+            Some(prev) => {
+                match poll_state(conn, o, |s| s.checked(&role) != Some(prev)).and_then(|s| s.checked(&role)) {
+                    Some(after) if after != prev => ActionEffect::confirmed_one(ReadbackEvidence::CheckedFlipped {
+                        element_id,
+                        before: prev,
+                        after,
+                    }),
+                    _ => ActionEffect::suspected_noop("AT-SPI2 DoAction succeeded but the checked state did not flip"),
+                }
+            }
+            None => ActionEffect::unverifiable(format!("AT-SPI2 DoAction({index}) succeeded in background")),
+        },
+    }
+}
+
+/// Whole-field `EditableText.SetTextContents` with `Text.GetText` read-back.
+pub(super) fn set_text(
+    conn: &Connection,
+    o: &Obj,
+    element_id: u32,
+    text: &str,
+    fence: &RevocationFence,
+) -> ActionEffect {
+    if let Err(eff) = live_guard(conn, o, true) {
+        return eff;
+    }
+    if let Err(eff) = fence.check() {
+        return eff;
+    }
+    match call::<bool>(conn, o, "org.a11y.atspi.EditableText", "SetTextContents", &(text,)) {
+        Some(true) => match read_text(conn, o) {
+            Some(observed) if observed == text => ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                element_id,
+                observed_value: observed,
+                expected_value: Some(text.to_string()),
+            }),
+            Some(observed) => {
+                ActionEffect::suspected_noop(format!("AT-SPI2 SetTextContents read-back returned \"{observed}\""))
+            }
+            None => ActionEffect::unverifiable("AT-SPI2 SetTextContents succeeded; read-back unavailable"),
+        },
+        Some(false) => ActionEffect::suspected_noop("AT-SPI2 SetTextContents returned false"),
+        None => refused(RefusalCode::BackgroundUnavailable, "AT-SPI2 SetTextContents failed"),
+    }
+}
+
+pub(super) fn read_text(conn: &Connection, o: &Obj) -> Option<String> {
+    let (role_id, role) = atspi::live_role(conn, o)?;
+    if role_id == atspi::ROLE_PASSWORD_TEXT || is_password_node(&role, false) {
+        return None;
+    }
+    call(conn, o, "org.a11y.atspi.Text", "GetText", &(0i32, -1i32))
+}
+
+/// Prefer semantic AT-SPI2 `EditableText.InsertText` for targeted text entry (zero keymap mutation,
+/// full Unicode fidelity). Returns `Some(effect)` on confirmed insertion or hard security/fence
+/// refusal, or `None` when the toolkit does not support `InsertText` (or text contains Enter/Tab)
+/// so the caller can fall back cleanly to XTest.
+pub(super) fn try_insert_text(
+    conn: &Connection,
+    o: &Obj,
+    element_id: u32,
+    text: &str,
+    fence: &RevocationFence,
+) -> Option<ActionEffect> {
+    if let Err(eff) = live_guard(conn, o, true) {
+        return Some(eff);
+    }
+    if let Err(eff) = fence.check() {
+        return Some(eff);
+    }
+    if text.is_empty() || text.chars().any(char::is_control) {
+        return None;
+    }
+    let byte_len = i32::try_from(text.len()).ok()?;
+    let before = read_text(conn, o);
+    let caret = atspi::prop::<i32>(conn, o, "org.a11y.atspi.Text", "CaretOffset")
+        .filter(|&c| c >= 0)
+        .unwrap_or_else(|| before.as_ref().map_or(0, |b| i32::try_from(b.chars().count()).unwrap_or(0)));
+    if call::<bool>(conn, o, "org.a11y.atspi.EditableText", "InsertText", &(caret, text, byte_len)) != Some(true) {
+        return None;
+    }
+    let observed = read_text(conn, o)?;
+    if observed.contains(text) && before.as_deref() != Some(observed.as_str()) {
+        return Some(ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+            element_id,
+            observed_value: observed,
+            expected_value: None,
+        }));
+    }
+    None
+}
+
+fn find_atspi_option_child(
+    conn: &Connection,
+    root: &Obj,
+    want: &str,
+    depth: usize,
+    visited: &mut HashSet<(String, String)>,
+) -> Option<(Obj, String)> {
+    if depth == 0 || !visited.insert((root.bus.clone(), root.path.clone())) {
+        return None;
+    }
+    let mut ci_match: Option<(Obj, String)> = None;
+    for child in atspi::children(conn, root).into_iter().take(64) {
+        if let Some(label) = atspi::name(conn, &child) {
+            let trimmed = label.trim();
+            if trimmed == want {
+                return Some((child, trimmed.to_string()));
+            }
+            if ci_match.is_none() && trimmed.eq_ignore_ascii_case(want) {
+                ci_match = Some((child.clone(), trimmed.to_string()));
+            }
+        }
+        if let Some(found) = find_atspi_option_child(conn, &child, want, depth - 1, visited) {
+            return Some(found);
+        }
+    }
+    ci_match
+}
+
+/// Select an option on a Linux AT-SPI2 combo box / dropdown menu by label.
+pub(super) fn select_option(
+    conn: &Connection,
+    o: &Obj,
+    element_id: u32,
+    value: &str,
+    supports_editable: bool,
+    supports_action: bool,
+    fence: &RevocationFence,
+) -> ActionEffect {
+    let want = value.trim();
+    if want.is_empty() {
+        return refused(RefusalCode::InvalidAction, "select_option requires a non-empty option value");
+    }
+    if supports_editable {
+        return set_text(conn, o, element_id, value, fence);
+    }
+    if let Err(eff) = live_guard(conn, o, false) {
+        return eff;
+    }
+    let mut visited = HashSet::new();
+    let mut found = find_atspi_option_child(conn, o, want, 3, &mut visited);
+    if found.is_none() && supports_action {
+        if let Err(eff) = do_action(conn, o, 0, fence) {
+            return eff;
+        }
+        thread::sleep(Duration::from_millis(80));
+        visited.clear();
+        found = find_atspi_option_child(conn, o, want, 3, &mut visited);
+    }
+    let Some((option, label)) = found else {
+        return refused(
+            RefusalCode::InvalidAction,
+            format!("option \"{want}\" not found under AT-SPI2 element [{element_id}]"),
+        );
+    };
+    if let Err(eff) = live_guard(conn, &option, false) {
+        return eff;
+    }
+    match do_action(conn, &option, 0, fence) {
+        Err(eff) => eff,
+        Ok(false) => ActionEffect::suspected_noop(format!("AT-SPI2 DoAction on option \"{label}\" returned false")),
+        Ok(true) => ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+            element_id,
+            observed_value: label,
+            expected_value: Some(value.to_string()),
+        }),
+    }
+}
+
+/// Move AT-SPI2 keyboard focus to an element before element-targeted XTest typing.
+pub(super) fn grab_focus(
+    conn: &Connection,
+    o: &Obj,
+    editable: bool,
+    fence: &RevocationFence,
+) -> Result<(), ActionEffect> {
+    let (_, st) = live_guard(conn, o, editable)?;
+    if st.has(state::FOCUSED) {
+        return Ok(());
+    }
+    fence.check()?;
+    let granted = call::<bool>(conn, o, "org.a11y.atspi.Component", "GrabFocus", &()).unwrap_or(false);
+    if granted && poll_state(conn, o, |s| s.has(state::FOCUSED)).is_some_and(|s| s.has(state::FOCUSED)) {
+        Ok(())
+    } else {
+        Err(refused(RefusalCode::BackgroundUnavailable, "AT-SPI2 GrabFocus could not focus the target element"))
+    }
+}
+
+/// Idempotent `set_checked` / `set_expanded`: read the live state, confirm without acting when it
+/// already matches, otherwise run the toggle action and require the live state to land on `desired`.
+pub(super) fn set_state(
+    conn: &Connection,
+    o: &Obj,
+    element_id: u32,
+    which: Stateful,
+    desired: bool,
+    fence: &RevocationFence,
+) -> ActionEffect {
+    let (role, st) = match live_guard(conn, o, false) {
+        Ok(ok) => ok,
+        Err(eff) => return eff,
+    };
+    let read = |s: StateSet| match which {
+        Stateful::Checked => s.checked(&role),
+        Stateful::Expanded => s.expanded(),
+    };
+    let label = |v: bool| match (which, v) {
+        (Stateful::Checked, true) => "checked",
+        (Stateful::Checked, false) => "unchecked",
+        (Stateful::Expanded, true) => "expanded",
+        (Stateful::Expanded, false) => "collapsed",
+    };
+    if which == Stateful::Checked && st.has(state::INDETERMINATE) {
+        return refused(
+            RefusalCode::BackgroundUnavailable,
+            format!("element [{element_id}] is in a mixed/indeterminate state; click directly and re-observe"),
+        );
+    }
+    let Some(before) = read(st) else {
+        return refused(
+            RefusalCode::BackgroundUnavailable,
+            format!("element [{element_id}] exposes no live AT-SPI2 {} state", label(desired)),
+        );
+    };
+    if before == desired {
+        return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+            element_id,
+            observed_value: label(desired).to_string(),
+            expected_value: Some(label(desired).to_string()),
+        });
+    }
+    let names: &[&str] = match (which, desired) {
+        (Stateful::Checked, _) => &["toggle", "click", "press", "activate"],
+        (Stateful::Expanded, true) => &["expand", "expand or contract", "toggle", "activate", "open", "click", "press"],
+        (Stateful::Expanded, false) => {
+            &["collapse", "expand or contract", "toggle", "activate", "close", "click", "press"]
+        }
+    };
+    let Some(index) = action_index(conn, o, names) else {
+        return refused(RefusalCode::BackgroundUnavailable, "element exposes no AT-SPI2 toggle/expand action");
+    };
+    match do_action(conn, o, index, fence) {
+        Err(eff) => eff,
+        Ok(false) => ActionEffect::suspected_noop(format!("AT-SPI2 DoAction({index}) returned false")),
+        Ok(true) => match poll_state(conn, o, |s| read(s) == Some(desired)).and_then(read) {
+            Some(after) if after == desired => match which {
+                Stateful::Checked => {
+                    ActionEffect::confirmed_one(ReadbackEvidence::CheckedFlipped { element_id, before, after })
+                }
+                Stateful::Expanded => ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                    element_id,
+                    observed_value: label(after).to_string(),
+                    expected_value: Some(label(desired).to_string()),
+                }),
+            },
+            Some(after) => {
+                ActionEffect::suspected_noop(format!("AT-SPI2 DoAction succeeded but element stayed {}", label(after)))
+            }
+            None => ActionEffect::unverifiable("AT-SPI2 DoAction dispatched but the live state became unreadable"),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// XTest injection
+// ---------------------------------------------------------------------------------------------
+
+/// Proven X11 target of one XTest action.
+pub(super) struct XTarget<'a> {
+    pub conn: &'a XConn,
+    pub xid: u64,
+    pub pid: u32,
+    pub fence: &'a RevocationFence,
+    pub escape_gate: Option<&'a SelfEscapeGate>,
+}
+
+/// Buttons and keys currently held down; every one is released (in reverse order) on drop, so an
+/// error, fence trip, or panic can never leave a stuck modifier or mouse button.
+struct Held<'a> {
+    conn: &'a XConn,
+    keys: Vec<u8>,
+    buttons: Vec<u32>,
+}
+
+impl<'a> Held<'a> {
+    fn new(conn: &'a XConn) -> Self {
+        Self { conn, keys: Vec::new(), buttons: Vec::new() }
+    }
+
+    fn key_down(&mut self, code: u8) -> bool {
+        let ok = self.conn.fake_key(code, true);
+        if ok {
+            self.keys.push(code);
+        }
+        ok
+    }
+
+    fn key_up(&mut self, code: u8) {
+        if let Some(i) = self.keys.iter().rposition(|k| *k == code) {
+            self.keys.remove(i);
+        }
+        self.conn.fake_key(code, false);
+    }
+
+    fn button_down(&mut self, button: u32) -> bool {
+        let ok = self.conn.fake_button(button, true);
+        if ok {
+            self.buttons.push(button);
+        }
+        ok
+    }
+
+    fn button_up(&mut self, button: u32) {
+        if let Some(i) = self.buttons.iter().rposition(|b| *b == button) {
+            self.buttons.remove(i);
+        }
+        self.conn.fake_button(button, false);
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let conn = self.conn;
+        for button in self.buttons.drain(..).rev() {
+            conn.fake_button(button, false);
+        }
+        for key in self.keys.drain(..).rev() {
+            conn.fake_key(key, false);
+        }
+        conn.flush();
+    }
+}
+
+/// Single scratch unused keycode temporarily bound to Unicode keysyms; always restores its
+/// original keysym mapping on drop so keymap corruption never leaks.
+struct ScratchKeyGuard<'a> {
+    conn: &'a XConn,
+    code: u8,
+    original_syms: Vec<u64>,
+    mapped_sym: Option<u64>,
+}
+
+impl<'a> ScratchKeyGuard<'a> {
+    fn acquire(conn: &'a XConn) -> Option<Self> {
+        let code = conn.spare_keycode()?;
+        let original = conn.keysyms_of(code);
+        let original_syms = if original.is_empty() { vec![0, 0] } else { original };
+        Some(Self { conn, code, original_syms, mapped_sym: None })
+    }
+
+    fn bind_sym(&mut self, sym: u64) -> bool {
+        if self.mapped_sym == Some(sym) {
+            return true;
+        }
+        if self.mapped_sym.is_some() {
+            // Let the X client finish processing the prior key press before rewriting the scratch keycode.
+            self.conn.sync();
+            thread::sleep(REMAP_SETTLE);
+        }
+        if !self.conn.set_keysyms(self.code, &[sym, sym]) {
+            return false;
+        }
+        self.mapped_sym = Some(sym);
+        thread::sleep(REMAP_SETTLE);
+        true
+    }
+}
+
+impl Drop for ScratchKeyGuard<'_> {
+    fn drop(&mut self) {
+        if !self.conn.is_dead() {
+            self.conn.sync();
+            thread::sleep(REMAP_SETTLE);
+            let _ = self.conn.set_keysyms(self.code, &self.original_syms);
+        }
+    }
+}
+
+/// Check the fence, then post one native event.
+fn post(t: &XTarget<'_>, send: impl FnOnce() -> bool) -> Result<(), ActionEffect> {
+    t.fence.check()?;
+    if send() {
+        Ok(())
+    } else {
+        Err(refused(RefusalCode::BackgroundUnavailable, "the X server rejected an XTest event"))
+    }
+}
+
+/// Resolve a target point to root pixels, requiring it inside the live window and unobstructed.
+fn checked_point(t: &XTarget<'_>, point: Option<(f64, f64)>) -> Result<(i32, i32), ActionEffect> {
+    let (x, y) = point.ok_or_else(|| refused(RefusalCode::InvalidCoordinate, "action requires an in-window point"))?;
+    let geo = t
+        .conn
+        .geometry(t.xid)
+        .ok_or_else(|| refused(RefusalCode::WindowMoved, "target X11 window no longer exists"))?;
+    if !geo.viewable {
+        return Err(refused(RefusalCode::BackgroundUnavailable, "target X11 window is not mapped"));
+    }
+    let b = geo.bounds;
+    if b.contained_point((x, y)).is_none() {
+        return Err(refused(RefusalCode::InvalidCoordinate, format!("point ({x:.1}, {y:.1}) is outside {b:?}")));
+    }
+    let px = (x.round() as i32).clamp(b.x as i32, (b.x + b.width) as i32 - 1);
+    let py = (y.round() as i32).clamp(b.y as i32, (b.y + b.height) as i32 - 1);
+    if !t.conn.point_hits(t.xid, t.pid, px, py) {
+        return Err(refused(RefusalCode::CoveredTarget, format!("another window covers ({px}, {py})")));
+    }
+    Ok((px, py))
+}
+
+fn keycode_for(conn: &XConn, sym: u64) -> Option<(u8, bool)> {
+    let active_group = conn.xkb_active_group();
+    let code = conn.keycode(sym);
+    if code != 0 {
+        if let Some(l0) = conn.xkb_keysym(code, active_group, 0) {
+            if l0 == sym {
+                return Some((code, false));
+            }
+            if conn.xkb_keysym(code, active_group, 1) == Some(sym) {
+                return Some((code, true));
+            }
+        } else {
+            let syms = conn.keysyms_of(code);
+            if let Some(shifted) = resolve_keysym_in_levels(sym, active_group, &syms) {
+                return Some((code, shifted));
+            }
+        }
+    }
+    // Scan the active XKB group across the display's keycode range (preferring unshifted level 0)
+    // so multi-group layouts resolve keysyms accurately even when `XKeysymToKeycode` picks group 0.
+    if let Some((min, max)) = conn.keycode_range()
+        && conn.xkb_keysym(min, active_group, 0).is_some()
+    {
+        for kc in min..=max {
+            if conn.xkb_keysym(kc, active_group, 0) == Some(sym) {
+                return Some((kc, false));
+            }
+        }
+        for kc in min..=max {
+            if conn.xkb_keysym(kc, active_group, 1) == Some(sym) {
+                return Some((kc, true));
+            }
+        }
+    }
+    None
+}
+
+fn shift_keycode(conn: &XConn) -> u8 {
+    let left = conn.keycode(XK_SHIFT_L);
+    if left != 0 { left } else { conn.keycode(XK_SHIFT_R) }
+}
+
+/// Prove keyboard focus is inside the target top-level, moving it there first if needed.
+fn ensure_keyboard_focus(t: &XTarget<'_>) -> Result<(), ActionEffect> {
+    if t.conn.focus_within(t.xid) {
+        return Ok(());
+    }
+    post(t, || if t.conn.has_wm() { t.conn.request_active(t.xid) } else { t.conn.set_focus(t.xid) })?;
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        t.conn.sync();
+        if t.conn.focus_within(t.xid) {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Err(refused(RefusalCode::BackgroundUnavailable, "keyboard focus could not be proven on the target window"))
+}
+
+/// Execute a pointer/keyboard action through XTest against a proven X11 window.
+pub(super) fn dispatch_xtest(
+    t: &XTarget<'_>,
+    kind: &ActionKind,
+    point: Option<(f64, f64)>,
+    secondary: Option<(f64, f64)>,
+) -> ActionEffect {
+    if !t.conn.has_xtest() {
+        return refused(RefusalCode::BackgroundUnavailable, "the X server does not offer the XTEST extension");
+    }
+    if t.conn.window_pid(t.xid) != Some(t.pid) {
+        return refused(RefusalCode::SurfaceIdentityUnproven, "X11 window is no longer owned by the leased PID");
+    }
+    let result = match kind {
+        ActionKind::Click { button, click_count, modifiers, .. } => click(t, point, *button, *click_count, modifiers),
+        ActionKind::Hover { .. } => checked_point(t, point).and_then(|(x, y)| {
+            post(t, || t.conn.fake_motion(x, y))?;
+            t.conn.sync();
+            Ok(ActionEffect::unverifiable(format!("XTest pointer moved to ({x}, {y})")))
+        }),
+        ActionKind::Drag { .. } => drag(t, point, secondary),
+        ActionKind::Scroll { direction, amount, .. } => scroll(t, point, *direction, *amount),
+        ActionKind::TypeText { text, .. } => type_text(t, text),
+        ActionKind::PressKey { chord, .. } => press_chord(t, chord),
+        ActionKind::SetValue { .. } => Err(refused(
+            RefusalCode::BackgroundUnavailable,
+            "element exposes no AT-SPI2 EditableText; use type_text in foreground mode",
+        )),
+        _ => Err(refused(RefusalCode::InvalidAction, "action has no XTest route")),
+    };
+    match result {
+        Ok(eff) | Err(eff) => eff,
+    }
+}
+
+fn click(
+    t: &XTarget<'_>,
+    point: Option<(f64, f64)>,
+    button: MouseButton,
+    count: u8,
+    modifiers: &[String],
+) -> Result<ActionEffect, ActionEffect> {
+    let (x, y) = checked_point(t, point)?;
+    let mut mod_codes = Vec::new();
+    for m in modifiers {
+        let canonical = normalize_key_chord(&format!("{m}+a")).map_err(|e| refused(RefusalCode::InvalidAction, e))?;
+        let sym = canonical.split('+').next().and_then(modifier_keysym);
+        match sym.map(|s| t.conn.keycode(s)) {
+            Some(code) if code != 0 => mod_codes.push(code),
+            _ => return Err(refused(RefusalCode::InvalidAction, format!("modifier \"{m}\" has no keycode"))),
+        }
+    }
+    let btn = match button {
+        MouseButton::Left => 1,
+        MouseButton::Middle => 2,
+        MouseButton::Right => 3,
+    };
+    let count = count.clamp(1, 3);
+    let mut held = Held::new(t.conn);
+    post(t, || t.conn.fake_motion(x, y))?;
+    for code in &mod_codes {
+        post(t, || held.key_down(*code))?;
+    }
+    for i in 0..count {
+        if i > 0 {
+            t.conn.flush();
+            thread::sleep(CLICK_GAP);
+        }
+        post(t, || held.button_down(btn))?;
+        held.button_up(btn);
+    }
+    drop(held);
+    t.conn.sync();
+    Ok(ActionEffect::unverifiable(format!("XTest {button:?} click x{count} delivered at ({x}, {y})")))
+}
+
+fn drag(t: &XTarget<'_>, from: Option<(f64, f64)>, to: Option<(f64, f64)>) -> Result<ActionEffect, ActionEffect> {
+    let (fx, fy) = checked_point(t, from)?;
+    let (tx, ty) = checked_point(t, to)?;
+    let (dx, dy) = (f64::from(tx - fx), f64::from(ty - fy));
+    let duration = Duration::from_secs_f64(drag_duration_secs(dx.hypot(dy)));
+    let steps = u32::try_from(duration.as_millis() / 8).unwrap_or(40).clamp(6, 40);
+    let mut held = Held::new(t.conn);
+    post(t, || t.conn.fake_motion(fx, fy))?;
+    post(t, || held.button_down(1))?;
+    t.conn.flush();
+    thread::sleep(Duration::from_millis(30));
+    for i in 1..=steps {
+        let k = smootherstep(f64::from(i) / f64::from(steps));
+        let (x, y) = ((f64::from(fx) + dx * k).round() as i32, (f64::from(fy) + dy * k).round() as i32);
+        post(t, || t.conn.fake_motion(x, y))?;
+        t.conn.flush();
+        thread::sleep(duration / steps);
+    }
+    held.button_up(1);
+    drop(held);
+    t.conn.sync();
+    Ok(ActionEffect::unverifiable(format!("XTest drag ({fx}, {fy}) -> ({tx}, {ty}) in {steps} steps")))
+}
+
+fn scroll(
+    t: &XTarget<'_>,
+    point: Option<(f64, f64)>,
+    direction: ScrollDirection,
+    amount: f64,
+) -> Result<ActionEffect, ActionEffect> {
+    if !amount.is_finite() {
+        return Err(refused(RefusalCode::InvalidAction, "scroll amount must be finite"));
+    }
+    let (x, y) = checked_point(t, point)?;
+    let button = match direction {
+        ScrollDirection::Up => 4,
+        ScrollDirection::Down => 5,
+        ScrollDirection::Left => 6,
+        ScrollDirection::Right => 7,
+    };
+    let notches = amount.abs().round().clamp(1.0, 50.0) as u32;
+    let mut held = Held::new(t.conn);
+    post(t, || t.conn.fake_motion(x, y))?;
+    for _ in 0..notches {
+        post(t, || held.button_down(button))?;
+        held.button_up(button);
+        t.conn.flush();
+        thread::sleep(KEY_GAP);
+    }
+    drop(held);
+    t.conn.sync();
+    Ok(ActionEffect::unverifiable(format!("XTest scroll {direction:?} x{notches} at ({x}, {y})")))
+}
+
+fn type_text(t: &XTarget<'_>, raw: &str) -> Result<ActionEffect, ActionEffect> {
+    let text = raw.replace("\r\n", "\n");
+    if text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
+        return Err(refused(RefusalCode::InvalidAction, "type_text cannot contain control characters"));
+    }
+    ensure_keyboard_focus(t)?;
+    let shift = shift_keycode(t.conn);
+    let mut held = Held::new(t.conn);
+    let mut scratch: Option<ScratchKeyGuard<'_>> = None;
+    let mut typed = 0usize;
+    for c in text.chars() {
+        let fail_or_partial = |err: ActionEffect| {
+            if typed > 0 {
+                ActionEffect::partial(typed as u32, format!("XTest typing interrupted after {typed} chars: {err:?}"))
+                    .unwrap_or(err)
+            } else {
+                err
+            }
+        };
+        t.fence.check().map_err(fail_or_partial)?;
+        if !t.conn.focus_within(t.xid) {
+            return Err(fail_or_partial(refused(
+                RefusalCode::CoveredTarget,
+                "keyboard focus left the target X11 window during typing",
+            )));
+        }
+        let sym = char_keysym(c);
+        let (code, shifted) = match keycode_for(t.conn, sym) {
+            Some(found) => found,
+            None => {
+                if scratch.is_none() {
+                    scratch = Some(ScratchKeyGuard::acquire(t.conn).ok_or_else(|| {
+                        fail_or_partial(refused(
+                            RefusalCode::BackgroundUnavailable,
+                            "no spare keycode for Unicode input",
+                        ))
+                    })?);
+                }
+                let Some(guard) = scratch.as_mut() else {
+                    return Err(fail_or_partial(refused(
+                        RefusalCode::BackgroundUnavailable,
+                        "no spare keycode for Unicode input",
+                    )));
+                };
+                if !guard.bind_sym(sym) {
+                    return Err(fail_or_partial(refused(
+                        RefusalCode::BackgroundUnavailable,
+                        "keyboard remap for Unicode input failed",
+                    )));
+                }
+                (guard.code, false)
+            }
+        };
+        if !t.conn.focus_within(t.xid) {
+            return Err(fail_or_partial(refused(
+                RefusalCode::CoveredTarget,
+                "keyboard focus left the target X11 window before key injection",
+            )));
+        }
+        if shifted {
+            if shift == 0 {
+                return Err(fail_or_partial(refused(
+                    RefusalCode::BackgroundUnavailable,
+                    "keyboard has no Shift keycode",
+                )));
+            }
+            post(t, || held.key_down(shift)).map_err(fail_or_partial)?;
+        }
+        post(t, || held.key_down(code)).map_err(fail_or_partial)?;
+        held.key_up(code);
+        if shifted {
+            held.key_up(shift);
+        }
+        t.conn.flush();
+        typed += 1;
+        thread::sleep(KEY_GAP);
+    }
+    drop(held);
+    drop(scratch);
+    t.conn.sync();
+    Ok(ActionEffect::unverifiable(format!("XTest typed {typed} characters")))
+}
+
+fn press_chord(t: &XTarget<'_>, chord: &str) -> Result<ActionEffect, ActionEffect> {
+    let (mods, key) = chord_keysyms(chord).map_err(|e| refused(RefusalCode::InvalidAction, e))?;
+    let mut mod_codes = Vec::with_capacity(mods.len());
+    for sym in mods {
+        match t.conn.keycode(sym) {
+            0 => return Err(refused(RefusalCode::InvalidAction, format!("modifier keysym {sym:#x} has no keycode"))),
+            code => mod_codes.push(code),
+        }
+    }
+    let Some((key_code, needs_shift)) = keycode_for(t.conn, key) else {
+        return Err(refused(RefusalCode::InvalidAction, format!("keysym {key:#x} has no keycode")));
+    };
+    let codes = resolve_chord_modifiers(&mod_codes, shift_keycode(t.conn), needs_shift)
+        .map_err(|e| refused(RefusalCode::BackgroundUnavailable, e))?;
+    ensure_keyboard_focus(t)?;
+    let _esc_guard = (key == XK_ESCAPE).then(|| t.escape_gate.map(SelfEscapeGate::begin_synthetic_escape)).flatten();
+    let mut held = Held::new(t.conn);
+    for code in &codes {
+        post(t, || held.key_down(*code))?;
+    }
+    post(t, || held.key_down(key_code))?;
+    held.key_up(key_code);
+    drop(held);
+    t.conn.sync();
+    Ok(ActionEffect::unverifiable(format!("XTest key chord \"{chord}\" delivered")))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Foreground X11 CLIPBOARD paste with fail-closed backup & conditional restore
+// ---------------------------------------------------------------------------------------------
+
+enum ClipboardBackup {
+    Empty,
+    Text(Vec<u8>),
+}
+
+/// Outcome of `paste_x11`: the action effect plus an already-handed-off background clipboard
+/// restore holder (when ownership stayed ours and a backup existed).
+pub(super) struct PasteOutcome {
+    pub effect: ActionEffect,
+    pub restore_holder: Option<ClipboardRestoreHolder>,
+}
+
+/// Single replaceable background holder that serves restored user clipboard text after foreground
+/// paste when no `CLIPBOARD_MANAGER` is present, exiting immediately on `SelectionClear`, wake pipe,
+/// or drop (strictly bounded shutdown even against a wedged X server).
+pub(super) struct ClipboardRestoreHolder {
+    stop: Arc<AtomicBool>,
+    wake_write: Option<OwnedFd>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ClipboardRestoreHolder {
+    /// Atomically hand off `CLIPBOARD` ownership from `expected_prev_owner` (still alive!) to a
+    /// dedicated restore holder window. If another client already claimed `CLIPBOARD` before the
+    /// holder acquires it, aborts cleanly without overwriting the user's new clipboard.
+    pub(super) fn handoff(display: &str, expected_prev_owner: u64, require_xvfb: bool, text: Vec<u8>) -> Option<Self> {
+        let (wake_read, wake_write) = new_wake_pipe()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let done_clone = Arc::clone(&done);
+        let disp = display.to_string();
+        let ready = Arc::new((Mutex::new(None::<bool>), Condvar::new()));
+        let ready_clone = Arc::clone(&ready);
+
+        let handle = thread::Builder::new()
+            .name("lumen-cu-clip-restore".to_string())
+            .spawn(move || {
+                struct DoneSignal(Arc<(Mutex<bool>, Condvar)>);
+                impl Drop for DoneSignal {
+                    fn drop(&mut self) {
+                        if let Ok(mut g) = self.0.0.lock() {
+                            *g = true;
+                            self.0.1.notify_all();
+                        }
+                    }
+                }
+                let _done_signal = DoneSignal(done_clone);
+                let signal = |ok: bool| {
+                    if let Ok(mut guard) = ready_clone.0.lock() {
+                        *guard = Some(ok);
+                        ready_clone.1.notify_all();
+                    }
+                };
+                let Ok(mut conn) = XConn::open(&disp, false) else {
+                    signal(false);
+                    return;
+                };
+                if require_xvfb && !conn.peer_is_xvfb() {
+                    signal(false);
+                    return;
+                }
+                let Some(win_id) = conn.create_helper_window_raw() else {
+                    signal(false);
+                    return;
+                };
+                let helper = MutHelperWindow { conn: &mut conn, window: win_id };
+                let atoms = ClipboardAtoms::intern(helper.conn);
+                if atoms.clipboard == 0 {
+                    signal(false);
+                    return;
+                }
+                // Verify CLIPBOARD is STILL owned by our live `temp_win` right before claiming restore
+                // ownership; if the user or another app copied something, abort without overwriting.
+                if helper.conn.selection_owner(atoms.clipboard) != expected_prev_owner {
+                    signal(false);
+                    return;
+                }
+                if !helper.conn.set_selection_owner(atoms.clipboard, helper.window)
+                    || helper.conn.selection_owner(atoms.clipboard) != helper.window
+                {
+                    signal(false);
+                    return;
+                }
+                signal(true);
+                // If a clipboard manager exists, offer SAVE_TARGETS first so it can take over.
+                if atoms.clipboard_manager != 0
+                    && atoms.save_targets != 0
+                    && helper.conn.selection_owner(atoms.clipboard_manager) != 0
+                {
+                    let _ = helper.conn.convert_selection(
+                        atoms.clipboard_manager,
+                        atoms.save_targets,
+                        atoms.transfer_prop,
+                        helper.window,
+                    );
+                }
+                let wake_fd = wake_read.as_raw_fd();
+                while !stop_clone.load(Ordering::Acquire) && !helper.conn.is_dead() {
+                    if let Some(ev) = helper.conn.poll_selection_event_with_wake(Duration::from_millis(50), wake_fd) {
+                        match ev {
+                            SelectionEvent::Clear { window, selection }
+                                if window == helper.window && selection == atoms.clipboard =>
+                            {
+                                break;
+                            }
+                            SelectionEvent::Request { owner, requestor, selection, target, property, time }
+                                if owner == helper.window && selection == atoms.clipboard =>
+                            {
+                                let req = SelectionReq { requestor, selection, target, property, time };
+                                let _ = serve_text_request(helper.conn, &atoms, req, &text);
+                            }
+                            SelectionEvent::Notify { requestor, selection, target, .. }
+                                if requestor == helper.window
+                                    && selection == atoms.clipboard_manager
+                                    && target == atoms.save_targets =>
+                            {
+                                // Clipboard manager persisted the restored text; we can exit cleanly.
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                drop(helper);
+                drop(wake_read);
+            })
+            .ok()?;
+
+        let (lock, cvar) = &*ready;
+        let ok = lock
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                cvar.wait_timeout_while(guard, Duration::from_millis(300), |v| v.is_none())
+                    .ok()
+                    .and_then(|(mut g, _)| g.take())
+            })
+            .unwrap_or(false);
+        let mut holder = Self { stop, wake_write: Some(wake_write), done, thread: Some(handle) };
+        if ok {
+            Some(holder)
+        } else {
+            holder.stop();
+            None
+        }
+    }
+
+    pub(super) fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(fd) = self.wake_write.take() {
+            signal_wake_pipe(&fd);
+        }
+        if let Some(handle) = self.thread.take()
+            && handle.thread().id() != thread::current().id()
+        {
+            let (lock, cvar) = &*self.done;
+            let finished = lock
+                .lock()
+                .ok()
+                .and_then(|guard| {
+                    cvar.wait_timeout_while(guard, SHUTDOWN_JOIN_TIMEOUT, |done| !*done).ok().map(|(g, _)| *g)
+                })
+                .unwrap_or(false);
+            if finished {
+                drop(handle.join());
+            }
+        }
+    }
+}
+
+impl Drop for ClipboardRestoreHolder {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct ClipboardAtoms {
+    clipboard: u64,
+    clipboard_manager: u64,
+    save_targets: u64,
+    targets: u64,
+    utf8_string: u64,
+    string: u64,
+    text: u64,
+    text_plain_utf8: u64,
+    text_plain: u64,
+    incr: u64,
+    transfer_prop: u64,
+}
+
+impl ClipboardAtoms {
+    fn intern(conn: &XConn) -> Self {
+        Self {
+            clipboard: conn.intern_atom("CLIPBOARD"),
+            clipboard_manager: conn.intern_atom("CLIPBOARD_MANAGER"),
+            save_targets: conn.intern_atom("SAVE_TARGETS"),
+            targets: conn.intern_atom("TARGETS"),
+            utf8_string: conn.intern_atom("UTF8_STRING"),
+            string: conn.intern_atom("STRING"),
+            text: conn.intern_atom("TEXT"),
+            text_plain_utf8: conn.intern_atom("text/plain;charset=utf-8"),
+            text_plain: conn.intern_atom("text/plain"),
+            incr: conn.intern_atom("INCR"),
+            transfer_prop: conn.intern_atom("LUMEN_CLIPBOARD_TRANSFER"),
+        }
+    }
+
+    fn supported_targets(&self) -> Vec<u64> {
+        [self.targets, self.utf8_string, self.string, self.text, self.text_plain_utf8, self.text_plain]
+            .into_iter()
+            .filter(|&a| a != 0)
+            .collect()
+    }
+
+    fn is_text_target(&self, target: u64) -> bool {
+        target != 0
+            && (target == self.utf8_string
+                || target == self.string
+                || target == self.text
+                || target == self.text_plain_utf8
+                || target == self.text_plain)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SelectionReq {
+    requestor: u64,
+    selection: u64,
+    target: u64,
+    property: u64,
+    time: c_ulong,
+}
+
+fn serve_text_request(conn: &XConn, atoms: &ClipboardAtoms, req: SelectionReq, text_bytes: &[u8]) -> bool {
+    let dest_prop = if req.property != 0 { req.property } else { req.target };
+    if req.target == atoms.targets {
+        let supported = atoms.supported_targets();
+        let wrote = conn.set_property_atoms(req.requestor, dest_prop, &supported);
+        let _ = conn.send_selection_notify(
+            req.requestor,
+            req.selection,
+            req.target,
+            if wrote { dest_prop } else { 0 },
+            req.time,
+        );
+        return false;
+    }
+    if atoms.is_text_target(req.target) {
+        let wrote = conn.set_property_bytes(req.requestor, dest_prop, req.target, text_bytes);
+        let _ = conn.send_selection_notify(
+            req.requestor,
+            req.selection,
+            req.target,
+            if wrote { dest_prop } else { 0 },
+            req.time,
+        );
+        return wrote;
+    }
+    let _ = conn.send_selection_notify(req.requestor, req.selection, req.target, 0, req.time);
+    false
+}
+
+fn read_selection_property(
+    conn: &mut XConn,
+    atoms: &ClipboardAtoms,
+    win: u64,
+    target: u64,
+    max_bytes: usize,
+) -> Result<(u64, i32, Vec<u8>), ActionEffect> {
+    conn.delete_property(win, atoms.transfer_prop);
+    if !conn.convert_selection(atoms.clipboard, target, atoms.transfer_prop, win) {
+        return Err(refused(
+            RefusalCode::BackgroundUnavailable,
+            "failed to query existing X11 CLIPBOARD owner; refusing paste to preserve clipboard",
+        ));
+    }
+    let deadline = Instant::now() + CLIPBOARD_READ_TIMEOUT;
+    while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+        let Some(ev) = conn.poll_selection_event(rem) else { break };
+        if let SelectionEvent::Notify { requestor, selection, property, .. } = ev
+            && requestor == win
+            && selection == atoms.clipboard
+        {
+            if property == 0 {
+                return Err(refused(
+                    RefusalCode::BackgroundUnavailable,
+                    "existing X11 CLIPBOARD owner rejected backup read; refusing paste",
+                ));
+            }
+            let read_res = conn.read_property_bounded(win, property, 0, max_bytes);
+            conn.delete_property(win, property);
+            let (actual_type, format, bytes) = match read_res {
+                Ok(Some(v)) => v,
+                Ok(None) => {
+                    return Err(refused(
+                        RefusalCode::BackgroundUnavailable,
+                        "failed to read X11 CLIPBOARD backup property; refusing paste",
+                    ));
+                }
+                Err(()) => {
+                    return Err(refused(
+                        RefusalCode::BackgroundUnavailable,
+                        "existing X11 CLIPBOARD payload exceeds safe backup limits; use type_text",
+                    ));
+                }
+            };
+            if actual_type == atoms.incr {
+                return Err(refused(
+                    RefusalCode::BackgroundUnavailable,
+                    "existing X11 CLIPBOARD uses INCR streaming and cannot be safely snapshotted; use type_text",
+                ));
+            }
+            return Ok((actual_type, format, bytes));
+        }
+    }
+    Err(refused(
+        RefusalCode::BackgroundUnavailable,
+        "timed out reading existing X11 CLIPBOARD owner; refusing paste to preserve clipboard",
+    ))
+}
+
+fn backup_clipboard(conn: &mut XConn, atoms: &ClipboardAtoms, win: u64) -> Result<ClipboardBackup, ActionEffect> {
+    if conn.selection_owner(atoms.clipboard) == 0 {
+        return Ok(ClipboardBackup::Empty);
+    }
+    let (_, format, raw_targets) =
+        read_selection_property(conn, atoms, win, atoms.targets, MAX_CLIPBOARD_TARGETS_BYTES)?;
+    if format != 32 {
+        return Err(refused(
+            RefusalCode::BackgroundUnavailable,
+            "existing X11 CLIPBOARD TARGETS format is unsupported; refusing paste",
+        ));
+    }
+    let target_atoms: Vec<u64> = raw_targets
+        .as_chunks::<{ size_of::<c_ulong>() }>()
+        .0
+        .iter()
+        .map(|a| c_ulong::from_ne_bytes(*a))
+        .filter(|&a| a != 0)
+        .collect();
+    let names: Vec<String> = target_atoms.iter().filter_map(|&a| conn.atom_name(a)).collect();
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    if names.len() != target_atoms.len() || !is_restorable_clipboard_targets(&name_refs) {
+        return Err(refused(
+            RefusalCode::BackgroundUnavailable,
+            "existing X11 CLIPBOARD contains non-text formats that cannot be losslessly restored; use type_text",
+        ));
+    }
+    let read_target = if target_atoms.contains(&atoms.utf8_string) {
+        atoms.utf8_string
+    } else if target_atoms.contains(&atoms.string) {
+        atoms.string
+    } else {
+        return Err(refused(
+            RefusalCode::BackgroundUnavailable,
+            "existing X11 CLIPBOARD exposes no readable UTF8_STRING/STRING target; refusing paste",
+        ));
+    };
+    let (_, text_fmt, bytes) = read_selection_property(conn, atoms, win, read_target, MAX_CLIPBOARD_BACKUP_BYTES)?;
+    if text_fmt != 8 || bytes.len() > MAX_CLIPBOARD_BACKUP_BYTES {
+        return Err(refused(
+            RefusalCode::BackgroundUnavailable,
+            "existing X11 CLIPBOARD payload exceeds safe backup limits; use type_text",
+        ));
+    }
+    Ok(ClipboardBackup::Text(bytes))
+}
+
+struct MutHelperWindow<'a> {
+    conn: &'a mut XConn,
+    window: u64,
+}
+
+impl Drop for MutHelperWindow<'_> {
+    fn drop(&mut self) {
+        self.conn.destroy_helper_window_raw(self.window);
+    }
+}
+
+fn finish_clipboard_restore(
+    helper: &MutHelperWindow<'_>,
+    atoms: &ClipboardAtoms,
+    display: Option<&str>,
+    require_xvfb: bool,
+    backup: ClipboardBackup,
+    ownership_lost: bool,
+) -> Option<ClipboardRestoreHolder> {
+    if ownership_lost || helper.conn.selection_owner(atoms.clipboard) != helper.window {
+        return None;
+    }
+    match backup {
+        ClipboardBackup::Empty => {
+            if helper.conn.selection_owner(atoms.clipboard) == helper.window {
+                let _ = helper.conn.set_selection_owner(atoms.clipboard, 0);
+            }
+            None
+        }
+        ClipboardBackup::Text(bytes) => {
+            // Perform restore handoff WHILE `helper.window` is still alive and owns CLIPBOARD so
+            // there is no gap where CLIPBOARD becomes unowned before the restore holder claims it.
+            display.and_then(|d| ClipboardRestoreHolder::handoff(d, helper.window, require_xvfb, bytes))
+        }
+    }
+}
+
+/// Foreground-only X11 paste: fail-closed clipboard backup -> re-verify focus -> serve UTF-8
+/// `CLIPBOARD` -> re-verify focus right before `Ctrl+V` -> wait for selection transfer ->
+/// atomically hand off restored clipboard while `temp_win` is still alive.
+pub(super) fn paste_x11(
+    conn: &mut XConn,
+    display: Option<&str>,
+    require_xvfb: bool,
+    xid: u64,
+    pid: u32,
+    text: &str,
+    fence: &RevocationFence,
+) -> PasteOutcome {
+    let fail = |eff: ActionEffect| PasteOutcome { effect: eff, restore_holder: None };
+    if !conn.has_xtest() {
+        return fail(refused(RefusalCode::BackgroundUnavailable, "the X server does not offer the XTEST extension"));
+    }
+    if conn.window_pid(xid) != Some(pid) {
+        return fail(refused(RefusalCode::SurfaceIdentityUnproven, "X11 window is no longer owned by the leased PID"));
+    }
+    {
+        let target = XTarget { conn, xid, pid, fence, escape_gate: None };
+        if let Err(eff) = ensure_keyboard_focus(&target) {
+            return fail(eff);
+        }
+    }
+    let ctrl_code = conn.keycode(XK_CONTROL_L);
+    let Some((v_code, v_shift)) = keycode_for(conn, u64::from(b'v')) else {
+        return fail(refused(RefusalCode::BackgroundUnavailable, "keyboard has no 'v' keycode for Ctrl+V paste"));
+    };
+    if ctrl_code == 0 || v_shift {
+        return fail(refused(
+            RefusalCode::BackgroundUnavailable,
+            "keyboard lacks Control_L or unshifted 'v' for Ctrl+V paste",
+        ));
+    }
+    let atoms = ClipboardAtoms::intern(conn);
+    if atoms.clipboard == 0 || atoms.targets == 0 || atoms.utf8_string == 0 {
+        return fail(refused(RefusalCode::BackgroundUnavailable, "failed to intern X11 CLIPBOARD atoms"));
+    }
+    let Some(win) = conn.create_helper_window_raw() else {
+        return fail(refused(RefusalCode::BackgroundUnavailable, "failed to create X11 clipboard helper window"));
+    };
+    let helper = MutHelperWindow { conn, window: win };
+
+    // 1. Fail-closed backup of any existing clipboard contents before touching CLIPBOARD.
+    let backup = match backup_clipboard(helper.conn, &atoms, helper.window) {
+        Ok(b) => b,
+        Err(eff) => return fail(eff),
+    };
+
+    if let Err(eff) = fence.check() {
+        return fail(eff);
+    }
+    // Re-verify PID & focus after clipboard backup (which may have waited up to 600ms) before
+    // mutating CLIPBOARD ownership.
+    if helper.conn.window_pid(xid) != Some(pid) {
+        return fail(refused(RefusalCode::SurfaceIdentityUnproven, "X11 window is no longer owned by the leased PID"));
+    }
+    if !helper.conn.focus_within(xid) {
+        return fail(refused(
+            RefusalCode::CoveredTarget,
+            "keyboard focus left the target X11 window during clipboard backup",
+        ));
+    }
+
+    // 2. Claim CLIPBOARD ownership, then re-verify PID, focus, and fence right BEFORE Ctrl+V.
+    if !helper.conn.set_selection_owner(atoms.clipboard, helper.window)
+        || helper.conn.selection_owner(atoms.clipboard) != helper.window
+    {
+        return fail(refused(RefusalCode::BackgroundUnavailable, "failed to claim X11 CLIPBOARD ownership"));
+    }
+
+    let pre_paste_err = if let Err(eff) = fence.check() {
+        Some(eff)
+    } else if helper.conn.window_pid(xid) != Some(pid) {
+        Some(refused(RefusalCode::SurfaceIdentityUnproven, "X11 window is no longer owned by the leased PID"))
+    } else if !helper.conn.focus_within(xid) {
+        Some(refused(RefusalCode::CoveredTarget, "keyboard focus left the target X11 window before Ctrl+V paste"))
+    } else {
+        None
+    };
+    if let Some(eff) = pre_paste_err {
+        let restore_holder = finish_clipboard_restore(&helper, &atoms, display, require_xvfb, backup, false);
+        return PasteOutcome { effect: eff, restore_holder };
+    }
+
+    let paste_send = {
+        let target = XTarget { conn: helper.conn, xid, pid, fence, escape_gate: None };
+        let mut held = Held::new(target.conn);
+        post(&target, || held.key_down(ctrl_code)).and_then(|()| post(&target, || held.key_down(v_code))).map(|()| {
+            held.key_up(v_code);
+            drop(held);
+            target.conn.flush();
+        })
+    };
+    if let Err(eff) = paste_send {
+        let restore_holder = finish_clipboard_restore(&helper, &atoms, display, require_xvfb, backup, false);
+        return PasteOutcome { effect: eff, restore_holder };
+    }
+
+    // 3. Serve SelectionRequest events for our UTF-8 payload until transferred or deadline expires.
+    let payload = text.as_bytes();
+    let mut transferred = false;
+    let mut ownership_lost = false;
+    let mut deadline = Instant::now() + CLIPBOARD_SERVE_TIMEOUT;
+    while !helper.conn.is_dead() && !fence.is_revoked() {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        let Some(ev) = helper.conn.poll_selection_event(rem.min(Duration::from_millis(25))) else {
+            continue;
+        };
+        match ev {
+            SelectionEvent::Clear { window, selection } if window == helper.window && selection == atoms.clipboard => {
+                ownership_lost = true;
+                break;
+            }
+            SelectionEvent::Request { owner, requestor, selection, target, property, time }
+                if owner == helper.window && selection == atoms.clipboard =>
+            {
+                let req = SelectionReq { requestor, selection, target, property, time };
+                let sent = serve_text_request(helper.conn, &atoms, req, payload);
+                if sent && !transferred {
+                    transferred = true;
+                    let grace = Instant::now() + CLIPBOARD_POST_TRANSFER_GRACE;
+                    if grace < deadline {
+                        deadline = grace;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 4. Atomically hand off restored clipboard while `helper.window` is STILL alive (only if
+    //    ownership remained ours). `helper` drops afterwards, destroying `temp_win` cleanly.
+    let restore_holder = finish_clipboard_restore(&helper, &atoms, display, require_xvfb, backup, ownership_lost);
+
+    let effect = if fence.is_revoked() {
+        refused(RefusalCode::LeaseRevoked, "foreground lock was revoked during X11 paste")
+    } else if transferred {
+        ActionEffect::unverifiable(format!("X11 foreground paste delivered {} bytes via CLIPBOARD", text.len()))
+    } else {
+        ActionEffect::suspected_noop("target application did not request X11 CLIPBOARD data after Ctrl+V")
+    };
+    PasteOutcome { effect, restore_holder }
+}

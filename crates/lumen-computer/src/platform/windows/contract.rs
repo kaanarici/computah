@@ -1,0 +1,332 @@
+use std::collections::{HashMap, HashSet};
+
+use crate::DeliveryMode;
+use crate::policy::{normalize_key_chord, refused_key_chord_in_mode};
+use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode};
+
+/// Minimum supported Windows build: Windows 10 1903 (May 2019 Update), where Per-Monitor V2 DPI,
+/// UI Automation, and `PrintWindow(PW_RENDERFULLCONTENT)` are consistently supported.
+pub(crate) const MIN_WINDOWS_BUILD: u32 = 18_362;
+pub(crate) const MIN_WINDOWS_OS_VERSION: &str = "10.0.18362";
+
+pub(crate) fn is_supported_windows_build(major: u32, build: u32) -> bool {
+    major > 10 || (major == 10 && build >= MIN_WINDOWS_BUILD)
+}
+
+/// Maps a physical virtual-desktop pixel onto Microsoft's `MOUSEEVENTF_ABSOLUTE |
+/// MOUSEEVENTF_VIRTUALDESK` 65,536-bin grid (`ceil(offset * 65536 / span)`), matching Windows'
+/// kernel/WPF inverse `(normalized * span) >> 16 == offset` for every representable span <= 65,536.
+pub(crate) fn absolute_axis(pixel: i32, origin: i32, span: i32) -> Option<i32> {
+    let span = i64::from(span);
+    if !(1..=65_536).contains(&span) {
+        return None;
+    }
+    let offset = i64::from(pixel) - i64::from(origin);
+    if !(0..span).contains(&offset) {
+        return None;
+    }
+    let normalized = (offset * 65_536 + span - 1) / span;
+    Some(normalized.clamp(0, 65_535) as i32)
+}
+
+/// Physical-pixel cursor tolerance accounting for `SendInput` 16-bit absolute coordinate
+/// quantization on high-DPI and multi-monitor virtual desktops.
+pub(crate) const CURSOR_TOLERANCE_PX: u32 = 1;
+
+pub(crate) fn cursor_within_tolerance(cursor: (i32, i32), target: (i32, i32)) -> bool {
+    cursor.0.abs_diff(target.0) <= CURSOR_TOLERANCE_PX && cursor.1.abs_diff(target.1) <= CURSOR_TOLERANCE_PX
+}
+
+/// Maximum total byte budget preserved across all clipboard formats before refusing paste.
+pub(crate) const CLIPBOARD_TOTAL_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClipboardFormatKind {
+    /// Standard or registered clipboard format backed by an `HGLOBAL` memory block.
+    HGlobal,
+    /// Non-`HGLOBAL` GDI/object/owner/private handle or undocumented format: must fail closed.
+    Unsupported,
+}
+
+/// Classify a Win32 clipboard format ID as safely copyable via `GlobalSize`/`GlobalLock` or
+/// unsupported (GDI object handles, owner-drawn, private ranges).
+pub(crate) fn classify_clipboard_format(format: u32) -> ClipboardFormatKind {
+    match format {
+        // Standard HGLOBAL-backed formats:
+        // 1=CF_TEXT, 4=CF_SYLK, 5=CF_DIF, 6=CF_TIFF, 7=CF_OEMTEXT, 8=CF_DIB,
+        // 10=CF_PENDATA, 11=CF_RIFF, 12=CF_WAVE, 13=CF_UNICODETEXT,
+        // 15=CF_HDROP, 16=CF_LOCALE, 17=CF_DIBV5, 0x0081=CF_DSPTEXT
+        1 | 4 | 5 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 15 | 16 | 17 | 0x0081 => ClipboardFormatKind::HGlobal,
+        // Registered clipboard formats (RegisterClipboardFormatW returns 0xC000..=0xFFFF):
+        // HTML Format, Rich Text Format, UniformResourceLocatorW, Shell IDList Array, etc.
+        0xC000..=0xFFFF => ClipboardFormatKind::HGlobal,
+        // Non-HGLOBAL GDI/object/owner/private handles:
+        // 2=CF_BITMAP, 3=CF_METAFILEPICT, 9=CF_PALETTE, 14=CF_ENHMETAFILE,
+        // 0x80=CF_OWNERDISPLAY, 0x82=CF_DSPBITMAP, 0x83=CF_DSPMETAFILEPICT,
+        // 0x8E=CF_DSPENHMETAFILE, 0x200..=0x2FF=CF_PRIVATE*, 0x300..=0x3FF=CF_GDIOBJ*, etc.
+        _ => ClipboardFormatKind::Unsupported,
+    }
+}
+
+/// Returns true when an HRESULT indicates a disconnected/dead COM/RPC UIA server requiring a fresh
+/// `CUIAutomation8` instance.
+pub(crate) fn is_disconnected_hresult(code: i32) -> bool {
+    const RPC_E_DISCONNECTED: i32 = 0x8001_0108_u32 as i32;
+    const RPC_E_SERVER_DIED: i32 = 0x8001_0007_u32 as i32;
+    const RPC_E_SERVER_DIED_DNE: i32 = 0x8001_0012_u32 as i32;
+    const CO_E_OBJNOTCONNECTED: i32 = 0x8004_01FD_u32 as i32;
+    const RPC_S_SERVER_UNAVAILABLE_HR: i32 = 0x8007_06BA_u32 as i32;
+    matches!(
+        code,
+        RPC_E_DISCONNECTED
+            | RPC_E_SERVER_DIED
+            | RPC_E_SERVER_DIED_DNE
+            | CO_E_OBJNOTCONNECTED
+            | RPC_S_SERVER_UNAVAILABLE_HR
+    )
+}
+
+/// Cycle detector keyed by UIA `runtime_id` preventing infinite loops on malformed/cyclic UIA trees.
+#[derive(Debug, Default)]
+pub(crate) struct CycleGuard {
+    visited: HashSet<Vec<i32>>,
+}
+
+impl CycleGuard {
+    /// Returns `true` if the node has not been visited yet (or lacks a runtime ID), `false` on a cycle.
+    pub(crate) fn enter(&mut self, runtime_id: Option<&[i32]>) -> bool {
+        match runtime_id {
+            Some(rid) if !rid.is_empty() => self.visited.insert(rid.to_vec()),
+            _ => true,
+        }
+    }
+}
+
+pub(crate) const MAX_PERSISTENT_IDS_PER_WINDOW: usize = 1_500;
+pub(crate) const HARD_MAX_PERSISTENT_IDS_PER_WINDOW: usize = 3_000;
+
+#[derive(Debug, Clone, Copy)]
+struct IdTableEntry {
+    id: u32,
+    last_seen: u64,
+}
+
+/// Persistent per-window `(UIA runtime_id -> u32)` identity table matching macOS's
+/// `WindowElementIdTable` so unchanged elements keep stable `[N]` IDs across `read` and
+/// `screenshot` calls, LRU-pruned past 3,000 entries while protecting retained snapshot IDs.
+#[derive(Debug)]
+pub(crate) struct WindowElementIdTable {
+    next_id: u32,
+    access_seq: u64,
+    by_runtime_id: HashMap<Vec<i32>, IdTableEntry>,
+}
+
+impl Default for WindowElementIdTable {
+    fn default() -> Self {
+        Self { next_id: 1, access_seq: 0, by_runtime_id: HashMap::new() }
+    }
+}
+
+impl WindowElementIdTable {
+    pub(crate) fn id_for(&mut self, runtime_id: Option<&[i32]>, used_in_walk: &mut HashSet<u32>) -> u32 {
+        if let Some(rid) = runtime_id
+            && !rid.is_empty()
+            && let Some(entry) = self.by_runtime_id.get_mut(rid)
+            && used_in_walk.insert(entry.id)
+        {
+            self.access_seq = self.access_seq.saturating_add(1);
+            entry.last_seen = self.access_seq;
+            return entry.id;
+        }
+        let mut id = self.next_id.max(1);
+        while id == 0 || !used_in_walk.insert(id) {
+            id = id.wrapping_add(1).max(1);
+        }
+        self.next_id = id.wrapping_add(1).max(1);
+        self.access_seq = self.access_seq.saturating_add(1);
+        if let Some(rid) = runtime_id
+            && !rid.is_empty()
+        {
+            self.by_runtime_id.insert(rid.to_vec(), IdTableEntry { id, last_seen: self.access_seq });
+        }
+        id
+    }
+
+    pub(crate) fn prune_after_walk(
+        &mut self,
+        live_ids: &HashSet<u32>,
+        retained_ids: &HashSet<u32>,
+        complete_window_walk: bool,
+    ) {
+        if complete_window_walk && self.by_runtime_id.len() > MAX_PERSISTENT_IDS_PER_WINDOW {
+            self.by_runtime_id.retain(|_, entry| live_ids.contains(&entry.id) || retained_ids.contains(&entry.id));
+        }
+        if self.by_runtime_id.len() > HARD_MAX_PERSISTENT_IDS_PER_WINDOW {
+            let mut evictable: Vec<(u64, Vec<i32>)> = self
+                .by_runtime_id
+                .iter()
+                .filter(|(_, entry)| !live_ids.contains(&entry.id) && !retained_ids.contains(&entry.id))
+                .map(|(rid, entry)| (entry.last_seen, rid.clone()))
+                .collect();
+            evictable.sort_unstable_by_key(|(last_seen, _)| *last_seen);
+            let to_remove = self.by_runtime_id.len().saturating_sub(HARD_MAX_PERSISTENT_IDS_PER_WINDOW);
+            for (_, rid) in evictable.into_iter().take(to_remove) {
+                self.by_runtime_id.remove(&rid);
+            }
+            // Hard cap invariant: if retained snapshots still keep the table above the hard cap,
+            // evict the oldest non-live entries so the table can never grow unboundedly.
+            if self.by_runtime_id.len() > HARD_MAX_PERSISTENT_IDS_PER_WINDOW {
+                let mut overflow: Vec<(u64, Vec<i32>)> = self
+                    .by_runtime_id
+                    .iter()
+                    .filter(|(_, entry)| !live_ids.contains(&entry.id))
+                    .map(|(rid, entry)| (entry.last_seen, rid.clone()))
+                    .collect();
+                overflow.sort_unstable_by_key(|(last_seen, _)| *last_seen);
+                let extra = self.by_runtime_id.len().saturating_sub(HARD_MAX_PERSISTENT_IDS_PER_WINDOW);
+                for (_, rid) in overflow.into_iter().take(extra) {
+                    self.by_runtime_id.remove(&rid);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code, reason = "used by portable integration tests in tests/windows_driver.rs")]
+    pub(crate) fn len(&self) -> usize {
+        self.by_runtime_id.len()
+    }
+}
+
+fn normalize_windows_chord(raw: &str) -> Result<String, String> {
+    let (modifiers, key) = raw.rsplit_once('+').unwrap_or(("", raw));
+    if !key.trim().eq_ignore_ascii_case("insert") {
+        return normalize_key_chord(raw);
+    }
+    if modifiers.is_empty() && !raw.contains('+') {
+        return Ok("insert".into());
+    }
+    let mut normalized = normalize_key_chord(&format!("{modifiers}+0"))?;
+    normalized.pop();
+    normalized.push_str("insert");
+    Ok(normalized)
+}
+
+pub(crate) fn refused_windows_chord(raw: &str, mode: DeliveryMode) -> Option<String> {
+    let chord = normalize_windows_chord(raw).ok()?;
+    let (mods, key) = chord.rsplit_once('+').unwrap_or(("", chord.as_str()));
+    let has = |modifier| mods.split('+').any(|m| m == modifier);
+    if has("cmd")
+        || (has("alt") && matches!(key, "tab" | "escape" | "space" | "f4"))
+        || (has("ctrl") && (key == "escape" || (has("alt") && key == "delete")))
+    {
+        return Some("Windows system, shell, and session shortcuts are refused".into());
+    }
+    if mode == DeliveryMode::Background
+        && ((has("ctrl") && matches!(key, "c" | "x" | "v" | "insert"))
+            || (has("shift") && matches!(key, "insert" | "delete")))
+    {
+        return Some("Windows clipboard shortcuts are refused in background mode".into());
+    }
+    if key == "insert" { None } else { refused_key_chord_in_mode(raw, mode) }
+}
+
+pub(crate) fn chord_to_vk(raw: &str) -> Result<Vec<u16>, String> {
+    let chord = normalize_windows_chord(raw)?;
+    chord
+        .split('+')
+        .map(|key| {
+            Ok(match key {
+                "ctrl" => 0x11,
+                "alt" => 0x12,
+                "shift" => 0x10,
+                "cmd" => 0x5b,
+                "backspace" => 0x08,
+                "tab" => 0x09,
+                "return" => 0x0d,
+                "escape" => 0x1b,
+                "space" => 0x20,
+                "pageup" => 0x21,
+                "pagedown" => 0x22,
+                "end" => 0x23,
+                "home" => 0x24,
+                "left" => 0x25,
+                "up" => 0x26,
+                "right" => 0x27,
+                "down" => 0x28,
+                "insert" => 0x2d,
+                "delete" => 0x2e,
+                ";" => 0xba,
+                "=" => 0xbb,
+                "," => 0xbc,
+                "-" => 0xbd,
+                "." => 0xbe,
+                "/" => 0xbf,
+                "`" => 0xc0,
+                "[" => 0xdb,
+                "\\" => 0xdc,
+                "]" => 0xdd,
+                "'" => 0xde,
+                letter if letter.len() == 1 && letter.as_bytes()[0].is_ascii_alphanumeric() => {
+                    u16::from(letter.as_bytes()[0].to_ascii_uppercase())
+                }
+                f if f.starts_with('f') => 0x6f + f[1..].parse::<u16>().map_err(|e| e.to_string())?,
+                _ => return Err(format!("{key} has no supported Windows virtual key")),
+            })
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum BinaryState {
+    Checked,
+    Expanded,
+}
+
+impl BinaryState {
+    fn label(self, on: bool) -> &'static str {
+        match (self, on) {
+            (Self::Checked, true) => "checked",
+            (Self::Checked, false) => "unchecked",
+            (Self::Expanded, true) => "expanded",
+            (Self::Expanded, false) => "collapsed",
+        }
+    }
+}
+
+pub(crate) fn set_binary_state(
+    element_id: u32,
+    state: BinaryState,
+    before: Option<bool>,
+    desired: bool,
+    mutate: impl FnOnce() -> Result<Option<bool>, ActionEffect>,
+) -> ActionEffect {
+    let expected = state.label(desired);
+    let Some(before) = before else {
+        return ActionEffect::refused(
+            RefusalCode::BackgroundUnavailable,
+            format!("cannot set {expected}: UIA did not report a binary state"),
+        );
+    };
+    let readback = || {
+        ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+            element_id,
+            observed_value: expected.to_string(),
+            expected_value: Some(expected.to_string()),
+        })
+    };
+    if before == desired {
+        return readback();
+    }
+    match mutate() {
+        Ok(Some(after)) if after == desired => match state {
+            BinaryState::Checked => {
+                ActionEffect::confirmed_one(ReadbackEvidence::CheckedFlipped { element_id, before, after })
+            }
+            BinaryState::Expanded => readback(),
+        },
+        Ok(Some(_)) => ActionEffect::suspected_noop(format!("UIA read-back did not become {expected}")),
+        Ok(None) => ActionEffect::unverifiable(format!("UIA dispatched {expected}, but no binary state was read back")),
+        Err(effect) => effect,
+    }
+}

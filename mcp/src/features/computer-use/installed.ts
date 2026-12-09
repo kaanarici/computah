@@ -1,0 +1,161 @@
+import { execFile } from 'node:child_process';
+import { lstat, readdir } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { basename, join } from 'node:path';
+import { promisify } from 'node:util';
+import type { Json } from '../../contracts/json.ts';
+import { childEnv } from '../../domain/child-env.ts';
+import type { AppInfo } from './driver.ts';
+import { normalizeAppId } from './policy.ts';
+
+/** An installed app that matches a name or bundle id, not running: `open` launches it once the person allowed it. */
+export type FindInstalledApp = (query: string) => Promise<AppInfo | undefined>;
+
+const run = promisify(execFile);
+const READS_AT_ONCE = 16;
+const TOTAL_SCAN_BUDGET_MS = 2_000;
+const plistString = (value: Json | undefined): string | undefined =>
+  typeof value === 'string' ? value.trim() || undefined : undefined;
+
+type Bundle = { readonly id: string; readonly names: readonly string[] };
+
+type DirCheck = 'dir' | 'absent' | 'error';
+
+async function inspectRealDirectory(path: string): Promise<DirCheck> {
+  try {
+    const info = await lstat(path);
+    return !info.isSymbolicLink() && info.isDirectory() ? 'dir' : 'absent';
+  } catch (err) {
+    const code = err instanceof Error && 'code' in err && typeof err.code === 'string' ? err.code : undefined;
+    return code === 'ENOENT' || code === 'ENOTDIR' ? 'absent' : 'error';
+  }
+}
+
+async function isRealDirectory(path: string): Promise<boolean> {
+  return (await inspectRealDirectory(path)) === 'dir';
+}
+
+async function withBudget<T>(
+  work: Promise<T>,
+  deadline: number,
+  fallback: T,
+): Promise<{ value: T; timedOut: boolean }> {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) return { value: fallback, timedOut: true };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work.then((value) => ({ value, timedOut: false })),
+      new Promise<{ value: T; timedOut: boolean }>((resolve) => {
+        timer = setTimeout(() => resolve({ value: fallback, timedOut: true }), remaining);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+type BundleRead =
+  | { readonly kind: 'bundle'; readonly bundle: Bundle }
+  | { readonly kind: 'skip' }
+  | { readonly kind: 'truncated' };
+
+async function readBundle(path: string, deadline: number): Promise<BundleRead> {
+  if (deadline - Date.now() <= 0) return { kind: 'truncated' };
+  // Reject symlinked `.app`, `Contents`, and `Info.plist` components so discovery never leaves Applications dirs.
+  if (!(await isRealDirectory(path))) return { kind: 'skip' };
+  const contentsDir = join(path, 'Contents');
+  if (!(await isRealDirectory(contentsDir))) return { kind: 'skip' };
+  const plist = join(contentsDir, 'Info.plist');
+  const plistStat = await lstat(plist).catch(() => undefined);
+  if (!plistStat || plistStat.isSymbolicLink() || !plistStat.isFile()) return { kind: 'skip' };
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) return { kind: 'truncated' };
+  try {
+    const { stdout } = await run('/usr/bin/plutil', ['-convert', 'json', '-o', '-', plist], {
+      env: childEnv(),
+      timeout: Math.min(1_000, remaining),
+    });
+    const info: Json = JSON.parse(stdout);
+    if (!info || typeof info !== 'object' || Array.isArray(info)) return { kind: 'skip' };
+    const id = plistString(info.CFBundleIdentifier);
+    if (!id) return { kind: 'skip' };
+    const names = [plistString(info.CFBundleDisplayName), plistString(info.CFBundleName), basename(path, '.app')];
+    return { kind: 'bundle', bundle: { id, names: names.filter((name) => name !== undefined) } };
+  } catch {
+    return { kind: 'truncated' };
+  }
+}
+
+/**
+ * The installed macOS app `query` names, by bundle id, display name, bundle name or file name, from the system, the
+ * shared and the person's Applications folders; undefined when none or several match. Bounded by a total wall-clock
+ * scan budget and never follows symlinks.
+ */
+export async function findInstalledMacApp(query: string): Promise<AppInfo | undefined> {
+  const wanted = normalizeAppId(query);
+  if (!wanted) return undefined;
+  const deadline = Date.now() + TOTAL_SCAN_BUDGET_MS;
+  const dirs = [
+    '/System/Applications',
+    '/System/Applications/Utilities',
+    '/Applications',
+    '/Applications/Utilities',
+    join(homedir(), 'Applications'),
+  ];
+  let dirReadError = false;
+  const dirScan = await withBudget<string[][]>(
+    Promise.all(
+      dirs.map(async (dir) => {
+        const status = await inspectRealDirectory(dir);
+        if (status === 'absent') return [];
+        if (status === 'error') {
+          dirReadError = true;
+          return [];
+        }
+        try {
+          const entries = await readdir(dir, { withFileTypes: true });
+          return entries.filter((e) => !e.isSymbolicLink() && e.name.endsWith('.app')).map((e) => join(dir, e.name));
+        } catch (err) {
+          const code = err instanceof Error && 'code' in err && typeof err.code === 'string' ? err.code : undefined;
+          if (code !== 'ENOENT' && code !== 'ENOTDIR') dirReadError = true;
+          return [];
+        }
+      }),
+    ),
+    deadline,
+    [],
+  );
+  const paths = dirScan.value.flat();
+  // Always scan all discovered bundles within budget so display-name collisions in differently named `.app`
+  // directories cannot hide behind a filename-only match.
+  const candidates = paths;
+  const bundles: Bundle[] = [];
+  let scanned = 0;
+  let truncated = dirScan.timedOut || dirReadError;
+  for (let i = 0; i < candidates.length && Date.now() < deadline; i += READS_AT_ONCE) {
+    const batch = candidates.slice(i, i + READS_AT_ONCE);
+    const res = await withBudget<BundleRead[]>(
+      Promise.all(batch.map((candidate) => readBundle(candidate, deadline))),
+      deadline,
+      [],
+    );
+    if (res.timedOut) {
+      truncated = true;
+      break;
+    }
+    scanned += batch.length;
+    for (const item of res.value) {
+      if (item.kind === 'truncated') truncated = true;
+      else if (item.kind === 'bundle') bundles.push(item.bundle);
+    }
+  }
+  if (scanned < candidates.length) truncated = true;
+  const exactId = bundles.find((b) => normalizeAppId(b.id) === wanted);
+  if (exactId) return { id: exactId.id, name: exactId.names[0]!, signer: 'unverified', running: false };
+  // A truncated scan cannot prove a display-name match is unique across all installed apps.
+  if (truncated) return undefined;
+  const byName = bundles.filter((b) => b.names.some((name) => normalizeAppId(name) === wanted));
+  const hit = new Set(byName.map((b) => b.id)).size === 1 ? byName[0] : undefined;
+  return hit && { id: hit.id, name: hit.names[0]!, signer: 'unverified', running: false };
+}

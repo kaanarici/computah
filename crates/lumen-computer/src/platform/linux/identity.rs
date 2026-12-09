@@ -1,0 +1,992 @@
+//! Window and process identity proofs: AT-SPI2 <-> X11 window matching, Xvfb detection through the
+//! display socket's peer credentials, `/proc`-backed application records, bounded lock-screen checks,
+//! Wayland portal probing, and safe freedesktop `.desktop` launch resolution.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use super::atspi::{DbusPool, Obj, is_timeout_error, is_transport_error, read_proc_exe};
+use crate::driver::DriverError;
+use crate::policy::{blocked_app_reason, plain_label};
+use crate::protocol::{AppInfo, Rect};
+use crate::receipt::RefusalCode;
+
+const GEOMETRY_MATCH_TOLERANCE: f64 = 8.0;
+const SCREEN_LOCK_BUDGET: Duration = Duration::from_millis(450);
+const PORTAL_PROBE_BUDGET: Duration = Duration::from_millis(450);
+
+/// Trusted system directories searched when resolving bare Linux `Exec=` / `app_id` binary names
+/// (never inherited `PATH`).
+pub const TRUSTED_BIN_DIRS: &[&str] =
+    &["/usr/bin", "/bin", "/usr/local/bin", "/usr/sbin", "/sbin", "/snap/bin", "/var/lib/flatpak/exports/bin"];
+
+const SCREENSAVER_SERVICES: &[(&str, &str, &str)] = &[
+    ("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver"),
+    ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver"),
+    ("org.mate.ScreenSaver", "/org/mate/ScreenSaver", "org.mate.ScreenSaver"),
+    ("org.cinnamon.ScreenSaver", "/org/cinnamon/ScreenSaver", "org.cinnamon.ScreenSaver"),
+    ("org.xfce.ScreenSaver", "/org/xfce/ScreenSaver", "org.xfce.ScreenSaver"),
+];
+
+/// Detected xdg-desktop-portal capabilities for Wayland sessions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PortalCapabilities {
+    pub remote_desktop_version: Option<u32>,
+    pub screencast_version: Option<u32>,
+}
+
+/// Unique same-PID X11 client matching an AT-SPI2 window: title + geometry beats title beats geometry;
+/// ties or no evidence leave the identity unproven (`None`).
+#[must_use]
+pub fn match_x11_window(candidates: &[(u64, String, Rect)], title: &str, extents: Rect) -> Option<u64> {
+    let score = |(_, t, b): &(u64, String, Rect)| {
+        let title_eq = !title.is_empty() && t == title;
+        let geometry =
+            extents.width > 0.0 && extents.height > 0.0 && !b.moved_beyond(&extents, GEOMETRY_MATCH_TOLERANCE);
+        u8::from(title_eq) * 2 + u8::from(geometry)
+    };
+    let best = candidates.iter().map(score).max().filter(|s| *s > 0)?;
+    let mut hits = candidates.iter().filter(|c| score(c) == best);
+    let first = hits.next()?;
+    hits.next().is_none().then_some(first.0)
+}
+
+/// Stable non-zero surface identifier derived from `(pid, atspi_bus_name, atspi_object_path)`.
+pub(super) fn derive_surface_id(pid: u32, bus: &str, path: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in pid.to_le_bytes().into_iter().chain(bus.bytes()).chain([0xff]).chain(path.bytes()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    if hash == 0 { 1 } else { hash }
+}
+
+/// Local display number of `:N`, `:N.S`, or `unix:N`.
+#[must_use]
+pub fn local_display_number(display: &str) -> Option<u32> {
+    let rest = display.strip_prefix(':').or_else(|| display.strip_prefix("unix:"))?;
+    rest.split('.').next()?.parse().ok()
+}
+
+/// True only when the process actually listening on the display's Unix socket is `Xvfb` (kernel
+/// `SO_PEERCRED` + `/proc/<pid>/exe`), never on an environment flag.
+pub(super) fn is_xvfb_display(display: &str) -> bool {
+    let Some(num) = local_display_number(display) else { return false };
+    peer_pid(&format!("/tmp/.X11-unix/X{num}"))
+        .and_then(read_proc_exe)
+        .is_some_and(|exe| Path::new(&exe).file_name().is_some_and(|n| n == "Xvfb"))
+}
+
+/// True only when the peer process on an already-connected local X11 socket fd is `Xvfb`.
+pub(super) fn is_xvfb_fd(fd: std::ffi::c_int) -> bool {
+    peer_pid_of_fd(fd)
+        .and_then(read_proc_exe)
+        .is_some_and(|exe| Path::new(&exe).file_name().is_some_and(|n| n == "Xvfb"))
+}
+
+#[allow(unsafe_code, reason = "SO_PEERCRED has no safe std wrapper on stable Rust")]
+fn peer_pid_of_fd(fd: std::ffi::c_int) -> Option<u32> {
+    if fd < 0 {
+        return None;
+    }
+    let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = libc::socklen_t::try_from(size_of::<libc::ucred>()).ok()?;
+    // SAFETY: `fd` is a valid socket descriptor and `cred`/`len` describe a live, correctly sized buffer.
+    let rc = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut cred).cast(), &mut len) };
+    (rc == 0).then(|| u32::try_from(cred.pid).ok()).flatten().filter(|p| *p > 0)
+}
+
+fn peer_pid(socket: &str) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    let stream = std::os::unix::net::UnixStream::connect(socket).ok()?;
+    peer_pid_of_fd(stream.as_raw_fd())
+}
+
+/// Bare runtime/interpreter executables that host multiple unrelated desktop apps (Python, Electron, Java, etc.).
+fn is_generic_runtime(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "python"
+            | "python2"
+            | "python3"
+            | "electron"
+            | "node"
+            | "nodejs"
+            | "java"
+            | "javaw"
+            | "ruby"
+            | "perl"
+            | "wish"
+            | "mono"
+            | "dotnet"
+            | "sh"
+            | "bash"
+            | "dash"
+            | "zsh"
+    ) || lower.starts_with("python3.")
+        || lower.starts_with("python2.")
+        || lower.starts_with("wrapper-")
+}
+
+/// Resolves Linux `AppInfo` from `/proc/<pid>/exe`, `/proc/<pid>/comm`, AT-SPI2 app name, and X11 `WM_CLASS`.
+/// Generic runtimes use their specific `WM_CLASS` or AT-SPI2 app name as `app_id` so multiple hosted apps do
+/// not collide on one executable name, while `bundle_path` always remains pinned to kernel `/proc/<pid>/exe`.
+pub(super) fn resolve_app_info(
+    pid: u32,
+    exe: Option<String>,
+    comm: Option<String>,
+    atspi_name: Option<String>,
+    wm_class: Option<String>,
+    active: bool,
+) -> AppInfo {
+    let exe_name = exe
+        .as_deref()
+        .and_then(|p| std::path::Path::new(p).file_name())
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let clean_atspi = atspi_name.map(|s| plain_label(&s, 80)).filter(|s| !s.is_empty());
+    let clean_class = wm_class.map(|s| plain_label(&s, 80)).filter(|s| !s.is_empty());
+    let clean_comm = comm.map(|s| plain_label(&s, 80)).filter(|s| !s.is_empty());
+
+    let specific_atspi = clean_atspi.as_ref().filter(|n| !is_generic_runtime(n)).cloned();
+    let specific_class = clean_class.as_ref().filter(|n| !is_generic_runtime(n)).cloned();
+
+    let name = specific_atspi
+        .clone()
+        .or_else(|| specific_class.clone())
+        .or(clean_atspi)
+        .or(clean_class)
+        .or(clean_comm)
+        .unwrap_or_else(|| pid.to_string());
+
+    let app_id = match exe_name {
+        Some(ref bin) if is_generic_runtime(bin) => specific_class.or(specific_atspi).unwrap_or_else(|| bin.clone()),
+        Some(bin) => bin,
+        None => name.clone(),
+    };
+
+    AppInfo { app_id, name: plain_label(&name, 80), pid, bundle_path: exe, code_identity: None, active, hidden: false }
+}
+
+pub(super) fn app_info(pid: u32, name: Option<String>, wm_class: Option<String>, active: bool) -> AppInfo {
+    let exe = read_proc_exe(pid);
+    let comm = fs::read_to_string(format!("/proc/{pid}/comm")).ok().map(|s| s.trim().to_string());
+    resolve_app_info(pid, exe, comm, name, wm_class, active)
+}
+
+/// Observed inputs to the fail-closed Linux screen-lock decision.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScreenLockInputs {
+    /// True ONLY when the live display connection is currently verified headless `Xvfb`.
+    pub verified_xvfb: bool,
+    /// True when the session bus was reached and every screensaver service was probed cleanly.
+    pub session_probed_completely: bool,
+    /// True if any screensaver service returned `GetActive == true`.
+    pub any_locker_locked: bool,
+    /// True if at least one owned screensaver service returned `GetActive == false`.
+    pub any_locker_unlocked: bool,
+    /// True if any owned screensaver service failed or timed out on `GetActive` (or `NameHasOwner` failed).
+    pub any_owned_locker_failed: bool,
+    /// `org.freedesktop.login1.Session.LockedHint` (`Some(true)` is an immediate veto; `Some(false)`
+    /// NEVER authorizes unlock without an authoritative screensaver answer on a real desktop).
+    pub logind_locked_hint: Option<bool>,
+    /// True if the screen-lock wall-clock budget elapsed or a probe timed out before completing.
+    pub timed_out: bool,
+}
+
+/// Pure fail-closed Linux screen-lock decision:
+/// - Any positive lock signal (`GetActive == true` or `LockedHint == Some(true)`) is an immediate veto.
+/// - Any owned locker failure/timeout or budget exhaustion fails closed on real desktops (an earlier
+///   `GetActive == false` never survives a later timeout or owned-locker failure).
+/// - On a real desktop, `LockedHint == Some(false)` NEVER overrides a missing/unverified screensaver;
+///   unlock requires at least one authoritative `GetActive == false` with all other lockers clean.
+/// - Only a live verified headless `Xvfb` display is exempt when no locker reports locked.
+#[must_use]
+pub fn evaluate_screen_locked(inputs: ScreenLockInputs) -> bool {
+    if inputs.any_locker_locked || inputs.logind_locked_hint == Some(true) {
+        return true;
+    }
+    if inputs.any_owned_locker_failed || inputs.timed_out {
+        return !inputs.verified_xvfb;
+    }
+    if inputs.session_probed_completely && inputs.any_locker_unlocked {
+        return false;
+    }
+    !inputs.verified_xvfb
+}
+
+/// Checks Linux desktop lock-screen state via cached session `ScreenSaver.GetActive` (GNOME,
+/// freedesktop, MATE, Cinnamon, XFCE) and cached system `org.freedesktop.login1` `LockedHint`,
+/// strictly bounded by `SCREEN_LOCK_BUDGET` (450 ms).
+pub(super) fn is_screen_locked(pool: &DbusPool, verified_xvfb: bool) -> bool {
+    let deadline = Instant::now() + SCREEN_LOCK_BUDGET;
+    let mut inputs = ScreenLockInputs { verified_xvfb, ..ScreenLockInputs::default() };
+
+    let rem = || deadline.saturating_duration_since(Instant::now());
+    if let Ok(session) = pool.session_within(rem()) {
+        let mut all_checked = true;
+        for &(bus, path, iface) in SCREENSAVER_SERVICES {
+            if Instant::now() >= deadline {
+                inputs.timed_out = true;
+                all_checked = false;
+                break;
+            }
+            let owned = match session.call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "NameHasOwner",
+                &(bus,),
+            ) {
+                Ok(reply) => match reply.body().deserialize::<bool>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        inputs.any_owned_locker_failed = true;
+                        all_checked = false;
+                        break;
+                    }
+                },
+                Err(err) if is_transport_error(&err) => {
+                    pool.invalidate_session();
+                    inputs.any_owned_locker_failed = true;
+                    all_checked = false;
+                    break;
+                }
+                Err(err) => {
+                    if is_timeout_error(&err) {
+                        inputs.timed_out = true;
+                    }
+                    inputs.any_owned_locker_failed = true;
+                    all_checked = false;
+                    break;
+                }
+            };
+            if !owned {
+                continue;
+            }
+            if Instant::now() >= deadline {
+                inputs.timed_out = true;
+                all_checked = false;
+                break;
+            }
+            match session.call_method(Some(bus), path, Some(iface), "GetActive", &()) {
+                Ok(reply) => match reply.body().deserialize::<bool>() {
+                    Ok(true) => return true,
+                    Ok(false) => {
+                        inputs.any_locker_unlocked = true;
+                    }
+                    Err(_) => {
+                        inputs.any_owned_locker_failed = true;
+                        all_checked = false;
+                        break;
+                    }
+                },
+                Err(err) if is_transport_error(&err) => {
+                    pool.invalidate_session();
+                    inputs.any_owned_locker_failed = true;
+                    all_checked = false;
+                    break;
+                }
+                Err(err) => {
+                    if is_timeout_error(&err) {
+                        inputs.timed_out = true;
+                    }
+                    inputs.any_owned_locker_failed = true;
+                    all_checked = false;
+                    break;
+                }
+            }
+        }
+        inputs.session_probed_completely = all_checked;
+    } else if Instant::now() >= deadline {
+        inputs.timed_out = true;
+    }
+
+    // Even when a screensaver answered unlocked (or on Xvfb), check logind LockedHint as an
+    // immediate lock veto within the remaining wall-clock budget.
+    if !inputs.timed_out
+        && let Some(left) = deadline.checked_duration_since(Instant::now())
+    {
+        match pool.system_within(left) {
+            Ok(system) => {
+                if Instant::now() >= deadline {
+                    inputs.timed_out = true;
+                } else {
+                    match system.call_method(
+                        Some("org.freedesktop.login1"),
+                        "/org/freedesktop/login1",
+                        Some("org.freedesktop.login1.Manager"),
+                        "GetSessionByPID",
+                        &(std::process::id(),),
+                    ) {
+                        Ok(reply) => {
+                            if Instant::now() >= deadline {
+                                inputs.timed_out = true;
+                            } else if let Ok(session_path) =
+                                reply.body().deserialize::<zbus::zvariant::OwnedObjectPath>()
+                            {
+                                match system.call_method(
+                                    Some("org.freedesktop.login1"),
+                                    session_path.as_str(),
+                                    Some("org.freedesktop.DBus.Properties"),
+                                    "Get",
+                                    &("org.freedesktop.login1.Session", "LockedHint"),
+                                ) {
+                                    Ok(prop_reply) => {
+                                        if let Ok(val) = prop_reply.body().deserialize::<zbus::zvariant::OwnedValue>()
+                                            && let Ok(locked) = bool::try_from(&val)
+                                        {
+                                            inputs.logind_locked_hint = Some(locked);
+                                        }
+                                    }
+                                    Err(err) if is_transport_error(&err) => {
+                                        pool.invalidate_system();
+                                        inputs.timed_out = true;
+                                    }
+                                    Err(err) if is_timeout_error(&err) => {
+                                        inputs.timed_out = true;
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                        }
+                        Err(err) if is_transport_error(&err) => {
+                            pool.invalidate_system();
+                        }
+                        Err(err) if is_timeout_error(&err) => {
+                            inputs.timed_out = true;
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            Err(err) => {
+                if Instant::now() >= deadline || err.contains("timed out") {
+                    inputs.timed_out = true;
+                }
+            }
+        }
+    }
+
+    evaluate_screen_locked(inputs)
+}
+
+/// Probes `org.freedesktop.portal.Desktop` for `RemoteDesktop` and `ScreenCast` presence/versions
+/// over the cached session D-Bus with a strict short timeout (<500ms) so Wayland-only desktops
+/// (GNOME 49 / Fedora 43+) accurately report capabilities and never crash or hang.
+pub(super) fn probe_desktop_portals(pool: &DbusPool) -> PortalCapabilities {
+    let deadline = Instant::now() + PORTAL_PROBE_BUDGET;
+    let Ok(session) = pool.session_within(deadline.saturating_duration_since(Instant::now())) else {
+        return PortalCapabilities::default();
+    };
+    let portal = Obj::new("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop");
+    let mut caps = PortalCapabilities::default();
+    let mut need_introspect = false;
+    let mut service_missing = false;
+    let mut transport_failed = false;
+
+    for (iface, slot) in [
+        ("org.freedesktop.portal.RemoteDesktop", &mut caps.remote_desktop_version),
+        ("org.freedesktop.portal.ScreenCast", &mut caps.screencast_version),
+    ] {
+        if Instant::now() >= deadline {
+            break;
+        }
+        match session.call_method(
+            Some(portal.bus.as_str()),
+            portal.path.as_str(),
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &(iface, "version"),
+        ) {
+            Ok(reply) => {
+                if let Ok(val) = reply.body().deserialize::<zbus::zvariant::OwnedValue>()
+                    && let Ok(ver) = u32::try_from(val)
+                    && ver > 0
+                {
+                    *slot = Some(ver);
+                }
+            }
+            Err(err) if is_transport_error(&err) => {
+                pool.invalidate_session();
+                transport_failed = true;
+                break;
+            }
+            Err(zbus::Error::MethodError(name, _, _))
+                if name.as_str() == "org.freedesktop.DBus.Error.ServiceUnknown"
+                    || name.as_str() == "org.freedesktop.DBus.Error.NameHasNoOwner" =>
+            {
+                service_missing = true;
+                break;
+            }
+            Err(_) => {
+                need_introspect = true;
+            }
+        }
+    }
+
+    if !transport_failed && need_introspect && !service_missing && Instant::now() < deadline {
+        match session.call_method(
+            Some(portal.bus.as_str()),
+            portal.path.as_str(),
+            Some("org.freedesktop.DBus.Introspectable"),
+            "Introspect",
+            &(),
+        ) {
+            Ok(reply) => {
+                if let Ok(xml) = reply.body().deserialize::<String>() {
+                    if caps.remote_desktop_version.is_none() && xml.contains("org.freedesktop.portal.RemoteDesktop") {
+                        caps.remote_desktop_version = Some(1);
+                    }
+                    if caps.screencast_version.is_none() && xml.contains("org.freedesktop.portal.ScreenCast") {
+                        caps.screencast_version = Some(1);
+                    }
+                }
+            }
+            Err(err) if is_transport_error(&err) => pool.invalidate_session(),
+            Err(_) => {}
+        }
+    }
+
+    caps
+}
+
+/// Disallowed shells, generic wrappers/interpreters, and privilege-escalation binaries that
+/// `launch_app_background` will never spawn (checked both before and after symlink canonicalization).
+#[must_use]
+pub fn is_disallowed_launcher_binary(program: &str) -> bool {
+    let base = Path::new(program).file_name().and_then(|n| n.to_str()).unwrap_or(program).trim().to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "sh" | "bash"
+            | "dash"
+            | "zsh"
+            | "fish"
+            | "ksh"
+            | "csh"
+            | "tcsh"
+            | "ash"
+            | "busybox"
+            | "env"
+            | "sudo"
+            | "su"
+            | "pkexec"
+            | "doas"
+            | "gksu"
+            | "kdesu"
+            | "gksudo"
+            | "kdesudo"
+            | "xdg-open"
+            | "gio"
+            | "perl"
+            | "python"
+            | "python2"
+            | "python3"
+            | "ruby"
+            | "node"
+            | "nodejs"
+            | "awk"
+            | "gawk"
+    ) || base.starts_with("python")
+        || base.starts_with("perl")
+}
+
+/// Validates a Linux app/desktop identifier before filesystem lookup (no path traversal, flags, or shell chars).
+#[must_use]
+pub fn is_safe_linux_app_id(app_id: &str) -> bool {
+    !app_id.is_empty()
+        && app_id.len() <= 255
+        && !app_id.starts_with('-')
+        && !app_id.contains("..")
+        && app_id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+/// Context from the enclosing `[Desktop Entry]` section used for spec-compliant `%c`, `%k`, and `%i`
+/// field-code expansion.
+#[derive(Debug, Clone, Default)]
+pub struct DesktopEntryContext<'a> {
+    pub name: Option<&'a str>,
+    pub icon: Option<&'a str>,
+    pub desktop_path: Option<&'a str>,
+}
+
+fn is_valid_strippable_field_code(code: char) -> bool {
+    matches!(code, 'f' | 'F' | 'u' | 'U' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm')
+}
+
+/// Parse a freedesktop Desktop Entry `Exec=` value into `(program, args)` per the Desktop Entry spec:
+/// - preserves quoted empty arguments (`""`)
+/// - unescapes `%%` -> `%`
+/// - strips ONLY valid standalone file/URL/deprecated field codes (`%f`, `%F`, `%u`, `%U`, `%d`, `%D`, `%n`, `%N`, `%v`, `%m`)
+/// - expands `%c` (`Name`), `%k` (desktop file path), and `%i` (`--icon` + `Icon` when present)
+/// - rejects unknown `%X` field codes, unclosed quotes, control characters, disallowed wrappers, and blocked apps.
+#[must_use]
+pub fn parse_desktop_exec_with_context(
+    exec_line: &str,
+    ctx: &DesktopEntryContext<'_>,
+) -> Option<(String, Vec<String>)> {
+    if exec_line.chars().any(char::is_control) {
+        return None;
+    }
+    let mut tokens: Vec<(String, bool)> = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut has_token = false;
+    let mut was_quoted = false;
+
+    for ch in exec_line.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            has_token = true;
+            continue;
+        }
+        if in_quotes {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_quotes = false,
+                c => {
+                    cur.push(c);
+                    has_token = true;
+                }
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_quotes = true;
+                has_token = true;
+                was_quoted = true;
+            }
+            '\\' => {
+                escaped = true;
+                has_token = true;
+            }
+            c if c.is_ascii_whitespace() => {
+                if has_token {
+                    tokens.push((std::mem::take(&mut cur), was_quoted));
+                    has_token = false;
+                    was_quoted = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if in_quotes || escaped {
+        return None;
+    }
+    if has_token {
+        tokens.push((cur, was_quoted));
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let (raw_program, _) = tokens.remove(0);
+    // Reject field codes in argv[0]; allow only literal `%%` -> `%`.
+    let mut program = String::with_capacity(raw_program.len());
+    let mut pchars = raw_program.chars().peekable();
+    while let Some(c) = pchars.next() {
+        if c == '%' {
+            if pchars.next() == Some('%') {
+                program.push('%');
+            } else {
+                return None;
+            }
+        } else {
+            program.push(c);
+        }
+    }
+
+    if program.is_empty() || is_disallowed_launcher_binary(&program) {
+        return None;
+    }
+    if let Some(base) = Path::new(&program).file_name().and_then(|n| n.to_str())
+        && blocked_app_reason(base).is_some()
+    {
+        return None;
+    }
+
+    let mut args = Vec::with_capacity(tokens.len());
+    for (tok, quoted) in tokens {
+        if tok.is_empty() {
+            if quoted {
+                args.push(String::new());
+            }
+            continue;
+        }
+        // Standalone two-character `%X` tokens.
+        if !quoted && tok.len() == 2 && tok.starts_with('%') {
+            let code = tok.chars().nth(1)?;
+            match code {
+                '%' => {
+                    args.push("%".to_string());
+                    continue;
+                }
+                c if is_valid_strippable_field_code(c) => {
+                    continue;
+                }
+                'c' => {
+                    if let Some(name) = ctx.name.filter(|s| !s.is_empty()) {
+                        args.push(name.to_string());
+                    }
+                    continue;
+                }
+                'k' => {
+                    if let Some(path) = ctx.desktop_path.filter(|s| !s.is_empty()) {
+                        args.push(path.to_string());
+                    }
+                    continue;
+                }
+                'i' => {
+                    if let Some(icon) = ctx.icon.filter(|s| !s.is_empty()) {
+                        args.push("--icon".to_string());
+                        args.push(icon.to_string());
+                    }
+                    continue;
+                }
+                _ => return None,
+            }
+        }
+        // Embedded `%` sequences inside a longer (or quoted) token.
+        let mut expanded = String::with_capacity(tok.len());
+        let mut chars = tok.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '%' {
+                match chars.next() {
+                    Some('%') => expanded.push('%'),
+                    Some('c') => {
+                        if let Some(name) = ctx.name {
+                            expanded.push_str(name);
+                        }
+                    }
+                    Some('k') => {
+                        if let Some(path) = ctx.desktop_path {
+                            expanded.push_str(path);
+                        }
+                    }
+                    // Unknown `%X`, lone trailing `%`, or non-standalone `%i`/file/URL codes are rejected.
+                    _ => return None,
+                }
+            } else {
+                expanded.push(c);
+            }
+        }
+        if !expanded.is_empty() || quoted {
+            args.push(expanded);
+        }
+    }
+    Some((program, args))
+}
+
+/// Parse a freedesktop Desktop Entry `Exec=` value without surrounding entry metadata.
+#[must_use]
+pub fn parse_desktop_exec(exec_line: &str) -> Option<(String, Vec<String>)> {
+    parse_desktop_exec_with_context(exec_line, &DesktopEntryContext::default())
+}
+
+/// Parse the `[Desktop Entry]` section of a `.desktop` file into `(program, args)`, expanding `%c`,
+/// `%i`, and `%k` (when `desktop_path` is provided).
+#[must_use]
+pub fn parse_desktop_entry_with_path(contents: &str, desktop_path: Option<&Path>) -> Option<(String, Vec<String>)> {
+    let mut in_desktop_entry = false;
+    let mut is_application = false;
+    let mut hidden = false;
+    let mut exec_raw: Option<&str> = None;
+    let mut name_raw: Option<&str> = None;
+    let mut icon_raw: Option<&str> = None;
+
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_desktop_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_desktop_entry {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            let key = key.trim();
+            let val = val.trim();
+            match key {
+                "Type" => is_application = val == "Application",
+                "Hidden" => hidden = val.eq_ignore_ascii_case("true"),
+                "Exec" => exec_raw = Some(val),
+                "Name" => name_raw = Some(val),
+                "Icon" => icon_raw = Some(val),
+                _ => {}
+            }
+        }
+    }
+    if !is_application || hidden {
+        return None;
+    }
+    let ctx =
+        DesktopEntryContext { name: name_raw, icon: icon_raw, desktop_path: desktop_path.and_then(|p| p.to_str()) };
+    parse_desktop_exec_with_context(exec_raw?, &ctx)
+}
+
+/// Parse the `[Desktop Entry]` section of a `.desktop` file into `(program, args)`.
+#[must_use]
+pub fn parse_desktop_entry(contents: &str) -> Option<(String, Vec<String>)> {
+    parse_desktop_entry_with_path(contents, None)
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+}
+
+/// Resolve `program` strictly through `trusted_dirs` (never inherited `PATH`), canonicalize symlinks,
+/// and verify that neither the requested basename nor the canonical target is a disallowed wrapper or
+/// blocked application.
+pub fn resolve_and_verify_executable_in_dirs(program: &str, trusted_dirs: &[&Path]) -> Result<PathBuf, DriverError> {
+    if program.is_empty() || program.chars().any(char::is_control) {
+        return Err(DriverError::refused(RefusalCode::InvalidAction, "invalid executable path"));
+    }
+    if is_disallowed_launcher_binary(program) {
+        return Err(DriverError::refused(
+            RefusalCode::BlockedApp,
+            format!("refusing to spawn generic shell/wrapper binary \"{program}\""),
+        ));
+    }
+    if let Some(base) = Path::new(program).file_name().and_then(|n| n.to_str())
+        && let Some(reason) = blocked_app_reason(base)
+    {
+        return Err(DriverError::refused(RefusalCode::BlockedApp, format!("{program} is blocked: {reason}")));
+    }
+
+    let candidate = if program.contains('/') {
+        let p = Path::new(program);
+        if !p.is_absolute() {
+            return Err(DriverError::refused(
+                RefusalCode::InvalidAction,
+                format!("relative executable path \"{program}\" is not permitted"),
+            ));
+        }
+        if !is_executable_file(p) {
+            return Err(DriverError::new(format!("executable \"{program}\" not found or not executable")));
+        }
+        p.to_path_buf()
+    } else {
+        let mut found = None;
+        for dir in trusted_dirs {
+            let p = dir.join(program);
+            if is_executable_file(&p) {
+                found = Some(p);
+                break;
+            }
+        }
+        found.ok_or_else(|| {
+            DriverError::new(format!("executable \"{program}\" not found in trusted system directories"))
+        })?
+    };
+
+    let canonical = fs::canonicalize(&candidate).map_err(|err| {
+        DriverError::new(format!("failed to canonicalize executable \"{}\": {err}", candidate.display()))
+    })?;
+    if !is_executable_file(&canonical) {
+        return Err(DriverError::new(format!(
+            "canonical target \"{}\" is not an executable file",
+            canonical.display()
+        )));
+    }
+    let canonical_str = canonical.to_string_lossy();
+    if is_disallowed_launcher_binary(&canonical_str) {
+        return Err(DriverError::refused(
+            RefusalCode::BlockedApp,
+            format!("canonical executable \"{canonical_str}\" is a disallowed shell/wrapper binary"),
+        ));
+    }
+    if let Some(reason) = blocked_app_reason(&canonical_str) {
+        return Err(DriverError::refused(RefusalCode::BlockedApp, format!("{canonical_str} is blocked: {reason}")));
+    }
+    if let Some(base) = canonical.file_name().and_then(|n| n.to_str())
+        && let Some(reason) = blocked_app_reason(base)
+    {
+        return Err(DriverError::refused(RefusalCode::BlockedApp, format!("{canonical_str} is blocked: {reason}")));
+    }
+    Ok(canonical)
+}
+
+fn resolve_and_verify_executable(program: &str) -> Result<String, DriverError> {
+    let dirs: Vec<&Path> = TRUSTED_BIN_DIRS.iter().map(Path::new).collect();
+    resolve_and_verify_executable_in_dirs(program, &dirs).map(|p| p.to_string_lossy().into_owned())
+}
+
+fn desktop_search_dirs(home_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::with_capacity(4);
+    if let Some(home) = home_dir {
+        dirs.push(home.join(".local/share/applications"));
+    }
+    dirs.push(PathBuf::from("/usr/local/share/applications"));
+    dirs.push(PathBuf::from("/usr/share/applications"));
+    dirs
+}
+
+fn verify_desktop_entry(
+    app_id: &str,
+    desktop_path: &Path,
+    contents: &str,
+) -> Result<(String, Vec<String>), DriverError> {
+    if let Some(stem) = desktop_path.file_stem().and_then(|s| s.to_str())
+        && let Some(reason) = blocked_app_reason(stem)
+    {
+        return Err(DriverError::refused(RefusalCode::BlockedApp, format!("{stem} is blocked: {reason}")));
+    }
+    let (raw_program, args) = parse_desktop_entry_with_path(contents, Some(desktop_path)).ok_or_else(|| {
+        DriverError::refused(
+            RefusalCode::BlockedApp,
+            format!("desktop entry for {app_id} is missing a safe, non-blocked Application Exec command"),
+        )
+    })?;
+    let canonical = resolve_and_verify_executable(&raw_program)?;
+    Ok((canonical, args))
+}
+
+/// Safely resolve `app_id` to `(canonical_program, args)` from freedesktop `.desktop` entries or
+/// trusted system binary directories, with zero shell invocation, zero `PATH` lookup, symlink
+/// canonicalization, and strict blocked-app/wrapper enforcement.
+pub(super) fn resolve_launch_command(
+    app_id: &str,
+    home_dir: Option<&Path>,
+) -> Result<(String, Vec<String>), DriverError> {
+    if let Some(reason) = blocked_app_reason(app_id) {
+        return Err(DriverError::refused(RefusalCode::BlockedApp, format!("{app_id} is blocked: {reason}")));
+    }
+    if !is_safe_linux_app_id(app_id) {
+        return Err(DriverError::refused(
+            RefusalCode::InvalidAction,
+            format!("\"{app_id}\" is not a valid Linux application identifier"),
+        ));
+    }
+    let want_file = format!("{app_id}.desktop");
+    for dir in desktop_search_dirs(home_dir) {
+        let exact = dir.join(&want_file);
+        if let Ok(contents) = fs::read_to_string(&exact) {
+            return verify_desktop_entry(app_id, &exact, &contents);
+        }
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().eq_ignore_ascii_case(&want_file) {
+                    let path = entry.path();
+                    if let Ok(contents) = fs::read_to_string(&path) {
+                        return verify_desktop_entry(app_id, &path, &contents);
+                    }
+                }
+            }
+        }
+    }
+    if is_disallowed_launcher_binary(app_id) {
+        return Err(DriverError::refused(
+            RefusalCode::BlockedApp,
+            format!("refusing to spawn generic shell/wrapper binary \"{app_id}\""),
+        ));
+    }
+    let canonical = resolve_and_verify_executable(app_id)?;
+    Ok((canonical, Vec::new()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_safe_linux_app_id, parse_desktop_entry, parse_desktop_exec, resolve_app_info};
+    use crate::policy::blocked_app_info_reason;
+
+    #[test]
+    fn generic_runtimes_use_distinct_wm_class_and_atspi_ids() {
+        let app_a = resolve_app_info(
+            101,
+            Some("/usr/bin/python3.12".into()),
+            Some("python3".into()),
+            Some("SampleApp".into()),
+            Some("SampleApp".into()),
+            true,
+        );
+        let app_b = resolve_app_info(
+            102,
+            Some("/usr/bin/python3.12".into()),
+            Some("python".into()),
+            None,
+            Some("WatcherApp".into()),
+            false,
+        );
+        assert_eq!(app_a.app_id, "SampleApp");
+        assert_eq!(app_a.name, "SampleApp");
+        assert_eq!(app_b.app_id, "WatcherApp");
+        assert_eq!(app_b.name, "WatcherApp");
+        assert_ne!(app_a.app_id, app_b.app_id);
+
+        let mail = resolve_app_info(
+            201,
+            Some("/opt/electron/electron".into()),
+            Some("electron".into()),
+            Some("Copperfield Mail".into()),
+            Some("Copperfield Mail".into()),
+            false,
+        );
+        let chat = resolve_app_info(
+            202,
+            Some("/opt/electron/electron".into()),
+            Some("electron".into()),
+            Some("Signal Quay Chat".into()),
+            Some("Signal Quay Chat".into()),
+            false,
+        );
+        assert_eq!(mail.app_id, "Copperfield Mail");
+        assert_eq!(chat.app_id, "Signal Quay Chat");
+    }
+
+    #[test]
+    fn native_and_blocked_binaries_preserve_executable_identity() {
+        let kp = resolve_app_info(
+            301,
+            Some("/usr/bin/keepassxc".into()),
+            Some("keepassxc".into()),
+            Some("KeePassXC".into()),
+            Some("NotKeePass".into()),
+            false,
+        );
+        assert_eq!(kp.app_id, "keepassxc");
+        assert!(blocked_app_info_reason(&kp).is_some());
+    }
+
+    #[test]
+    fn desktop_exec_parser_strips_field_codes_and_blocks_shells_and_password_managers() {
+        assert_eq!(
+            parse_desktop_exec("/usr/bin/gedit --new-window %U"),
+            Some(("/usr/bin/gedit".into(), vec!["--new-window".into()]))
+        );
+        assert_eq!(
+            parse_desktop_exec("\"/opt/My App/bin/app\" --title \"Hello World\" %%literal %f"),
+            Some(("/opt/My App/bin/app".into(), vec!["--title".into(), "Hello World".into(), "%literal".into()]))
+        );
+        // Reject shells, privilege escalators, and blocked password managers.
+        assert_eq!(parse_desktop_exec("/bin/sh -c 'xterm'"), None);
+        assert_eq!(parse_desktop_exec("bash -c evil"), None);
+        assert_eq!(parse_desktop_exec("pkexec /usr/bin/gparted"), None);
+        assert_eq!(parse_desktop_exec("/usr/bin/keepassxc %f"), None);
+        assert_eq!(parse_desktop_exec("/usr/bin/gnome-calculator\nrm -rf /"), None);
+
+        let valid_desktop = "[Desktop Entry]\nType=Application\nName=Calc\nExec=/usr/bin/gnome-calculator %u\n";
+        assert_eq!(parse_desktop_entry(valid_desktop), Some(("/usr/bin/gnome-calculator".into(), vec![])));
+        let hidden_desktop = "[Desktop Entry]\nType=Application\nHidden=true\nExec=/usr/bin/gnome-calculator\n";
+        assert_eq!(parse_desktop_entry(hidden_desktop), None);
+
+        assert!(is_safe_linux_app_id("org.gnome.Calculator"));
+        assert!(!is_safe_linux_app_id("../etc/passwd"));
+        assert!(!is_safe_linux_app_id("--evil"));
+        assert!(!is_safe_linux_app_id("app;rm -rf /"));
+    }
+}

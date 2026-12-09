@@ -1,0 +1,1513 @@
+//! Native Linux `SurfaceDriver`: AT-SPI2 semantics over cached `zbus::blocking` connections, plus
+//! runtime-loaded X11 (XComposite per-window capture, XTest input, EWMH window operations,
+//! `XSetIOErrorExitHandler` disconnect survival, foreground Escape abort, and lossless clipboard
+//! paste) for X11 and verified Xvfb, with Wayland portal capability probing.
+//!
+//! Window identity: X11 clients come from `_NET_CLIENT_LIST` pinned to their server-verified PID
+//! (`XResQueryClientIds` / verified-Xvfb `_NET_WM_PID`), and each AT-SPI2 window is bound to the
+//! same-PID X11 XID with matching title/geometry. A window without a proven XID never reaches
+//! pixel capture, XTest, or window operations; Wayland refuses honestly.
+
+#![cfg(target_os = "linux")]
+
+pub mod atspi;
+pub mod capture;
+pub mod identity;
+pub mod input;
+pub mod png;
+pub mod window;
+mod x11;
+mod xlib;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use zbus::blocking::Connection;
+
+use self::atspi::{AtSpiRef, DbusPool, Obj, Walk, WindowElementIdStore, state};
+use self::identity::{
+    PortalCapabilities, app_info, derive_surface_id, is_xvfb_display, match_x11_window, probe_desktop_portals,
+    resolve_launch_command,
+};
+use self::input::{ClipboardRestoreHolder, SelfEscapeGate, Stateful, XTarget};
+use self::x11::{WaitOutcome, XConn, new_wake_pipe, signal_wake_pipe};
+use crate::driver::{ActionContext, DriverError, RevocationFence, SurfaceDriver};
+use crate::platform::StartupEnv;
+use crate::platform::foreground_lease::{CrossAgentForegroundLease, ForegroundLeaseConfig};
+use crate::platform::planner::{
+    LinuxCaptureMethod, LinuxDispatchPlan, LinuxDisplayBackend, LinuxSurfaceIdentity, VirtualCompositor,
+    classify_linux_backend, plan_linux_action, plan_linux_capture,
+};
+use crate::policy::plain_label;
+use crate::protocol::{
+    ActionKind, AppInfo, CapturedImage, DeliveryMode, ObserveSurface, PermissionStatus, PlatformCapabilities, Rect,
+    RootKind, WindowInfo, WindowOperation,
+};
+use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode};
+use crate::tree::AxTree;
+
+const WALK_DEADLINE: Duration = Duration::from_millis(1500);
+const WHOLE_DEADLINE: Duration = Duration::from_millis(3000);
+const MAX_TRACKED_SURFACES: usize = 512;
+const XK_ESCAPE: u64 = 0xff1b;
+const MONITOR_READY_TIMEOUT: Duration = Duration::from_millis(1000);
+const MONITOR_STOP_TIMEOUT: Duration = Duration::from_millis(250);
+
+type EscapeCallback = Arc<dyn Fn(String) + Send + Sync>;
+type EscapeLatch = Arc<Mutex<Option<String>>>;
+
+#[derive(Clone, Debug)]
+struct LinuxWindowSurface {
+    pid: u32,
+    atspi: Option<Obj>,
+    compositor_window_id: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+struct WindowRecord {
+    window_id: u64,
+    title: String,
+    wm_class: Option<String>,
+    bounds: Rect,
+    focused: bool,
+    minimized: bool,
+    viewable: bool,
+    surface: LinuxWindowSurface,
+}
+
+struct RetainedSnapshot {
+    pid: u32,
+    window_id: u64,
+    elements: HashMap<u32, AtSpiRef>,
+}
+
+#[derive(Default)]
+struct EscapeFences {
+    latched: bool,
+    armed: Vec<Weak<AtomicBool>>,
+}
+
+impl EscapeFences {
+    fn trip_all(&mut self) {
+        self.latched = true;
+        for flag in self.armed.drain(..).filter_map(|weak| weak.upgrade()) {
+            flag.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Active Linux foreground reservation guard: observes Escape NON-GRABBINGLY (via XInput2
+/// `XI_RawKeyPress` with `XQueryKeymap` fallback, gated by `SelfEscapeGate` so synthetic Escape
+/// never self-aborts and normal app Escape is never consumed), waits for monitor readiness before
+/// succeeding, and shuts down within a bounded timeout via a wake pipe.
+struct LinuxForegroundGuard {
+    stop_flag: Arc<AtomicBool>,
+    wake_write: Option<OwnedFd>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    fences: Arc<Mutex<EscapeFences>>,
+    thread: Option<JoinHandle<()>>,
+    cross_agent: Option<CrossAgentForegroundLease>,
+}
+
+impl LinuxForegroundGuard {
+    fn engage(
+        foreground_id: &str,
+        x_display: Option<&str>,
+        require_xvfb: bool,
+        escape_gate: Arc<SelfEscapeGate>,
+        escaped: EscapeLatch,
+        on_escape: Option<EscapeCallback>,
+        cross_agent: CrossAgentForegroundLease,
+    ) -> Result<Self, DriverError> {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let fences: Arc<Mutex<EscapeFences>> = Arc::default();
+        let Some(display) = x_display.map(ToString::to_string) else {
+            return Ok(Self {
+                stop_flag,
+                wake_write: None,
+                done,
+                fences,
+                thread: None,
+                cross_agent: Some(cross_agent),
+            });
+        };
+        let (wake_read, wake_write) = new_wake_pipe().ok_or_else(|| {
+            DriverError::refused(RefusalCode::BackgroundUnavailable, "failed to create Escape monitor wake pipe")
+        })?;
+
+        let ready = Arc::new((Mutex::new(None::<Result<(), String>>), Condvar::new()));
+        let ready_clone = Arc::clone(&ready);
+        let stop_clone = Arc::clone(&stop_flag);
+        let done_clone = Arc::clone(&done);
+        let fences_clone = Arc::clone(&fences);
+        let fg_id = foreground_id.to_string();
+
+        let handle = thread::Builder::new()
+            .name("lumen-cu-x11-esc".to_string())
+            .spawn(move || {
+                struct DoneSignal(Arc<(Mutex<bool>, Condvar)>);
+                impl Drop for DoneSignal {
+                    fn drop(&mut self) {
+                        if let Ok(mut g) = self.0.0.lock() {
+                            *g = true;
+                            self.0.1.notify_all();
+                        }
+                    }
+                }
+                let _done_signal = DoneSignal(done_clone);
+                let signal_ready = |res: Result<(), String>| {
+                    if let Ok(mut g) = ready_clone.0.lock() {
+                        *g = Some(res);
+                        ready_clone.1.notify_all();
+                    }
+                };
+                let conn = match XConn::open(&display, false) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        signal_ready(Err(format!("Escape monitor failed to open X11 display: {err}")));
+                        return;
+                    }
+                };
+                if require_xvfb && !conn.peer_is_xvfb() {
+                    signal_ready(Err("X11 display peer is no longer verified Xvfb".to_string()));
+                    return;
+                }
+                let esc_code = conn.keycode(XK_ESCAPE);
+                if esc_code == 0 {
+                    signal_ready(Err("X11 keymap has no Escape keycode".to_string()));
+                    return;
+                }
+                let xi2_raw = conn.select_raw_key_press();
+                if conn.is_dead() {
+                    signal_ready(Err("X11 display disconnected during Escape monitor setup".to_string()));
+                    return;
+                }
+                signal_ready(Ok(()));
+
+                let wake_fd = wake_read.as_raw_fd();
+                let mut prev_pressed = !xi2_raw && conn.key_is_pressed(esc_code);
+                while !stop_clone.load(Ordering::Acquire) && !conn.is_dead() {
+                    let triggered = if xi2_raw {
+                        match conn.wait_readable_or_wake(wake_fd, 50) {
+                            WaitOutcome::Woken | WaitOutcome::Dead => break,
+                            WaitOutcome::Readable | WaitOutcome::Timeout => conn
+                                .poll_raw_key_presses()
+                                .into_iter()
+                                .any(|kc| kc == esc_code && !escape_gate.consume_raw_escape()),
+                        }
+                    } else {
+                        match conn.wait_readable_or_wake(wake_fd, 10) {
+                            WaitOutcome::Woken | WaitOutcome::Dead => break,
+                            WaitOutcome::Readable | WaitOutcome::Timeout => {
+                                let now_pressed = conn.key_is_pressed(esc_code);
+                                let edge = now_pressed && !prev_pressed && !escape_gate.is_poll_suppressed();
+                                prev_pressed = now_pressed;
+                                edge
+                            }
+                        }
+                    };
+                    if triggered {
+                        if let Ok(mut f) = fences_clone.lock() {
+                            f.trip_all();
+                        }
+                        if let Ok(mut latch) = escaped.lock() {
+                            *latch = Some(fg_id.clone());
+                        }
+                        stop_clone.store(true, Ordering::Release);
+                        if let Some(cb) = on_escape.clone() {
+                            let id = fg_id.clone();
+                            drop(thread::Builder::new().name("lumen-cu-escape".to_string()).spawn(move || cb(id)));
+                        }
+                        break;
+                    }
+                }
+                drop(wake_read);
+            })
+            .map_err(|err| {
+                DriverError::refused(
+                    RefusalCode::BackgroundUnavailable,
+                    format!("failed to spawn Escape monitor thread: {err}"),
+                )
+            })?;
+
+        let mut guard = Self {
+            stop_flag,
+            wake_write: Some(wake_write),
+            done,
+            fences,
+            thread: Some(handle),
+            cross_agent: Some(cross_agent),
+        };
+        let (lock, cvar) = &*ready;
+        let start_result = lock
+            .lock()
+            .ok()
+            .and_then(|g| {
+                cvar.wait_timeout_while(g, MONITOR_READY_TIMEOUT, |v| v.is_none()).ok().and_then(|(mut g, _)| g.take())
+            })
+            .unwrap_or_else(|| Err("timed out waiting for Escape monitor readiness".to_string()));
+        match start_result {
+            Ok(()) => Ok(guard),
+            Err(reason) => {
+                guard.release();
+                Err(DriverError::refused(RefusalCode::BackgroundUnavailable, reason))
+            }
+        }
+    }
+
+    fn attach_fence(&self, fence: &RevocationFence) {
+        match self.fences.lock() {
+            Ok(mut fences) if !fences.latched => {
+                fences.armed.retain(|weak| weak.strong_count() > 0);
+                fences.armed.push(fence.downgrade());
+            }
+            _ => fence.revoke(),
+        }
+    }
+
+    fn release(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(fd) = self.wake_write.take() {
+            signal_wake_pipe(&fd);
+        }
+        if let Some(handle) = self.thread.take()
+            && handle.thread().id() != thread::current().id()
+        {
+            let (lock, cvar) = &*self.done;
+            let finished = lock
+                .lock()
+                .ok()
+                .and_then(|g| cvar.wait_timeout_while(g, MONITOR_STOP_TIMEOUT, |d| !*d).ok().map(|(g, _)| *g))
+                .unwrap_or(false);
+            if finished {
+                drop(handle.join());
+            }
+        }
+        self.cross_agent = None;
+    }
+}
+
+impl Drop for LinuxForegroundGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[derive(Default)]
+struct ForegroundSlot {
+    active: Option<(String, LinuxForegroundGuard)>,
+    retired: VecDeque<String>,
+}
+
+impl ForegroundSlot {
+    fn retire(&mut self, foreground_id: &str) -> Option<LinuxForegroundGuard> {
+        if !self.retired.iter().any(|id| id == foreground_id) {
+            if self.retired.len() >= 64 {
+                self.retired.pop_front();
+            }
+            self.retired.push_back(foreground_id.to_string());
+        }
+        if self.active.as_ref().is_some_and(|(id, _)| id == foreground_id) {
+            self.active.take().map(|(_, guard)| guard)
+        } else {
+            None
+        }
+    }
+}
+
+pub struct LinuxDriver {
+    backend: LinuxDisplayBackend,
+    portals: PortalCapabilities,
+    home_dir: Option<PathBuf>,
+    foreground_lease_cfg: ForegroundLeaseConfig,
+    dbus: DbusPool,
+    x_display: Option<String>,
+    started_as_xvfb: bool,
+    verified_xvfb: AtomicBool,
+    x11: Mutex<Option<XConn>>,
+    element_id_store: Mutex<WindowElementIdStore>,
+    retained: Mutex<HashMap<String, RetainedSnapshot>>,
+    window_surfaces: Mutex<HashMap<u64, LinuxWindowSurface>>,
+    foreground: Mutex<ForegroundSlot>,
+    escape_gate: Arc<SelfEscapeGate>,
+    escaped: EscapeLatch,
+    escape_callback: Mutex<Option<EscapeCallback>>,
+    clipboard_restore: Mutex<Option<ClipboardRestoreHolder>>,
+}
+
+impl Drop for LinuxDriver {
+    fn drop(&mut self) {
+        if let Ok(mut fg) = self.foreground.lock()
+            && let Some((_, mut guard)) = fg.active.take()
+        {
+            guard.release();
+        }
+        if let Ok(mut clip) = self.clipboard_restore.lock()
+            && let Some(mut holder) = clip.take()
+        {
+            holder.stop();
+        }
+    }
+}
+
+impl LinuxDriver {
+    #[must_use]
+    pub fn new(env: &StartupEnv) -> Self {
+        let dbus = DbusPool::new(env.linux.at_spi_bus_address.clone());
+        let mut snap = env.linux.clone();
+        let portals = probe_desktop_portals(&dbus);
+        snap.has_remote_desktop_portal = portals.remote_desktop_version.is_some();
+        snap.has_screencast_portal = portals.screencast_version.is_some();
+
+        let display = snap.display.clone().filter(|d| !d.trim().is_empty());
+        let conn = display.as_deref().and_then(|d| XConn::open(d, true).ok());
+        // Verify live peer identity directly on the opened socket fd via kernel `SO_PEERCRED`.
+        snap.is_xvfb = conn.as_ref().is_some_and(XConn::peer_is_xvfb);
+        snap.has_xcomposite = conn.as_ref().is_some_and(XConn::has_composite);
+        let backend = classify_linux_backend(&snap);
+        let x11_backend = matches!(
+            backend,
+            LinuxDisplayBackend::X11 { .. }
+                | LinuxDisplayBackend::HeadlessVirtual { compositor: VirtualCompositor::Xvfb, .. }
+        );
+        let started_as_xvfb =
+            matches!(backend, LinuxDisplayBackend::HeadlessVirtual { compositor: VirtualCompositor::Xvfb, .. });
+        // Eagerly resolve AT-SPI2 address once through the cached session bus if not set in env.
+        let _ = dbus.a11y_address();
+        Self {
+            backend,
+            portals,
+            home_dir: env.home_dir.clone(),
+            foreground_lease_cfg: env.foreground_lease_config(),
+            dbus,
+            x_display: display.filter(|_| x11_backend),
+            started_as_xvfb,
+            verified_xvfb: AtomicBool::new(started_as_xvfb && snap.is_xvfb),
+            x11: Mutex::new(conn.filter(|_| x11_backend)),
+            element_id_store: Mutex::new(WindowElementIdStore::default()),
+            retained: Mutex::new(HashMap::new()),
+            window_surfaces: Mutex::new(HashMap::new()),
+            foreground: Mutex::new(ForegroundSlot::default()),
+            escape_gate: Arc::default(),
+            escaped: Arc::default(),
+            escape_callback: Mutex::new(None),
+            clipboard_restore: Mutex::new(None),
+        }
+    }
+
+    fn connect_a11y(&self) -> Result<Connection, DriverError> {
+        self.dbus.a11y().map_err(DriverError::new)
+    }
+
+    /// True ONLY when this driver started on Xvfb AND the current live X11 peer is still verified `Xvfb`.
+    /// Immediately drops headless privileges & lock exemption if a real desktop X server replaced Xvfb.
+    fn is_live_xvfb(&self) -> bool {
+        if !self.started_as_xvfb {
+            return false;
+        }
+        let Some(display) = self.x_display.as_deref() else {
+            return false;
+        };
+        if let Ok(mut guard) = self.x11.lock()
+            && let Some(conn) = guard.as_ref()
+        {
+            if !conn.is_dead() {
+                let live = conn.peer_is_xvfb();
+                self.verified_xvfb.store(live, Ordering::Release);
+                return live;
+            }
+            *guard = None;
+        }
+        let live = is_xvfb_display(display);
+        self.verified_xvfb.store(live, Ordering::Release);
+        live
+    }
+
+    /// Effective display backend reflecting live Xvfb peer verification (never keeps `HeadlessVirtual`
+    /// privileges if a real desktop X server took over the same `DISPLAY`).
+    fn effective_backend(&self) -> LinuxDisplayBackend {
+        if self.started_as_xvfb && !self.is_live_xvfb() {
+            return LinuxDisplayBackend::X11 {
+                display: self.x_display.clone().unwrap_or_default(),
+                has_xcomposite: false,
+            };
+        }
+        self.backend.clone()
+    }
+
+    /// Run `f` on the cached X11 connection, evicting dead connections automatically and reconnecting
+    /// lazily on the next call while re-verifying the live server peer identity via `SO_PEERCRED`.
+    /// Refuses reconnect and drops headless privileges if a real desktop X server replaced Xvfb.
+    fn with_x<R>(&self, f: impl FnOnce(&mut XConn) -> R) -> Option<R> {
+        let display = self.x_display.as_deref()?;
+        let mut guard = self.x11.lock().ok()?;
+        if guard.as_ref().is_some_and(XConn::is_dead) {
+            *guard = None;
+            if self.started_as_xvfb {
+                self.verified_xvfb.store(false, Ordering::Release);
+            }
+        }
+        if guard.is_none() {
+            let new_conn = XConn::open(display, self.started_as_xvfb).ok()?;
+            if self.started_as_xvfb {
+                if !new_conn.peer_is_xvfb() {
+                    // A non-Xvfb server took over this DISPLAY: drop headless privileges and refuse reconnect.
+                    self.verified_xvfb.store(false, Ordering::Release);
+                    return None;
+                }
+                self.verified_xvfb.store(true, Ordering::Release);
+            }
+            *guard = Some(new_conn);
+        }
+        let conn = guard.as_mut()?;
+        let result = f(conn);
+        if conn.is_dead() {
+            *guard = None;
+            if self.started_as_xvfb {
+                self.verified_xvfb.store(false, Ordering::Release);
+            }
+            return None;
+        }
+        Some(result)
+    }
+
+    fn surface(&self, window_id: u64) -> Option<LinuxWindowSurface> {
+        self.window_surfaces.lock().ok().and_then(|g| g.get(&window_id).cloned())
+    }
+
+    fn record_window_surface(&self, wid: u64, surface: LinuxWindowSurface) {
+        if let Ok(mut guard) = self.window_surfaces.lock() {
+            if guard.len() > MAX_TRACKED_SURFACES {
+                guard.clear();
+            }
+            guard.insert(wid, surface);
+        }
+    }
+
+    /// X11 clients and AT-SPI2 windows merged into one identity-proven list.
+    /// Returns `Err` if X11 is configured but disconnected and AT-SPI2 is also unavailable.
+    fn collect_windows_checked(&self, filter_pid: Option<u32>) -> Result<Vec<WindowRecord>, DriverError> {
+        let x_clients = self.with_x(XConn::clients);
+        let a11y_conn = self.connect_a11y().ok();
+        if self.x_display.is_some() && x_clients.is_none() && a11y_conn.is_none() {
+            return Err(DriverError::new("X11 display connection unavailable"));
+        }
+        let clients: Vec<x11::ClientWindow> = x_clients
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| c.pid.is_some_and(|p| filter_pid.is_none_or(|want| want == p)))
+            .collect();
+        let mut used = HashSet::new();
+        let mut out = Vec::new();
+        if let Some(conn) = a11y_conn.as_ref() {
+            for (pid, win) in atspi::app_windows(conn, filter_pid) {
+                let title = atspi::name(conn, &win).map(|t| plain_label(&t, 120)).unwrap_or_default();
+                let extents = atspi::extents(conn, &win).unwrap_or_default();
+                let candidates: Vec<(u64, String, Rect)> = clients
+                    .iter()
+                    .filter(|c| c.pid == Some(pid) && !used.contains(&c.xid))
+                    .map(|c| (c.xid, plain_label(&c.title, 120), c.geometry.bounds))
+                    .collect();
+                let xid = atspi::window_id_hint(conn, &win)
+                    .filter(|hint| candidates.iter().any(|c| c.0 == *hint))
+                    .or_else(|| match_x11_window(&candidates, &title, extents));
+                let client = xid.and_then(|x| clients.iter().find(|c| c.xid == x));
+                if let Some(x) = xid {
+                    used.insert(x);
+                }
+                let st = atspi::states(conn, &win).unwrap_or_default();
+                out.push(WindowRecord {
+                    window_id: xid.unwrap_or_else(|| derive_surface_id(pid, &win.bus, &win.path)),
+                    title: if title.is_empty() {
+                        client.map(|c| plain_label(&c.title, 120)).unwrap_or_default()
+                    } else {
+                        title
+                    },
+                    wm_class: client.and_then(|c| c.wm_class.clone()),
+                    bounds: client.map_or(extents, |c| c.geometry.bounds),
+                    focused: client.map_or(st.has(state::ACTIVE), |c| c.focused),
+                    minimized: client.map_or(st.has(state::ICONIFIED), |c| c.minimized),
+                    viewable: client.map_or(st.has(state::SHOWING) && extents.width > 0.0, |c| c.geometry.viewable),
+                    surface: LinuxWindowSurface { pid, atspi: Some(win), compositor_window_id: xid },
+                });
+            }
+        }
+        for c in clients.iter().filter(|c| !used.contains(&c.xid)) {
+            let Some(pid) = c.pid else { continue };
+            out.push(WindowRecord {
+                window_id: c.xid,
+                title: plain_label(&c.title, 120),
+                wm_class: c.wm_class.clone(),
+                bounds: c.geometry.bounds,
+                focused: c.focused,
+                minimized: c.minimized,
+                viewable: c.geometry.viewable,
+                surface: LinuxWindowSurface { pid, atspi: None, compositor_window_id: Some(c.xid) },
+            });
+        }
+        for rec in &out {
+            self.record_window_surface(rec.window_id, rec.surface.clone());
+        }
+        Ok(out)
+    }
+
+    fn collect_windows(&self, filter_pid: Option<u32>) -> Vec<WindowRecord> {
+        self.collect_windows_checked(filter_pid).unwrap_or_default()
+    }
+
+    fn retained_ids_for(&self, pid: u32, window_id: u64) -> HashSet<u32> {
+        let mut ids = HashSet::new();
+        if let Ok(snaps) = self.retained.lock() {
+            for snap in snaps.values() {
+                if snap.pid == pid && snap.window_id == window_id {
+                    ids.extend(snap.elements.keys().copied());
+                }
+            }
+        }
+        ids
+    }
+
+    /// Walk `root` into an `AxTree` pinned to `rec`'s window identity and bounds, preserving
+    /// persistent element IDs across walks and publishing only if `pid`'s unlease epoch matches
+    /// `observe_epoch` (preventing stale walks from resurrecting tables after `on_app_unleased`).
+    fn walk_tree(
+        &self,
+        conn: &Connection,
+        (root, root_kind): (&Obj, RootKind),
+        rec: &WindowRecord,
+        title: String,
+        deadline: Instant,
+        (snapshot_slot, observe_epoch): (&str, u64),
+    ) -> AxTree {
+        let pid = rec.surface.pid;
+        let wid = rec.window_id;
+        let mut id_table = self
+            .element_id_store
+            .lock()
+            .ok()
+            .map(|mut store| store.take_if_epoch(pid, wid, observe_epoch))
+            .unwrap_or_default();
+
+        let mut walk = Walk::new(conn, &root.bus, deadline, &mut id_table);
+        let _ = walk.visit(root, None, 0, 0);
+        let nodes = walk.nodes;
+        let refs = walk.refs;
+        let used_ids = walk.used_ids;
+        let complete = walk.complete;
+
+        let retained_ids = self.retained_ids_for(pid, wid);
+        id_table.prune_after_walk(&used_ids, &retained_ids, root_kind == RootKind::Window && complete);
+        // Lock order: `element_id_store` then `retained` (matches `on_app_unleased`) so an unlease
+        // running concurrently can never observe a resurrected table or retained snapshot.
+        if let Ok(mut store) = self.element_id_store.lock()
+            && store.publish_if_epoch(pid, wid, observe_epoch, id_table)
+            && let Ok(mut guard) = self.retained.lock()
+        {
+            guard.insert(snapshot_slot.to_string(), RetainedSnapshot { pid, window_id: wid, elements: refs });
+        }
+        let focused_id = nodes.iter().find(|n| n.flags.focused).map(|n| n.id);
+        AxTree {
+            root_kind,
+            window_id: rec.window_id,
+            title: plain_label(&title, 120),
+            bounds: rec.bounds,
+            nodes,
+            focused_id,
+            traversal_complete: complete,
+            incomplete_reason: (!complete).then(|| "AT-SPI2 walk budget reached".to_string()),
+        }
+    }
+
+    fn retained_ref(&self, ctx: &ActionContext<'_>) -> Option<AtSpiRef> {
+        let el = ctx.resolved_element?;
+        let guard = self.retained.lock().ok()?;
+        guard.get(&ctx.snapshot.snapshot_id).and_then(|s| s.elements.get(&el.element_id)).cloned()
+    }
+
+    /// Live-verified XID of the snapshot window, when its owning PID still matches the leased PID.
+    fn proven_xid(&self, surface: Option<&LinuxWindowSurface>, pid: u32) -> Option<u64> {
+        let xid = surface.filter(|s| s.pid == pid)?.compositor_window_id?;
+        (self.with_x(|c| c.window_pid(xid)) == Some(Some(pid))).then_some(xid)
+    }
+
+    fn attach_foreground_fence(&self, fence: &RevocationFence) {
+        if let Some(fg_id) = fence.foreground_id() {
+            let attached = self.foreground.lock().ok().is_some_and(|fg| match fg.active.as_ref() {
+                Some((id, guard)) if id == fg_id => {
+                    guard.attach_fence(fence);
+                    true
+                }
+                _ => false,
+            });
+            if !attached {
+                fence.revoke();
+            }
+        }
+    }
+
+    fn stateful(&self, ctx: &ActionContext<'_>, which: Stateful, desired: bool) -> ActionEffect {
+        let pid = ctx.lease.app.pid;
+        let surface = self.surface(ctx.snapshot.window_id).filter(|s| s.pid == pid);
+        let (Some(r), Some(win)) = (self.retained_ref(ctx), surface.and_then(|s| s.atspi)) else {
+            return ActionEffect::refused(
+                RefusalCode::SurfaceIdentityUnproven,
+                "set_checked/set_expanded needs a snapshot-pinned AT-SPI2 element",
+            );
+        };
+        let Ok(conn) = self.connect_a11y() else {
+            return ActionEffect::refused(RefusalCode::BackgroundUnavailable, "AT-SPI2 D-Bus connection lost");
+        };
+        if r.obj.bus != win.bus || atspi::bus_pid(&conn, &r.obj.bus) != Some(pid) {
+            return ActionEffect::refused(
+                RefusalCode::SurfaceIdentityUnproven,
+                "element no longer belongs to the leased PID",
+            );
+        }
+        if r.is_password {
+            return ActionEffect::refused(RefusalCode::PasswordField, "AT-SPI2 password field cannot be automated");
+        }
+        if !r.supports_action {
+            return ActionEffect::refused(RefusalCode::BackgroundUnavailable, "element exposes no AT-SPI2 Action");
+        }
+        let element_id = ctx.resolved_element.map_or(0, |e| e.element_id);
+        input::set_state(&conn, &r.obj, element_id, which, desired, ctx.fence)
+    }
+
+    fn xtest(
+        &self,
+        ctx: &ActionContext<'_>,
+        xid: Option<u64>,
+        semantic: Option<(&Connection, &AtSpiRef)>,
+    ) -> ActionEffect {
+        let Some(xid) = xid else {
+            return ActionEffect::refused(
+                RefusalCode::SurfaceIdentityUnproven,
+                "XTest input requires a proven X11 window",
+            );
+        };
+        let targeted = matches!(
+            ctx.kind,
+            ActionKind::TypeText { target: Some(_), .. } | ActionKind::PressKey { target: Some(_), .. }
+        );
+        let editable = matches!(ctx.kind, ActionKind::TypeText { .. });
+        // Prefer semantic AT-SPI2 EditableText.InsertText for targeted editable TypeText (zero keymap
+        // mutation, full Unicode fidelity); fall back cleanly to XTest if unavailable or control keys.
+        if let (ActionKind::TypeText { text, target: Some(_) }, Some((conn, r))) = (ctx.kind, semantic)
+            && r.supports_editable
+        {
+            let element_id = ctx.resolved_element.map_or(0, |e| e.element_id);
+            if let Some(effect) = input::try_insert_text(conn, &r.obj, element_id, text, ctx.fence) {
+                return effect;
+            }
+        }
+        if targeted {
+            let Some((conn, r)) = semantic else {
+                return ActionEffect::refused(
+                    RefusalCode::BackgroundUnavailable,
+                    "element-targeted keyboard input needs an AT-SPI2 element to focus",
+                );
+            };
+            if let Err(eff) = input::grab_focus(conn, &r.obj, editable && r.supports_editable, ctx.fence) {
+                return eff;
+            }
+        }
+        // Element without a cached in-window center: fall back to its live AT-SPI2 extents.
+        let point = ctx.resolved_point.or_else(|| {
+            let (conn, r) = semantic?;
+            ctx.snapshot.window_bounds.contained_point(atspi::extents(conn, &r.obj)?.center())
+        });
+        let pid = ctx.lease.app.pid;
+        let effect = self
+            .with_x(|c| {
+                let target = XTarget { conn: c, xid, pid, fence: ctx.fence, escape_gate: Some(&self.escape_gate) };
+                input::dispatch_xtest(&target, ctx.kind, point, ctx.secondary_point)
+            })
+            .unwrap_or_else(|| {
+                ActionEffect::refused(RefusalCode::BackgroundUnavailable, "X11 display connection unavailable")
+            });
+        // Typed text into a known editable element is confirmed by reading its contents back.
+        if let (ActionKind::TypeText { text, target: Some(_) }, Some((conn, r)), ActionEffect::Unverifiable { .. }) =
+            (ctx.kind, semantic, &effect)
+            && r.supports_editable
+            && let Some(observed) = input::read_text(conn, &r.obj).filter(|o| o.contains(text.as_str()))
+        {
+            return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                element_id: ctx.resolved_element.map_or(0, |e| e.element_id),
+                observed_value: observed,
+                expected_value: None,
+            });
+        }
+        effect
+    }
+
+    fn foreground_paste(&self, ctx: &ActionContext<'_>, text: &str, has_target: bool) -> ActionEffect {
+        let pid = ctx.lease.app.pid;
+        let surface = self.surface(ctx.snapshot.window_id).filter(|s| s.pid == pid);
+        let Some(xid) = self.proven_xid(surface.as_ref(), pid) else {
+            return ActionEffect::refused(
+                RefusalCode::SurfaceIdentityUnproven,
+                "foreground paste requires a proven X11 window",
+            );
+        };
+        let a11y = self.connect_a11y().ok();
+        let atspi_ref = self.retained_ref(ctx);
+        if atspi_ref.as_ref().is_some_and(|r| r.is_password) {
+            return ActionEffect::refused(RefusalCode::PasswordField, "AT-SPI2 password field cannot be automated");
+        }
+        let semantic = match (surface.as_ref().and_then(|s| s.atspi.as_ref()), a11y.as_ref(), atspi_ref.as_ref()) {
+            (Some(win), Some(conn), Some(r)) if r.obj.bus == win.bus && atspi::bus_pid(conn, &win.bus) == Some(pid) => {
+                Some((conn, r))
+            }
+            _ => None,
+        };
+        if has_target {
+            let Some((conn, r)) = semantic else {
+                return ActionEffect::refused(
+                    RefusalCode::BackgroundUnavailable,
+                    "element-targeted paste needs an AT-SPI2 element to focus",
+                );
+            };
+            if let Err(eff) = input::grab_focus(conn, &r.obj, true, ctx.fence) {
+                return eff;
+            }
+        }
+        let display = self.x_display.as_deref();
+        let require_xvfb = self.started_as_xvfb;
+        let outcome = self
+            .with_x(|c| input::paste_x11(c, display, require_xvfb, xid, pid, text, ctx.fence))
+            .unwrap_or_else(|| input::PasteOutcome {
+                effect: ActionEffect::refused(RefusalCode::BackgroundUnavailable, "X11 display connection unavailable"),
+                restore_holder: None,
+            });
+
+        if let Some(replacement) = outcome.restore_holder
+            && let Ok(mut slot) = self.clipboard_restore.lock()
+            && let Some(mut old) = slot.replace(replacement)
+        {
+            old.stop();
+        }
+
+        if let (Some((conn, r)), ActionEffect::Unverifiable { .. }) = (semantic, &outcome.effect)
+            && has_target
+            && r.supports_editable
+            && let Some(observed) = input::read_text(conn, &r.obj).filter(|o| o.contains(text))
+        {
+            return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                element_id: ctx.resolved_element.map_or(0, |e| e.element_id),
+                observed_value: observed,
+                expected_value: None,
+            });
+        }
+        outcome.effect
+    }
+}
+
+impl SurfaceDriver for LinuxDriver {
+    fn platform_name(&self) -> &'static str {
+        "linux"
+    }
+
+    fn minimum_os(&self) -> &'static str {
+        "linux-dbus-atspi2"
+    }
+
+    fn supported_os(&self) -> bool {
+        !matches!(self.backend, LinuxDisplayBackend::Unavailable) || self.dbus.has_a11y()
+    }
+
+    fn capabilities(&self) -> PlatformCapabilities {
+        let (composite, xtest) = self.with_x(|c| (c.has_composite(), c.has_xtest())).unwrap_or_default();
+        let live_xvfb = self.is_live_xvfb();
+        let backend = self.effective_backend();
+        let os_version = match &backend {
+            LinuxDisplayBackend::Wayland { .. } => format!(
+                "{:?} (portal RemoteDesktop={:?}, ScreenCast={:?})",
+                backend, self.portals.remote_desktop_version, self.portals.screencast_version
+            ),
+            _ => format!("{backend:?}"),
+        };
+        PlatformCapabilities {
+            platform: "linux".to_string(),
+            os_version,
+            background_semantic_ax: self.dbus.has_a11y(),
+            background_input_routing: live_xvfb && xtest,
+            foreground_input_lock: self.x_display.is_some(),
+            occlusion_proof_capture: composite,
+            human_activity_yield: false,
+            binary_signature_pinning: false,
+            self_disclaim_available: false,
+            optional_spi_focus_preserve: false,
+            optional_spi_window_location: false,
+        }
+    }
+
+    fn permissions(&self) -> PermissionStatus {
+        let live_xvfb = self.is_live_xvfb();
+        PermissionStatus {
+            accessibility_trusted: self.dbus.has_a11y(),
+            screen_recording_trusted: self.with_x(|_| ()).is_some(),
+            input_monitoring_trusted: false,
+            screen_locked: identity::is_screen_locked(&self.dbus, live_xvfb),
+            secure_input_active: false,
+            responsible_self: true,
+        }
+    }
+
+    fn session_security(&self) -> (bool, bool) {
+        (identity::is_screen_locked(&self.dbus, self.is_live_xvfb()), false)
+    }
+
+    fn list_apps(&self) -> Result<Vec<AppInfo>, DriverError> {
+        let windows = self.collect_windows_checked(None)?;
+        let active: HashSet<u32> = windows.iter().filter(|w| w.focused).map(|w| w.surface.pid).collect();
+        let mut wm_class_by_pid: HashMap<u32, String> = HashMap::new();
+        for w in &windows {
+            if let Some(cls) = w.wm_class.as_ref().filter(|c| !c.trim().is_empty()) {
+                wm_class_by_pid.entry(w.surface.pid).or_insert_with(|| cls.clone());
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut apps = Vec::new();
+        if let Ok(conn) = self.connect_a11y() {
+            for app in atspi::applications(&conn) {
+                let Some(pid) = atspi::bus_pid(&conn, &app.bus).filter(|p| *p != 0) else { continue };
+                if seen.insert(pid) {
+                    apps.push(app_info(
+                        pid,
+                        atspi::name(&conn, &app),
+                        wm_class_by_pid.get(&pid).cloned(),
+                        active.contains(&pid),
+                    ));
+                }
+            }
+        }
+        for w in &windows {
+            if seen.insert(w.surface.pid) {
+                apps.push(app_info(
+                    w.surface.pid,
+                    None,
+                    wm_class_by_pid.get(&w.surface.pid).cloned(),
+                    active.contains(&w.surface.pid),
+                ));
+            }
+        }
+        Ok(apps)
+    }
+
+    fn launch_app_background(
+        &self,
+        bundle_id: &str,
+        deadline: Instant,
+        shutting_down: &AtomicBool,
+    ) -> Result<(), DriverError> {
+        if shutting_down.load(Ordering::Acquire) {
+            return Err(DriverError::refused(
+                RefusalCode::LeaseRevoked,
+                "helper is shutting down; cancelled background launch",
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(DriverError::new(format!("launch deadline already elapsed for {bundle_id}")));
+        }
+        let (program, args) = resolve_launch_command(bundle_id, self.home_dir.as_deref())?;
+        let mut cmd = Command::new(&program);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .env_remove("DESKTOP_STARTUP_ID");
+        if let Some(display) = self.x_display.as_deref() {
+            cmd.env("DISPLAY", display);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| DriverError::new(format!("failed to launch {program} for {bundle_id}: {err}")))?;
+
+        let probe_until = (Instant::now() + Duration::from_millis(60)).min(deadline);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(status)) => {
+                    return Err(DriverError::new(format!("{program} exited immediately with status {status}")));
+                }
+                Ok(None) => {
+                    if shutting_down.load(Ordering::Acquire) {
+                        drop(child.kill());
+                        drop(child.wait());
+                        return Err(DriverError::refused(
+                            RefusalCode::LeaseRevoked,
+                            "helper is shutting down; cancelled background launch",
+                        ));
+                    }
+                    if Instant::now() >= probe_until {
+                        // Detach a lightweight reaper so the running GUI app never becomes a zombie.
+                        drop(thread::Builder::new().name("lumen-cu-reaper".to_string()).spawn(move || {
+                            drop(child.wait());
+                        }));
+                        return Ok(());
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                }
+                Err(err) => {
+                    drop(child.kill());
+                    drop(child.wait());
+                    return Err(DriverError::new(format!("failed waiting for {program}: {err}")));
+                }
+            }
+        }
+    }
+
+    fn list_windows(&self, filter_pid: Option<u32>) -> Result<Vec<WindowInfo>, DriverError> {
+        Ok(self
+            .collect_windows_checked(filter_pid)?
+            .into_iter()
+            .map(|w| WindowInfo {
+                window_id: w.window_id,
+                pid: w.surface.pid,
+                title: w.title,
+                bounds: w.bounds,
+                focused: w.focused,
+                selectable: w.viewable && w.bounds.width >= 32.0 && w.bounds.height >= 32.0,
+                minimized: w.minimized,
+                on_screen: w.viewable,
+                layer: 0,
+            })
+            .collect())
+    }
+
+    fn window_bounds(&self, pid: u32, window_id: u64) -> Result<Option<Rect>, DriverError> {
+        let surface = self.surface(window_id).or_else(|| {
+            self.collect_windows(Some(pid));
+            self.surface(window_id)
+        });
+        let Some(surf) = surface.filter(|s| s.pid == pid) else { return Ok(None) };
+        if let Some(xid) = surf.compositor_window_id {
+            let result = self.with_x(|c| {
+                if c.window_pid(xid) != Some(pid) {
+                    if c.geometry(xid).is_none() {
+                        c.remove_redirect(xid);
+                    }
+                    return None;
+                }
+                let bounds = c.geometry(xid).map(|g| g.bounds);
+                if bounds.is_none() {
+                    c.remove_redirect(xid);
+                }
+                bounds
+            });
+            return match result {
+                Some(bounds) => Ok(bounds),
+                None => Err(DriverError::new("X11 display connection unavailable")),
+            };
+        }
+        let Some(obj) = surf.atspi else { return Ok(None) };
+        let conn = self.connect_a11y()?;
+        if atspi::bus_pid(&conn, &obj.bus) != Some(pid) {
+            return Ok(None);
+        }
+        Ok(atspi::extents(&conn, &obj))
+    }
+
+    fn verify_app_identity(&self, app: &AppInfo) -> Result<(), RefusalCode> {
+        let Some(expected) = &app.bundle_path else {
+            return Err(RefusalCode::AppIdentityChanged);
+        };
+        match atspi::read_proc_exe(app.pid) {
+            Some(current) if &current == expected => Ok(()),
+            _ => Err(RefusalCode::AppIdentityChanged),
+        }
+    }
+
+    fn human_interacted_since(&self, _pid: u32, _window_id: u64, _since_epoch_ms: u64) -> bool {
+        false
+    }
+
+    fn observe_tree(
+        &self,
+        pid: u32,
+        window_id: Option<u64>,
+        whole: bool,
+        max_chars: usize,
+        snapshot_slot: &str,
+    ) -> Result<AxTree, DriverError> {
+        self.observe_surface_tree(
+            pid,
+            window_id,
+            window_id.is_some(),
+            ObserveSurface::Window,
+            whole,
+            max_chars,
+            snapshot_slot,
+        )
+    }
+
+    fn observe_surface_tree(
+        &self,
+        pid: u32,
+        window_id: Option<u64>,
+        explicit_window: bool,
+        surface: ObserveSurface,
+        whole: bool,
+        _max_chars: usize,
+        snapshot_slot: &str,
+    ) -> Result<AxTree, DriverError> {
+        let observe_epoch = self.element_id_store.lock().map(|s| s.epoch_for(pid)).unwrap_or(0);
+        let deadline = Instant::now() + if whole { WHOLE_DEADLINE } else { WALK_DEADLINE };
+        let windows = self.collect_windows_checked(Some(pid))?;
+        let target = match window_id {
+            Some(id) => windows.iter().find(|w| w.window_id == id),
+            None => windows
+                .iter()
+                .filter(|w| w.viewable && !w.minimized)
+                .max_by_key(|w| (w.focused, w.surface.atspi.is_some()))
+                .or_else(|| windows.first()),
+        }
+        .cloned()
+        .ok_or_else(|| {
+            DriverError::refused(
+                RefusalCode::SurfaceIdentityUnproven,
+                "no verified window surface found for target PID",
+            )
+        })?;
+        let a11y = self.connect_a11y().ok();
+        let unproven = |what: String| DriverError::refused(RefusalCode::SurfaceIdentityUnproven, what);
+
+        if surface == ObserveSurface::Window {
+            let (Some(conn), Some(root)) = (a11y.as_ref(), target.surface.atspi.as_ref()) else {
+                // X11-only client: honest empty tree; screenshot + coordinates remain available.
+                return Ok(AxTree {
+                    root_kind: RootKind::Window,
+                    window_id: target.window_id,
+                    title: target.title.clone(),
+                    bounds: target.bounds,
+                    nodes: Vec::new(),
+                    focused_id: None,
+                    traversal_complete: true,
+                    incomplete_reason: None,
+                });
+            };
+            if atspi::bus_pid(conn, &root.bus) != Some(pid) {
+                return Err(unproven("AT-SPI2 window is no longer owned by the target PID".to_string()));
+            }
+            return Ok(self.walk_tree(
+                conn,
+                (root, RootKind::Window),
+                &target,
+                target.title.clone(),
+                deadline,
+                (snapshot_slot, observe_epoch),
+            ));
+        }
+
+        let conn = a11y.ok_or_else(|| unproven(format!("observe surface {surface:?} requires the AT-SPI2 bus")))?;
+        let (roles, required) = atspi::surface_roles(surface);
+        let root_kind = if matches!(surface, ObserveSurface::Menubar | ObserveSurface::Menu) {
+            RootKind::Menu
+        } else {
+            RootKind::Window
+        };
+        let target_xid = target.surface.compositor_window_id;
+        let mut others: Vec<&WindowRecord> =
+            windows.iter().filter(|w| w.window_id != target.window_id && w.surface.atspi.is_some()).collect();
+        others.sort_by_key(|w| {
+            let parent = w.surface.compositor_window_id.and_then(|x| self.with_x(|c| c.transient_for(x)).flatten());
+            target_xid.is_none() || parent != target_xid
+        });
+        let mut search = vec![&target];
+        if !explicit_window {
+            search.extend(others);
+        }
+        for rec in search {
+            let Some(win) = rec.surface.atspi.as_ref() else { continue };
+            let Some(found) = atspi::find_descendant(&conn, win, roles, required, 12, deadline) else { continue };
+            if atspi::bus_pid(&conn, &found.bus) != Some(pid) {
+                return Err(unproven(format!("{surface:?} surface is not owned by the target PID")));
+            }
+            let title = atspi::name(&conn, &found).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| {
+                if surface == ObserveSurface::Menubar { "Menu Bar".to_string() } else { format!("{surface:?}") }
+            });
+            return Ok(self.walk_tree(
+                &conn,
+                (&found, root_kind),
+                rec,
+                title,
+                deadline,
+                (snapshot_slot, observe_epoch),
+            ));
+        }
+        Err(unproven(format!("no {surface:?} surface could be proven for pid {pid}")))
+    }
+
+    fn capture_window(&self, pid: u32, window_id: u64, max_side: u32) -> Result<CapturedImage, DriverError> {
+        let live_xvfb = self.is_live_xvfb();
+        if identity::is_screen_locked(&self.dbus, live_xvfb) {
+            return Err(DriverError::refused(RefusalCode::ScreenLocked, "Linux desktop session is locked or unproven"));
+        }
+        let surface = self.surface(window_id).or_else(|| {
+            self.collect_windows(Some(pid));
+            self.surface(window_id)
+        });
+        let xid = self.proven_xid(surface.as_ref(), pid);
+        let identity = match xid {
+            Some(xid) => {
+                LinuxSurfaceIdentity::Verified { pid, window_id: xid, atspi_bus_name: None, atspi_object_path: None }
+            }
+            None => LinuxSurfaceIdentity::Unproven { reason: "no X11 window proven for this surface".to_string() },
+        };
+        let overlapped = xid
+            .and_then(|x| self.with_x(|c| c.geometry(x).and_then(|g| c.occluders(x, g.bounds))).flatten())
+            .is_none_or(|o| !o.is_empty());
+        let backend = self.effective_backend();
+        match plan_linux_capture(&backend, &identity, overlapped) {
+            Err(code) => Err(DriverError::refused(
+                code,
+                "Linux window capture refused: surface identity is unproven (never fakes a cropped desktop capture)",
+            )),
+            Ok(LinuxCaptureMethod::WaylandScreenCastPortal { .. }) => {
+                Err(capture::wayland_screencast_refusal(self.dbus.session().ok().as_ref()))
+            }
+            Ok(LinuxCaptureMethod::HeadlessFramebuffer { compositor: VirtualCompositor::WestonHeadless, .. }) => {
+                Err(DriverError::refused(
+                    RefusalCode::BackgroundUnavailable,
+                    "Weston headless capture needs a screencopy client, which is not attached",
+                ))
+            }
+            Ok(LinuxCaptureMethod::X11XCompositeWindow { window_id: xid, .. }) => self
+                .with_x(|c| capture::capture_x11(c, xid, pid, live_xvfb, window_id, max_side))
+                .unwrap_or_else(|| Err(DriverError::new("X11 display connection unavailable"))),
+            Ok(LinuxCaptureMethod::HeadlessFramebuffer { compositor: VirtualCompositor::Xvfb, .. }) => {
+                let xid = xid.ok_or_else(|| DriverError::refused(RefusalCode::SurfaceIdentityUnproven, "no XID"))?;
+                self.with_x(|c| capture::capture_x11(c, xid, pid, live_xvfb, window_id, max_side))
+                    .unwrap_or_else(|| Err(DriverError::new("X11 display connection unavailable")))
+            }
+        }
+    }
+
+    fn preflight_action(&self, ctx: &ActionContext<'_>) -> Result<(), DriverError> {
+        let ActionKind::WindowOp { operation } = ctx.kind else { return Ok(()) };
+        if self.x_display.is_none() {
+            return Err(DriverError::refused(
+                RefusalCode::UnsupportedPlatform,
+                "Linux window operations need an X11/Xvfb display; Wayland exposes no client window-management protocol",
+            ));
+        }
+        if self.proven_xid(self.surface(ctx.snapshot.window_id).as_ref(), ctx.lease.app.pid).is_none() {
+            return Err(DriverError::refused(
+                RefusalCode::SurfaceIdentityUnproven,
+                "window operation target has no proven X11 window",
+            ));
+        }
+        if ctx.delivery_mode == DeliveryMode::Background
+            && !self.is_live_xvfb()
+            && matches!(operation, WindowOperation::Raise | WindowOperation::Restore)
+        {
+            return Err(DriverError::refused(
+                RefusalCode::BackgroundUnavailable,
+                "raise/restore activates the window (focus steal); acquire foreground mode first",
+            ));
+        }
+        Ok(())
+    }
+
+    fn perform_action(&self, ctx: &ActionContext<'_>) -> ActionEffect {
+        self.attach_foreground_fence(ctx.fence);
+        if let Err(eff) = ctx.fence.check() {
+            return eff;
+        }
+        let pid = ctx.lease.app.pid;
+        match ctx.kind {
+            ActionKind::SetChecked { checked, .. } => return self.stateful(ctx, Stateful::Checked, *checked),
+            ActionKind::SetExpanded { expanded, .. } => return self.stateful(ctx, Stateful::Expanded, *expanded),
+            ActionKind::SelectText { .. } => {
+                return ActionEffect::refused(
+                    RefusalCode::UnsupportedPlatform,
+                    "select_text is not yet supported on Linux",
+                );
+            }
+            ActionKind::SelectOption { value, .. } => {
+                let surface = self.surface(ctx.snapshot.window_id).filter(|s| s.pid == pid);
+                let (Some(r), Some(win)) = (self.retained_ref(ctx), surface.and_then(|s| s.atspi)) else {
+                    return ActionEffect::refused(
+                        RefusalCode::SurfaceIdentityUnproven,
+                        "select_option needs a snapshot-pinned AT-SPI2 element",
+                    );
+                };
+                let Ok(conn) = self.connect_a11y() else {
+                    return ActionEffect::refused(RefusalCode::BackgroundUnavailable, "AT-SPI2 D-Bus connection lost");
+                };
+                if r.obj.bus != win.bus || atspi::bus_pid(&conn, &r.obj.bus) != Some(pid) {
+                    return ActionEffect::refused(
+                        RefusalCode::SurfaceIdentityUnproven,
+                        "element no longer belongs to the leased PID",
+                    );
+                }
+                if r.is_password {
+                    return ActionEffect::refused(
+                        RefusalCode::PasswordField,
+                        "AT-SPI2 password field cannot be automated",
+                    );
+                }
+                let element_id = ctx.resolved_element.map_or(0, |e| e.element_id);
+                return input::select_option(
+                    &conn,
+                    &r.obj,
+                    element_id,
+                    value,
+                    r.supports_editable,
+                    r.supports_action,
+                    ctx.fence,
+                );
+            }
+            ActionKind::Paste { .. } if ctx.delivery_mode == DeliveryMode::Background => {
+                return ActionEffect::refused(
+                    RefusalCode::BackgroundUnavailable,
+                    "background paste is refused so the user's clipboard is never touched",
+                );
+            }
+            ActionKind::Paste { text, target } => {
+                return self.foreground_paste(ctx, text, target.is_some());
+            }
+            ActionKind::WindowOp { operation } => {
+                let Some(xid) = self.proven_xid(self.surface(ctx.snapshot.window_id).as_ref(), pid) else {
+                    return ActionEffect::refused(RefusalCode::SurfaceIdentityUnproven, "no proven X11 window");
+                };
+                return self
+                    .with_x(|c| window::window_op(c, xid, pid, ctx.snapshot.window_id, operation, ctx.fence))
+                    .unwrap_or_else(|| {
+                        ActionEffect::refused(RefusalCode::BackgroundUnavailable, "X11 display connection unavailable")
+                    });
+            }
+            _ => {}
+        }
+
+        let atspi_ref = self.retained_ref(ctx);
+        let surface = self.surface(ctx.snapshot.window_id).filter(|s| s.pid == pid);
+        let xid = self.proven_xid(surface.as_ref(), pid);
+        let a11y = self.connect_a11y().ok();
+        let semantic = match (surface.as_ref().and_then(|s| s.atspi.as_ref()), a11y.as_ref(), atspi_ref.as_ref()) {
+            (Some(win), Some(conn), Some(r)) if r.obj.bus == win.bus && atspi::bus_pid(conn, &win.bus) == Some(pid) => {
+                Some((conn, r))
+            }
+            _ => None,
+        };
+        let identity = if xid.is_some() || semantic.is_some() {
+            LinuxSurfaceIdentity::Verified {
+                pid,
+                window_id: xid.unwrap_or(ctx.snapshot.window_id),
+                atspi_bus_name: semantic.map(|(_, r)| r.obj.bus.clone()),
+                atspi_object_path: semantic.map(|(_, r)| r.obj.path.clone()),
+            }
+        } else {
+            LinuxSurfaceIdentity::Unproven {
+                reason: "window has neither a proven X11 XID nor a PID-verified AT-SPI2 element".to_string(),
+            }
+        };
+        let backend = self.effective_backend();
+        let plan = plan_linux_action(
+            &backend,
+            &identity,
+            ctx.delivery_mode,
+            ctx.kind,
+            semantic.is_some_and(|(_, r)| r.supports_action),
+            semantic.is_some_and(|(_, r)| r.supports_editable),
+            atspi_ref.as_ref().is_some_and(|r| r.is_password),
+        );
+        if let Err(eff) = ctx.fence.check() {
+            return eff;
+        }
+        let element_id = ctx.resolved_element.map_or(0, |e| e.element_id);
+        match (plan, semantic) {
+            (LinuxDispatchPlan::Refuse { code, reason }, _) => ActionEffect::refused(code, reason),
+            (LinuxDispatchPlan::BackgroundAtSpiAction { bus_name, object_path, action_name }, Some((conn, _))) => {
+                input::invoke_action(
+                    conn,
+                    &Obj::new(bus_name, object_path),
+                    action_name.as_deref(),
+                    element_id,
+                    ctx.fence,
+                )
+            }
+            (LinuxDispatchPlan::BackgroundAtSpiSetValue { bus_name, object_path }, Some((conn, _))) => match ctx.kind {
+                ActionKind::SetValue { value, .. } => {
+                    input::set_text(conn, &Obj::new(bus_name, object_path), element_id, value, ctx.fence)
+                }
+                _ => ActionEffect::refused(RefusalCode::InvalidAction, "SetTextContents is reserved for set_value"),
+            },
+            (
+                LinuxDispatchPlan::BackgroundAtSpiAction { .. } | LinuxDispatchPlan::BackgroundAtSpiSetValue { .. },
+                None,
+            ) => ActionEffect::refused(RefusalCode::SurfaceIdentityUnproven, "AT-SPI2 element identity was lost"),
+            (LinuxDispatchPlan::HeadlessVirtualInput { compositor: VirtualCompositor::Xvfb, .. }, semantic)
+            | (LinuxDispatchPlan::X11VerifiedPointer { .. }, semantic) => self.xtest(ctx, xid, semantic),
+            (LinuxDispatchPlan::HeadlessVirtualInput { compositor: VirtualCompositor::WestonHeadless, .. }, _)
+            | (LinuxDispatchPlan::WaylandLibeiPortal { .. }, _) => ActionEffect::refused(
+                RefusalCode::BackgroundUnavailable,
+                "no libei/RemoteDesktop virtual-input stream is attached to this Wayland session",
+            ),
+        }
+    }
+
+    fn enter_foreground(&self, foreground_id: &str, _reason: &str) -> Result<(), DriverError> {
+        let backend = self.effective_backend();
+        let supported = matches!(
+            &backend,
+            LinuxDisplayBackend::HeadlessVirtual { .. }
+                | LinuxDisplayBackend::X11 { .. }
+                | LinuxDisplayBackend::Wayland { has_libei: true, has_remote_desktop_portal: true, .. }
+        );
+        if !supported {
+            return Err(DriverError::refused(
+                RefusalCode::SurfaceIdentityUnproven,
+                "Linux foreground control requires Xvfb, verified X11, or Wayland RemoteDesktop+libei portal",
+            ));
+        }
+        let cross_agent = CrossAgentForegroundLease::acquire_with_config(&self.foreground_lease_cfg, foreground_id)?;
+        let on_escape = self.escape_callback.lock().ok().and_then(|g| g.clone());
+        let guard = LinuxForegroundGuard::engage(
+            foreground_id,
+            self.x_display.as_deref(),
+            self.started_as_xvfb,
+            Arc::clone(&self.escape_gate),
+            Arc::clone(&self.escaped),
+            on_escape,
+            cross_agent,
+        )?;
+        let outcome = match self.foreground.lock() {
+            Ok(mut slot) => {
+                if slot.retired.iter().any(|id| id == foreground_id) {
+                    Err(guard)
+                } else {
+                    Ok(slot.active.replace((foreground_id.to_string(), guard)))
+                }
+            }
+            Err(_) => Err(guard),
+        };
+        match outcome {
+            Err(mut stale_self) => {
+                stale_self.release();
+                Err(DriverError::refused(
+                    RefusalCode::LeaseRevoked,
+                    format!("foreground reservation {foreground_id} was already retired before lock install"),
+                ))
+            }
+            Ok(replaced) => {
+                if let Some((_, mut stale)) = replaced {
+                    stale.release();
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn activate_foreground_app(&self, foreground_id: &str, pid: u32, window_id: Option<u64>) {
+        let is_live = || {
+            self.foreground
+                .lock()
+                .ok()
+                .is_some_and(|slot| slot.active.as_ref().is_some_and(|(id, _)| id == foreground_id))
+        };
+        if !is_live() {
+            return;
+        }
+        let xid = match window_id {
+            Some(wid) => {
+                let surface = self.surface(wid).or_else(|| {
+                    self.collect_windows(Some(pid));
+                    self.surface(wid)
+                });
+                self.proven_xid(surface.as_ref(), pid)
+            }
+            None => self
+                .collect_windows(Some(pid))
+                .into_iter()
+                .filter(|w| w.surface.compositor_window_id.is_some())
+                .max_by_key(|w| (w.viewable && !w.minimized, w.focused))
+                .and_then(|w| self.proven_xid(Some(&w.surface), pid)),
+        };
+        let Some(xid) = xid else { return };
+        let _ = self.with_x(|c| {
+            if !is_live() || c.window_pid(xid) != Some(pid) {
+                return;
+            }
+            if c.minimized(xid) || !c.geometry(xid).is_some_and(|g| g.viewable) {
+                let _ = c.map(xid);
+            }
+            let top = c.top_level(xid).unwrap_or(xid);
+            let _ = c.request_active(xid);
+            let _ = c.raise(top);
+            if !c.has_wm() {
+                let _ = c.set_focus(xid);
+            }
+            let deadline = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < deadline && is_live() && !c.is_dead() {
+                c.sync();
+                if c.focus_within(xid) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+    }
+
+    fn leave_foreground(&self, foreground_id: &str) {
+        let owned = self.foreground.lock().ok().and_then(|mut slot| slot.retire(foreground_id));
+        if let Some(mut guard) = owned {
+            guard.release();
+        }
+    }
+
+    fn set_escape_callback(&self, callback: EscapeCallback) {
+        if let Ok(mut guard) = self.escape_callback.lock() {
+            *guard = Some(callback);
+        }
+    }
+
+    fn on_app_unleased(&self, pid: u32) {
+        if let Ok(mut store) = self.element_id_store.lock() {
+            store.unlease(pid);
+            if let Ok(mut snaps) = self.retained.lock() {
+                snaps.retain(|_, snap| snap.pid != pid);
+            }
+        } else if let Ok(mut snaps) = self.retained.lock() {
+            snaps.retain(|_, snap| snap.pid != pid);
+        }
+    }
+
+    fn take_escape_triggered(&self) -> Option<String> {
+        self.escaped.lock().ok().and_then(|mut latch| latch.take())
+    }
+
+    fn inherit_snapshot_handles(&self, from_slot: &str, to_slot: &str) {
+        if let Ok(mut guard) = self.retained.lock() {
+            let copied = guard.get(from_slot).map(|src| {
+                let items: Vec<(u32, AtSpiRef)> = src.elements.iter().map(|(&id, el)| (id, el.clone())).collect();
+                (src.pid, src.window_id, items)
+            });
+            if let Some((pid, window_id, items)) = copied
+                && !items.is_empty()
+            {
+                let dst = guard.entry(to_slot.to_string()).or_insert_with(|| RetainedSnapshot {
+                    pid,
+                    window_id,
+                    elements: HashMap::new(),
+                });
+                for (id, el) in items {
+                    dst.elements.entry(id).or_insert(el);
+                }
+            }
+        }
+    }
+
+    fn release_snapshot(&self, snapshot_slot: &str) {
+        if let Ok(mut guard) = self.retained.lock() {
+            guard.remove(snapshot_slot);
+        }
+    }
+}

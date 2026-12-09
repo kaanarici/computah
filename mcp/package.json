@@ -1,0 +1,27 @@
+{
+  "name": "lumen-computer-mcp",
+  "version": "0.1.0",
+  "description": "Standalone MCP server and QuickJS code-mode REPL for the lumen-computer native OS driver",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "lumen-computer-mcp": "src/host/computer-use-mcp-cli.ts"
+  },
+  "scripts": {
+    "start": "node src/host/computer-use-mcp-cli.ts",
+    "test": "node --test --test-timeout=60000 src/host/computer-use-mcp.test.ts src/features/computer-use/supervisor.test.ts",
+    "typecheck": "tsc --noEmit -p ."
+  },
+  "dependencies": {
+    "@earendil-works/chord": "1.8.0",
+    "@earendil-works/pi-codemode": "1.8.0",
+    "effect": "4.1.5"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.0",
+    "typescript": "^5.9.3"
+  }
+}

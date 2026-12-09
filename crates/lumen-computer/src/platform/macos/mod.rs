@@ -1,0 +1,785 @@
+//! Native macOS 15+ `SurfaceDriver` implementation uniting fast batched AX perception,
+//! zero-focus-steal background input, explicit HID foreground lock, SkyLight-primary + SCK-fallback
+//! capture, native OS sharing indicator pill, fast PID-based SecCode pinning, and in-place TCC disclaim.
+
+#![allow(unsafe_code, reason = "delegates to isolated macOS FFI submodules")]
+
+pub mod ax;
+mod ax_actions;
+mod ax_filters;
+mod ax_security;
+pub mod capture;
+mod cf_helpers;
+pub mod disclaim;
+mod fence;
+mod ffi;
+pub mod focus;
+pub mod focus_tap;
+pub mod foreground;
+mod indicator;
+pub mod input;
+mod keyboard;
+mod objc_rt;
+pub mod paste;
+mod pointer;
+mod sck;
+mod surface;
+pub mod tap_list;
+mod verify;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::driver::{ActionContext, DriverError, SurfaceDriver};
+use crate::platform::StartupEnv;
+use crate::platform::foreground_lease::{CrossAgentForegroundLease, ForegroundLeaseConfig};
+use crate::protocol::{
+    ActionKind, AppInfo, CapturedImage, DeliveryMode, DisplayInfo, OBSERVE_JPEG_QUALITY, ObserveSurface,
+    PermissionStatus, PlatformCapabilities, Rect, WindowInfo,
+};
+use crate::receipt::{ActionEffect, RefusalCode};
+use crate::tree::AxTree;
+
+use self::cf_helpers::{
+    bundle_identifier_for_path, bundle_root_from_exec, is_responsible_self, macos_product_version, optional_spis,
+    pid_code_identity, process_path, query_session_security, verify_pid_code_identity,
+};
+use self::fence::{FenceScope, check_fence};
+use self::ffi::{AXIsProcessTrusted, CGPreflightListenEventAccess, CGPreflightScreenCaptureAccess, CfRef};
+use self::focus::MakeKeyState;
+use self::foreground::{EscapeCallback, EscapeLatch, ForegroundGuard};
+use self::indicator::SharingIndicatorManager;
+use self::keyboard::background_key_focus_available;
+
+/// Return the frontmost macOS application's PID (used in live focus-preservation tests).
+#[must_use]
+pub fn frontmost_pid() -> Option<u32> {
+    cf_helpers::frontmost_application_pid()
+}
+
+#[derive(Default)]
+struct ForegroundSlot {
+    active: Option<(String, ForegroundGuard)>,
+    retired: VecDeque<String>,
+}
+
+impl ForegroundSlot {
+    fn retire(&mut self, foreground_id: &str) -> Option<ForegroundGuard> {
+        if !self.retired.iter().any(|id| id == foreground_id) {
+            if self.retired.len() >= 64 {
+                self.retired.pop_front();
+            }
+            self.retired.push_back(foreground_id.to_string());
+        }
+        if self.active.as_ref().is_some_and(|(id, _)| id == foreground_id) {
+            self.active.take().map(|(_, guard)| guard)
+        } else {
+            None
+        }
+    }
+}
+
+struct RetainedSnapshot {
+    pid: u32,
+    window_id: u64,
+    elements: HashMap<u32, CfRef>,
+}
+
+/// Atomic per-PID cleanup and lifecycle state shared between `observe_surface_tree`,
+/// `on_lease_started`, `on_lease_stopped`, and `on_app_unleased` so a late `observe` finishing
+/// after stop/revocation can never re-insert ID tables or leave Chromium AX attributes enabled.
+#[derive(Default)]
+struct PidCleanupState {
+    unlease_epochs: HashMap<u32, u64>,
+    unleased_pids: HashSet<u32>,
+    stopped_leases: VecDeque<String>,
+    enhanced_ax_attrs: HashMap<u32, Vec<&'static str>>,
+    element_id_tables: HashMap<(u32, u64), ax::WindowElementIdTable>,
+}
+
+impl PidCleanupState {
+    fn on_lease_started(&mut self, lease_id: &str, pid: u32) {
+        if self.stopped_leases.iter().any(|id| id == lease_id) {
+            return;
+        }
+        self.unleased_pids.remove(&pid);
+    }
+
+    fn on_lease_stopped(&mut self, lease_id: &str) {
+        if !self.stopped_leases.iter().any(|id| id == lease_id) {
+            if self.stopped_leases.len() >= 128 {
+                self.stopped_leases.pop_front();
+            }
+            self.stopped_leases.push_back(lease_id.to_string());
+        }
+    }
+
+    fn on_app_unleased(&mut self, pid: u32) -> Option<Vec<&'static str>> {
+        let epoch = self.unlease_epochs.entry(pid).or_insert(0);
+        *epoch = epoch.saturating_add(1);
+        self.unleased_pids.insert(pid);
+        self.element_id_tables.retain(|&(p, _), _| p != pid);
+        self.enhanced_ax_attrs.remove(&pid)
+    }
+
+    fn begin_observe(&self, pid: u32, fence_revoked: bool) -> Result<u64, DriverError> {
+        if fence_revoked || self.unleased_pids.contains(&pid) {
+            return Err(DriverError::refused(
+                RefusalCode::LeaseRevoked,
+                format!("pid {pid} is no longer leased; observe aborted"),
+            ));
+        }
+        Ok(self.unlease_epochs.get(&pid).copied().unwrap_or(0))
+    }
+
+    fn is_observe_live(&self, pid: u32, start_epoch: u64, fence_revoked: bool) -> bool {
+        !fence_revoked
+            && !self.unleased_pids.contains(&pid)
+            && self.unlease_epochs.get(&pid).copied().unwrap_or(0) == start_epoch
+    }
+
+    /// Record a Chromium AX attribute toggled on by `observe`, or return `true` when the caller
+    /// must immediately revert it because the PID was already unleased or the fence was revoked.
+    fn record_chromium_ax_or_need_revert(&mut self, pid: u32, fence_revoked: bool, attr: &'static str) -> bool {
+        if fence_revoked || self.unleased_pids.contains(&pid) {
+            return true;
+        }
+        let entry = self.enhanced_ax_attrs.entry(pid).or_default();
+        if !entry.contains(&attr) {
+            entry.push(attr);
+        }
+        false
+    }
+
+    fn take_id_table(
+        &mut self,
+        key: (u32, u64),
+        start_epoch: u64,
+        fence_revoked: bool,
+    ) -> Result<ax::WindowElementIdTable, DriverError> {
+        if !self.is_observe_live(key.0, start_epoch, fence_revoked) {
+            return Err(DriverError::refused(
+                RefusalCode::LeaseRevoked,
+                format!("pid {} was unleased or revoked before observe checkout", key.0),
+            ));
+        }
+        Ok(self.element_id_tables.remove(&key).unwrap_or_default())
+    }
+
+    fn put_id_table(
+        &mut self,
+        key: (u32, u64),
+        start_epoch: u64,
+        fence_revoked: bool,
+        table: ax::WindowElementIdTable,
+    ) -> Result<(), DriverError> {
+        if !self.is_observe_live(key.0, start_epoch, fence_revoked) {
+            return Err(DriverError::refused(
+                RefusalCode::LeaseRevoked,
+                format!("pid {} was unleased or revoked during observe; discarding ID table", key.0),
+            ));
+        }
+        self.element_id_tables.insert(key, table);
+        Ok(())
+    }
+}
+
+pub struct MacOsDriver {
+    os_major: u32,
+    os_version: String,
+    foreground_lease_cfg: ForegroundLeaseConfig,
+    retained_snapshots: Mutex<HashMap<String, RetainedSnapshot>>,
+    pid_state: Mutex<PidCleanupState>,
+    last_self_input: Mutex<Option<Instant>>,
+    make_key: MakeKeyState,
+    foreground: Mutex<ForegroundSlot>,
+    indicator: SharingIndicatorManager,
+    escaped: EscapeLatch,
+    escape_callback: Mutex<Option<EscapeCallback>>,
+}
+
+impl MacOsDriver {
+    #[must_use]
+    pub fn new(env: &StartupEnv) -> Self {
+        let (os_major, os_version) = macos_product_version();
+        Self {
+            os_major,
+            os_version,
+            foreground_lease_cfg: env.foreground_lease_config(),
+            retained_snapshots: Mutex::new(HashMap::new()),
+            pid_state: Mutex::new(PidCleanupState::default()),
+            last_self_input: Mutex::new(None),
+            make_key: MakeKeyState::new(),
+            foreground: Mutex::new(ForegroundSlot::default()),
+            indicator: SharingIndicatorManager::new(),
+            escaped: Arc::default(),
+            escape_callback: Mutex::new(None),
+        }
+    }
+}
+
+impl Drop for MacOsDriver {
+    fn drop(&mut self) {
+        self.indicator.stop_all();
+        focus::reset_all_synthetic_focus();
+    }
+}
+
+impl SurfaceDriver for MacOsDriver {
+    fn platform_name(&self) -> &'static str {
+        "macos"
+    }
+
+    fn minimum_os(&self) -> &'static str {
+        "15.0"
+    }
+
+    fn supported_os(&self) -> bool {
+        self.os_major >= 15
+    }
+
+    fn capabilities(&self) -> PlatformCapabilities {
+        let spis = optional_spis();
+        PlatformCapabilities {
+            platform: "macos".to_string(),
+            os_version: self.os_version.clone(),
+            background_semantic_ax: true,
+            background_input_routing: spis.cg_event_set_window_location.is_some(),
+            foreground_input_lock: true,
+            occlusion_proof_capture: self.os_major >= 15 || spis.sls_hw_capture_window_list.is_some(),
+            human_activity_yield: true,
+            binary_signature_pinning: true,
+            self_disclaim_available: disclaim::self_disclaim_available(),
+            optional_spi_focus_preserve: background_key_focus_available(),
+            optional_spi_window_location: spis.cg_event_set_window_location.is_some(),
+        }
+    }
+
+    fn permissions(&self) -> PermissionStatus {
+        // SAFETY: Pure read-only TCC preflight queries taking no pointers.
+        let (ax_ok, screen_ok, listen_ok) = unsafe {
+            (AXIsProcessTrusted() != 0, CGPreflightScreenCaptureAccess() != 0, CGPreflightListenEventAccess() != 0)
+        };
+        let (screen_locked, secure_input_active) = query_session_security();
+        PermissionStatus {
+            accessibility_trusted: ax_ok,
+            screen_recording_trusted: screen_ok,
+            input_monitoring_trusted: listen_ok,
+            screen_locked,
+            secure_input_active,
+            responsible_self: is_responsible_self(),
+        }
+    }
+
+    fn session_security(&self) -> (bool, bool) {
+        query_session_security()
+    }
+
+    fn list_apps(&self) -> Result<Vec<AppInfo>, DriverError> {
+        let windows = capture::list_windows(None)?;
+        let mut by_pid: HashMap<u32, (bool, bool)> = HashMap::new();
+        for win in &windows {
+            let entry = by_pid.entry(win.pid).or_insert((false, true));
+            if win.focused {
+                entry.0 = true;
+            }
+            if win.on_screen {
+                entry.1 = false;
+            }
+        }
+
+        let mut apps = Vec::with_capacity(by_pid.len());
+        for (pid, (active, hidden)) in by_pid {
+            let exec_path = process_path(pid);
+            let bundle_path = exec_path.as_deref().and_then(bundle_root_from_exec);
+            let bundle_id = bundle_path.as_deref().and_then(bundle_identifier_for_path);
+            let code_info = pid_code_identity(pid);
+            let signing_id = code_info.as_ref().filter(|c| !c.signing_id.is_empty()).map(|c| c.signing_id.clone());
+            let fallback_name = exec_path
+                .as_deref()
+                .and_then(|p| Path::new(p).file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let app_id = bundle_id.or(signing_id).unwrap_or_else(|| fallback_name.clone());
+            let name = bundle_path
+                .as_deref()
+                .and_then(|p| Path::new(p).file_stem())
+                .and_then(|s| s.to_str())
+                .map(ToString::to_string)
+                .unwrap_or(fallback_name);
+            let code_identity = code_info.map(|c| c.code_identity);
+
+            apps.push(AppInfo { app_id, name, pid, bundle_path, code_identity, active, hidden });
+        }
+        apps.sort_by(|a, b| a.name.cmp(&b.name).then(a.pid.cmp(&b.pid)));
+        Ok(apps)
+    }
+
+    fn list_displays(&self) -> Result<Vec<DisplayInfo>, DriverError> {
+        capture::list_displays()
+    }
+
+    fn list_windows(&self, pid: Option<u32>) -> Result<Vec<WindowInfo>, DriverError> {
+        capture::list_windows(pid)
+    }
+
+    /// `/usr/bin/open -g -b <bundle_id>`: no shell, launched behind the frontmost app, bounded by
+    /// `deadline` and killed/reaped cleanly on timeout or shutdown cancellation.
+    fn launch_app_background(
+        &self,
+        bundle_id: &str,
+        deadline: Instant,
+        shutting_down: &AtomicBool,
+    ) -> Result<(), DriverError> {
+        let mut child = Command::new("/usr/bin/open")
+            .args(["-g", "-b", bundle_id])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| DriverError::new(format!("failed to run /usr/bin/open: {err}")))?;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(status)) => {
+                    return Err(DriverError::new(format!("/usr/bin/open -g -b {bundle_id} failed ({status})")));
+                }
+                Ok(None) => {
+                    if shutting_down.load(Ordering::Acquire) {
+                        drop(child.kill());
+                        drop(child.wait());
+                        return Err(DriverError::refused(
+                            RefusalCode::LeaseRevoked,
+                            "helper is shutting down; cancelled background launch",
+                        ));
+                    }
+                    if Instant::now() >= deadline {
+                        drop(child.kill());
+                        drop(child.wait());
+                        return Err(DriverError::new(format!(
+                            "/usr/bin/open -g -b {bundle_id} timed out before the launch deadline"
+                        )));
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    thread::sleep(Duration::from_millis(25).min(remaining));
+                }
+                Err(err) => {
+                    drop(child.kill());
+                    drop(child.wait());
+                    return Err(DriverError::new(format!("failed waiting for /usr/bin/open: {err}")));
+                }
+            }
+        }
+    }
+
+    fn window_bounds(&self, pid: u32, window_id: u64) -> Result<Option<Rect>, DriverError> {
+        Ok(capture::find_nonnegative_layer_window_by_id(pid, window_id)?.map(|w| w.bounds))
+    }
+
+    fn verify_app_identity(&self, app: &AppInfo) -> Result<(), RefusalCode> {
+        // Fail CLOSED: unsigned or unverifiable running processes cannot be automated.
+        let Some(expected) = &app.code_identity else {
+            return Err(RefusalCode::AppIdentityChanged);
+        };
+        match verify_pid_code_identity(app.pid) {
+            Some(current) if &current.code_identity == expected => Ok(()),
+            _ => Err(RefusalCode::AppIdentityChanged),
+        }
+    }
+
+    fn human_interacted_since(&self, pid: u32, window_id: u64, since_epoch_ms: u64) -> bool {
+        let last_self = self.last_self_input.lock().ok().and_then(|g| *g);
+        let fg_non_self_hid_ms =
+            self.foreground.lock().ok().and_then(|g| g.active.as_ref().map(|(_, guard)| guard.last_non_self_hid_ms()));
+        foreground::human_interacted_with_target(pid, window_id, since_epoch_ms, last_self, fg_non_self_hid_ms)
+    }
+
+    fn observe_tree(
+        &self,
+        pid: u32,
+        window_id: Option<u64>,
+        whole: bool,
+        max_chars: usize,
+        snapshot_slot: &str,
+    ) -> Result<AxTree, DriverError> {
+        self.observe_surface_tree(
+            pid,
+            window_id,
+            window_id.is_some(),
+            ObserveSurface::Window,
+            whole,
+            max_chars,
+            snapshot_slot,
+        )
+    }
+
+    fn observe_surface_tree(
+        &self,
+        pid: u32,
+        window_id: Option<u64>,
+        explicit_window: bool,
+        surface: ObserveSurface,
+        whole: bool,
+        max_chars: usize,
+        snapshot_slot: &str,
+    ) -> Result<AxTree, DriverError> {
+        let start_epoch = self
+            .pid_state
+            .lock()
+            .map_err(|_| DriverError::new("internal pid cleanup lock poisoned"))?
+            .begin_observe(pid, check_fence().is_err())?;
+
+        let is_live = || {
+            let fence_revoked = check_fence().is_err();
+            self.pid_state.lock().ok().is_some_and(|state| state.is_observe_live(pid, start_epoch, fence_revoked))
+        };
+
+        let outcome =
+            ax::walk_surface(
+                pid,
+                window_id,
+                explicit_window,
+                surface,
+                whole,
+                max_chars,
+                &is_live,
+                |key| {
+                    self.pid_state
+                        .lock()
+                        .map_err(|_| DriverError::new("internal pid cleanup lock poisoned"))?
+                        .take_id_table(key, start_epoch, check_fence().is_err())
+                },
+                |(p, wid)| {
+                    let mut ids = HashSet::new();
+                    if let Ok(snaps) = self.retained_snapshots.lock() {
+                        for snap in snaps.values() {
+                            if snap.pid == p && snap.window_id == wid {
+                                ids.extend(snap.elements.keys().copied());
+                            }
+                        }
+                    }
+                    ids
+                },
+                |key, table| {
+                    self.pid_state
+                        .lock()
+                        .map_err(|_| DriverError::new("internal pid cleanup lock poisoned"))?
+                        .put_id_table(key, start_epoch, check_fence().is_err(), table)
+                },
+                |attr| {
+                    let should_revert = match self.pid_state.lock() {
+                        Ok(mut state) => state.record_chromium_ax_or_need_revert(pid, check_fence().is_err(), attr),
+                        Err(_) => true,
+                    };
+                    if should_revert {
+                        ax::revert_chromium_ax(pid, &[attr]);
+                    }
+                },
+            )?;
+
+        // Lock order: `pid_state` -> `retained_snapshots`, atomic against `on_app_unleased`.
+        let pid_guard = self.pid_state.lock().map_err(|_| DriverError::new("internal pid cleanup lock poisoned"))?;
+        if !pid_guard.is_observe_live(pid, start_epoch, check_fence().is_err()) {
+            return Err(DriverError::refused(
+                RefusalCode::LeaseRevoked,
+                format!("pid {pid} was unleased or revoked during observe; discarding snapshot"),
+            ));
+        }
+        if let Ok(mut guard) = self.retained_snapshots.lock() {
+            guard.insert(
+                snapshot_slot.to_string(),
+                RetainedSnapshot { pid, window_id: outcome.tree.window_id, elements: outcome.elements },
+            );
+        }
+        drop(pid_guard);
+        Ok(outcome.tree)
+    }
+
+    fn preflight_action(&self, ctx: &ActionContext<'_>) -> Result<(), DriverError> {
+        // Never touch the shared system NSPasteboard in background mode (even snapshot+restore
+        // mutates changeCount and briefly replaces the user's clipboard); refuse before journaling
+        // so callers use `type_text` or explicitly take `foreground()`.
+        if ctx.delivery_mode == DeliveryMode::Background && matches!(ctx.kind, ActionKind::Paste { .. }) {
+            return Err(DriverError::refused(
+                RefusalCode::BackgroundUnavailable,
+                "background paste is refused so the user's clipboard is never touched; use type_text or call foreground() first",
+            ));
+        }
+        // Targeted keyboard/paste actions whose retained AX handle is gone cannot be pinned:
+        // refuse before journaling or touching the pasteboard.
+        if matches!(ctx.kind, ActionKind::TypeText { .. } | ActionKind::PressKey { .. } | ActionKind::Paste { .. })
+            && let Some(summary) = ctx.resolved_element
+        {
+            let retained = self.retained_snapshots.lock().ok().is_some_and(|slots| {
+                slots.get(&ctx.snapshot.snapshot_id).is_some_and(|m| m.elements.contains_key(&summary.element_id))
+            });
+            if !retained {
+                return Err(DriverError::refused(
+                    RefusalCode::StaleElement,
+                    format!(
+                        "element [{}] handle is no longer retained; keyboard target cannot be pinned",
+                        summary.element_id
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn capture_window(&self, pid: u32, window_id: u64, max_side: u32) -> Result<CapturedImage, DriverError> {
+        capture::capture_window(pid, window_id, max_side, OBSERVE_JPEG_QUALITY)
+    }
+
+    fn capture_window_with_quality(
+        &self,
+        pid: u32,
+        window_id: u64,
+        max_side: u32,
+        jpeg_quality: f64,
+    ) -> Result<CapturedImage, DriverError> {
+        capture::capture_window(pid, window_id, max_side, jpeg_quality)
+    }
+
+    fn perform_action(&self, ctx: &ActionContext<'_>) -> ActionEffect {
+        // A foreground fence is armed on its reservation's native lock so Escape trips it from the
+        // tap thread; with no matching lock installed, nothing may be posted at all.
+        if let Some(fg_id) = ctx.fence.foreground_id() {
+            let attached = self.foreground.lock().ok().is_some_and(|fg| match fg.active.as_ref() {
+                Some((id, guard)) if id == fg_id => {
+                    guard.attach_fence(ctx.fence);
+                    true
+                }
+                _ => false,
+            });
+            if !attached {
+                ctx.fence.revoke();
+            }
+        }
+        if ctx.delivery_mode == DeliveryMode::Background && matches!(ctx.kind, ActionKind::Paste { .. }) {
+            return ActionEffect::refused(
+                RefusalCode::BackgroundUnavailable,
+                "background paste is refused so the user's clipboard is never touched; use type_text or call foreground() first",
+            );
+        }
+        let (retained_el, secondary_el) = self
+            .retained_snapshots
+            .lock()
+            .ok()
+            .map(|slots| {
+                let snap = slots.get(&ctx.snapshot.snapshot_id);
+                let primary =
+                    ctx.resolved_element.and_then(|s| snap.and_then(|m| m.elements.get(&s.element_id)).cloned());
+                let secondary =
+                    ctx.secondary_element.and_then(|s| snap.and_then(|m| m.elements.get(&s.element_id)).cloned());
+                (primary, secondary)
+            })
+            .unwrap_or((None, None));
+        // A targeted keystroke or paste whose retained AX handle is gone can no longer be pinned: refuse.
+        if matches!(ctx.kind, ActionKind::TypeText { .. } | ActionKind::PressKey { .. } | ActionKind::Paste { .. })
+            && let Some(summary) = ctx.resolved_element
+            && retained_el.is_none()
+        {
+            return ActionEffect::refused(
+                RefusalCode::StaleElement,
+                format!(
+                    "element [{}] handle is no longer retained; keyboard target cannot be pinned",
+                    summary.element_id
+                ),
+            );
+        }
+        let _fence = FenceScope::install(ctx.fence);
+        input::dispatch_action(ctx, retained_el.as_ref(), secondary_el.as_ref(), &self.last_self_input, &self.make_key)
+    }
+
+    fn enter_foreground(&self, foreground_id: &str, _reason: &str) -> Result<(), DriverError> {
+        let cross_agent = CrossAgentForegroundLease::acquire_with_config(&self.foreground_lease_cfg, foreground_id)?;
+        let on_escape = self.escape_callback.lock().ok().and_then(|g| g.clone());
+        let guard = ForegroundGuard::engage(foreground_id, Arc::clone(&self.escaped), on_escape, cross_agent)?;
+        let outcome = match self.foreground.lock() {
+            Ok(mut slot) => {
+                if slot.retired.iter().any(|id| id == foreground_id) {
+                    Err(guard)
+                } else {
+                    Ok(slot.active.replace((foreground_id.to_string(), guard)))
+                }
+            }
+            Err(_) => Err(guard),
+        };
+        match outcome {
+            // This reservation was already retired while its tap was starting: dispose without
+            // displacing any newer reservation's installed tap.
+            Err(mut stale_self) => {
+                stale_self.release();
+                Err(DriverError::refused(
+                    RefusalCode::LeaseRevoked,
+                    format!("foreground reservation {foreground_id} was already retired before tap install"),
+                ))
+            }
+            Ok(replaced) => {
+                if let Some((_, mut stale)) = replaced {
+                    stale.release();
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn activate_foreground_app(&self, foreground_id: &str, pid: u32, window_id: Option<u64>) {
+        // Real foreground activation sends OS deactivation events to background apps, so any prior
+        // background key-window priming must be re-run before the next background mutation.
+        focus::clear_all_primed_key_windows();
+        let is_live = || {
+            self.foreground
+                .lock()
+                .ok()
+                .is_some_and(|slot| slot.active.as_ref().is_some_and(|(id, _)| id == foreground_id))
+        };
+        verify::activate_foreground_app(pid, window_id, &is_live);
+    }
+
+    /// Tear down only the native lock owned by `foreground_id`; any other id is a no-op, so a late
+    /// release for an old reservation can never drop a newer tap (and an unowned tap never lingers).
+    fn leave_foreground(&self, foreground_id: &str) {
+        let owned = self.foreground.lock().ok().and_then(|mut slot| slot.retire(foreground_id));
+        if let Some(mut guard) = owned {
+            guard.release();
+        }
+    }
+
+    fn set_escape_callback(&self, callback: EscapeCallback) {
+        if let Ok(mut guard) = self.escape_callback.lock() {
+            *guard = Some(callback);
+        }
+    }
+
+    fn set_sharing_stopped_callback(&self, callback: Arc<dyn Fn(String, String) + Send + Sync>) {
+        self.indicator.set_callback(callback);
+    }
+
+    fn on_lease_started(&self, lease_id: &str, generation: u64, pid: u32, window_id: Option<u64>) {
+        if let Ok(mut state) = self.pid_state.lock() {
+            state.on_lease_started(lease_id, pid);
+        }
+        self.indicator.ensure_started(lease_id, generation, pid, window_id);
+    }
+
+    fn on_lease_stopped(&self, lease_id: &str) {
+        if let Ok(mut state) = self.pid_state.lock() {
+            state.on_lease_stopped(lease_id);
+        }
+        self.indicator.stop_lease(lease_id);
+    }
+
+    fn on_app_unleased(&self, pid: u32) {
+        // Lock order: `pid_state` -> `retained_snapshots` (matches `observe_surface_tree`).
+        let attrs = if let Ok(mut state) = self.pid_state.lock() {
+            let attrs = state.on_app_unleased(pid);
+            if let Ok(mut snaps) = self.retained_snapshots.lock() {
+                snaps.retain(|_, snap| snap.pid != pid);
+            }
+            attrs
+        } else {
+            None
+        };
+        if let Some(attrs) = attrs {
+            ax::revert_chromium_ax(pid, &attrs);
+        }
+        focus::reset_synthetic_focus(pid);
+    }
+
+    fn take_escape_triggered(&self) -> Option<String> {
+        self.escaped.lock().ok().and_then(|mut latch| latch.take())
+    }
+
+    fn inherit_snapshot_handles(&self, from_slot: &str, to_slot: &str) {
+        if let Ok(mut guard) = self.retained_snapshots.lock() {
+            let copied = guard.get(from_slot).map(|src| {
+                let items: Vec<(u32, CfRef)> = src.elements.iter().map(|(&id, el)| (id, el.clone())).collect();
+                (src.pid, src.window_id, items)
+            });
+            if let Some((pid, window_id, items)) = copied
+                && !items.is_empty()
+            {
+                let dst = guard.entry(to_slot.to_string()).or_insert_with(|| RetainedSnapshot {
+                    pid,
+                    window_id,
+                    elements: HashMap::new(),
+                });
+                for (id, el) in items {
+                    dst.elements.entry(id).or_insert(el);
+                }
+            }
+        }
+    }
+
+    fn release_snapshot(&self, snapshot_slot: &str) {
+        if let Ok(mut guard) = self.retained_snapshots.lock() {
+            guard.remove(snapshot_slot);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PidCleanupState;
+    use crate::receipt::RefusalCode;
+
+    #[test]
+    fn late_observe_after_unlease_cannot_reinsert_id_table_or_chromium_ax() -> Result<(), String> {
+        let mut state = PidCleanupState::default();
+        let pid = 4242;
+        let key = (pid, 100);
+
+        state.on_lease_started("lease-1", pid);
+        let epoch = state.begin_observe(pid, false).map_err(|e| e.message)?;
+        let table = state.take_id_table(key, epoch, false).map_err(|e| e.message)?;
+        assert!(!state.record_chromium_ax_or_need_revert(pid, false, "AXEnhancedUserInterface"));
+
+        // Lease stops and app is unleased while observe is still in flight.
+        state.on_lease_stopped("lease-1");
+        let reverted = state.on_app_unleased(pid);
+        assert_eq!(reverted, Some(vec!["AXEnhancedUserInterface"]));
+
+        // Late observe finishing after unlease must NOT re-insert ID table or Chromium AX attrs.
+        assert!(!state.is_observe_live(pid, epoch, false));
+        assert_eq!(
+            state.put_id_table(key, epoch, false, table).err().and_then(|e| e.refusal),
+            Some(RefusalCode::LeaseRevoked)
+        );
+        assert!(!state.element_id_tables.contains_key(&key));
+
+        assert!(
+            state.record_chromium_ax_or_need_revert(pid, false, "AXManualAccessibility"),
+            "late Chromium AX toggle after unlease must request immediate revert"
+        );
+        assert!(!state.enhanced_ax_attrs.contains_key(&pid));
+
+        // A stale racing `on_lease_started` for the already-stopped lease must not clear unleased state.
+        state.on_lease_started("lease-1", pid);
+        assert_eq!(state.begin_observe(pid, false).err().and_then(|e| e.refusal), Some(RefusalCode::LeaseRevoked));
+
+        // A brand-new lease clears unleased state, but the old observe's epoch is still rejected!
+        state.on_lease_started("lease-2", pid);
+        assert!(!state.is_observe_live(pid, epoch, false));
+        let new_epoch = state.begin_observe(pid, false).map_err(|e| e.message)?;
+        assert!(new_epoch > epoch);
+        let new_table = state.take_id_table(key, new_epoch, false).map_err(|e| e.message)?;
+        state.put_id_table(key, new_epoch, false, new_table).map_err(|e| e.message)?;
+        assert!(state.element_id_tables.contains_key(&key));
+
+        // Revoked fence also blocks table putback and forces immediate AX revert.
+        let taken = state.take_id_table(key, new_epoch, false).map_err(|e| e.message)?;
+        assert_eq!(
+            state.put_id_table(key, new_epoch, true, taken).err().and_then(|e| e.refusal),
+            Some(RefusalCode::LeaseRevoked)
+        );
+        assert!(state.record_chromium_ax_or_need_revert(pid, true, "AXEnhancedUserInterface"));
+        Ok(())
+    }
+}

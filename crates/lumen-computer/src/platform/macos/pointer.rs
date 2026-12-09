@@ -1,0 +1,340 @@
+//! macOS pixel-unit scroll wheel and window-targeted drag with a guaranteed button release.
+
+#![allow(unsafe_code, reason = "isolated macOS CoreGraphics scroll-wheel FFI")]
+
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::platform::planner::{drag_duration_secs, smootherstep};
+use crate::protocol::{DeliveryMode, ElementSummary, ScrollDirection};
+use crate::receipt::{ActionEffect, RefusalCode};
+
+use super::ax::check_live_point_target;
+use super::ax_actions::{classify_scroll_readback, read_scroll_metric};
+use super::capture::query_above_window_records;
+use super::cf_helpers::optional_spis;
+use super::fence::check_fence;
+use super::ffi::{
+    CGEventCreateScrollWheelEvent2, CGEventSetFlags, CGEventSetIntegerValueField, CGEventSetLocation, CGPoint, CfRef,
+    K_CG_EVENT_LEFT_MOUSE_DOWN, K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_EVENT_LEFT_MOUSE_UP, K_CG_EVENT_MOUSE_MOVED,
+    K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, K_CG_MOUSE_BUTTON_LEFT, K_CG_SCROLL_EVENT_UNIT_PIXEL,
+};
+use super::input::{
+    MouseTarget, PressedButton, background_scope, create_synthetic_event_source, next_mouse_event_number,
+    stamp_background_routing,
+};
+use super::verify::ensure_foreground_mouse_target;
+
+const DRAG_POST_PRESS_SETTLE: Duration = Duration::from_millis(40);
+const DRAG_PRE_RELEASE_PAUSE: Duration = Duration::from_millis(45);
+const DRAG_POST_RELEASE_BG_SETTLE: Duration = Duration::from_millis(40);
+const DRAG_HYSTERESIS_BREAKOUT_PT: f64 = 6.0;
+const DRAG_IMAGE_LAYER: i32 = 500;
+const DRAG_SESSION_BUDGET: Duration = Duration::from_millis(700);
+const DRAG_SESSION_TICK: Duration = Duration::from_millis(12);
+
+fn target_has_drag_image(target: &MouseTarget) -> bool {
+    u32::try_from(target.window_id).ok().is_some_and(|wid| {
+        query_above_window_records(wid).iter().any(|w| w.owner_pid == target.pid && w.layer == DRAG_IMAGE_LAYER)
+    })
+}
+
+fn hold_native_drop(
+    target: &MouseTarget,
+    pressed: &mut PressedButton<'_>,
+    destination: (f64, f64),
+    event_number: i64,
+    last_self_input: &Mutex<Option<Instant>>,
+) -> Result<bool, ActionEffect> {
+    let deadline = Instant::now() + DRAG_SESSION_BUDGET;
+    loop {
+        move_drag(target, pressed, destination, event_number, last_self_input)?;
+        thread::sleep(DRAG_SESSION_TICK);
+        if !target_has_drag_image(target) {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+    }
+}
+
+/// Pixel delta for one scroll request: `amount` steps of a tenth of the window extent along the
+/// scroll axis (clamped to `16..=120 px` per step), so the distance tracks the visible viewport.
+#[must_use]
+pub(super) fn scroll_pixel_delta(direction: ScrollDirection, amount: f64, window_w: f64, window_h: f64) -> (i32, i32) {
+    let vertical = matches!(direction, ScrollDirection::Up | ScrollDirection::Down);
+    let extent = if vertical { window_h } else { window_w };
+    let step = (extent / 10.0).clamp(16.0, 120.0);
+    let px = (amount.clamp(0.1, 50.0) * step).round() as i32;
+    match direction {
+        ScrollDirection::Up => (px, 0),
+        ScrollDirection::Down => (-px, 0),
+        ScrollDirection::Left => (0, px),
+        ScrollDirection::Right => (0, -px),
+    }
+}
+
+fn build_scroll_event(pt: (f64, f64), w1: i32, w2: i32) -> Result<CfRef, ActionEffect> {
+    // SAFETY: Allocates a pixel-unit scroll wheel CGEvent from an isolated synthetic source and
+    // unconditionally stamps zero modifier flags so physical keys cannot turn scroll into zoom.
+    unsafe {
+        let src = create_synthetic_event_source()
+            .ok_or_else(|| ActionEffect::refused(RefusalCode::PermissionDenied, "CGEventSourceCreate failed"))?;
+        let ev = CfRef::from_owned(
+            CGEventCreateScrollWheelEvent2(src.as_mut_ptr(), K_CG_SCROLL_EVENT_UNIT_PIXEL, 2, w1, w2, 0).cast_const(),
+        )
+        .ok_or_else(|| ActionEffect::refused(RefusalCode::InvalidAction, "CGEventCreateScrollWheelEvent2 failed"))?;
+        CGEventSetFlags(ev.as_mut_ptr(), 0);
+        CGEventSetIntegerValueField(ev.as_mut_ptr(), K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, i64::from(std::process::id()));
+        CGEventSetLocation(ev.as_mut_ptr(), CGPoint { x: pt.0, y: pt.1 });
+        Ok(ev)
+    }
+}
+
+pub(super) fn post_scroll_event(
+    target: &MouseTarget,
+    pt: (f64, f64),
+    direction: ScrollDirection,
+    amount: f64,
+    last_self_input: &Mutex<Option<Instant>>,
+    readback_target: Option<(&CfRef, &ElementSummary)>,
+) -> ActionEffect {
+    if target.mode == DeliveryMode::Background {
+        if optional_spis().cg_event_set_window_location.is_none() {
+            return ActionEffect::refused(
+                RefusalCode::BackgroundUnavailable,
+                "background scroll routing SPI unavailable; refusing silent focus steal",
+            );
+        }
+    } else if let Err(eff) = ensure_foreground_mouse_target(target.pid, target.window_id, pt) {
+        return eff;
+    }
+    let _scope = match background_scope(target.mode, target.pid, target.window_id, false) {
+        Ok(scope) => scope,
+        Err(eff) => return eff,
+    };
+    if let Err(eff) = check_live_point_target(target.pid, target.window_id, pt, target.mode) {
+        return eff;
+    }
+    let before_scroll = readback_target.and_then(|(el, _)| read_scroll_metric(el.as_ptr(), direction));
+
+    // Prime pointer to scroll point + 12 ms settle so background scroll views target the point accurately.
+    if let Err(eff) = target.post(K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT, pt, 0, 0, None, last_self_input) {
+        return eff;
+    }
+    thread::sleep(Duration::from_millis(12));
+
+    let (w1, w2) = scroll_pixel_delta(direction, amount, target.win_bounds.width, target.win_bounds.height);
+    let ev = match build_scroll_event(pt, w1, w2) {
+        Ok(ev) => ev,
+        Err(eff) => return eff,
+    };
+    if target.mode == DeliveryMode::Background {
+        stamp_background_routing(&ev, target.window_id, target.win_bounds, pt);
+    } else if let Err(eff) = ensure_foreground_mouse_target(target.pid, target.window_id, pt) {
+        return eff;
+    }
+    if let Err(eff) = check_fence() {
+        return eff;
+    }
+    if let Err(eff) = target.post_raw(&ev) {
+        return eff;
+    }
+    if let Ok(mut guard) = last_self_input.lock() {
+        *guard = Some(Instant::now());
+    }
+    if let Some((el, summary)) = readback_target {
+        thread::sleep(Duration::from_millis(20));
+        let after_scroll = read_scroll_metric(el.as_ptr(), direction);
+        return classify_scroll_readback(summary.element_id, before_scroll, after_scroll);
+    }
+    ActionEffect::unverifiable("scroll wheel event delivered")
+}
+
+/// Background drag targets a destination directly. Foreground drag follows a smooth path.
+/// A revoked fence stops the steps; only the button release is still sent.
+pub(super) fn perform_drag(
+    target: &MouseTarget,
+    from: (f64, f64),
+    to: (f64, f64),
+    last_self_input: &Mutex<Option<Instant>>,
+) -> ActionEffect {
+    if target.mode == DeliveryMode::Background && optional_spis().cg_event_set_window_location.is_none() {
+        return ActionEffect::refused(
+            RefusalCode::BackgroundUnavailable,
+            "background drag requires CGEventSetWindowLocation SPI",
+        );
+    }
+    if let Err(eff) = check_live_point_target(target.pid, target.window_id, from, target.mode) {
+        return eff;
+    }
+    if let Err(eff) = check_live_point_target(target.pid, target.window_id, to, target.mode) {
+        return eff;
+    }
+    let watch_native_drag = target.mode == DeliveryMode::Background;
+    if watch_native_drag && target_has_drag_image(target) {
+        return ActionEffect::refused(
+            RefusalCode::BackgroundUnavailable,
+            "the target already has an active native drag",
+        );
+    }
+    let _scope = match background_scope(target.mode, target.pid, target.window_id, true) {
+        Ok(scope) => scope,
+        Err(eff) => return eff,
+    };
+    let left = K_CG_MOUSE_BUTTON_LEFT;
+    if let Err(eff) = target.post(K_CG_EVENT_MOUSE_MOVED, left, from, 0, 0, None, last_self_input) {
+        return eff;
+    }
+    thread::sleep(Duration::from_millis(12));
+
+    let ev_num = next_mouse_event_number();
+    if let Err(eff) = target.post(K_CG_EVENT_LEFT_MOUSE_DOWN, left, from, 1, 0, Some(ev_num), last_self_input) {
+        return eff;
+    }
+    let mut pressed = PressedButton::new(target, K_CG_EVENT_LEFT_MOUSE_UP, left, ev_num, from);
+    thread::sleep(DRAG_POST_PRESS_SETTLE);
+
+    let motion = if watch_native_drag {
+        background_drag_motion(target, &mut pressed, to, ev_num, last_self_input)
+    } else {
+        foreground_drag_motion(target, &mut pressed, to, ev_num, last_self_input).map(|()| false)
+    };
+
+    // A revoked or failed motion still releases the button, without reactivating the window.
+    if motion.is_err() || pressed.release(1, 0, last_self_input).is_err() {
+        return ActionEffect::unverifiable("drag interrupted after mouse-down; verify the app before retrying");
+    }
+    if watch_native_drag && check_fence().is_ok() {
+        // Keep the mutation-scoped focus guard alive briefly after mouse-up so asynchronous
+        // AppKit drag-session teardown cannot claim WindowServer key focus right after drop.
+        thread::sleep(DRAG_POST_RELEASE_BG_SETTLE);
+    }
+    if matches!(motion, Ok(true)) {
+        return ActionEffect::unverifiable(
+            "native drag session remained active at release; verify the app before retrying",
+        );
+    }
+    ActionEffect::unverifiable("drag events posted; re-read the app to verify the drop before retrying")
+}
+
+fn move_drag(
+    target: &MouseTarget,
+    pressed: &mut PressedButton<'_>,
+    point: (f64, f64),
+    event_number: i64,
+    last_self_input: &Mutex<Option<Instant>>,
+) -> Result<(), ActionEffect> {
+    let delta = ((point.0 - pressed.at.0).round() as i64, (point.1 - pressed.at.1).round() as i64);
+    target.post_with_delta(
+        K_CG_EVENT_LEFT_MOUSE_DRAGGED,
+        K_CG_MOUSE_BUTTON_LEFT,
+        point,
+        0,
+        0,
+        Some(event_number),
+        Some(delta),
+        last_self_input,
+    )?;
+    pressed.at = point;
+    Ok(())
+}
+
+fn background_drag_motion(
+    target: &MouseTarget,
+    pressed: &mut PressedButton<'_>,
+    destination: (f64, f64),
+    event_number: i64,
+    last_self_input: &Mutex<Option<Instant>>,
+) -> Result<bool, ActionEffect> {
+    // AppKit can finish a background drag at its first tracked point without processing the
+    // remaining moves. Make that point the requested destination, never an intermediate one.
+    move_drag(target, pressed, destination, event_number, last_self_input)?;
+    thread::sleep(DRAG_PRE_RELEASE_PAUSE);
+    if !target_has_drag_image(target) {
+        return Ok(false);
+    }
+    hold_native_drop(target, pressed, destination, event_number, last_self_input).map(|ended| !ended)
+}
+
+fn foreground_drag_motion(
+    target: &MouseTarget,
+    pressed: &mut PressedButton<'_>,
+    destination: (f64, f64),
+    event_number: i64,
+    last_self_input: &Mutex<Option<Instant>>,
+) -> Result<(), ActionEffect> {
+    let from = pressed.at;
+    let (dx, dy) = (destination.0 - from.0, destination.1 - from.1);
+    let dist = dx.hypot(dy);
+    let duration_secs = drag_duration_secs(dist);
+    let steps = ((duration_secs * 120.0).round() as usize).clamp(6, 24);
+    let step_delay = Duration::from_secs_f64((duration_secs / steps as f64).min(0.012));
+
+    if dist >= DRAG_HYSTERESIS_BREAKOUT_PT + 2.0 {
+        let ratio = DRAG_HYSTERESIS_BREAKOUT_PT / dist;
+        move_drag(target, pressed, (from.0 + dx * ratio, from.1 + dy * ratio), event_number, last_self_input)?;
+        thread::sleep(Duration::from_millis(12));
+    }
+
+    let start = pressed.at;
+    for i in 1..=steps {
+        let s = smootherstep(i as f64 / steps as f64);
+        let point = (start.0 + (destination.0 - start.0) * s, start.1 + (destination.1 - start.1) * s);
+        move_drag(target, pressed, point, event_number, last_self_input)?;
+        thread::sleep(step_delay);
+    }
+    thread::sleep(DRAG_PRE_RELEASE_PAUSE);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::fence::FenceScope;
+    use super::super::input::take_native_post_locations;
+    use std::sync::Mutex;
+
+    use super::{K_CG_EVENT_LEFT_MOUSE_UP, K_CG_MOUSE_BUTTON_LEFT, MouseTarget, PressedButton, background_drag_motion};
+    use crate::driver::RevocationFence;
+    use crate::protocol::{DeliveryMode, Rect};
+
+    #[test]
+    fn scroll_events_explicitly_stamp_zero_modifier_flags() -> Result<(), String> {
+        use super::super::ffi::CGEventRef;
+        use super::build_scroll_event;
+
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGEventGetFlags(event: CGEventRef) -> u64;
+        }
+
+        let ev = build_scroll_event((50.0, 60.0), -24, 0).map_err(|e| format!("{e:?}"))?;
+        // SAFETY: `ev` is a live owned CGEventRef.
+        assert_eq!(unsafe { CGEventGetFlags(ev.as_mut_ptr()) }, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn background_drag_never_uses_an_intermediate_drop_point() {
+        let fence = RevocationFence::new();
+        let _scope = FenceScope::install(&fence);
+        let target = MouseTarget {
+            pid: 0x7fff_fff0,
+            window_id: 0,
+            win_bounds: Rect { x: 100.0, y: 40.0, width: 400.0, height: 300.0 },
+            mode: DeliveryMode::Background,
+        };
+        drop(take_native_post_locations());
+        let mut pressed =
+            PressedButton::new(&target, K_CG_EVENT_LEFT_MOUSE_UP, K_CG_MOUSE_BUTTON_LEFT, 7, (115.0, 55.0));
+        let endpoint = (280.0, 172.0);
+        let last_input = Mutex::new(None);
+        assert!(matches!(background_drag_motion(&target, &mut pressed, endpoint, 7, &last_input), Ok(false)));
+        assert_eq!(take_native_post_locations(), vec![endpoint]);
+        fence.revoke();
+        drop(pressed);
+        assert_eq!(take_native_post_locations(), vec![endpoint]);
+    }
+}

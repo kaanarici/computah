@@ -1,0 +1,4 @@
+disallowed-methods = [
+  { path = "std::env::var", reason = "read the environment once, at the helper's startup boundary, and pass what it says down" },
+  { path = "std::env::var_os", reason = "read the environment once, at the helper's startup boundary, and pass what it says down" },
+]

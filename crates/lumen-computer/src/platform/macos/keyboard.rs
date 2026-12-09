@@ -1,0 +1,699 @@
+//! macOS background & foreground keyboard injection (`CGEventKeyboardSetUnicodeString`,
+//! virtual keycodes, modifier masks, target-element focus verification, and foreground guardrails).
+
+#![allow(unsafe_code, reason = "isolated macOS CoreGraphics keyboard FFI")]
+
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::protocol::{DeliveryMode, ElementSummary, Rect};
+use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode};
+
+use super::ax::copy_ax_string;
+use super::cf_helpers::optional_spis;
+use super::fence::check_fence;
+use super::ffi::{
+    CGEventCreateKeyboardEvent, CGEventKeyboardSetUnicodeString, CGEventPost, CGEventPostToPid, CGEventSetFlags,
+    CGEventSetIntegerValueField, CfRef, K_CG_EVENT_FLAG_MASK_ALTERNATE, K_CG_EVENT_FLAG_MASK_COMMAND,
+    K_CG_EVENT_FLAG_MASK_CONTROL, K_CG_EVENT_FLAG_MASK_SHIFT, K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, K_CG_EVENT_WINDOW_ID,
+    K_CG_HID_EVENT_TAP,
+};
+use super::focus::{BackgroundFocusScope, MakeKeyState};
+use super::input::{create_synthetic_event_source, post_single_background_click};
+use super::verify::{ensure_background_keyboard_target, ensure_foreground_keyboard_target, recheck_keyboard_recipient};
+
+const UNICODE_CHUNK_UNITS: usize = 20;
+
+#[must_use]
+pub(super) fn background_key_focus_available() -> bool {
+    let spis = optional_spis();
+    spis.cps_get_front_process.is_some() && spis.cps_release_key_focus.is_some()
+}
+
+/// Prepare keyboard delivery to `(pid, window_id)`. Background: enter the focus guard and run
+/// `make_key` FIRST (propagating click failures), then verify the focused element. Foreground:
+/// activate and verify. Either way the PID, exact window, element identity, and fail-closed secure
+/// classification are re-verified after activation, immediately before posting. Hold the returned
+/// focus guard for the whole delivery.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn acquire_keyboard_target(
+    pid: u32,
+    window_id: u64,
+    win_bounds: Rect,
+    mode: DeliveryMode,
+    last_self_input: &Mutex<Option<Instant>>,
+    make_key: &MakeKeyState,
+    target_el: Option<&CfRef>,
+    what: &str,
+) -> Result<Option<BackgroundFocusScope>, ActionEffect> {
+    check_fence()?;
+    if mode == DeliveryMode::Foreground {
+        ensure_foreground_keyboard_target(pid, window_id, target_el, Some((win_bounds, last_self_input)))?;
+        return Ok(None);
+    }
+    if !background_key_focus_available() {
+        return Err(ActionEffect::refused(
+            RefusalCode::BackgroundUnavailable,
+            format!("this macOS build cannot preserve user keyboard focus for background {what}"),
+        ));
+    }
+    let scope = BackgroundFocusScope::enter(pid, window_id, true)?;
+    make_key.make_key_window(pid, window_id, win_bounds, true, |pt, button, count| {
+        post_single_background_click(pid, window_id, win_bounds, pt, button, count, last_self_input)
+    })?;
+    ensure_background_keyboard_target(pid, window_id, target_el, Some((win_bounds, last_self_input)))?;
+    Ok(Some(scope))
+}
+
+/// Re-verify the keyboard target right before a deferred post (e.g. after pasteboard setup).
+pub(super) fn reverify_keyboard_target(
+    pid: u32,
+    window_id: u64,
+    mode: DeliveryMode,
+    target_el: Option<&CfRef>,
+) -> Result<(), ActionEffect> {
+    check_fence()?;
+    match mode {
+        DeliveryMode::Foreground => ensure_foreground_keyboard_target(pid, window_id, target_el, None),
+        DeliveryMode::Background => ensure_background_keyboard_target(pid, window_id, target_el, None),
+    }
+}
+
+/// Build a synthetic keyboard down/up pair isolated from physical HID modifier state, always
+/// stamping `flags` unconditionally (including `0`) and field 41 = self PID.
+fn build_keyboard_event_pair(
+    keycode: u16,
+    flags: u64,
+    unicode: Option<&[u16]>,
+) -> Result<(CfRef, CfRef), ActionEffect> {
+    // SAFETY: Creates keyboard CGEvents from an isolated synthetic source; all handles are `CfRef`-owned.
+    unsafe {
+        let src = create_synthetic_event_source()
+            .ok_or_else(|| ActionEffect::refused(RefusalCode::PermissionDenied, "CGEventSourceCreate failed"))?;
+        let (Some(down), Some(up)) = (
+            CfRef::from_owned(CGEventCreateKeyboardEvent(src.as_mut_ptr(), keycode, 1).cast_const()),
+            CfRef::from_owned(CGEventCreateKeyboardEvent(src.as_mut_ptr(), keycode, 0).cast_const()),
+        ) else {
+            return Err(ActionEffect::refused(RefusalCode::InvalidAction, "CGEventCreateKeyboardEvent failed"));
+        };
+        for ev in [&down, &up] {
+            if let Some(chunk) = unicode {
+                CGEventKeyboardSetUnicodeString(ev.as_mut_ptr(), chunk.len(), chunk.as_ptr());
+            }
+            // Always stamp flags unconditionally (including `0`) so physically held modifiers in
+            // another app can never leak onto zero-modifier synthetic keystrokes.
+            CGEventSetFlags(ev.as_mut_ptr(), flags);
+            CGEventSetIntegerValueField(
+                ev.as_mut_ptr(),
+                K_CG_EVENT_SOURCE_UNIX_PROCESS_ID,
+                i64::from(std::process::id()),
+            );
+        }
+        Ok((down, up))
+    }
+}
+
+/// Post a keyboard down/up pair stamped with field 41 = self PID (and field 51 = `window_id` in
+/// background mode so AppKit/GTK3 always resolves `[nsevent window]` cleanly). The fence is checked
+/// before the key-down; once it is posted the matching key-up is always sent.
+pub(super) fn post_key_pair(
+    pid: u32,
+    window_id: u64,
+    mode: DeliveryMode,
+    keycode: u16,
+    flags: u64,
+    unicode: Option<&[u16]>,
+) -> Result<(), ActionEffect> {
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        return Err(ActionEffect::refused(RefusalCode::InvalidAction, "invalid pid"));
+    };
+    let (down, up) = build_keyboard_event_pair(keycode, flags, unicode)?;
+    check_fence()?;
+    super::foreground::record_self_input();
+    let wid_i64 = i64::try_from(window_id).unwrap_or(0);
+    // SAFETY: `down`/`up` are owned live CGEventRefs.
+    unsafe {
+        for ev in [&down, &up] {
+            if mode == DeliveryMode::Background {
+                CGEventSetIntegerValueField(ev.as_mut_ptr(), K_CG_EVENT_WINDOW_ID, wid_i64);
+                CGEventPostToPid(pid_i32, ev.as_mut_ptr());
+            } else {
+                CGEventPost(K_CG_HID_EVENT_TAP, ev.as_mut_ptr());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TextSegment {
+    Ascii(String),
+    Unicode(Vec<u16>),
+    ControlKey(u16),
+}
+
+/// Map a printable ASCII character (`0x20..=0x7E`) to its US-ANSI macOS virtual keycode and
+/// shift flag so GTK3/Quartz, Qt, cross-platform toolkits, and Cocoa all receive real
+/// hardware keycodes alongside the Unicode string instead of hardcoded `keycode = 0` (`kVK_ANSI_A`).
+fn macos_ascii_key(ch: char) -> Option<(u16, u64)> {
+    let shift = K_CG_EVENT_FLAG_MASK_SHIFT;
+    let mapped = match ch {
+        'a' => (0, 0),
+        'A' => (0, shift),
+        's' => (1, 0),
+        'S' => (1, shift),
+        'd' => (2, 0),
+        'D' => (2, shift),
+        'f' => (3, 0),
+        'F' => (3, shift),
+        'h' => (4, 0),
+        'H' => (4, shift),
+        'g' => (5, 0),
+        'G' => (5, shift),
+        'z' => (6, 0),
+        'Z' => (6, shift),
+        'x' => (7, 0),
+        'X' => (7, shift),
+        'c' => (8, 0),
+        'C' => (8, shift),
+        'v' => (9, 0),
+        'V' => (9, shift),
+        'b' => (11, 0),
+        'B' => (11, shift),
+        'q' => (12, 0),
+        'Q' => (12, shift),
+        'w' => (13, 0),
+        'W' => (13, shift),
+        'e' => (14, 0),
+        'E' => (14, shift),
+        'r' => (15, 0),
+        'R' => (15, shift),
+        'y' => (16, 0),
+        'Y' => (16, shift),
+        't' => (17, 0),
+        'T' => (17, shift),
+        '1' => (18, 0),
+        '!' => (18, shift),
+        '2' => (19, 0),
+        '@' => (19, shift),
+        '3' => (20, 0),
+        '#' => (20, shift),
+        '4' => (21, 0),
+        '$' => (21, shift),
+        '6' => (22, 0),
+        '^' => (22, shift),
+        '5' => (23, 0),
+        '%' => (23, shift),
+        '=' => (24, 0),
+        '+' => (24, shift),
+        '9' => (25, 0),
+        '(' => (25, shift),
+        '7' => (26, 0),
+        '&' => (26, shift),
+        '-' => (27, 0),
+        '_' => (27, shift),
+        '8' => (28, 0),
+        '*' => (28, shift),
+        '0' => (29, 0),
+        ')' => (29, shift),
+        ']' => (30, 0),
+        '}' => (30, shift),
+        'o' => (31, 0),
+        'O' => (31, shift),
+        'u' => (32, 0),
+        'U' => (32, shift),
+        '[' => (33, 0),
+        '{' => (33, shift),
+        'i' => (34, 0),
+        'I' => (34, shift),
+        'p' => (35, 0),
+        'P' => (35, shift),
+        'l' => (37, 0),
+        'L' => (37, shift),
+        'j' => (38, 0),
+        'J' => (38, shift),
+        '\'' => (39, 0),
+        '"' => (39, shift),
+        'k' => (40, 0),
+        'K' => (40, shift),
+        ';' => (41, 0),
+        ':' => (41, shift),
+        '\\' => (42, 0),
+        '|' => (42, shift),
+        ',' => (43, 0),
+        '<' => (43, shift),
+        '/' => (44, 0),
+        '?' => (44, shift),
+        'n' => (45, 0),
+        'N' => (45, shift),
+        'm' => (46, 0),
+        'M' => (46, shift),
+        '.' => (47, 0),
+        '>' => (47, shift),
+        ' ' => (49, 0),
+        '`' => (50, 0),
+        '~' => (50, shift),
+        _ => return None,
+    };
+    Some(mapped)
+}
+
+/// Split typed text so `\r\n`, `\r`, `\n` become real Return (`36`) key events, `\t` becomes a
+/// real Tab (`48`) key event, printable ASCII runs use real ANSI virtual keycodes + shift flags,
+/// and non-ASCII characters use Unicode string injection.
+fn split_text_segments(text: &str) -> Vec<TextSegment> {
+    let mut out = Vec::new();
+    let mut ascii_buf = String::new();
+    let mut uni_buf: Vec<u16> = Vec::new();
+    let flush = |out: &mut Vec<TextSegment>, ascii: &mut String, uni: &mut Vec<u16>| {
+        if !ascii.is_empty() {
+            out.push(TextSegment::Ascii(std::mem::take(ascii)));
+        }
+        if !uni.is_empty() {
+            out.push(TextSegment::Unicode(std::mem::take(uni)));
+        }
+    };
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let keycode = match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                Some(36u16)
+            }
+            '\n' => Some(36u16),
+            '\t' => Some(48u16),
+            _ => None,
+        };
+        if let Some(kc) = keycode {
+            flush(&mut out, &mut ascii_buf, &mut uni_buf);
+            out.push(TextSegment::ControlKey(kc));
+        } else if macos_ascii_key(ch).is_some() {
+            if !uni_buf.is_empty() {
+                out.push(TextSegment::Unicode(std::mem::take(&mut uni_buf)));
+            }
+            ascii_buf.push(ch);
+        } else {
+            if !ascii_buf.is_empty() {
+                out.push(TextSegment::Ascii(std::mem::take(&mut ascii_buf)));
+            }
+            let mut tmp = [0u16; 2];
+            uni_buf.extend_from_slice(ch.encode_utf16(&mut tmp));
+        }
+    }
+    flush(&mut out, &mut ascii_buf, &mut uni_buf);
+    out
+}
+
+/// Require strict `AXFocusedUIElement` identity match only before the very first keystroke.
+/// Once characters have been delivered (or navigation moved focus), apps such as spreadsheets,
+/// tables, and comboboxes routinely replace the outer cell/field with a freshly created inline
+/// editor inside the same window; subsequent chunk rechecks still enforce fence, PID, window,
+/// and live non-secure/non-sensitive verification on the active `AXFocusedUIElement`.
+#[must_use]
+fn should_pin_chunk_target(navigated: bool, delivered: u32) -> bool {
+    !navigated && delivered == 0
+}
+
+/// Deliver ASCII hardware-keycode text, Unicode text, and control keys onto an already-acquired
+/// and verified keyboard target. Caller must hold any active `BackgroundFocusScope` across the call.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn post_unicode_text_acquired(
+    pid: u32,
+    window_id: u64,
+    text: &str,
+    mode: DeliveryMode,
+    last_self_input: &Mutex<Option<Instant>>,
+    readback_target: Option<(&CfRef, &ElementSummary)>,
+) -> ActionEffect {
+    let segments = split_text_segments(text);
+    if segments.is_empty() {
+        return ActionEffect::suspected_noop("type_text received empty string");
+    }
+    let total_units: u32 = segments
+        .iter()
+        .map(|s| match s {
+            TextSegment::Ascii(a) => u32::try_from(a.len()).unwrap_or(u32::MAX),
+            TextSegment::Unicode(u) => u32::try_from(u.len()).unwrap_or(u32::MAX),
+            TextSegment::ControlKey(_) => 1,
+        })
+        .fold(0u32, u32::saturating_add);
+    let target_el = readback_target.map(|(el, _)| el);
+    let before_val = readback_target.and_then(|(el, _)| copy_ax_string(el.as_ptr(), "AXValue"));
+    let mut delivered: u32 = 0;
+    let mut stopped: Option<ActionEffect> = None;
+    let mut navigated = false;
+    let background = mode == DeliveryMode::Background;
+    'outer: for seg in &segments {
+        match seg {
+            TextSegment::Ascii(ascii) => {
+                for chunk in ascii.as_bytes().chunks(UNICODE_CHUNK_UNITS) {
+                    let check_target = if should_pin_chunk_target(navigated, delivered) { target_el } else { None };
+                    if let Err(eff) = recheck_keyboard_recipient(pid, window_id, background, check_target) {
+                        stopped = Some(eff);
+                        break 'outer;
+                    }
+                    for &byte in chunk {
+                        let ch = char::from(byte);
+                        let (keycode, flags) = macos_ascii_key(ch).unwrap_or((0, 0));
+                        let unit = [u16::from(byte)];
+                        if let Err(eff) = post_key_pair(pid, window_id, mode, keycode, flags, Some(&unit)) {
+                            stopped = Some(eff);
+                            break 'outer;
+                        }
+                        delivered = delivered.saturating_add(1);
+                        // Pace consecutive keystrokes slightly so async IPC renderers (WKWebView,
+                        // Electron, GTK3, VCL) process characters in order without dropping or
+                        // reordering key events.
+                        thread::sleep(Duration::from_millis(3));
+                    }
+                }
+            }
+            TextSegment::Unicode(units) => {
+                for chunk in units.chunks(UNICODE_CHUNK_UNITS) {
+                    let check_target = if should_pin_chunk_target(navigated, delivered) { target_el } else { None };
+                    let posted = recheck_keyboard_recipient(pid, window_id, background, check_target)
+                        .and_then(|()| post_key_pair(pid, window_id, mode, 0, 0, Some(chunk)));
+                    if let Err(eff) = posted {
+                        stopped = Some(eff);
+                        break 'outer;
+                    }
+                    delivered = delivered.saturating_add(u32::try_from(chunk.len()).unwrap_or(0));
+                }
+            }
+            TextSegment::ControlKey(keycode) => {
+                let check_target = if should_pin_chunk_target(navigated, delivered) { target_el } else { None };
+                let posted = recheck_keyboard_recipient(pid, window_id, background, check_target)
+                    .and_then(|()| post_key_pair(pid, window_id, mode, *keycode, 0, None));
+                if let Err(eff) = posted {
+                    stopped = Some(eff);
+                    break 'outer;
+                }
+                delivered = delivered.saturating_add(1);
+                navigated = true;
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+    if let Ok(mut guard) = last_self_input.lock() {
+        *guard = Some(Instant::now());
+    }
+
+    if delivered > 0 && delivered < total_units {
+        let why = stopped.map_or_else(String::new, |e| format!(" ({e:?})"));
+        return ActionEffect::partial(
+            delivered,
+            format!("delivered {delivered} of {total_units} UTF-16 code units{why}"),
+        )
+        .unwrap_or_else(|_| ActionEffect::unverifiable("partial text delivery"));
+    }
+    if let Some(eff) = stopped {
+        return eff;
+    }
+    if let Some((el, summary)) = readback_target {
+        thread::sleep(Duration::from_millis(20));
+        let after_val = copy_ax_string(el.as_ptr(), "AXValue");
+        return match (before_val, after_val) {
+            (Some(before), Some(after)) if after == before && !navigated => {
+                ActionEffect::suspected_noop("AXValue did not change after typing")
+            }
+            (Some(before), Some(after)) if after.contains(text) && after.len() >= before.len() + text.len() => {
+                ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                    element_id: summary.element_id,
+                    observed_value: after,
+                    expected_value: Some(text.to_string()),
+                })
+            }
+            (None, Some(after)) if after == text => ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                element_id: summary.element_id,
+                observed_value: after,
+                expected_value: Some(text.to_string()),
+            }),
+            (_, Some(after)) => ActionEffect::unverifiable(format!(
+                "delivered {delivered} UTF-16 code units; read-back value was \"{after}\""
+            )),
+            (_, None) => ActionEffect::unverifiable(format!("delivered {delivered} UTF-16 code units")),
+        };
+    }
+    ActionEffect::unverifiable(format!("delivered {delivered} UTF-16 code units"))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn post_unicode_text(
+    pid: u32,
+    window_id: u64,
+    win_bounds: Rect,
+    text: &str,
+    mode: DeliveryMode,
+    last_self_input: &Mutex<Option<Instant>>,
+    make_key: &MakeKeyState,
+    readback_target: Option<(&CfRef, &ElementSummary)>,
+) -> ActionEffect {
+    if text.is_empty() {
+        return ActionEffect::suspected_noop("type_text received empty string");
+    }
+    let target_el = readback_target.map(|(el, _)| el);
+    let _target =
+        match acquire_keyboard_target(pid, window_id, win_bounds, mode, last_self_input, make_key, target_el, "typing")
+        {
+            Ok(t) => t,
+            Err(eff) => return eff,
+        };
+    post_unicode_text_acquired(pid, window_id, text, mode, last_self_input, readback_target)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn post_key_chord(
+    pid: u32,
+    window_id: u64,
+    win_bounds: Rect,
+    normalized: &str,
+    mode: DeliveryMode,
+    last_self_input: &Mutex<Option<Instant>>,
+    make_key: &MakeKeyState,
+    target_el: Option<&CfRef>,
+) -> ActionEffect {
+    let parts: Vec<&str> = normalized.split('+').collect();
+    let Some((key, mods)) = parts.split_last() else {
+        return ActionEffect::refused(RefusalCode::InvalidAction, "empty key chord");
+    };
+    let Some(keycode) = macos_virtual_keycode(key) else {
+        return ActionEffect::refused(RefusalCode::InvalidAction, format!("no macOS virtual keycode for \"{key}\""));
+    };
+    let mod_strings: Vec<String> = mods.iter().map(|s| (*s).to_string()).collect();
+    let flags = modifiers_to_cg_flags(&mod_strings);
+    let _target = match acquire_keyboard_target(
+        pid,
+        window_id,
+        win_bounds,
+        mode,
+        last_self_input,
+        make_key,
+        target_el,
+        "key chords",
+    ) {
+        Ok(t) => t,
+        Err(eff) => return eff,
+    };
+    if let Err(eff) = post_key_pair(pid, window_id, mode, keycode, flags, None) {
+        return eff;
+    }
+    if let Ok(mut guard) = last_self_input.lock() {
+        *guard = Some(Instant::now());
+    }
+    ActionEffect::unverifiable(format!("key chord \"{normalized}\" delivered"))
+}
+
+#[must_use]
+pub(super) fn modifiers_to_cg_flags(mods: &[String]) -> u64 {
+    let mut flags = 0u64;
+    for m in mods {
+        match m.to_ascii_lowercase().as_str() {
+            "shift" | "shift_l" | "shift_r" => flags |= K_CG_EVENT_FLAG_MASK_SHIFT,
+            "ctrl" | "control" | "control_l" | "control_r" => flags |= K_CG_EVENT_FLAG_MASK_CONTROL,
+            "alt" | "option" | "alt_l" | "alt_r" => flags |= K_CG_EVENT_FLAG_MASK_ALTERNATE,
+            "cmd" | "command" | "meta" | "super" | "super_l" | "super_r" => {
+                flags |= K_CG_EVENT_FLAG_MASK_COMMAND;
+            }
+            _ => {}
+        }
+    }
+    flags
+}
+
+fn macos_virtual_keycode(key: &str) -> Option<u16> {
+    let code = match key {
+        "a" => 0,
+        "s" => 1,
+        "d" => 2,
+        "f" => 3,
+        "h" => 4,
+        "g" => 5,
+        "z" => 6,
+        "x" => 7,
+        "c" => 8,
+        "v" => 9,
+        "b" => 11,
+        "q" => 12,
+        "w" => 13,
+        "e" => 14,
+        "r" => 15,
+        "y" => 16,
+        "t" => 17,
+        "1" => 18,
+        "2" => 19,
+        "3" => 20,
+        "4" => 21,
+        "6" => 22,
+        "5" => 23,
+        "=" => 24,
+        "9" => 25,
+        "7" => 26,
+        "-" => 27,
+        "8" => 28,
+        "0" => 29,
+        "]" => 30,
+        "o" => 31,
+        "u" => 32,
+        "[" => 33,
+        "i" => 34,
+        "p" => 35,
+        "return" => 36,
+        "l" => 37,
+        "j" => 38,
+        "'" => 39,
+        "k" => 40,
+        ";" => 41,
+        "\\" => 42,
+        "," => 43,
+        "/" => 44,
+        "n" => 45,
+        "m" => 46,
+        "." => 47,
+        "tab" => 48,
+        "space" => 49,
+        "`" => 50,
+        "backspace" => 51,
+        "escape" => 53,
+        "f5" => 96,
+        "f6" => 97,
+        "f7" => 98,
+        "f3" => 99,
+        "f8" => 100,
+        "f9" => 101,
+        "f11" => 103,
+        "f10" => 109,
+        "f12" => 111,
+        "home" => 115,
+        "pageup" => 116,
+        "delete" => 117,
+        "f4" => 118,
+        "end" => 119,
+        "f2" => 120,
+        "pagedown" => 121,
+        "f1" => 122,
+        "left" => 123,
+        "right" => 124,
+        "down" => 125,
+        "up" => 126,
+        _ => return None,
+    };
+    Some(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ffi::{
+        CGEventRef, K_CG_EVENT_FLAG_MASK_ALTERNATE, K_CG_EVENT_FLAG_MASK_COMMAND, K_CG_EVENT_FLAG_MASK_CONTROL,
+        K_CG_EVENT_FLAG_MASK_SHIFT,
+    };
+    use super::{TextSegment, build_keyboard_event_pair, macos_ascii_key, macos_virtual_keycode, split_text_segments};
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventGetFlags(event: CGEventRef) -> u64;
+    }
+
+    const MODIFIER_MASK: u64 = K_CG_EVENT_FLAG_MASK_SHIFT
+        | K_CG_EVENT_FLAG_MASK_CONTROL
+        | K_CG_EVENT_FLAG_MASK_ALTERNATE
+        | K_CG_EVENT_FLAG_MASK_COMMAND;
+
+    #[test]
+    fn keyboard_events_unconditionally_stamp_zero_and_explicit_modifier_flags() -> Result<(), String> {
+        let (down_zero, up_zero) = build_keyboard_event_pair(13, 0, None).map_err(|e| format!("{e:?}"))?;
+        for ev in [&down_zero, &up_zero] {
+            // SAFETY: `ev` is a live owned CGEventRef.
+            let got = unsafe { CGEventGetFlags(ev.as_mut_ptr()) };
+            assert_eq!(got & MODIFIER_MASK, 0, "zero-modifier key event must not inherit physical modifiers");
+            assert_eq!(got, 0, "CGEventSetFlags(ev, 0) must clear flags explicitly");
+        }
+
+        let explicit = K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_MASK_SHIFT;
+        let (down_mod, up_mod) = build_keyboard_event_pair(8, explicit, None).map_err(|e| format!("{e:?}"))?;
+        for ev in [&down_mod, &up_mod] {
+            // SAFETY: `ev` is a live owned CGEventRef.
+            let got = unsafe { CGEventGetFlags(ev.as_mut_ptr()) };
+            assert_eq!(got & MODIFIER_MASK, explicit, "explicit requested modifiers must be preserved");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn punctuation_virtual_keycodes_are_mapped() {
+        assert_eq!(macos_virtual_keycode(","), Some(43));
+        assert_eq!(macos_virtual_keycode("."), Some(47));
+        assert_eq!(macos_virtual_keycode("/"), Some(44));
+        assert_eq!(macos_virtual_keycode("-"), Some(27));
+        assert_eq!(macos_virtual_keycode("="), Some(24));
+        assert_eq!(macos_virtual_keycode("["), Some(33));
+        assert_eq!(macos_virtual_keycode("]"), Some(30));
+        assert_eq!(macos_virtual_keycode("\\"), Some(42));
+        assert_eq!(macos_virtual_keycode(";"), Some(41));
+        assert_eq!(macos_virtual_keycode("'"), Some(39));
+        assert_eq!(macos_virtual_keycode("`"), Some(50));
+    }
+
+    #[test]
+    fn text_segments_split_ascii_unicode_and_control_keys() {
+        let segs = split_text_segments("a\nb\r\nc\td—é");
+        assert_eq!(
+            segs,
+            vec![
+                TextSegment::Ascii("a".to_string()),
+                TextSegment::ControlKey(36),
+                TextSegment::Ascii("b".to_string()),
+                TextSegment::ControlKey(36),
+                TextSegment::Ascii("c".to_string()),
+                TextSegment::ControlKey(48),
+                TextSegment::Ascii("d".to_string()),
+                TextSegment::Unicode("—é".encode_utf16().collect()),
+            ]
+        );
+    }
+
+    #[test]
+    fn all_printable_ascii_chars_map_to_real_ansi_keycodes() {
+        for b in 0x20u8..=0x7eu8 {
+            let ch = char::from(b);
+            let mapped = macos_ascii_key(ch);
+            assert!(mapped.is_some(), "missing ANSI keycode for ASCII char {ch:?} (0x{b:02x})");
+        }
+        assert_eq!(macos_ascii_key('y'), Some((16, 0)));
+        assert_eq!(macos_ascii_key('Y'), Some((16, K_CG_EVENT_FLAG_MASK_SHIFT)));
+        assert_eq!(macos_ascii_key('*'), Some((28, K_CG_EVENT_FLAG_MASK_SHIFT)));
+        assert_eq!(macos_ascii_key(' '), Some((49, 0)));
+        assert_eq!(macos_ascii_key('é'), None);
+    }
+
+    #[test]
+    fn chunk_target_pinning_relaxes_after_first_keystroke_or_navigation() {
+        assert!(super::should_pin_chunk_target(false, 0));
+        assert!(!super::should_pin_chunk_target(false, 1));
+        assert!(!super::should_pin_chunk_target(false, 20));
+        assert!(!super::should_pin_chunk_target(true, 0));
+        assert!(!super::should_pin_chunk_target(true, 20));
+    }
+}

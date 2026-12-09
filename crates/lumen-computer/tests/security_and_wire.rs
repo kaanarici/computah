@@ -1,0 +1,278 @@
+//! Security guardrails, foreground Escape fencing, and full NDJSON stdio wire tests.
+
+mod common;
+
+use std::io::Cursor;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use lumen_computer::lease::{MemoryJournal, NonReplayableJournal};
+use lumen_computer::{
+    ActRequest, ActionKind, ActionTarget, ComputerEngine, DeliveryMode, ElementTarget, EndForegroundRequest,
+    ForegroundRequest, HealthReport, KeepaliveRequest, MouseButton, NdjsonServer, ObserveRequest, ObserveResponse,
+    PROTOCOL_VERSION, RefusalCode, ServerMessage, ShutdownResponse, StartRequest, SurfaceDriver, TreeOutputMode,
+    WindowOperation,
+};
+
+use common::{HarnessDriver, start_and_observe};
+
+#[test]
+fn security_guards_block_apps_passwords_secure_input_lock_chords_and_titlebar() -> Result<(), String> {
+    let driver = HarnessDriver::new();
+    let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+
+    for blocked_id in ["com.1password.1password", "app.lumen.desktop"] {
+        let err = engine
+            .start(&StartRequest {
+                session_id: "s".to_string(),
+                app_id: Some(blocked_id.to_string()),
+                pid: None,
+                window_id: None,
+                permission_fingerprint: "fp".to_string(),
+                delivery_mode: DeliveryMode::Background,
+                reset_user_stop: false,
+                launch_if_closed: false,
+            })
+            .err();
+        assert_eq!(err.and_then(|e| e.refusal), Some(RefusalCode::BlockedApp));
+    }
+
+    let (lease_id, _, snap_id, target) = start_and_observe(&engine)?;
+    let obs = engine
+        .observe(&ObserveRequest { lease_id: lease_id.clone(), include_screenshot: true, ..ObserveRequest::default() })
+        .map_err(|e| e.message)?;
+    let pw = obs.elements.iter().find(|e| e.element_id == 3).ok_or_else(|| "missing password element".to_string())?;
+    let cvv = obs.elements.iter().find(|e| e.element_id == 4).ok_or_else(|| "missing cvv element".to_string())?;
+
+    let r_pw = engine.act(&ActRequest {
+        lease_id: lease_id.clone(),
+        snapshot_id: obs.snapshot_id.clone(),
+        generation: None,
+        permission_fingerprint: None,
+        delivery_mode: None,
+        tool_call_id: None,
+        kind: ActionKind::SetValue {
+            target: ElementTarget { element_id: pw.element_id, element_token: pw.element_token.clone() },
+            value: "secret".to_string(),
+        },
+    });
+    assert_eq!(r_pw.effect.refusal_code(), Some(RefusalCode::PasswordField));
+
+    let r_cvv = engine.act(&ActRequest {
+        lease_id: lease_id.clone(),
+        snapshot_id: obs.snapshot_id.clone(),
+        generation: None,
+        permission_fingerprint: None,
+        delivery_mode: None,
+        tool_call_id: None,
+        kind: ActionKind::SetValue {
+            target: ElementTarget { element_id: cvv.element_id, element_token: cvv.element_token.clone() },
+            value: "999".to_string(),
+        },
+    });
+    assert_eq!(r_cvv.effect.refusal_code(), Some(RefusalCode::SensitiveField));
+
+    let r_chord = engine.act(&ActRequest {
+        lease_id: lease_id.clone(),
+        snapshot_id: obs.snapshot_id.clone(),
+        generation: None,
+        permission_fingerprint: None,
+        delivery_mode: None,
+        tool_call_id: None,
+        kind: ActionKind::PressKey { chord: "Super_L+q".to_string(), target: None },
+    });
+    assert_eq!(r_chord.effect.refusal_code(), Some(RefusalCode::BlockedKeyChord));
+
+    // Background traffic-light region (dx=40 < 78, dy=8 < 28) is refused with TitleBarClick.
+    let r_tb = engine.act(&ActRequest {
+        lease_id: lease_id.clone(),
+        snapshot_id: obs.snapshot_id.clone(),
+        generation: None,
+        permission_fingerprint: None,
+        delivery_mode: None,
+        tool_call_id: None,
+        kind: ActionKind::Click {
+            target: ActionTarget::Point { x: 20.0, y: 4.0 },
+            button: MouseButton::Left,
+            click_count: 1,
+            modifiers: Vec::new(),
+        },
+    });
+    assert_eq!(r_tb.effect.refusal_code(), Some(RefusalCode::TitleBarClick));
+
+    let r_fg = engine.act(&ActRequest {
+        lease_id: lease_id.clone(),
+        snapshot_id: obs.snapshot_id.clone(),
+        generation: None,
+        permission_fingerprint: None,
+        delivery_mode: Some(DeliveryMode::Foreground),
+        tool_call_id: None,
+        kind: ActionKind::SetValue { target: target.clone(), value: "fg".to_string() },
+    });
+    assert_eq!(r_fg.effect.refusal_code(), Some(RefusalCode::ForegroundBusy));
+
+    if let Ok(mut p) = driver.perms.lock() {
+        p.secure_input_active = true;
+    }
+    let r_sec = engine.act(&ActRequest {
+        lease_id: lease_id.clone(),
+        snapshot_id: obs.snapshot_id.clone(),
+        generation: None,
+        permission_fingerprint: None,
+        delivery_mode: None,
+        tool_call_id: None,
+        kind: ActionKind::SetValue { target: target.clone(), value: "x".to_string() },
+    });
+    assert_eq!(r_sec.effect.refusal_code(), Some(RefusalCode::SecureInput));
+
+    if let Ok(mut p) = driver.perms.lock() {
+        p.secure_input_active = false;
+        p.screen_locked = true;
+    }
+    let r_lock = engine.act(&ActRequest {
+        lease_id: lease_id.clone(),
+        snapshot_id: obs.snapshot_id.clone(),
+        generation: None,
+        permission_fingerprint: None,
+        delivery_mode: None,
+        tool_call_id: None,
+        kind: ActionKind::SetValue { target: target.clone(), value: "x".to_string() },
+    });
+    assert_eq!(r_lock.effect.refusal_code(), Some(RefusalCode::ScreenLocked));
+
+    if let Ok(mut p) = driver.perms.lock() {
+        p.screen_locked = false;
+    }
+    driver.identity_valid.store(false, Ordering::SeqCst);
+    let r_id = engine.act(&ActRequest {
+        lease_id: lease_id.clone(),
+        snapshot_id: obs.snapshot_id,
+        generation: None,
+        permission_fingerprint: None,
+        delivery_mode: None,
+        tool_call_id: None,
+        kind: ActionKind::SetValue { target, value: "x".to_string() },
+    });
+    assert_eq!(r_id.effect.refusal_code(), Some(RefusalCode::AppIdentityChanged));
+    assert_eq!(driver.dispatched(), 0);
+
+    driver.identity_valid.store(true, Ordering::SeqCst);
+    let fg = engine
+        .foreground(&ForegroundRequest {
+            lease_id: lease_id.clone(),
+            reason: "canvas drag".to_string(),
+            max_duration_ms: None,
+        })
+        .map_err(|e| e.message)?;
+    assert!(fg.active);
+    assert_eq!(driver.foreground_entries.load(Ordering::SeqCst), 1);
+
+    let end_fg = engine
+        .end_foreground(&EndForegroundRequest {
+            lease_id: lease_id.clone(),
+            foreground_id: Some(fg.foreground_id),
+            reason: None,
+        })
+        .map_err(|e| e.message)?;
+    assert!(end_fg.ended);
+    assert_eq!(driver.foreground_exits.load(Ordering::SeqCst), 1);
+
+    let ka = engine
+        .keepalive(&KeepaliveRequest {
+            lease_id: lease_id.clone(),
+            generation: None,
+            permission_fingerprint: Some("fp-v1".to_string()),
+        })
+        .map_err(|e| e.message)?;
+    assert!(ka.alive);
+
+    driver.escape_pressed.store(true, Ordering::SeqCst);
+    let r_esc = engine.act(&ActRequest {
+        lease_id,
+        snapshot_id: snap_id,
+        generation: None,
+        permission_fingerprint: None,
+        delivery_mode: None,
+        tool_call_id: None,
+        kind: ActionKind::WindowOp { operation: WindowOperation::Raise },
+    });
+    assert_eq!(r_esc.effect.refusal_code(), Some(RefusalCode::LeaseRevoked));
+    assert_eq!(driver.dispatched(), 0);
+    Ok(())
+}
+
+#[test]
+fn ndjson_stdio_protocol_round_trip_all_commands() -> Result<(), String> {
+    let driver = HarnessDriver::new();
+    let journal = Arc::new(MemoryJournal::default());
+    let engine = ComputerEngine::new(
+        Arc::clone(&driver) as Arc<dyn SurfaceDriver>,
+        Arc::clone(&journal) as Arc<dyn NonReplayableJournal>,
+    );
+    let server = NdjsonServer::new(engine);
+
+    let (health_msg, _) = server.handle_line(r#"{"request_id":"req-0","method":"health","params":{}}"#);
+    if let ServerMessage::Result { request_id, ok: true, result: Some(v), .. } = health_msg {
+        assert_eq!(request_id, "req-0");
+        let h: HealthReport = serde_json::from_value(v).map_err(|e| e.to_string())?;
+        assert!(h.ok && h.protocol_version == PROTOCOL_VERSION);
+    } else {
+        return Err("expected ok health result".to_string());
+    }
+
+    let (start_msg, _) = server.handle_line(
+        r#"{"request_id":"req-start","method":"start","params":{"session_id":"s1","app_id":"com.example.notes","window_id":42}}"#,
+    );
+    let lease_id = match start_msg {
+        ServerMessage::Result { ok: true, result: Some(v), .. } => {
+            v.get("lease_id").and_then(|x| x.as_str()).ok_or_else(|| "missing lease_id".to_string())?.to_string()
+        }
+        other => return Err(format!("unexpected start response: {other:?}")),
+    };
+
+    let input = format!(
+        concat!(
+            "{{\"request_id\":\"req-1\",\"method\":\"status\",\"params\":{{}}}}\n",
+            "{{\"request_id\":\"req-2\",\"method\":\"apps\",\"params\":{{}}}}\n",
+            "{{\"request_id\":\"req-3\",\"method\":\"windows\",\"params\":{{\"pid\":5001}}}}\n",
+            "{{\"request_id\":\"req-4\",\"method\":\"observe\",\"params\":{{\"lease_id\":\"{lid}\"}}}}\n",
+            "{{\"request_id\":\"req-5\",\"method\":\"observe\",\"params\":{{\"lease_id\":\"{lid}\"}}}}\n",
+            "{{\"request_id\":\"req-6\",\"method\":\"preview\",\"params\":{{\"lease_id\":\"{lid}\"}}}}\n",
+            "{{\"request_id\":\"req-7\",\"method\":\"keepalive\",\"params\":{{\"lease_id\":\"{lid}\"}}}}\n",
+            "{{\"request_id\":\"req-8\",\"method\":\"unknown_op\",\"params\":{{}}}}\n",
+            "not-valid-json\n",
+            "{{\"request_id\":\"req-9\",\"method\":\"shutdown\",\"params\":{{}}}}\n"
+        ),
+        lid = lease_id
+    );
+
+    let mut out = Vec::new();
+    server.run_stdio(Cursor::new(input.as_bytes()), &mut out).map_err(|e| e.to_string())?;
+    let text = String::from_utf8(out).map_err(|e| e.to_string())?;
+    let msgs: Vec<ServerMessage> = text
+        .lines()
+        .map(|l| serde_json::from_str::<ServerMessage>(l).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    assert_eq!(msgs.len(), 10);
+    if let ServerMessage::Result { request_id, ok, result, .. } = &msgs[4] {
+        assert_eq!(request_id, "req-5");
+        assert!(*ok);
+        let obs: ObserveResponse =
+            serde_json::from_value(result.clone().ok_or_else(|| "missing observe result".to_string())?)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(obs.output_mode, TreeOutputMode::Unchanged);
+    } else {
+        return Err("expected Result for observe #2".to_string());
+    }
+    assert!(matches!(msgs[7], ServerMessage::Result { ok: false, .. }));
+    assert!(matches!(msgs[8], ServerMessage::ProtocolError { .. }));
+    if let ServerMessage::Result { request_id, ok: true, result: Some(v), .. } = &msgs[9] {
+        assert_eq!(request_id, "req-9");
+        let sd: ShutdownResponse = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
+        assert!(sd.ok && sd.shutdown);
+    } else {
+        return Err(format!("expected shutdown Result, got {:?}", msgs[9]));
+    }
+    Ok(())
+}

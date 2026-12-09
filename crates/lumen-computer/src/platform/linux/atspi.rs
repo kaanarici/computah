@@ -1,0 +1,1192 @@
+//! AT-SPI2 over cached `zbus::blocking` connections: bounded accessors, live state sets,
+//! `org.a11y.atspi.Cache.GetItems` batching with automatic fallback, cycle-safe deadline-enforced
+//! tree walk, persistent per-window element ID tables, and surface search.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::io::ErrorKind;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use zbus::blocking::Connection;
+use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Type};
+
+use crate::policy::{is_password_node, is_sensitive_field_label, is_text_input_role, plain_label};
+use crate::protocol::{ObserveSurface, Rect};
+use crate::tree::{AxFlags, AxNode};
+
+/// Method timeout for session/system D-Bus queries (lock screen, desktop portals, bus discovery).
+pub(super) const SESSION_DBUS_TIMEOUT: Duration = Duration::from_millis(150);
+/// Method timeout for AT-SPI2 accessibility bus calls.
+pub(super) const ATSPI_DBUS_TIMEOUT: Duration = Duration::from_millis(800);
+/// Cooldown after a failed bus connect so headless containers never thrash on missing sockets.
+const CONNECT_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+/// Maximum number of `Cache.GetItems` entries indexed before falling back to bounded live walking.
+pub const MAX_CACHE_ITEMS: usize = 4_096;
+/// Upper bound on raw serialized `Cache.GetItems` reply body bytes before skipping cache indexing.
+const MAX_CACHE_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// `ATSPI_ROLE_PASSWORD_TEXT` numeric ordinal from `atspi-constants.h`.
+pub const ROLE_PASSWORD_TEXT: u32 = 40;
+
+const REGISTRY_BUS: &str = "org.a11y.atspi.Registry";
+const ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
+const CACHE_PATH: &str = "/org/a11y/atspi/cache";
+const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
+const CACHE_IFACE: &str = "org.a11y.atspi.Cache";
+const NULL_PATH: &str = "/org/a11y/atspi/null";
+const MAX_NODES: usize = 1_500;
+const MAX_DEPTH: usize = 48;
+const MAX_CHILDREN: usize = 256;
+const MAX_SEARCH_NODES: usize = 600;
+pub const MAX_PERSISTENT_IDS_PER_WINDOW: usize = 1_500;
+pub const HARD_MAX_PERSISTENT_IDS_PER_WINDOW: usize = MAX_PERSISTENT_IDS_PER_WINDOW * 2;
+
+/// `AtspiStateType` bit positions from at-spi2-core `atspi-constants.h` (`GetState` packs them into `au`).
+pub mod state {
+    pub const ACTIVE: u32 = 1;
+    pub const CHECKED: u32 = 4;
+    pub const ENABLED: u32 = 8;
+    pub const EXPANDABLE: u32 = 9;
+    pub const EXPANDED: u32 = 10;
+    pub const FOCUSED: u32 = 12;
+    pub const ICONIFIED: u32 = 15;
+    pub const MODAL: u32 = 16;
+    pub const SELECTED: u32 = 23;
+    pub const SENSITIVE: u32 = 24;
+    pub const SHOWING: u32 = 25;
+    pub const STALE: u32 = 27;
+    pub const TRANSIENT: u32 = 28;
+    pub const VISIBLE: u32 = 30;
+    pub const MANAGES_DESCENDANTS: u32 = 31;
+    pub const INDETERMINATE: u32 = 32;
+    pub const CHECKABLE: u32 = 41;
+}
+
+/// Decoded 64-bit AT-SPI2 state set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StateSet(pub u64);
+
+impl StateSet {
+    #[must_use]
+    pub fn from_words(words: &[u32]) -> Self {
+        let lo = words.first().copied().map_or(0, u64::from);
+        let hi = words.get(1).copied().map_or(0, u64::from);
+        Self(lo | (hi << 32))
+    }
+
+    #[must_use]
+    pub fn has(self, bit: u32) -> bool {
+        bit < 64 && self.0 & (1 << bit) != 0
+    }
+
+    /// Tri-state checked value: `None` when mixed/indeterminate or when the node is not checkable.
+    #[must_use]
+    pub fn checked(self, role: &str) -> Option<bool> {
+        if self.has(state::INDETERMINATE) || !(self.has(state::CHECKABLE) || is_checkable_role(role)) {
+            return None;
+        }
+        Some(self.has(state::CHECKED))
+    }
+
+    #[must_use]
+    pub fn expanded(self) -> Option<bool> {
+        self.has(state::EXPANDABLE).then_some(self.has(state::EXPANDED))
+    }
+}
+
+/// AT-SPI2 role names whose primary action toggles a checked state.
+#[must_use]
+pub fn is_checkable_role(role: &str) -> bool {
+    matches!(
+        role.trim().to_ascii_lowercase().as_str(),
+        "check box" | "check menu item" | "radio button" | "radio menu item" | "toggle button" | "switch"
+    )
+}
+
+/// One AT-SPI2 accessible object `(bus name, object path)`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct Obj {
+    pub bus: String,
+    pub path: String,
+}
+
+impl Obj {
+    pub(super) fn new(bus: impl Into<String>, path: impl Into<String>) -> Self {
+        Self { bus: bus.into(), path: path.into() }
+    }
+}
+
+/// Snapshot-retained handle to one walked node.
+#[derive(Clone, Debug)]
+pub(super) struct AtSpiRef {
+    pub obj: Obj,
+    pub is_password: bool,
+    pub supports_action: bool,
+    pub supports_editable: bool,
+}
+
+/// True when a `zbus::Error` represents an ordinary reply timeout (which must NOT evict a healthy
+/// D-Bus connection, though callers like screen-lock checks must still treat it as unverified).
+pub(super) fn is_timeout_error(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::InputOutput(io) => io.kind() == ErrorKind::TimedOut,
+        zbus::Error::MethodError(name, _, _) => {
+            matches!(name.as_str(), "org.freedesktop.DBus.Error.NoReply" | "org.freedesktop.DBus.Error.Timeout")
+        }
+        _ => false,
+    }
+}
+
+/// True when a `zbus::Error` indicates the underlying D-Bus transport/connection actually broke
+/// (distinct from an ordinary reply timeout or remote method error) and should be evicted.
+pub(super) fn is_transport_error(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::InputOutput(io) => io.kind() != ErrorKind::TimedOut,
+        zbus::Error::Handshake(_) | zbus::Error::ExcessData => true,
+        _ => false,
+    }
+}
+
+/// Incremented whenever any AT-SPI2 D-Bus call hits a transport disconnect so cached connections
+/// and discovered AT-SPI2 bus addresses are evicted and rediscovered lazily.
+static A11Y_TRANSPORT_ERR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+struct CachedBusSlot {
+    conn: Option<Connection>,
+    last_failed: Option<Instant>,
+    err_seq: u64,
+    generation: u64,
+}
+
+/// Persistent cached `zbus::blocking::Connection` pool (session, system, and AT-SPI2) with strict
+/// explicit `method_timeout`, lock-free deadline-bounded connect/auth, and lazy reconnect + address
+/// rediscovery on actual transport disconnects.
+pub(super) struct DbusPool {
+    session: Mutex<CachedBusSlot>,
+    session_connecting: Arc<AtomicBool>,
+    system: Mutex<CachedBusSlot>,
+    system_connecting: Arc<AtomicBool>,
+    env_a11y_address: Option<String>,
+    a11y_address: Mutex<Option<String>>,
+    a11y_addr_err_seq: AtomicU64,
+    a11y: Mutex<CachedBusSlot>,
+    a11y_connecting: Arc<AtomicBool>,
+}
+
+/// Run a synchronous D-Bus connect/auth closure on a bounded helper thread so a stalled/wedged bus
+/// socket can never block the caller past `timeout` or hold a pool mutex across I/O.
+fn connect_with_timeout(
+    in_flight: &Arc<AtomicBool>,
+    timeout: Duration,
+    connect: impl FnOnce() -> Result<Connection, String> + Send + 'static,
+) -> Result<Connection, String> {
+    if timeout.is_zero() {
+        return Err("D-Bus connect deadline already elapsed".to_string());
+    }
+    if in_flight.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return Err("D-Bus connection attempt already in flight on a stalled bus".to_string());
+    }
+    let flag = Arc::clone(in_flight);
+    let (tx, rx) = mpsc::sync_channel(1);
+    let spawned = thread::Builder::new().name("lumen-cu-dbus-conn".to_string()).spawn(move || {
+        let res = connect();
+        flag.store(false, Ordering::Release);
+        drop(tx.send(res));
+    });
+    if let Err(err) = spawned {
+        in_flight.store(false, Ordering::Release);
+        return Err(format!("failed to spawn D-Bus connect helper: {err}"));
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(res) => res,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(format!("D-Bus connect/auth timed out after {timeout:?}")),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err("D-Bus connect helper exited unexpectedly".to_string()),
+    }
+}
+
+/// Public helper for unit-testing bounded D-Bus connect/auth deadlines against a stalled socket.
+pub fn probe_dbus_address_bounded(addr: &str, timeout: Duration) -> Result<(), String> {
+    let owned = addr.to_string();
+    let flag = Arc::new(AtomicBool::new(false));
+    connect_with_timeout(&flag, timeout, move || {
+        zbus::blocking::connection::Builder::address(owned.as_str())
+            .map_err(|err| format!("invalid D-Bus address: {err}"))?
+            .method_timeout(timeout)
+            .build()
+            .map_err(|err| format!("failed to connect to D-Bus: {err}"))
+    })
+    .map(|_| ())
+}
+
+impl DbusPool {
+    pub(super) fn new(initial_a11y_address: Option<String>) -> Self {
+        let env_addr = initial_a11y_address.filter(|s| !s.trim().is_empty());
+        Self {
+            session: Mutex::new(CachedBusSlot::default()),
+            session_connecting: Arc::new(AtomicBool::new(false)),
+            system: Mutex::new(CachedBusSlot::default()),
+            system_connecting: Arc::new(AtomicBool::new(false)),
+            env_a11y_address: env_addr.clone(),
+            a11y_address: Mutex::new(env_addr),
+            a11y_addr_err_seq: AtomicU64::new(A11Y_TRANSPORT_ERR_SEQ.load(Ordering::Acquire)),
+            a11y: Mutex::new(CachedBusSlot::default()),
+            a11y_connecting: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn get_or_connect(
+        slot: &Mutex<CachedBusSlot>,
+        in_flight: &Arc<AtomicBool>,
+        current_err_seq: u64,
+        connect_timeout: Duration,
+        connect: impl FnOnce() -> Result<Connection, String> + Send + 'static,
+    ) -> Result<Connection, String> {
+        let start_gen = {
+            let mut guard = slot.lock().map_err(|_| "D-Bus connection cache lock poisoned".to_string())?;
+            if guard.conn.is_some() && guard.err_seq != current_err_seq {
+                guard.conn = None;
+                guard.last_failed = None;
+                guard.generation = guard.generation.wrapping_add(1);
+            }
+            if let Some(conn) = &guard.conn {
+                return Ok(conn.clone());
+            }
+            if let Some(failed_at) = guard.last_failed
+                && failed_at.elapsed() < CONNECT_RETRY_BACKOFF
+            {
+                return Err("D-Bus connection recently failed; backing off".to_string());
+            }
+            guard.generation
+        };
+
+        // Never hold `slot` mutex across synchronous connect/auth I/O.
+        let outcome = connect_with_timeout(in_flight, connect_timeout, connect);
+
+        let mut guard = slot.lock().map_err(|_| "D-Bus connection cache lock poisoned".to_string())?;
+        match outcome {
+            Ok(conn) => {
+                if guard.generation == start_gen && guard.conn.is_none() {
+                    guard.last_failed = None;
+                    guard.err_seq = current_err_seq;
+                    guard.conn = Some(conn.clone());
+                }
+                Ok(conn)
+            }
+            Err(err) => {
+                if guard.generation == start_gen {
+                    guard.last_failed = Some(Instant::now());
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn invalidate(slot: &Mutex<CachedBusSlot>) {
+        if let Ok(mut guard) = slot.lock() {
+            guard.conn = None;
+            guard.last_failed = None;
+            guard.generation = guard.generation.wrapping_add(1);
+        }
+    }
+
+    pub(super) fn session_within(&self, timeout: Duration) -> Result<Connection, String> {
+        Self::get_or_connect(&self.session, &self.session_connecting, 0, timeout, || {
+            zbus::blocking::connection::Builder::session()
+                .map_err(|err| format!("failed to build session D-Bus connection: {err}"))?
+                .method_timeout(SESSION_DBUS_TIMEOUT)
+                .build()
+                .map_err(|err| format!("failed to connect to session D-Bus: {err}"))
+        })
+    }
+
+    pub(super) fn session(&self) -> Result<Connection, String> {
+        self.session_within(SESSION_DBUS_TIMEOUT)
+    }
+
+    pub(super) fn system_within(&self, timeout: Duration) -> Result<Connection, String> {
+        Self::get_or_connect(&self.system, &self.system_connecting, 0, timeout, || {
+            zbus::blocking::connection::Builder::system()
+                .map_err(|err| format!("failed to build system D-Bus connection: {err}"))?
+                .method_timeout(SESSION_DBUS_TIMEOUT)
+                .build()
+                .map_err(|err| format!("failed to connect to system D-Bus: {err}"))
+        })
+    }
+
+    pub(super) fn invalidate_session(&self) {
+        Self::invalidate(&self.session);
+    }
+
+    pub(super) fn invalidate_system(&self) {
+        Self::invalidate(&self.system);
+    }
+
+    fn sync_a11y_disconnect_state(&self) -> u64 {
+        let seq = A11Y_TRANSPORT_ERR_SEQ.load(Ordering::Acquire);
+        if self.a11y_addr_err_seq.swap(seq, Ordering::AcqRel) != seq {
+            // Actual AT-SPI2 transport disconnect: clear cached address so a restarted bus is rediscovered.
+            if let Ok(mut guard) = self.a11y_address.lock() {
+                *guard = None;
+            }
+        }
+        seq
+    }
+
+    /// Resolve and cache the AT-SPI2 bus address via the cached session bus if not already set.
+    pub(super) fn a11y_address(&self) -> Option<String> {
+        let _ = self.sync_a11y_disconnect_state();
+        if let Ok(guard) = self.a11y_address.lock()
+            && let Some(addr) = &*guard
+        {
+            return Some(addr.clone());
+        }
+        let discovered = self.session().ok().and_then(|session| {
+            match session.call_method(Some("org.a11y.Bus"), "/org/a11y/bus", Some("org.a11y.Bus"), "GetAddress", &()) {
+                Ok(reply) => reply.body().deserialize::<String>().ok().filter(|s| !s.trim().is_empty()),
+                Err(err) => {
+                    if is_transport_error(&err) {
+                        self.invalidate_session();
+                    }
+                    None
+                }
+            }
+        });
+        let chosen = discovered.or_else(|| self.env_a11y_address.clone())?;
+        if let Ok(mut guard) = self.a11y_address.lock() {
+            *guard = Some(chosen.clone());
+        }
+        Some(chosen)
+    }
+
+    pub(super) fn has_a11y(&self) -> bool {
+        self.a11y_address().is_some()
+    }
+
+    pub(super) fn a11y(&self) -> Result<Connection, String> {
+        let seq = self.sync_a11y_disconnect_state();
+        let addr = self.a11y_address().ok_or_else(|| "AT-SPI2 accessibility bus is unavailable".to_string())?;
+        let addr_owned = addr.clone();
+        let res = Self::get_or_connect(&self.a11y, &self.a11y_connecting, seq, ATSPI_DBUS_TIMEOUT, move || {
+            zbus::blocking::connection::Builder::address(addr_owned.as_str())
+                .map_err(|err| format!("invalid AT-SPI2 bus address: {err}"))?
+                .method_timeout(ATSPI_DBUS_TIMEOUT)
+                .build()
+                .map_err(|err| format!("failed to connect to AT-SPI2 D-Bus: {err}"))
+        });
+        if res.is_err()
+            && let Ok(mut guard) = self.a11y_address.lock()
+            && guard.as_deref() == Some(addr.as_str())
+        {
+            // Failed to connect to this cached address: allow rediscovery on the next retry.
+            *guard = None;
+        }
+        res
+    }
+}
+
+pub(super) fn call<R: Type + serde::de::DeserializeOwned>(
+    conn: &Connection,
+    o: &Obj,
+    iface: &str,
+    method: &str,
+    body: &(impl serde::Serialize + DynamicType),
+) -> Option<R> {
+    match conn.call_method(Some(o.bus.as_str()), o.path.as_str(), Some(iface), method, body) {
+        Ok(msg) => msg.body().deserialize::<R>().ok(),
+        Err(err) => {
+            if is_transport_error(&err) {
+                A11Y_TRANSPORT_ERR_SEQ.fetch_add(1, Ordering::Release);
+            }
+            None
+        }
+    }
+}
+
+pub(super) fn prop<R: TryFrom<OwnedValue>>(conn: &Connection, o: &Obj, iface: &str, name: &str) -> Option<R> {
+    let value: OwnedValue = call(conn, o, "org.freedesktop.DBus.Properties", "Get", &(iface, name))?;
+    R::try_from(value).ok()
+}
+
+/// Unix PID owning a D-Bus connection (identity is the bus daemon's word, not the app's).
+pub(super) fn bus_pid(conn: &Connection, bus: &str) -> Option<u32> {
+    let daemon = Obj::new("org.freedesktop.DBus", "/org/freedesktop/DBus");
+    call(conn, &daemon, "org.freedesktop.DBus", "GetConnectionUnixProcessID", &(bus,))
+}
+
+pub(super) fn read_proc_exe(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    fs::read_link(format!("/proc/{pid}/exe")).ok().and_then(|p| p.to_str().map(ToString::to_string))
+}
+
+pub(super) fn applications(conn: &Connection) -> Vec<Obj> {
+    children(conn, &Obj::new(REGISTRY_BUS, ROOT_PATH))
+}
+
+pub(super) fn children(conn: &Connection, o: &Obj) -> Vec<Obj> {
+    children_bounded(conn, o).0
+}
+
+/// Returns up to `MAX_CHILDREN` children plus `clipped == true` if the remote list exceeded `MAX_CHILDREN`.
+pub(super) fn children_bounded(conn: &Connection, o: &Obj) -> (Vec<Obj>, bool) {
+    let kids: Vec<(String, OwnedObjectPath)> = call(conn, o, ACCESSIBLE, "GetChildren", &()).unwrap_or_default();
+    let clipped = kids.len() > MAX_CHILDREN;
+    let bounded = kids.into_iter().take(MAX_CHILDREN).map(|(bus, path)| Obj::new(bus, path.as_str())).collect();
+    (bounded, clipped)
+}
+
+pub(super) fn name(conn: &Connection, o: &Obj) -> Option<String> {
+    prop(conn, o, ACCESSIBLE, "Name")
+}
+
+/// Live numeric `AtspiRole` from `GetRole` (`None` when unreachable or failed).
+pub(super) fn role_id(conn: &Connection, o: &Obj) -> Option<u32> {
+    call::<u32>(conn, o, ACCESSIBLE, "GetRole", &())
+}
+
+/// Live role name from `GetRoleName` (`None` when unreachable or failed).
+pub(super) fn try_role_name(conn: &Connection, o: &Obj) -> Option<String> {
+    call::<String>(conn, o, ACCESSIBLE, "GetRoleName", &())
+}
+
+/// Live verified `(numeric_role_id, role_name)` requiring `GetRole` to succeed (never defaults to `"unknown"`).
+pub(super) fn live_role(conn: &Connection, o: &Obj) -> Option<(u32, String)> {
+    let id = role_id(conn, o)?;
+    let name = atspi_role_name(id).map(ToString::to_string).or_else(|| try_role_name(conn, o))?;
+    Some((id, name))
+}
+
+pub(super) fn role_name(conn: &Connection, o: &Obj) -> String {
+    try_role_name(conn, o).unwrap_or_else(|| "unknown".to_string())
+}
+
+pub(super) fn interfaces(conn: &Connection, o: &Obj) -> Vec<String> {
+    call(conn, o, ACCESSIBLE, "GetInterfaces", &()).unwrap_or_default()
+}
+
+pub(super) fn states(conn: &Connection, o: &Obj) -> Option<StateSet> {
+    call::<Vec<u32>>(conn, o, ACCESSIBLE, "GetState", &()).map(|w| StateSet::from_words(&w))
+}
+
+pub(super) fn extents(conn: &Connection, o: &Obj) -> Option<Rect> {
+    // coord_type 0 = ATSPI_COORD_TYPE_SCREEN
+    let (x, y, w, h): (i32, i32, i32, i32) = call(conn, o, "org.a11y.atspi.Component", "GetExtents", &(0u32,))?;
+    Some(Rect { x: f64::from(x), y: f64::from(y), width: f64::from(w.max(0)), height: f64::from(h.max(0)) })
+}
+
+pub(super) fn action_names(conn: &Connection, o: &Obj) -> Vec<String> {
+    let acts: Vec<(String, String, String)> =
+        call(conn, o, "org.a11y.atspi.Action", "GetActions", &()).unwrap_or_default();
+    acts.into_iter().take(16).map(|(n, _, _)| n).collect()
+}
+
+/// X11 window ID hint some toolkits publish in `GetAttributes` (verified against X11 before use).
+pub(super) fn window_id_hint(conn: &Connection, o: &Obj) -> Option<u64> {
+    let attrs: HashMap<String, String> = call(conn, o, ACCESSIBLE, "GetAttributes", &())?;
+    ["x11-window-id", "window-id"].iter().find_map(|key| {
+        let raw = attrs.get(*key)?.trim();
+        raw.strip_prefix("0x")
+            .or_else(|| raw.strip_prefix("0X"))
+            .map_or_else(|| raw.parse::<u64>().ok(), |hex| u64::from_str_radix(hex, 16).ok())
+            .filter(|id| *id != 0)
+    })
+}
+
+/// Top-level AT-SPI2 windows of every application whose bus connection is owned by `pid` (or any).
+pub(super) fn app_windows(conn: &Connection, pid: Option<u32>) -> Vec<(u32, Obj)> {
+    let mut out = Vec::new();
+    for app in applications(conn) {
+        let Some(owner) = bus_pid(conn, &app.bus).filter(|p| *p != 0) else { continue };
+        if pid.is_some_and(|want| want != owner) {
+            continue;
+        }
+        out.extend(children(conn, &app).into_iter().map(|w| (owner, w)));
+    }
+    out
+}
+
+/// Breadth-first search below `root` for the first node whose role is in `roles` and whose state set
+/// carries every bit in `required` (cycle-safe, bounded by node budget and per-call deadline).
+pub(super) fn find_descendant(
+    conn: &Connection,
+    root: &Obj,
+    roles: &[&str],
+    required: &[u32],
+    max_depth: usize,
+    deadline: Instant,
+) -> Option<Obj> {
+    let mut queue = VecDeque::from([(root.clone(), 0usize)]);
+    let mut visited: HashSet<(String, String)> = HashSet::new();
+    let mut budget = MAX_SEARCH_NODES;
+    while let Some((node, depth)) = queue.pop_front() {
+        if budget == 0 || Instant::now() >= deadline {
+            return None;
+        }
+        if !visited.insert((node.bus.clone(), node.path.clone())) {
+            continue;
+        }
+        budget -= 1;
+        let role = role_name(conn, &node);
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let role_ok = roles.is_empty() || roles.contains(&role.as_str());
+        let state_ok = if !role_ok || required.is_empty() {
+            role_ok
+        } else {
+            states(conn, &node).is_some_and(|s| required.iter().all(|bit| s.has(*bit)))
+        };
+        if role_ok && state_ok {
+            return Some(node);
+        }
+        if depth < max_depth && Instant::now() < deadline {
+            for child in children(conn, &node) {
+                if !visited.contains(&(child.bus.clone(), child.path.clone())) {
+                    queue.push_back((child, depth + 1));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Roles and required states identifying each non-window observe surface.
+#[must_use]
+pub fn surface_roles(surface: ObserveSurface) -> (&'static [&'static str], &'static [u32]) {
+    match surface {
+        ObserveSurface::Window => (&[], &[]),
+        ObserveSurface::Focused => (&[], &[state::FOCUSED]),
+        ObserveSurface::Menubar => (&["menu bar"], &[]),
+        ObserveSurface::Menu => (&["menu", "popup menu"], &[state::SHOWING, state::VISIBLE]),
+        ObserveSurface::Sheet => (&["dialog", "file chooser", "color chooser", "font chooser"], &[state::SHOWING]),
+        ObserveSurface::Popover => (&["popover", "popup menu"], &[state::SHOWING, state::VISIBLE]),
+        ObserveSurface::Alert => (&["alert", "dialog"], &[state::SHOWING]),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Persistent per-window element ID table (matches macOS WindowElementIdTable semantics)
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ElementKey {
+    AtSpi { bus: String, path: String },
+    Structural { parent_id: Option<u32>, role: String, index_in_parent: usize },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct IdTableEntry {
+    id: u32,
+    last_seen: u64,
+}
+
+/// Persistent cross-read element identity table per `(pid, window_id)` keyed by stable AT-SPI2
+/// `(bus_name, object_path)` with structural `(parent_id, role, index_in_parent)` fallback.
+/// Prunes stale entries above 1,500 on complete window walks and LRU-evicts past 3,000 entries
+/// while protecting live walk IDs and retained snapshot IDs.
+pub struct WindowElementIdTable {
+    next_id: u32,
+    access_seq: u64,
+    by_key: HashMap<ElementKey, IdTableEntry>,
+}
+
+impl Default for WindowElementIdTable {
+    fn default() -> Self {
+        Self { next_id: 1, access_seq: 0, by_key: HashMap::new() }
+    }
+}
+
+impl WindowElementIdTable {
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.by_key.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.by_key.is_empty()
+    }
+
+    fn key_for(bus: &str, path: &str, parent_id: Option<u32>, role: &str, index_in_parent: usize) -> ElementKey {
+        if !bus.is_empty() && !path.is_empty() && path != NULL_PATH {
+            ElementKey::AtSpi { bus: bus.to_string(), path: path.to_string() }
+        } else {
+            ElementKey::Structural { parent_id, role: role.to_string(), index_in_parent }
+        }
+    }
+
+    /// Return a stable element ID for this node, guaranteeing uniqueness within `used_in_walk`.
+    pub fn id_for(
+        &mut self,
+        bus: &str,
+        path: &str,
+        parent_id: Option<u32>,
+        role: &str,
+        index_in_parent: usize,
+        used_in_walk: &mut HashSet<u32>,
+    ) -> u32 {
+        let key = Self::key_for(bus, path, parent_id, role, index_in_parent);
+        if let Some(entry) = self.by_key.get_mut(&key)
+            && used_in_walk.insert(entry.id)
+        {
+            self.access_seq = self.access_seq.saturating_add(1);
+            entry.last_seen = self.access_seq;
+            return entry.id;
+        }
+        let mut id = self.next_id;
+        while id == 0 || !used_in_walk.insert(id) {
+            id = id.wrapping_add(1).max(1);
+        }
+        self.next_id = id.wrapping_add(1).max(1);
+        self.access_seq = self.access_seq.saturating_add(1);
+        self.by_key.entry(key).or_insert(IdTableEntry { id, last_seen: self.access_seq });
+        id
+    }
+
+    /// Prune stale entries after a walk while protecting `live_ids` and `retained_ids`.
+    pub fn prune_after_walk(
+        &mut self,
+        live_ids: &HashSet<u32>,
+        retained_ids: &HashSet<u32>,
+        complete_window_walk: bool,
+    ) {
+        if complete_window_walk && self.by_key.len() > MAX_PERSISTENT_IDS_PER_WINDOW {
+            self.by_key.retain(|_, entry| live_ids.contains(&entry.id) || retained_ids.contains(&entry.id));
+        }
+        if self.by_key.len() > HARD_MAX_PERSISTENT_IDS_PER_WINDOW {
+            self.evict_lru_to_cap(HARD_MAX_PERSISTENT_IDS_PER_WINDOW, live_ids, retained_ids);
+        }
+    }
+
+    fn evict_lru_to_cap(&mut self, max_entries: usize, live_ids: &HashSet<u32>, retained_ids: &HashSet<u32>) {
+        if self.by_key.len() <= max_entries {
+            return;
+        }
+        let mut excess = self.by_key.len() - max_entries;
+        let mut evict_ids = HashSet::with_capacity(excess);
+
+        let mut unreferenced: Vec<(u64, u32)> = self
+            .by_key
+            .values()
+            .filter(|e| !live_ids.contains(&e.id) && !retained_ids.contains(&e.id))
+            .map(|e| (e.last_seen, e.id))
+            .collect();
+        unreferenced.sort_unstable_by_key(|&(last_seen, id)| (last_seen, id));
+        for &(_, id) in unreferenced.iter().take(excess) {
+            evict_ids.insert(id);
+        }
+        excess = excess.saturating_sub(evict_ids.len());
+
+        if excess > 0 {
+            let mut old_retained: Vec<(u64, u32)> = self
+                .by_key
+                .values()
+                .filter(|e| !live_ids.contains(&e.id) && retained_ids.contains(&e.id))
+                .map(|e| (e.last_seen, e.id))
+                .collect();
+            old_retained.sort_unstable_by_key(|&(last_seen, id)| (last_seen, id));
+            for &(_, id) in old_retained.iter().take(excess) {
+                evict_ids.insert(id);
+            }
+        }
+        if !evict_ids.is_empty() {
+            self.by_key.retain(|_, entry| !evict_ids.contains(&entry.id));
+        }
+    }
+}
+
+/// Per-PID unlease-epoch guarded store for `WindowElementIdTable`s so an in-flight `observe` walk
+/// can never resurrect a table after `on_app_unleased(pid)` has fired.
+#[derive(Default)]
+pub struct WindowElementIdStore {
+    unlease_epochs: HashMap<u32, u64>,
+    tables: HashMap<(u32, u64), WindowElementIdTable>,
+}
+
+impl WindowElementIdStore {
+    /// Current unlease epoch for `pid` (captured at the start of `observe`).
+    #[must_use]
+    pub fn epoch_for(&self, pid: u32) -> u64 {
+        self.unlease_epochs.get(&pid).copied().unwrap_or(0)
+    }
+
+    /// Take the existing table for `(pid, window_id)` if `pid` has not been unleased since `expected_epoch`.
+    pub fn take_if_epoch(&mut self, pid: u32, window_id: u64, expected_epoch: u64) -> WindowElementIdTable {
+        if self.epoch_for(pid) != expected_epoch {
+            return WindowElementIdTable::default();
+        }
+        self.tables.remove(&(pid, window_id)).unwrap_or_default()
+    }
+
+    /// Re-insert `table` ONLY if `pid`'s unlease epoch still matches `expected_epoch`.
+    /// Returns `true` when published, `false` if discarded due to a concurrent unlease.
+    pub fn publish_if_epoch(
+        &mut self,
+        pid: u32,
+        window_id: u64,
+        expected_epoch: u64,
+        table: WindowElementIdTable,
+    ) -> bool {
+        if self.epoch_for(pid) != expected_epoch {
+            return false;
+        }
+        self.tables.insert((pid, window_id), table);
+        true
+    }
+
+    /// Bump `pid`'s unlease epoch and drop all cached window tables for `pid`.
+    pub fn unlease(&mut self, pid: u32) -> u64 {
+        let epoch = self.unlease_epochs.entry(pid).and_modify(|e| *e = e.wrapping_add(1)).or_insert(1);
+        let new_epoch = *epoch;
+        self.tables.retain(|&(p, _), _| p != pid);
+        new_epoch
+    }
+
+    #[must_use]
+    pub fn contains(&self, pid: u32, window_id: u64) -> bool {
+        self.tables.contains_key(&(pid, window_id))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// AT-SPI2 org.a11y.atspi.Cache.GetItems batching (respects ATSPI_NO_CACHE)
+// ---------------------------------------------------------------------------------------------
+
+type RawCacheItem = (
+    (String, OwnedObjectPath),
+    (String, OwnedObjectPath),
+    (String, OwnedObjectPath),
+    i32,
+    i32,
+    Vec<String>,
+    String,
+    u32,
+    String,
+    Vec<u32>,
+);
+
+struct CachedNode {
+    interfaces: Vec<String>,
+    name: String,
+    role_id: u32,
+    states: StateSet,
+    child_count: i32,
+}
+
+#[derive(Default)]
+struct AtSpiCache {
+    nodes: HashMap<(String, String), CachedNode>,
+    children_by_parent: HashMap<(String, String), Vec<(i32, Obj)>>,
+}
+
+/// Matches upstream `libatspi` (`atspi-misc.c`): caching is disabled whenever `ATSPI_NO_CACHE` is
+/// present in the environment with ANY value other than `"0"` (including `""` or `"false"`).
+#[must_use]
+pub fn is_atspi_cache_disabled_env(val: Option<&[u8]>) -> bool {
+    matches!(val, Some(v) if v != b"0")
+}
+
+/// True when `ATSPI_NO_CACHE` disables AT-SPI2 caching in `/proc/self/environ`.
+fn atspi_cache_disabled() -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    *DISABLED.get_or_init(|| {
+        let Ok(raw) = fs::read("/proc/self/environ") else { return false };
+        let val = raw.split(|&b| b == 0).find_map(|entry| entry.strip_prefix(b"ATSPI_NO_CACHE="));
+        is_atspi_cache_disabled_env(val)
+    })
+}
+
+/// Stable `AtspiRole` numeric IDs from `atspi-constants.h` (ATK/AT-SPI2 ABI).
+/// Unmapped IDs cleanly fall back to live `GetRoleName`.
+#[must_use]
+pub fn atspi_role_name(role_id: u32) -> Option<&'static str> {
+    let role = match role_id {
+        2 => "alert",
+        6 => "canvas",
+        7 => "check box",
+        8 => "check menu item",
+        9 => "color chooser",
+        10 => "column header",
+        11 => "combo box",
+        16 => "dialog",
+        18 => "drawing area",
+        19 => "file chooser",
+        20 => "filler",
+        22 => "font chooser",
+        23 => "frame",
+        27 => "image",
+        29 => "label",
+        31 => "list",
+        32 => "list item",
+        33 => "menu",
+        34 => "menu bar",
+        35 => "menu item",
+        37 => "page tab",
+        38 => "page tab list",
+        39 => "panel",
+        40 => "password text",
+        41 => "popup menu",
+        42 => "progress bar",
+        43 => "push button",
+        44 => "radio button",
+        45 => "radio menu item",
+        48 => "scroll bar",
+        49 => "scroll pane",
+        50 => "separator",
+        51 => "slider",
+        52 => "spin button",
+        53 => "split pane",
+        54 => "status bar",
+        55 => "table",
+        56 => "table cell",
+        60 => "terminal",
+        61 => "text",
+        62 => "toggle button",
+        63 => "tool bar",
+        64 => "tool tip",
+        65 => "tree",
+        66 => "tree table",
+        68 => "viewport",
+        69 => "window",
+        75 => "application",
+        79 => "entry",
+        82 => "document frame",
+        87 => "link",
+        93 => "document web",
+        _ => return None,
+    };
+    Some(role)
+}
+
+fn fetch_cache_items(conn: &Connection, bus: &str) -> AtSpiCache {
+    if bus.is_empty() || atspi_cache_disabled() {
+        return AtSpiCache::default();
+    }
+    let reply = match conn.call_method(Some(bus), CACHE_PATH, Some(CACHE_IFACE), "GetItems", &()) {
+        Ok(msg) => msg,
+        Err(err) => {
+            if is_transport_error(&err) {
+                A11Y_TRANSPORT_ERR_SEQ.fetch_add(1, Ordering::Release);
+            }
+            return AtSpiCache::default();
+        }
+    };
+    // Guard against huge Cache.GetItems payloads (e.g. 50k-node apps) before deserializing/indexing.
+    if reply.data().len() > MAX_CACHE_BODY_BYTES {
+        return AtSpiCache::default();
+    }
+    let Ok(items) = reply.body().deserialize::<Vec<RawCacheItem>>() else {
+        return AtSpiCache::default();
+    };
+    if items.len() > MAX_CACHE_ITEMS {
+        return AtSpiCache::default();
+    }
+    let mut cache = AtSpiCache {
+        nodes: HashMap::with_capacity(items.len().min(MAX_NODES * 2)),
+        children_by_parent: HashMap::new(),
+    };
+    for (acc, _app, parent, index_in_parent, child_count, interfaces, name, role_id, _desc, state_words) in items {
+        let key = (acc.0.clone(), acc.1.as_str().to_string());
+        let parent_key = (parent.0, parent.1.as_str().to_string());
+        if !parent_key.0.is_empty() && !parent_key.1.is_empty() && parent_key.1 != NULL_PATH {
+            cache
+                .children_by_parent
+                .entry(parent_key)
+                .or_default()
+                .push((index_in_parent, Obj::new(acc.0, acc.1.as_str())));
+        }
+        cache.nodes.insert(
+            key,
+            CachedNode { interfaces, name, role_id, states: StateSet::from_words(&state_words), child_count },
+        );
+    }
+    for kids in cache.children_by_parent.values_mut() {
+        kids.sort_by_key(|(idx, _)| *idx);
+    }
+    cache
+}
+
+/// Mutable state threaded through one bounded, cycle-safe walk.
+pub(super) struct Walk<'a> {
+    pub conn: &'a Connection,
+    pub deadline: Instant,
+    id_table: &'a mut WindowElementIdTable,
+    cache: AtSpiCache,
+    visited: HashSet<(String, String)>,
+    pub used_ids: HashSet<u32>,
+    pub nodes: Vec<AxNode>,
+    pub refs: HashMap<u32, AtSpiRef>,
+    pub complete: bool,
+}
+
+impl<'a> Walk<'a> {
+    pub(super) fn new(
+        conn: &'a Connection,
+        root_bus: &str,
+        deadline: Instant,
+        id_table: &'a mut WindowElementIdTable,
+    ) -> Self {
+        let cache = if Instant::now() < deadline { fetch_cache_items(conn, root_bus) } else { AtSpiCache::default() };
+        Self {
+            conn,
+            deadline,
+            id_table,
+            cache,
+            visited: HashSet::new(),
+            used_ids: HashSet::new(),
+            nodes: Vec::new(),
+            refs: HashMap::new(),
+            complete: true,
+        }
+    }
+
+    fn budget_exhausted(&mut self) -> bool {
+        if Instant::now() >= self.deadline {
+            self.complete = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Depth-first pre-order walk from `o`, reading role, label, live states, extents, and actions.
+    /// Enforces cycle detection via `visited` and checks `deadline` before every D-Bus call.
+    pub(super) fn visit(
+        &mut self,
+        o: &Obj,
+        parent_id: Option<u32>,
+        depth: usize,
+        index_in_parent: usize,
+    ) -> Option<u32> {
+        if self.nodes.len() >= MAX_NODES || depth > MAX_DEPTH || self.budget_exhausted() {
+            self.complete = false;
+            return None;
+        }
+        let key = (o.bus.clone(), o.path.clone());
+        if !self.visited.insert(key.clone()) {
+            return None;
+        }
+
+        let conn = self.conn;
+        let cached = self
+            .cache
+            .nodes
+            .get(&key)
+            .filter(|c| !c.states.has(state::STALE) && !c.states.has(state::TRANSIENT))
+            .map(|c| (c.role_id, c.name.clone(), c.interfaces.clone(), c.states));
+
+        let mut role = if let Some(mapped) = cached.as_ref().and_then(|(role_id, ..)| atspi_role_name(*role_id)) {
+            mapped.to_string()
+        } else {
+            if self.budget_exhausted() {
+                return None;
+            }
+            role_name(conn, o)
+        };
+
+        let label = if let Some((_, cached_name, _, _)) = cached.as_ref() {
+            plain_label(cached_name, 120)
+        } else {
+            if self.budget_exhausted() {
+                return None;
+            }
+            name(conn, o).map(|s| plain_label(&s, 120)).unwrap_or_default()
+        };
+
+        let ifaces = if let Some((_, _, cached_ifaces, _)) = cached.as_ref() {
+            cached_ifaces.clone()
+        } else {
+            if self.budget_exhausted() {
+                return None;
+            }
+            interfaces(conn, o)
+        };
+
+        let has = |suffix: &str| ifaces.iter().any(|i| i.ends_with(suffix));
+        let (supports_action, supports_editable) = (has(".Action"), has(".EditableText"));
+
+        let st = if let Some((_, _, _, cached_states)) = cached {
+            cached_states
+        } else {
+            if self.budget_exhausted() {
+                return None;
+            }
+            states(conn, o).unwrap_or_default()
+        };
+
+        let mut is_password = is_password_node(&role, false);
+        let value_bearing = supports_editable || is_text_input_role(&role);
+        let sensitive = value_bearing && is_sensitive_field_label(&label);
+
+        // Never trust a cached `GetItems` role to authorize `GetText` on an editable/text-input
+        // field (GTK3 can toggle entry visibility after `GetItems`): verify live numeric `GetRole`.
+        let mut live_role_verified_non_password = false;
+        if !is_password && !sensitive && value_bearing && has(".Text") {
+            if self.budget_exhausted() {
+                return None;
+            }
+            match live_role(conn, o) {
+                Some((id, live_name)) if id == ROLE_PASSWORD_TEXT || is_password_node(&live_name, false) => {
+                    is_password = true;
+                    role = live_name;
+                }
+                Some((_, live_name)) => {
+                    role = live_name;
+                    live_role_verified_non_password = true;
+                }
+                None => {
+                    // Fail closed: cannot verify live role, so do not read text.
+                    live_role_verified_non_password = false;
+                }
+            }
+        }
+
+        let bounds = if has(".Component") {
+            if self.budget_exhausted() {
+                return None;
+            }
+            extents(conn, o)
+        } else {
+            None
+        };
+
+        let secondary_actions = if supports_action && !is_password {
+            if self.budget_exhausted() {
+                return None;
+            }
+            action_names(conn, o)
+        } else {
+            Vec::new()
+        };
+
+        let (value, value_total_chars) =
+            if !is_password && !sensitive && value_bearing && has(".Text") && live_role_verified_non_password {
+                if self.budget_exhausted() {
+                    return None;
+                }
+                match call::<String>(conn, o, "org.a11y.atspi.Text", "GetText", &(0i32, 4096i32)) {
+                    Some(text) if !text.is_empty() => {
+                        let count = if Instant::now() < self.deadline {
+                            prop::<i32>(conn, o, "org.a11y.atspi.Text", "CharacterCount")
+                                .and_then(|c| usize::try_from(c).ok())
+                                .unwrap_or_else(|| text.chars().count())
+                        } else {
+                            self.complete = false;
+                            text.chars().count()
+                        };
+                        (Some(text), Some(count))
+                    }
+                    _ => (None, None),
+                }
+            } else {
+                (None, None)
+            };
+
+        let id = self.id_table.id_for(&o.bus, &o.path, parent_id, &role, index_in_parent, &mut self.used_ids);
+        let idx = self.nodes.len();
+        self.nodes.push(AxNode {
+            id,
+            parent_id,
+            depth,
+            flags: AxFlags {
+                enabled: st.has(state::ENABLED) || st.has(state::SENSITIVE),
+                focused: st.has(state::FOCUSED),
+                selected: st.has(state::SELECTED),
+                settable: supports_editable && !is_password && !sensitive,
+                checked: st.checked(&role),
+                secure: is_password,
+                sensitive,
+                expanded: st.expanded(),
+                ..AxFlags::default()
+            },
+            role,
+            label,
+            value,
+            value_total_chars,
+            bounds,
+            shortcut: None,
+            secondary_actions,
+            children: Vec::new(),
+        });
+        self.refs.insert(id, AtSpiRef { obj: o.clone(), is_password, supports_action, supports_editable });
+
+        let (kids, clipped) = if let Some(c) = self.cache.nodes.get(&key).filter(|c| {
+            !c.states.has(state::STALE) && !c.states.has(state::TRANSIENT) && !c.states.has(state::MANAGES_DESCENDANTS)
+        }) && c.child_count >= 0
+        {
+            let expected = c.child_count as usize;
+            if expected == 0 {
+                (Vec::new(), false)
+            } else if let Some(cached_kids) = self.cache.children_by_parent.get(&key)
+                && cached_kids.len() == expected
+            {
+                let clipped = cached_kids.len() > MAX_CHILDREN;
+                (cached_kids.iter().take(MAX_CHILDREN).map(|(_, child)| child.clone()).collect(), clipped)
+            } else if self.budget_exhausted() {
+                (Vec::new(), false)
+            } else {
+                children_bounded(conn, o)
+            }
+        } else if self.budget_exhausted() {
+            (Vec::new(), false)
+        } else {
+            children_bounded(conn, o)
+        };
+        if clipped {
+            self.complete = false;
+        }
+
+        let mut child_ids = Vec::new();
+        for (child_idx, child) in kids.into_iter().enumerate() {
+            if self.nodes.len() >= MAX_NODES || self.budget_exhausted() {
+                self.complete = false;
+                break;
+            }
+            if let Some(cid) = self.visit(&child, Some(id), depth + 1, child_idx) {
+                child_ids.push(cid);
+            }
+        }
+        if let Some(node) = self.nodes.get_mut(idx) {
+            node.children = child_ids;
+        }
+        Some(id)
+    }
+}
+
+/// Pure helper verifying cycle-breaking semantics for an arbitrary AT-SPI2 object graph.
+#[must_use]
+pub fn traverse_graph_cycle_safe<F>(
+    root: &(String, String),
+    max_nodes: usize,
+    max_depth: usize,
+    mut children_of: F,
+) -> Vec<(String, String)>
+where
+    F: FnMut(&(String, String)) -> Vec<(String, String)>,
+{
+    fn dfs<F: FnMut(&(String, String)) -> Vec<(String, String)>>(
+        node: &(String, String),
+        depth: usize,
+        max_nodes: usize,
+        max_depth: usize,
+        visited: &mut HashSet<(String, String)>,
+        out: &mut Vec<(String, String)>,
+        children_of: &mut F,
+    ) {
+        if out.len() >= max_nodes || depth > max_depth || !visited.insert(node.clone()) {
+            return;
+        }
+        out.push(node.clone());
+        for child in children_of(node) {
+            dfs(&child, depth + 1, max_nodes, max_depth, visited, out, children_of);
+        }
+    }
+    let mut visited = HashSet::new();
+    let mut out = Vec::new();
+    dfs(root, 0, max_nodes, max_depth, &mut visited, &mut out, &mut children_of);
+    out
+}

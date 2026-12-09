@@ -1,0 +1,285 @@
+//! Occlusion-proof per-window capture: XComposite backing pixmaps on X11/Xvfb, mask-driven `ZPixmap`
+//! decoding, area-filter downscaling, and PNG encoding. Wayland capture is probed through the
+//! ScreenCast portal and refused until an authorized PipeWire stream exists; never a desktop crop.
+
+use std::time::Duration;
+
+use base64::Engine as _;
+use zbus::blocking::Connection;
+
+use super::atspi::{Obj, prop};
+use super::png;
+use super::x11::{Geometry, Redirect, XConn};
+use crate::driver::DriverError;
+use crate::lease::WINDOW_MOVED_TOLERANCE_PT;
+use crate::platform::planner::{compute_downscale_dimensions, compute_scale_factors};
+use crate::protocol::{CapturedImage, Rect};
+use crate::receipt::RefusalCode;
+
+/// Maximum wait for XDamage to confirm the client repainted a newly allocated backing pixmap.
+const REPAINT_SETTLE: Duration = Duration::from_millis(300);
+
+/// Pixel layout of one `ZPixmap` `XImage`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PixelFormat {
+    pub bits_per_pixel: u32,
+    pub bytes_per_line: usize,
+    pub msb_first: bool,
+    pub red_mask: u64,
+    pub green_mask: u64,
+    pub blue_mask: u64,
+}
+
+fn channel(mask: u64) -> Option<(u64, u32, u32)> {
+    (mask != 0).then(|| {
+        let shift = mask.trailing_zeros();
+        (mask, shift, (mask >> shift).trailing_ones())
+    })
+}
+
+fn scale_channel(v: u64, bits: u32) -> u8 {
+    if bits >= 8 {
+        (v >> (bits - 8)) as u8
+    } else {
+        let max = (1u64 << bits) - 1;
+        ((v * 255 + max / 2) / max) as u8
+    }
+}
+
+/// Decode a 16/24/32-bpp `ZPixmap` into tightly packed RGB8 using its channel masks and byte order.
+#[must_use]
+pub fn decode_zpixmap_rgb(data: &[u8], width: usize, height: usize, f: &PixelFormat) -> Option<Vec<u8>> {
+    let bpp = match f.bits_per_pixel {
+        16 | 24 | 32 => (f.bits_per_pixel / 8) as usize,
+        _ => return None,
+    };
+    if width == 0 || height == 0 || width.checked_mul(bpp)? > f.bytes_per_line {
+        return None;
+    }
+    if data.len() < f.bytes_per_line.checked_mul(height)? {
+        return None;
+    }
+    let chans = [channel(f.red_mask)?, channel(f.green_mask)?, channel(f.blue_mask)?];
+    let mut out = Vec::with_capacity(width * height * 3);
+    for row in data.chunks(f.bytes_per_line).take(height) {
+        for px in row.get(..width * bpp)?.chunks_exact(bpp) {
+            let v = if f.msb_first {
+                px.iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b))
+            } else {
+                px.iter().rev().fold(0u64, |acc, b| (acc << 8) | u64::from(*b))
+            };
+            out.extend(chans.map(|(mask, shift, bits)| scale_channel((v & mask) >> shift, bits)));
+        }
+    }
+    Some(out)
+}
+
+/// Area-average (box filter) RGB8 resample; returns `None` for inconsistent buffers or zero sizes.
+#[must_use]
+pub fn downscale_rgb(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Option<Vec<u8>> {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() != sw.checked_mul(sh)?.checked_mul(3)? {
+        return None;
+    }
+    if (sw, sh) == (dw, dh) {
+        return Some(src.to_vec());
+    }
+    let mut out = Vec::with_capacity(dw * dh * 3);
+    for y in 0..dh {
+        let y0 = y * sh / dh;
+        let y1 = ((y + 1) * sh / dh).clamp(y0 + 1, sh);
+        for x in 0..dw {
+            let x0 = x * sw / dw;
+            let x1 = ((x + 1) * sw / dw).clamp(x0 + 1, sw);
+            let mut acc = [0u64; 3];
+            for yy in y0..y1 {
+                for px in src.get((yy * sw + x0) * 3..(yy * sw + x1) * 3)?.as_chunks::<3>().0 {
+                    for (a, v) in acc.iter_mut().zip(px) {
+                        *a += u64::from(*v);
+                    }
+                }
+            }
+            let n = ((y1 - y0) * (x1 - x0)) as u64;
+            out.extend(acc.map(|a| ((a + n / 2) / n) as u8));
+        }
+    }
+    Some(out)
+}
+
+/// Downscale to `max_side`, encode as PNG, and package with logical-point scale factors.
+pub fn encode_capture(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    bounds: Rect,
+    window_id: u64,
+    max_side: u32,
+    backend: &str,
+) -> Result<CapturedImage, DriverError> {
+    let (dw, dh) = compute_downscale_dimensions(width, height, max_side);
+    let scaled = downscale_rgb(rgb, width as usize, height as usize, dw as usize, dh as usize)
+        .ok_or_else(|| DriverError::new("captured pixel buffer does not match window geometry"))?;
+    let png = png::encode_rgb(dw, dh, &scaled).ok_or_else(|| DriverError::new("PNG encoding failed"))?;
+    let (scale_x, scale_y) = compute_scale_factors(bounds, dw, dh);
+    Ok(CapturedImage {
+        data_url: format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png)),
+        width: dw,
+        height: dh,
+        scale_x,
+        scale_y,
+        window_id,
+        captured_bounds: bounds,
+        capture_backend: Some(backend.to_string()),
+    })
+}
+
+fn moved() -> DriverError {
+    DriverError::refused(RefusalCode::WindowMoved, "window moved, resized, or unmapped during capture")
+}
+
+fn live_geometry(conn: &mut XConn, xid: u64, pid: u32) -> Result<Geometry, DriverError> {
+    if conn.window_pid(xid) != Some(pid) {
+        if conn.geometry(xid).is_none() {
+            conn.remove_redirect(xid);
+        }
+        return Err(DriverError::refused(
+            RefusalCode::SurfaceIdentityUnproven,
+            format!("X11 window {xid:#x} is no longer owned by pid {pid} (_NET_WM_PID)"),
+        ));
+    }
+    let Some(geo) = conn.geometry(xid) else {
+        conn.remove_redirect(xid);
+        return Err(moved());
+    };
+    if !geo.viewable {
+        return Err(DriverError::refused(
+            RefusalCode::BackgroundUnavailable,
+            "X11 window is unmapped or minimized; restore it before capture",
+        ));
+    }
+    if geo.bounds.width < 1.0 || geo.bounds.height < 1.0 {
+        return Err(DriverError::refused(RefusalCode::BackgroundUnavailable, "X11 window has no drawable area"));
+    }
+    Ok(geo)
+}
+
+/// Capture exactly `xid`'s own pixels: its XComposite backing pixmap when the extension exists, or (only
+/// on a verified Xvfb, only when topmost, unoccluded, and fully on-screen) the window drawable itself.
+pub(super) fn capture_x11(
+    conn: &mut XConn,
+    xid: u64,
+    pid: u32,
+    verified_xvfb: bool,
+    window_id: u64,
+    max_side: u32,
+) -> Result<CapturedImage, DriverError> {
+    let before = live_geometry(conn, xid, pid)?;
+    let (w, h) = (before.bounds.width as u32, before.bounds.height as u32);
+    let (rgb, backend) = if conn.has_composite() {
+        (composite_pixels(conn, xid, &before)?, "xcomposite")
+    } else if verified_xvfb {
+        direct_pixels_guard(conn, xid, &before)?;
+        let rgb = conn.read_rgb(xid, 0, 0, w, h, xid).map_err(DriverError::new)?;
+        direct_pixels_guard(conn, xid, &before)?;
+        (rgb, "x11-direct-unoccluded")
+    } else {
+        return Err(DriverError::refused(
+            RefusalCode::SurfaceIdentityUnproven,
+            "X server lacks XComposite; direct window reads are only trusted on a verified Xvfb display",
+        ));
+    };
+    let after = live_geometry(conn, xid, pid)?;
+    if before.bounds.moved_beyond(&after.bounds, WINDOW_MOVED_TOLERANCE_PT) {
+        return Err(moved());
+    }
+    encode_capture(&rgb, w, h, after.bounds, window_id, max_side, backend)
+}
+
+/// Fail closed unless the window is topmost, unoccluded, and fully inside the root window.
+fn direct_pixels_guard(conn: &XConn, xid: u64, geo: &Geometry) -> Result<(), DriverError> {
+    let root = conn.geometry(conn.root()).ok_or_else(moved)?.bounds;
+    let b = geo.bounds;
+    let on_screen = b.x >= root.x && b.y >= root.y && b.x + b.width <= root.width && b.y + b.height <= root.height;
+    let covered = conn.occluders(xid, b).is_none_or(|o| !o.is_empty()) || !conn.is_topmost(xid);
+    if covered || !on_screen {
+        return Err(DriverError::refused(
+            RefusalCode::CoveredTarget,
+            "without XComposite only a topmost, unoccluded, fully on-screen Xvfb window can be read",
+        ));
+    }
+    Ok(())
+}
+
+fn composite_pixels(conn: &mut XConn, xid: u64, geo: &Geometry) -> Result<Vec<u8>, DriverError> {
+    let size = (geo.bounds.width as i32, geo.bounds.height as i32);
+    conn.refresh_redirects();
+    let needs_proof = match conn.redirect_state(xid) {
+        Some(r) if r.proven && !r.dirty && r.size == size => false,
+        Some(_) => true,
+        None => {
+            let occluded_before = conn.occluders(xid, geo.bounds).is_none_or(|o| !o.is_empty());
+            if !conn.redirect(xid, size) {
+                return Err(DriverError::refused(
+                    RefusalCode::SurfaceIdentityUnproven,
+                    format!("XCompositeRedirectWindow({xid:#x}) was rejected by the X server"),
+                ));
+            }
+            if !occluded_before && conn.occluders(xid, geo.bounds).is_some_and(|o| o.is_empty()) {
+                // Initial backing pixmap copied an unobstructed window (no foreign pixels possible).
+                conn.set_redirect_state(xid, Redirect { size, dirty: false, proven: true });
+                false
+            } else {
+                true
+            }
+        }
+    };
+    if needs_proof {
+        let occluded_now = conn.occluders(xid, geo.bounds).is_none_or(|o| !o.is_empty());
+        let repainted = conn.prove_repaint(xid, REPAINT_SETTLE);
+        if !repainted && occluded_now {
+            return Err(DriverError::refused(
+                RefusalCode::CoveredTarget,
+                "client did not confirm repaint of newly redirected occluded window; refusing first capture",
+            ));
+        }
+        conn.set_redirect_state(xid, Redirect { size, dirty: false, proven: true });
+    }
+    let (w, h) = (size.0 as u32, size.1 as u32);
+    let rgb = {
+        let pixmap = conn.window_pixmap(xid).ok_or_else(|| {
+            DriverError::refused(
+                RefusalCode::SurfaceIdentityUnproven,
+                "XCompositeNameWindowPixmap failed; the window has no backing pixmap",
+            )
+        })?;
+        // The named pixmap includes the border; read only the inside area.
+        conn.read_rgb(pixmap.pixmap, geo.border, geo.border, w, h, xid).map_err(DriverError::new)?
+    };
+    conn.refresh_redirects();
+    if conn.redirect_state(xid).is_none_or(|r| r.dirty || !r.proven) {
+        return Err(moved());
+    }
+    Ok(rgb)
+}
+
+/// Honest Wayland refusal: report what the ScreenCast portal offers, never substitute a desktop grab.
+pub(super) fn wayland_screencast_refusal(session: Option<&Connection>) -> DriverError {
+    let portal = Obj::new("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop");
+    let iface = "org.freedesktop.portal.ScreenCast";
+    let probe = session.and_then(|c| {
+        let version: u32 = prop(c, &portal, iface, "version")?;
+        let sources: u32 = prop(c, &portal, iface, "AvailableSourceTypes").unwrap_or(0);
+        Some((version, sources))
+    });
+    let detail = match probe {
+        Some((version, sources)) => format!(
+            "ScreenCast portal v{version} is present (source types {sources:#x}, window={}), but no user-authorized \
+             ScreenCast session or PipeWire stream is attached to this window",
+            sources & 2 != 0
+        ),
+        None => "the xdg-desktop-portal ScreenCast interface is unreachable on the session bus".to_string(),
+    };
+    DriverError::refused(
+        RefusalCode::SurfaceIdentityUnproven,
+        format!("Wayland window capture refused: {detail}; Lumen never substitutes a cropped desktop grab"),
+    )
+}
