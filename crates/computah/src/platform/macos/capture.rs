@@ -630,6 +630,8 @@ pub fn capture_window_with_backend(
         window_id,
         captured_bounds: bounds_before,
         capture_backend: Some(backend_name.to_string()),
+        frame_hash: None,
+        unchanged: false,
     })
 }
 

@@ -234,6 +234,8 @@ impl SurfaceDriver for Driver {
             window_id,
             captured_bounds: BOUNDS,
             capture_backend: Some("fixture".into()),
+            frame_hash: None,
+            unchanged: false,
         })
     }
     fn perform_action(&self, ctx: &ActionContext<'_>) -> ActionEffect {

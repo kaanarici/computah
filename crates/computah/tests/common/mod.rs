@@ -306,6 +306,8 @@ impl SurfaceDriver for HarnessDriver {
             window_id,
             captured_bounds: bounds,
             capture_backend: Some("harness".to_string()),
+            frame_hash: None,
+            unchanged: false,
         })
     }
     fn perform_action(&self, ctx: &ActionContext<'_>) -> ActionEffect {

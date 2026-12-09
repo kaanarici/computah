@@ -13,6 +13,7 @@ import { Effect, Layer } from 'effect';
 import { handle } from '../domain/agent-mcp.ts';
 import { Driver, DriverError, type AppInfo, type Shot, type Step, type Tree } from '../features/computer-use/driver.ts';
 import { HelperSupervisor } from '../features/computer-use/supervisor.ts';
+import { findInstalledLinuxApp, findInstalledWindowsApp } from '../features/computer-use/installed.ts';
 import { createComputah } from '../index.ts';
 import { parseCliArgs } from './computer-use-mcp-cli.ts';
 import { COMPUTER_MCP_INSTRUCTIONS, createComputerMcpServer, matchesAllowedApp } from './computer-use-mcp.ts';
@@ -1280,5 +1281,106 @@ test('setFrame({ displayId }) resolves target display visibleBounds (including n
     ]);
   } finally {
     await cu.close();
+  }
+});
+
+test('HTTP GET /preview/stream requires Bearer auth, streams multipart JPEG, forwards ifChangedHash, and stops on disconnect', async () => {
+  const seenHashes: (string | undefined)[] = [];
+  const server = await createComputerMcpServer({
+    driver: Layer.succeed(Driver, {
+      kind: 'memory',
+      permissions: () => Effect.succeed({ accessibility: 'granted', screen: 'granted' }),
+      apps: () => Effect.succeed([{ id: 'com.demo.app', name: 'DemoApp', signer: 'Apple', running: true }]),
+      windows: () => Effect.succeed([{ id: 7, title: 'Doc', focused: true, minimized: false }]),
+      open: () => Effect.void,
+      read: () => Effect.succeed({ title: 'Doc', windowId: 7, nodes: [] }),
+      act: () =>
+        Effect.succeed({
+          effect: 'confirmed' as const,
+          evidence: { kind: 'window_state_changed' as const, detail: 'ok' },
+        }),
+      screenshot: () => Effect.succeed({ data: '', mimeType: 'image/jpeg', width: 1, height: 1 }),
+    }),
+  });
+  let calls = 0;
+  try {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const addr = yield* server.serveHttp({
+            previewFrame: async (req) => {
+              calls += 1;
+              seenHashes.push(req.ifChangedHash);
+              if (calls === 1) {
+                return { dataUrl: 'data:image/jpeg;base64,/9j/4AAQ', frameHash: 'h1', unchanged: false };
+              }
+              return { frameHash: 'h1', unchanged: true };
+            },
+          });
+          const streamUrl = addr.url.replace(/\/mcp$/, '/preview/stream?app=DemoApp&fps=5');
+
+          // Unauthorized must be 401.
+          const unauth = yield* Effect.promise(() => fetch(streamUrl));
+          assert.equal(unauth.status, 401);
+
+          // Authorized streams multipart JPEG and stops cleanly on abort.
+          const ac = new AbortController();
+          const res = yield* Effect.promise(() =>
+            fetch(streamUrl, {
+              headers: { authorization: `Bearer ${addr.token}` },
+              signal: ac.signal,
+            }),
+          );
+          assert.equal(res.status, 200);
+          assert.ok((res.headers.get('content-type') ?? '').includes('multipart/x-mixed-replace'));
+          const reader = res.body!.getReader();
+          const firstChunk = yield* Effect.promise(() => reader.read());
+          const text = Buffer.from(firstChunk.value ?? []).toString('latin1');
+          assert.ok(text.includes('--computah-frame'));
+          assert.ok(text.includes('Content-Type: image/jpeg'));
+          // Wait briefly for one dedup poll then abort and verify polling halts.
+          yield* Effect.promise(() => new Promise((r) => setTimeout(r, 260)));
+          ac.abort();
+          yield* Effect.promise(() => reader.cancel().catch(() => undefined));
+          const callsAtClose = calls;
+          yield* Effect.promise(() => new Promise((r) => setTimeout(r, 300)));
+          assert.ok(calls >= 1);
+          assert.ok(calls - callsAtClose <= 1, `expected polling to halt on disconnect (before=${callsAtClose}, after=${calls})`);
+          assert.equal(seenHashes[0], undefined);
+          if (seenHashes.length > 1) assert.equal(seenHashes[1], 'h1');
+        }),
+      ),
+    );
+  } finally {
+    await server.close();
+  }
+});
+
+test('findInstalledLinuxApp (.desktop scan) and findInstalledWindowsApp (.exe/AUMID/name) resolve closed apps cleanly', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'computah-desktop-'));
+  try {
+    writeFileSync(
+      join(dir, 'org.mozilla.firefox.desktop'),
+      '[Desktop Entry]\nType=Application\nName=Firefox Web Browser\nExec=/usr/bin/firefox %u\nStartupWMClass=firefox\n',
+    );
+    writeFileSync(
+      join(dir, 'hidden-tool.desktop'),
+      '[Desktop Entry]\nType=Application\nName=Hidden Tool\nExec=/usr/bin/hidden\nNoDisplay=true\n',
+    );
+    const ff = await findInstalledLinuxApp('Firefox Web Browser', [dir]);
+    assert.deepEqual(ff, { id: 'firefox', name: 'Firefox Web Browser', signer: 'unverified', running: false });
+    const ffByClass = await findInstalledLinuxApp('org.mozilla.firefox', [dir]);
+    assert.equal(ffByClass?.id, 'firefox');
+    const hidden = await findInstalledLinuxApp('Hidden Tool', [dir]);
+    assert.equal(hidden, undefined);
+
+    const notepad = await findInstalledWindowsApp('Notepad');
+    assert.deepEqual(notepad, { id: 'notepad.exe', name: 'Notepad', signer: 'unverified', running: false });
+    const customExe = await findInstalledWindowsApp('mytool.exe');
+    assert.equal(customExe?.id, 'mytool.exe');
+    const uwp = await findInstalledWindowsApp('Microsoft.WindowsCalculator_8wekyb3d8bbwe!App');
+    assert.equal(uwp?.id, 'Microsoft.WindowsCalculator_8wekyb3d8bbwe!App');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

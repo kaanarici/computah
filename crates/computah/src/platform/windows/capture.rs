@@ -246,5 +246,7 @@ pub(super) fn capture(pid: u32, id: u64, max_side: u32) -> Result<CapturedImage,
         window_id: id,
         captured_bounds: before,
         capture_backend: Some("print_window".to_string()),
+        frame_hash: None,
+        unchanged: false,
     })
 }

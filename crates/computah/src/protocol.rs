@@ -477,6 +477,10 @@ pub struct CapturedImage {
     pub captured_bounds: Rect,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unchanged: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -518,6 +522,8 @@ pub struct PreviewRequest {
     pub window_id: Option<u64>,
     #[serde(default)]
     pub max_side: Option<u32>,
+    #[serde(default)]
+    pub if_changed_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

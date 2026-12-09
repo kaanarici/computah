@@ -157,7 +157,7 @@ fn preview_discards_pixels_when_sharing_is_revoked_mid_capture() -> Result<(), S
     if let Ok(mut g) = d.stop_sharing_during_capture.lock() {
         *g = Some(lease.clone());
     }
-    let res = e.preview(&PreviewRequest { lease_id: lease, window_id: None, max_side: None });
+    let res = e.preview(&PreviewRequest { lease_id: lease, window_id: None, max_side: None, if_changed_hash: None });
     assert_eq!(res.err().and_then(|err| err.refusal), Some(RefusalCode::LeaseRevoked));
     assert_eq!(e.active_lease_count(), 0);
     Ok(())

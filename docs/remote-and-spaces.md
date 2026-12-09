@@ -50,7 +50,20 @@ tailscale serve --https=443 http://127.0.0.1:4318
 ssh -N -L 4318:127.0.0.1:4318 user@remote-mac
 ```
 
+### 3. Idle-Free Live Preview (`GET /preview/stream`)
+
+When running in `--http` mode, the loopback HTTP server exposes an opt-in MJPEG stream for viewing a window remotely over Tailscale Serve or `ssh -L`:
+
+```bash
+curl -H "Authorization: Bearer $(cat ~/.computah-token)" \
+  "http://127.0.0.1:4318/preview/stream?app=Safari&fps=2&maxSide=960"
+```
+
+- **Zero idle CPU:** no frames are captured unless a client is actively connected. Disconnecting halts polling immediately.
+- **Frame-hash deduplication:** the native `preview` RPC returns a 64-bit FNV-1a `frame_hash` and accepts `if_changed_hash`, returning `unchanged: true` with 0 image bytes and adaptive backoff when the screen is static.
+- **Same safety boundary:** strictly `127.0.0.1` + Bearer auth, enforces `--app`/`--deny-app` allowlists, and refuses capture when locked or revoked.
+
 ## Isolated Agent Desktops Today
 
 - **Linux:** Launch an isolated `Xvfb :99 -screen 0 1920x1080x24 -ac +extension Composite +extension RANDR` display with `DISPLAY=:99`. `computah` automatically detects Xvfb and pins launched apps to X11 (`GDK_BACKEND=x11`, `QT_QPA_PLATFORM=xcb`, `ELECTRON_OZONE_PLATFORM_HINT=x11`, unsetting `WAYLAND_DISPLAY`) so they never escape onto a host Wayland desktop.
-- **macOS & Windows:** Point agents at a secondary physical display (or an existing virtual display such as DeskPad/BetterDisplay on macOS) via `setFrame({ displayId })`. Native opt-in macOS `CGVirtualDisplay` creation and loopback MJPEG live preview streaming are planned as small, composable primitives without VM or WebRTC bloat.
+- **macOS & Windows:** Point agents at a secondary physical display (or an existing virtual display such as DeskPad/BetterDisplay on macOS) via `setFrame({ displayId })`. On macOS, multiple parallel CLI helpers spawned by the same host app transparently share a per-user, per-responsible-PID Unix socket daemon (`--serve-socket`) so `ScreenCaptureKit` / `replayd` never wedges concurrent agents.

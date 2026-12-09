@@ -961,6 +961,38 @@ export class HelperSupervisor {
     }));
   }
 
+  /** Captures a lightweight preview frame for `targetApp` with optional frame-hash dedup. */
+  async previewFrame(
+    sessionKey: string,
+    targetApp: string,
+    opts?: { readonly windowId?: WindowId; readonly maxSide?: number; readonly ifChangedHash?: string },
+  ): Promise<{ readonly dataUrl?: string; readonly frameHash?: string; readonly unchanged?: boolean }> {
+    return this.#sessionMutex(sessionKey).run(async () => {
+      const lease =
+        this.#findLease(sessionKey) ??
+        (await this.#startLeaseLocked({
+          sessionKey,
+          targetApp,
+          ...(opts?.windowId !== undefined ? { windowId: opts.windowId } : {}),
+        }));
+      const reply = await this.#sendRaw('preview', {
+        lease_id: lease.leaseId,
+        ...(opts?.windowId !== undefined ? { window_id: opts.windowId } : {}),
+        ...(opts?.maxSide !== undefined ? { max_side: opts.maxSide } : {}),
+        ...(opts?.ifChangedHash !== undefined ? { if_changed_hash: opts.ifChangedHash } : {}),
+      });
+      const obj = asJsonObject(reply);
+      const dataUrl = typeof obj?.data_url === 'string' && obj.data_url.length > 0 ? obj.data_url : undefined;
+      const frameHash = typeof obj?.frame_hash === 'string' ? obj.frame_hash : undefined;
+      const unchanged = obj?.unchanged === true;
+      return {
+        ...(dataUrl !== undefined ? { dataUrl } : {}),
+        ...(frameHash !== undefined ? { frameHash } : {}),
+        ...(unchanged ? { unchanged: true } : {}),
+      };
+    });
+  }
+
   /** Fences in-flight `start` calls for `(workspace, conversation)` against a concurrent Stop. */
   fenceConversationStop(conversation: number, workspace?: string): void {
     const key = workspace !== undefined ? `ws:${workspace}:conv:${conversation}` : `conv:${conversation}`;

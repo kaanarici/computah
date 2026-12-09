@@ -466,6 +466,272 @@ impl NdjsonServer {
             permissions: self.engine.permissions(),
         }
     }
+
+    /// Run a multi-client NDJSON Unix domain socket daemon sharing this `ComputerEngine`.
+    ///
+    /// Every connected client gets isolated per-connection lease ownership and async push events.
+    /// `shutdown` or EOF from one client releases ONLY that client's leases without disturbing
+    /// sibling clients. When zero clients and zero leases remain for `idle_exit_secs`, the daemon
+    /// removes its socket file and exits cleanly.
+    #[cfg(unix)]
+    pub fn run_unix_socket_daemon(
+        self,
+        socket_path: &std::path::Path,
+        wait_for_signal: Option<Box<dyn FnOnce() + Send>>,
+    ) -> io::Result<()> {
+        use std::collections::HashSet;
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        if socket_path.exists() {
+            if UnixStream::connect(socket_path).is_ok() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!("computah daemon already listening at {}", socket_path.display()),
+                ));
+            }
+            drop(std::fs::remove_file(socket_path));
+        }
+        let listener = UnixListener::bind(socket_path)?;
+        drop(std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600)));
+        listener.set_nonblocking(true)?;
+
+        struct SocketCleanup<'a>(&'a std::path::Path);
+        impl Drop for SocketCleanup<'_> {
+            fn drop(&mut self) {
+                drop(std::fs::remove_file(self.0));
+            }
+        }
+        let _socket_guard = SocketCleanup(socket_path);
+
+        let server = Arc::new(self);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let active_clients = Arc::new(AtomicUsize::new(0));
+        let next_conn_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
+
+        if let Some(wait) = wait_for_signal {
+            let stop = Arc::clone(&stop_flag);
+            thread::Builder::new().name("computah-sock-signal".into()).spawn(move || {
+                wait();
+                stop.store(true, Ordering::Release);
+            })?;
+        }
+
+        let idle_limit = (server.idle_exit_secs > 0).then(|| Duration::from_secs(server.idle_exit_secs));
+        let heartbeat = Duration::from_secs(server.heartbeat_timeout_secs.max(1));
+        let mut last_heartbeat_check = Instant::now();
+
+        while !stop_flag.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    drop(stream.set_nonblocking(false));
+                    server.engine.touch_activity();
+                    active_clients.fetch_add(1, Ordering::AcqRel);
+                    let srv = Arc::clone(&server);
+                    let clients = Arc::clone(&active_clients);
+                    let daemon_stop = Arc::clone(&stop_flag);
+                    let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
+                    drop(thread::Builder::new().name("computah-sock-client".into()).spawn(move || {
+                        struct ClientCountGuard(Arc<AtomicUsize>);
+                        impl Drop for ClientCountGuard {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::AcqRel);
+                            }
+                        }
+                        let _count_guard = ClientCountGuard(clients);
+                        let owned_leases = Arc::new(Mutex::new(HashSet::<String>::new()));
+                        let Ok(writer_stream) = stream.try_clone() else {
+                            return;
+                        };
+                        let write_lock = Arc::new(Mutex::new(writer_stream));
+                        let sink_leases = Arc::clone(&owned_leases);
+                        let sink_writer = Arc::clone(&write_lock);
+                        let sink_id = srv.engine.add_event_sink(Arc::new(move |event| {
+                            let relevant = match &event {
+                                AsyncEvent::ForegroundEnded { lease_id, .. }
+                                | AsyncEvent::LeaseStopped { lease_id, .. } => {
+                                    sink_leases.lock().ok().is_some_and(|g| g.contains(lease_id))
+                                }
+                                AsyncEvent::ShutdownAck => true,
+                            };
+                            if !relevant {
+                                return;
+                            }
+                            let frame = encode_event_line(&event);
+                            if let Ok(mut w) = sink_writer.lock() {
+                                drop(write_encoded_line(&mut *w, &frame));
+                            }
+                        }));
+
+                        let mut reader = BufReader::new(stream);
+                        loop {
+                            if daemon_stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let line = match read_bounded_line(&mut reader, MAX_NDJSON_LINE_BYTES) {
+                                Ok(BoundedLine::Eof) | Err(_) => break,
+                                Ok(BoundedLine::TooLong) => {
+                                    let frame = encode_protocol_error_line(&format!(
+                                        "NDJSON line exceeds {MAX_NDJSON_LINE_BYTES}-byte limit"
+                                    ));
+                                    if write_lock.lock().ok().is_none_or(|mut w| write_encoded_line(&mut *w, &frame).is_err()) {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                Ok(BoundedLine::InvalidUtf8) => {
+                                    let frame = encode_protocol_error_line("NDJSON line is not valid UTF-8");
+                                    if write_lock.lock().ok().is_none_or(|mut w| write_encoded_line(&mut *w, &frame).is_err()) {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                Ok(BoundedLine::Line(line)) if line.trim().is_empty() => continue,
+                                Ok(BoundedLine::Line(line)) => line,
+                            };
+                            let mut env = match parse_envelope(&line) {
+                                Ok(env) => env,
+                                Err(err) => {
+                                    let frame = encode_protocol_error_line(&err);
+                                    if write_lock.lock().ok().is_none_or(|mut w| write_encoded_line(&mut *w, &frame).is_err()) {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            };
+                            srv.engine.touch_activity();
+                            let method = canonical_command_name(&env.method);
+                            if (method == "start" || method == "update_permissions")
+                                && let Some(obj) = env.params.as_object_mut()
+                            {
+                                let raw_sess = obj
+                                    .get("session_id")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("default");
+                                obj.insert("session_id".to_string(), Value::String(format!("conn-{conn_id}:{raw_sess}")));
+                            }
+                            if method == "shutdown" {
+                                release_owned_leases(&srv.engine, &owned_leases);
+                                let frame = encode_ok_line(&env.request_id, &ShutdownResponse { ok: true, shutdown: true });
+                                if let Ok(mut w) = write_lock.lock() {
+                                    drop(write_encoded_line(&mut *w, &frame));
+                                }
+                                break;
+                            }
+                            let track_start = method == "start";
+                            let track_stop_id = (method == "stop")
+                                .then(|| env.params.get("lease_id").and_then(Value::as_str).map(str::to_string))
+                                .flatten();
+                            let (frame, poisoned) = srv.dispatch_guarded(env);
+                            if track_start
+                                && let Ok(parsed) = serde_json::from_slice::<Value>(&frame)
+                                && parsed.get("ok").and_then(Value::as_bool) == Some(true)
+                                && let Some(lid) = parsed
+                                    .get("result")
+                                    .and_then(|r| r.get("lease_id"))
+                                    .and_then(Value::as_str)
+                            {
+                                if let Ok(mut g) = owned_leases.lock() {
+                                    g.insert(lid.to_string());
+                                }
+                            } else if let Some(lid) = track_stop_id
+                                && let Ok(mut g) = owned_leases.lock()
+                            {
+                                g.remove(&lid);
+                            }
+                            if write_lock.lock().ok().is_none_or(|mut w| write_encoded_line(&mut *w, &frame).is_err()) {
+                                break;
+                            }
+                            if poisoned {
+                                daemon_stop.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+
+                        srv.engine.remove_event_sink(sink_id);
+                        release_owned_leases(&srv.engine, &owned_leases);
+                    }));
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    if last_heartbeat_check.elapsed() >= Duration::from_secs(1) {
+                        last_heartbeat_check = Instant::now();
+                        if server.engine.last_activity().elapsed() >= heartbeat {
+                            let _ = server.engine.check_heartbeat_timeout(heartbeat);
+                        }
+                        if let Some(limit) = idle_limit {
+                            let (active_leases, _) = server.engine.idle_state();
+                            if active_clients.load(Ordering::Acquire) == 0
+                                && active_leases == 0
+                                && server.engine.last_activity().elapsed() >= limit
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        drop(catch_driver_panic(|| server.engine.shutdown_all()));
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn release_owned_leases(engine: &ComputerEngine, owned: &Mutex<std::collections::HashSet<String>>) {
+    let ids: Vec<String> = owned.lock().ok().map(|mut g| g.drain().collect()).unwrap_or_default();
+    for lease_id in ids {
+        drop(engine.stop(&StopRequest {
+            lease_id,
+            user_initiated: false,
+            reason: Some("client_disconnected".to_string()),
+        }));
+    }
+}
+
+/// Bridge process `stdin`/`stdout` transparently to an already-connected Unix domain socket daemon.
+#[cfg(unix)]
+pub fn proxy_stdio_to_unix_socket(stream: std::os::unix::net::UnixStream) -> io::Result<()> {
+    use std::net::Shutdown;
+
+    let mut sock_write = stream.try_clone()?;
+    let sock_read = stream;
+    let stdin_handle = thread::Builder::new().name("computah-proxy-in".into()).spawn(move || {
+        let mut reader = BufReader::new(io::stdin());
+        let mut buf = String::new();
+        loop {
+            buf.clear();
+            match reader.read_line(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if sock_write.write_all(buf.as_bytes()).is_err() || sock_write.flush().is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        drop(sock_write.shutdown(Shutdown::Write));
+    })?;
+
+    let mut reader = BufReader::new(sock_read);
+    let mut stdout = io::stdout();
+    let mut buf = String::new();
+    loop {
+        buf.clear();
+        match reader.read_line(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if stdout.write_all(buf.as_bytes()).is_err() || stdout.flush().is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    drop(stdin_handle);
+    Ok(())
 }
 
 enum BoundedLine {
@@ -1088,6 +1354,8 @@ mod tests {
                 window_id: 77,
                 captured_bounds: Rect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 },
                 capture_backend: None,
+                frame_hash: None,
+                unchanged: false,
             })
         }
 
@@ -1651,6 +1919,88 @@ mod tests {
         drop(stdin_tx);
 
         server_thread.join().map_err(|_| "server thread panicked".to_string())?.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_daemon_isolates_concurrent_clients_and_releases_on_disconnect() -> Result<(), String> {
+        use std::os::unix::net::UnixStream;
+
+        let driver = Arc::new(BlockingActionDriver::new());
+        let engine = ComputerEngine::with_memory_journal(driver);
+        let server = NdjsonServer::new(engine).with_idle_exit_secs(1);
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "computah-test-sock-{}-{}.sock",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let daemon_sock = sock_path.clone();
+        let daemon_thread = thread::spawn(move || server.run_unix_socket_daemon(&daemon_sock, None));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut client_a = loop {
+            match UnixStream::connect(&sock_path) {
+                Ok(s) => break s,
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(15)),
+                Err(err) => return Err(format!("failed to connect client A: {err}")),
+            }
+        };
+        let mut client_b = UnixStream::connect(&sock_path).map_err(|e| e.to_string())?;
+        let mut reader_a = BufReader::new(client_a.try_clone().map_err(|e| e.to_string())?);
+        let mut reader_b = BufReader::new(client_b.try_clone().map_err(|e| e.to_string())?);
+
+        let rpc = |w: &mut UnixStream, r: &mut BufReader<UnixStream>, req: &str| -> Result<Value, String> {
+            writeln!(w, "{req}").map_err(|e| e.to_string())?;
+            w.flush().map_err(|e| e.to_string())?;
+            let mut line = String::new();
+            r.read_line(&mut line).map_err(|e| e.to_string())?;
+            serde_json::from_str(&line).map_err(|e| format!("bad json {line:?}: {e}"))
+        };
+
+        let start_a = rpc(
+            &mut client_a,
+            &mut reader_a,
+            r#"{"request_id":"a1","method":"start","params":{"session_id":"sess-a","app_id":"com.example.slow"}}"#,
+        )?;
+        let start_b = rpc(
+            &mut client_b,
+            &mut reader_b,
+            r#"{"request_id":"b1","method":"start","params":{"session_id":"sess-b","app_id":"com.example.slow"}}"#,
+        )?;
+        assert_eq!(start_a["ok"], true);
+        assert_eq!(start_b["ok"], true);
+        let lease_b = start_b["result"]["lease_id"].as_str().ok_or("missing lease_b")?.to_string();
+
+        // Client A shuts down -> daemon stays alive and Client B's lease stays active!
+        let shut_a = rpc(&mut client_a, &mut reader_a, r#"{"request_id":"a2","method":"shutdown","params":{}}"#)?;
+        assert_eq!(shut_a["ok"], true);
+        drop(reader_a);
+        drop(client_a);
+
+        let health_b = rpc(&mut client_b, &mut reader_b, r#"{"request_id":"b2","method":"health","params":{}}"#)?;
+        assert_eq!(health_b["ok"], true);
+        assert_eq!(health_b["result"]["active_leases"], 1);
+
+        let obs_b = rpc(
+            &mut client_b,
+            &mut reader_b,
+            &serde_json::json!({
+                "request_id": "b3",
+                "method": "observe",
+                "params": { "lease_id": lease_b, "include_screenshot": false }
+            })
+            .to_string(),
+        )?;
+        assert_eq!(obs_b["ok"], true);
+
+        // Client B disconnects abruptly (EOF without shutdown) -> leases release -> idle exit cleans socket!
+        drop(reader_b);
+        drop(client_b);
+
+        daemon_thread.join().map_err(|_| "daemon panicked".to_string())?.map_err(|e| e.to_string())?;
+        assert!(!sock_path.exists(), "socket file should be removed on clean idle exit");
         Ok(())
     }
 }

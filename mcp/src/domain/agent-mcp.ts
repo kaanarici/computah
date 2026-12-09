@@ -200,10 +200,113 @@ const authorized = (req: IncomingMessage, token: string) => {
   return given.length === want.length && timingSafeEqual(given, want);
 };
 
+export type PreviewFrameRequest = {
+  readonly app: string;
+  readonly windowId?: number;
+  readonly maxSide?: number;
+  readonly ifChangedHash?: string;
+};
+
+export type PreviewFrameResult = {
+  readonly dataUrl?: string;
+  readonly frameHash?: string;
+  readonly unchanged?: boolean;
+};
+
 export type HttpOptions = {
   readonly port?: number;
   readonly token?: string;
+  readonly previewFrame?: (req: PreviewFrameRequest) => Promise<PreviewFrameResult>;
 };
+
+function decodeDataUrlBytes(dataUrl: string): { readonly mimeType: string; readonly bytes: Buffer } | undefined {
+  const m = /^data:([^;,]+);base64,(.+)$/.exec(dataUrl);
+  if (!m?.[1] || !m[2]) return undefined;
+  return { mimeType: m[1], bytes: Buffer.from(m[2], 'base64') };
+}
+
+async function streamMjpegPreview(
+  req: IncomingMessage,
+  res: ServerResponse,
+  previewFrame: (req: PreviewFrameRequest) => Promise<PreviewFrameResult>,
+  isClosing: () => boolean,
+): Promise<void> {
+  const url = new URL(req.url ?? '/preview/stream', 'http://127.0.0.1');
+  const app = url.searchParams.get('app')?.trim();
+  if (!app) {
+    res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'missing ?app=<app>' }));
+    return;
+  }
+  const rawWin = url.searchParams.get('windowId');
+  const windowId = rawWin && /^\d+$/.test(rawWin) ? Number(rawWin) : undefined;
+  const rawFps = Number(url.searchParams.get('fps') ?? '2');
+  const fps = Number.isFinite(rawFps) ? Math.max(1, Math.min(5, Math.round(rawFps))) : 2;
+  const rawMaxSide = Number(url.searchParams.get('maxSide') ?? '960');
+  const maxSide = Number.isFinite(rawMaxSide) ? Math.max(128, Math.min(1280, Math.round(rawMaxSide))) : 960;
+
+  let closed = false;
+  const onClose = () => {
+    closed = true;
+  };
+  req.on('close', onClose);
+  res.on('close', onClose);
+
+  const boundary = 'computah-frame';
+  res.writeHead(200, {
+    'content-type': `multipart/x-mixed-replace; boundary=${boundary}`,
+    'cache-control': 'no-store, no-cache, must-revalidate',
+    pragma: 'no-cache',
+    connection: 'close',
+  });
+
+  const baseDelayMs = Math.round(1000 / fps);
+  let lastHash: string | undefined;
+  let idleStreak = 0;
+
+  try {
+    while (!closed && !isClosing() && !res.writableEnded && !res.destroyed) {
+      let frame: PreviewFrameResult;
+      try {
+        frame = await previewFrame({
+          app,
+          ...(windowId !== undefined ? { windowId } : {}),
+          maxSide,
+          ...(lastHash !== undefined ? { ifChangedHash: lastHash } : {}),
+        });
+      } catch {
+        break;
+      }
+      if (closed || isClosing() || res.writableEnded || res.destroyed) break;
+      if (frame.frameHash) lastHash = frame.frameHash;
+      if (!frame.unchanged && frame.dataUrl) {
+        const decoded = decodeDataUrlBytes(frame.dataUrl);
+        if (decoded) {
+          idleStreak = 0;
+          const header = `--${boundary}\r\nContent-Type: ${decoded.mimeType}\r\nContent-Length: ${decoded.bytes.length}\r\n\r\n`;
+          res.write(header);
+          res.write(decoded.bytes);
+          res.write('\r\n');
+        }
+      } else {
+        idleStreak = Math.min(idleStreak + 1, 4);
+      }
+      const delayMs = idleStreak > 0 ? Math.min(1000, baseDelayMs * (idleStreak + 1)) : baseDelayMs;
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, delayMs);
+        const stop = () => {
+          clearTimeout(t);
+          resolve();
+        };
+        req.once('close', stop);
+        res.once('close', stop);
+      });
+    }
+  } finally {
+    req.off('close', onClose);
+    res.off('close', onClose);
+    if (!res.writableEnded && !res.destroyed) res.end();
+  }
+}
 
 export const serveHttp = (target: Target, options: HttpOptions = {}) =>
   Effect.gen(function* () {
@@ -214,6 +317,20 @@ export const serveHttp = (target: Target, options: HttpOptions = {}) =>
     const server = yield* Effect.acquireRelease(
       Effect.callback<Server, ListenError>((resume) => {
         const s = createServer((req, res) => {
+          if (req.method === 'GET' && (req.url ?? '').startsWith('/preview/stream')) {
+            if (!authorized(req, token)) {
+              res.writeHead(401).end();
+              return;
+            }
+            if (!options.previewFrame) {
+              res.writeHead(404, { 'content-type': 'application/json' }).end(
+                JSON.stringify({ error: 'preview stream unavailable' }),
+              );
+              return;
+            }
+            void streamMjpegPreview(req, res, options.previewFrame, () => closing);
+            return;
+          }
           void Effect.runPromise(
             Effect.gen(function* () {
               if (!authorized(req, token)) return yield* reply(res, 401);

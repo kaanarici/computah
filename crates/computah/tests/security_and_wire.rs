@@ -181,7 +181,7 @@ fn security_guards_block_apps_passwords_secure_input_lock_chords_and_titlebar() 
         .ok_or("expected observe refusal when target pid exited/changed")?;
     assert_eq!(err_obs.refusal, Some(RefusalCode::AppIdentityChanged));
     let err_prev = engine
-        .preview(&PreviewRequest { lease_id: lease_id.clone(), window_id: None, max_side: None })
+        .preview(&PreviewRequest { lease_id: lease_id.clone(), window_id: None, max_side: None, if_changed_hash: None })
         .err()
         .ok_or("expected preview refusal when target pid exited/changed")?;
     assert_eq!(err_prev.refusal, Some(RefusalCode::AppIdentityChanged));
@@ -195,6 +195,26 @@ fn security_guards_block_apps_passwords_secure_input_lock_chords_and_titlebar() 
         .ok_or("expected foreground refusal when target pid exited/changed")?;
     assert_eq!(err_fg.refusal, Some(RefusalCode::AppIdentityChanged));
     assert_eq!(driver.foreground_entries.load(Ordering::SeqCst), 0);
+
+    // Restore valid identity and verify preview frame-hash deduplication sends zero bytes on unchanged frames.
+    driver.identity_valid.store(true, Ordering::SeqCst);
+    let first = engine
+        .preview(&PreviewRequest { lease_id: lease_id.clone(), window_id: None, max_side: None, if_changed_hash: None })
+        .map_err(|e| e.message)?;
+    assert!(!first.unchanged);
+    assert!(!first.data_url.is_empty());
+    let first_hash = first.frame_hash.clone().ok_or("expected frame_hash on first preview")?;
+    let second = engine
+        .preview(&PreviewRequest {
+            lease_id: lease_id.clone(),
+            window_id: None,
+            max_side: None,
+            if_changed_hash: Some(first_hash.clone()),
+        })
+        .map_err(|e| e.message)?;
+    assert!(second.unchanged);
+    assert!(second.data_url.is_empty());
+    assert_eq!(second.frame_hash.as_deref(), Some(first_hash.as_str()));
 
     driver.identity_valid.store(true, Ordering::SeqCst);
     let fg = engine
