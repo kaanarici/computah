@@ -719,9 +719,7 @@ impl ComputerEngine {
         let mut moved = None;
         for attempt in 0..2 {
             let requested_wid = req.window_id.or(lease.window_id);
-            let parallel_wid = (attempt == 0 && req.include_screenshot && cfg!(target_os = "macos"))
-                .then_some(speculative_wid)
-                .flatten();
+            let parallel_wid = (attempt == 0 && req.include_screenshot).then_some(speculative_wid).flatten();
             let (tree, img) = if let Some(spec_wid) = parallel_wid {
                 let (tree_res, img_res) = std::thread::scope(|s| {
                     let cap = s.spawn(|| {

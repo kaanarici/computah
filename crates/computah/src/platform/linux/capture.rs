@@ -162,16 +162,23 @@ fn live_geometry(conn: &mut XConn, xid: u64, pid: u32) -> Result<Geometry, Drive
     Ok(geo)
 }
 
-/// Capture exactly `xid`'s own pixels: its XComposite backing pixmap when the extension exists, or (only
-/// on a verified Xvfb, only when topmost, unoccluded, and fully on-screen) the window drawable itself.
-pub(super) fn capture_x11(
+/// Raw X11 pixel grab result ready to downscale + PNG-encode without holding the X11 connection lock.
+pub(super) struct GrabbedX11Pixels {
+    pub rgb: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub bounds: Rect,
+    pub backend: &'static str,
+}
+
+/// Grab exactly `xid`'s own pixels while holding the X11 connection; call `encode_capture` afterward
+/// outside the X11 lock so concurrent AT-SPI2 / window queries never block on PNG encoding.
+pub(super) fn grab_x11_pixels(
     conn: &mut XConn,
     xid: u64,
     pid: u32,
     verified_xvfb: bool,
-    window_id: u64,
-    max_side: u32,
-) -> Result<CapturedImage, DriverError> {
+) -> Result<GrabbedX11Pixels, DriverError> {
     let before = live_geometry(conn, xid, pid)?;
     let (w, h) = (before.bounds.width as u32, before.bounds.height as u32);
     let (rgb, backend) = if conn.has_composite() {
@@ -191,7 +198,7 @@ pub(super) fn capture_x11(
     if before.bounds.moved_beyond(&after.bounds, WINDOW_MOVED_TOLERANCE_PT) {
         return Err(moved());
     }
-    encode_capture(&rgb, w, h, after.bounds, window_id, max_side, backend)
+    Ok(GrabbedX11Pixels { rgb, width: w, height: h, bounds: after.bounds, backend })
 }
 
 /// Fail closed unless the window is topmost, unoccluded, and fully inside the root window.

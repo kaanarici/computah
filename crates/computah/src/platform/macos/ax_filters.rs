@@ -633,27 +633,37 @@ pub(super) fn batch_i64_checked(batch: &CfRef, idx: isize) -> Result<Option<i64>
     batch_ref_checked(batch, idx, false)?.map(|val| cf_number_i64(val).ok_or(-1)).transpose()
 }
 
-pub(super) fn extract_batch_children(batch: &CfRef, role: &str) -> (Vec<CfRef>, bool) {
-    let attrs: &[isize] = if matches!(role, "AXOutline" | "AXTable") { &[9, 8, 7] } else { &[8, 7] };
-    let mut complete = true;
-    for &idx in attrs {
-        match batch_ref_checked(batch, idx, false) {
-            Ok(Some(array)) => {
-                let items = cf_array_to_ax_elements(array);
-                // SAFETY: The non-null borrowed value is live while the batch is held. Check the type before using it.
-                let valid = unsafe {
-                    CFGetTypeID(array) == CFArrayGetTypeID() && CFArrayGetCount(array) as usize == items.len()
-                };
-                if !items.is_empty() || idx == 7 {
-                    return (items, valid);
-                }
-                complete &= valid;
-            }
-            Ok(None) => {}
-            Err(_) => complete = false,
+pub(super) fn extract_batch_children(el: AXUIElementRef, batch: &CfRef, role: &str) -> (Vec<CfRef>, bool) {
+    // Only query virtualized visibility arrays (`AXVisibleRows` / `AXVisibleChildren`) on roles
+    // that actually virtualize children; regular buttons/groups/windows read `AXChildren` directly
+    // from the already-fetched batch without forcing target-app visibility rect computation.
+    if matches!(role, "AXOutline" | "AXTable") {
+        let rows = copy_ax_element_array_paged(el, "AXVisibleRows", 512);
+        if !rows.is_empty() {
+            return (rows, true);
+        }
+        let visible = copy_ax_element_array_paged(el, "AXVisibleChildren", 512);
+        if !visible.is_empty() {
+            return (visible, true);
+        }
+    } else if matches!(role, "AXScrollArea" | "AXList" | "AXGrid" | "AXCollectionView") {
+        let visible = copy_ax_element_array_paged(el, "AXVisibleChildren", 512);
+        if !visible.is_empty() {
+            return (visible, true);
         }
     }
-    (Vec::new(), complete)
+    match batch_ref_checked(batch, 7, false) {
+        Ok(Some(array)) => {
+            let items = cf_array_to_ax_elements(array);
+            // SAFETY: The non-null borrowed value is live while the batch is held. Check the type before using it.
+            let valid = unsafe {
+                CFGetTypeID(array) == CFArrayGetTypeID() && CFArrayGetCount(array) as usize == items.len()
+            };
+            (items, valid)
+        }
+        Ok(None) => (Vec::new(), true),
+        Err(_) => (Vec::new(), false),
+    }
 }
 
 pub(super) fn should_read_secondary_actions(role: &str, subrole: Option<&str>) -> bool {

@@ -273,6 +273,7 @@ pub(super) fn observe(
     }
     let table_key = (pid, win.window_id);
     let mut id_table = take_id_table(table_key);
+    let is_first_walk = id_table.is_empty();
     let core_pid = uwp_core_window_pid(hwnd);
     let run_walk = |el: &IUIAutomationElement,
                     cache: &IUIAutomationCacheRequest,
@@ -291,14 +292,16 @@ pub(super) fn observe(
         return Err(unproven("UIA root could not be pinned to the selected window"));
     };
     // Chromium / Edge / Electron lazily build their renderer UIA Document tree on the first UIA probe.
-    // When a Chromium window returns only browser chrome (no populated document node yet), wait briefly
-    // and re-read once so the caller gets the web DOM on the very first observe.
-    let chromium_needs_dom = surface == ObserveSurface::Window
+    // On the first walk of a Chromium window, if only browser chrome came back (no populated document
+    // node yet), wait briefly and re-read so the caller gets the web DOM on the very first observe;
+    // never burn warm-up sleeps on subsequent walks of an already-probed window.
+    let chromium_needs_dom = is_first_walk
+        && surface == ObserveSurface::Window
         && root_children_cached
         && window::is_chromium_window(hwnd)
         && !nodes.iter().any(|n| n.role == "document" && !n.children.is_empty());
     if chromium_needs_dom {
-        for pause_ms in [250_u64, 350_u64] {
+        for pause_ms in [150_u64, 250_u64] {
             std::thread::sleep(Duration::from_millis(pause_ms));
             let retry_deadline = Instant::now() + Duration::from_secs(2);
             if let Ok(fresh_root) = element_from_handle_build_cache_resilient(&mut uia, &mut cache, hwnd)

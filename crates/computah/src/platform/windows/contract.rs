@@ -128,6 +128,10 @@ impl Default for WindowElementIdTable {
 }
 
 impl WindowElementIdTable {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_runtime_id.is_empty()
+    }
+
     pub(crate) fn id_for(&mut self, runtime_id: Option<&[i32]>, used_in_walk: &mut HashSet<u32>) -> u32 {
         if let Some(rid) = runtime_id
             && !rid.is_empty()

@@ -1238,13 +1238,34 @@ impl SurfaceDriver for LinuxDriver {
                     "Weston headless capture needs a screencopy client, which is not attached",
                 ))
             }
-            Ok(LinuxCaptureMethod::X11XCompositeWindow { window_id: xid, .. }) => self
-                .with_x(|c| capture::capture_x11(c, xid, pid, live_xvfb, window_id, max_side))
-                .unwrap_or_else(|| Err(DriverError::new("X11 display connection unavailable"))),
+            Ok(LinuxCaptureMethod::X11XCompositeWindow { window_id: xid, .. }) => {
+                let grabbed = self
+                    .with_x(|c| capture::grab_x11_pixels(c, xid, pid, live_xvfb))
+                    .unwrap_or_else(|| Err(DriverError::new("X11 display connection unavailable")))?;
+                capture::encode_capture(
+                    &grabbed.rgb,
+                    grabbed.width,
+                    grabbed.height,
+                    grabbed.bounds,
+                    window_id,
+                    max_side,
+                    grabbed.backend,
+                )
+            }
             Ok(LinuxCaptureMethod::HeadlessFramebuffer { compositor: VirtualCompositor::Xvfb, .. }) => {
                 let xid = xid.ok_or_else(|| DriverError::refused(RefusalCode::SurfaceIdentityUnproven, "no XID"))?;
-                self.with_x(|c| capture::capture_x11(c, xid, pid, live_xvfb, window_id, max_side))
-                    .unwrap_or_else(|| Err(DriverError::new("X11 display connection unavailable")))
+                let grabbed = self
+                    .with_x(|c| capture::grab_x11_pixels(c, xid, pid, live_xvfb))
+                    .unwrap_or_else(|| Err(DriverError::new("X11 display connection unavailable")))?;
+                capture::encode_capture(
+                    &grabbed.rgb,
+                    grabbed.width,
+                    grabbed.height,
+                    grabbed.bounds,
+                    window_id,
+                    max_side,
+                    grabbed.backend,
+                )
             }
         }
     }

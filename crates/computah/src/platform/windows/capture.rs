@@ -114,7 +114,6 @@ impl Dib {
     }
 
     fn paint(&mut self, hwnd: HWND, flags: PrintWindowFlags) -> Result<bool, DriverError> {
-        ensure_responsive(hwnd)?;
         for pixel in self.pixels_mut()?.as_chunks_mut::<4>().0 {
             *pixel = UNPAINTED;
         }
@@ -219,7 +218,6 @@ pub(super) fn capture(pid: u32, id: u64, max_side: u32) -> Result<CapturedImage,
         }
         Ok(after)
     };
-    validate()?;
     let mut pixels = paint_window_bounded(hwnd, sw, sh, PrintWindowFlags(PW_RENDERFULLCONTENT))?;
     let mut after = validate()?;
     if pixels.is_none() {

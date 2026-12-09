@@ -187,7 +187,11 @@ fn node_verbs(node: &AxNode, blocked_by_policy: bool, secondary_actions: &[Strin
             | "document_text"
             | "datefield"
             | "date_field"
-    ) || (node.flags.settable && matches!(role.as_str(), "control" | "text" | "spin_button" | "document"));
+    ) || (node.flags.settable
+        && matches!(
+            role.as_str(),
+            "control" | "text" | "spin_button" | "document" | "paragraph" | "heading" | "section" | "table_cell" | "cell"
+        ));
     let is_checkable = node.flags.checked.is_some()
         || matches!(
             role.as_str(),
@@ -694,4 +698,31 @@ fn normalize_role_token(role: &str) -> String {
 
 fn escape_quotes(input: &str) -> String {
     input.replace('"', "\\\"")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editable_rich_text_paragraphs_and_cells_advertise_type_only_when_settable() {
+        let make = |role: &str, settable: bool| AxNode {
+            id: 1,
+            parent_id: None,
+            depth: 0,
+            role: role.to_string(),
+            label: String::new(),
+            value: None,
+            value_total_chars: None,
+            bounds: None,
+            flags: AxFlags { enabled: true, settable, ..AxFlags::default() },
+            shortcut: None,
+            secondary_actions: Vec::new(),
+            children: Vec::new(),
+        };
+        assert!(node_verbs(&make("paragraph", true), false, &[]).iter().any(|v| v == "type"));
+        assert!(!node_verbs(&make("paragraph", false), false, &[]).iter().any(|v| v == "type"));
+        assert!(node_verbs(&make("table cell", true), false, &[]).iter().any(|v| v == "type"));
+        assert!(!node_verbs(&make("table cell", false), false, &[]).iter().any(|v| v == "type"));
+    }
 }

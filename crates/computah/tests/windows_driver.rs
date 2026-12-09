@@ -350,12 +350,14 @@ fn window_element_id_table_preserves_ids_and_lru_prunes_while_protecting_retaine
     assert_eq!(HARD_MAX_PERSISTENT_IDS_PER_WINDOW, 3_000);
 
     let mut table = WindowElementIdTable::default();
+    assert!(table.is_empty());
     let mut walk1 = HashSet::new();
     let id_a = table.id_for(Some(&[42, 1]), &mut walk1);
     let id_b = table.id_for(Some(&[42, 2]), &mut walk1);
     let id_anon = table.id_for(None, &mut walk1);
     assert_ne!(id_a, id_b);
     assert_ne!(id_b, id_anon);
+    assert!(!table.is_empty());
     assert_eq!(table.len(), 2);
 
     // Consecutive walk reuses persistent IDs for unchanged runtime IDs.

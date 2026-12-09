@@ -987,7 +987,7 @@ impl<'a> TreeWalk<'a> {
         if let Some((id, _)) = emitted {
             out_ids.push(id);
         }
-        if protected {
+        if protected || is_uia_leaf_control(control_type) {
             return;
         }
         if Instant::now() >= self.deadline || self.nodes.len() >= WINDOWS_UIA_CACHE_SPEC.max_nodes {
@@ -1065,6 +1065,21 @@ pub(super) fn cached_children(
         let count = children.Length()?;
         Ok(Some((children, count)))
     }
+}
+
+/// Pure non-container UIA leaf controls whose `BuildUpdatedCache(TreeScope_Children)` round-trip
+/// never yields interactive descendants.
+#[allow(non_upper_case_globals, reason = "Win32 UIA SDK constant names")]
+fn is_uia_leaf_control(id: UIA_CONTROLTYPE_ID) -> bool {
+    matches!(
+        id,
+        UIA_TextControlTypeId
+            | UIA_ImageControlTypeId
+            | UIA_SeparatorControlTypeId
+            | UIA_ThumbControlTypeId
+            | UIA_ProgressBarControlTypeId
+            | UIA_ScrollBarControlTypeId
+    )
 }
 
 #[allow(non_upper_case_globals, reason = "Win32 UIA SDK constant names")]

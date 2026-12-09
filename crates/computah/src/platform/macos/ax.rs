@@ -181,24 +181,33 @@ impl WindowElementIdTable {
 }
 
 /// Base non-geometry batched attributes (intentionally omitting `AXValue` so multi-megabyte text
-/// buffers are never pulled over AX IPC before `AXNumberOfCharacters`/`AXVisibleCharacterRange`).
+/// buffers are never pulled over AX IPC before `AXNumberOfCharacters`/`AXVisibleCharacterRange`,
+/// and omitting rare role-specific attributes like `AXVisibleChildren`/`AXVisibleRows`/`AXExpanded`/
+/// `AXPlaceholderValue`/`AXNumberOfCharacters`/`AXElementBusy`/`AXLoaded` which are queried only on
+/// the specific roles that use them).
 pub const BASE_BATCH_ATTR_NAMES: &[&str] = &[
-    "AXRole",               // 0
-    "AXSubrole",            // 1
-    "AXTitle",              // 2
-    "AXDescription",        // 3
-    "AXEnabled",            // 4
-    "AXFocused",            // 5
-    "AXSelected",           // 6
-    "AXChildren",           // 7
-    "AXVisibleChildren",    // 8
-    "AXVisibleRows",        // 9
-    "AXHelp",               // 10
-    "AXPlaceholderValue",   // 11
-    "AXExpanded",           // 12
-    "AXElementBusy",        // 13
-    "AXLoaded",             // 14
-    "AXNumberOfCharacters", // 15
+    "AXRole",        // 0
+    "AXSubrole",     // 1
+    "AXTitle",       // 2
+    "AXDescription", // 3
+    "AXEnabled",     // 4
+    "AXFocused",     // 5
+    "AXSelected",    // 6
+    "AXChildren",    // 7
+    "AXHelp",        // 8
+];
+
+/// Text-input metadata queried lazily only on text/value-bearing roles so buttons and layout
+/// containers never pay `AXPlaceholderValue`/`AXNumberOfCharacters` evaluations.
+const TEXT_META_BATCH_ATTR_NAMES: &[&str] = &[
+    "AXPlaceholderValue",   // 0
+    "AXNumberOfCharacters", // 1
+];
+
+/// Web/busy status attributes queried lazily only on `AXWebArea` and `AXBusyIndicator`.
+const BUSY_STATUS_BATCH_ATTR_NAMES: &[&str] = &[
+    "AXElementBusy", // 0
+    "AXLoaded",      // 1
 ];
 
 /// Menu-shortcut attributes appended to the batch for menu/menubar surfaces (or queried lazily
@@ -375,7 +384,7 @@ pub(super) fn walk_surface(
     // `ObserveSurface::Menubar` belongs to the application (`AXMenuBar`), so when no visible
     // window exists on the current macOS Space (e.g. closed windows or Fullscreen Space) we can
     // still observe the menu bar to open a new window via File -> New Window.
-    let window_target = match select_target_window(app_el.as_ptr(), requested_window_id, explicit_window, deadline) {
+    let window_target = match select_target_window(pid, app_el.as_ptr(), requested_window_id, explicit_window, deadline) {
         Ok(found) => Some(found),
         Err(_) if surface == ObserveSurface::Menubar && requested_window_id.is_none() => None,
         Err(err) => return Err(err),
@@ -385,8 +394,8 @@ pub(super) fn walk_surface(
     }
     let chromium_ax_enabled = maybe_enable_chromium_ax(pid, app_el.as_ptr(), deadline, is_live, &mut on_chromium_ax);
 
-    let root = if let Some((win_el, resolved_wid)) = window_target {
-        let live_info = find_nonnegative_layer_window_by_id(pid, resolved_wid).ok().flatten();
+    let root = if let Some((win_el, resolved_wid, prechecked_info)) = window_target {
+        let live_info = prechecked_info.or_else(|| find_nonnegative_layer_window_by_id(pid, resolved_wid).ok().flatten());
         let win_title = live_info
             .as_ref()
             .map(|w| w.title.clone())
@@ -491,7 +500,7 @@ pub(super) fn find_ax_window(pid: u32, window_id: u64) -> Option<CfRef> {
         let _ = AXUIElementSetMessagingTimeout(app_el.as_ptr(), APP_MESSAGING_TIMEOUT_SECS);
     }
     let deadline = Instant::now() + Duration::from_millis(500);
-    select_target_window(app_el.as_ptr(), Some(window_id), true, deadline).ok().map(|(win, _)| win)
+    select_target_window(pid, app_el.as_ptr(), Some(window_id), true, deadline).ok().map(|(win, _, _)| win)
 }
 
 /// Return the verifiable `CGWindowID`s of any same-PID `AXSheets` attached to `(pid, window_id)`.
@@ -509,11 +518,12 @@ pub(super) fn attached_sheet_window_ids(pid: u32, window_id: u64) -> Vec<u64> {
 }
 
 fn select_target_window(
+    pid: u32,
     app_el: AXUIElementRef,
     requested_wid: Option<u64>,
     explicit_window: bool,
     deadline: Instant,
-) -> Result<(CfRef, u64), DriverError> {
+) -> Result<(CfRef, u64, Option<crate::protocol::WindowInfo>), DriverError> {
     const MAX_DISCOVERY_WINDOWS: usize = 64;
     if !apply_deadline_timeout(app_el, deadline) {
         return Err(DriverError::new("observe deadline exceeded before inspecting windows"));
@@ -530,14 +540,14 @@ fn select_target_window(
                 && apply_deadline_timeout(focused.as_ptr(), deadline)
                 && ax_window_id(focused.as_ptr()) == Some(target_wid)
             {
-                return Ok((focused, target_wid));
+                return Ok((focused, target_wid, None));
             }
             if apply_deadline_timeout(app_el, deadline)
                 && let Some(main_win) = copy_ax_ui_element(app_el, "AXMainWindow")
                 && apply_deadline_timeout(main_win.as_ptr(), deadline)
                 && ax_window_id(main_win.as_ptr()) == Some(target_wid)
             {
-                return Ok((main_win, target_wid));
+                return Ok((main_win, target_wid, None));
             }
             if apply_deadline_timeout(app_el, deadline) {
                 let candidate_windows = copy_ax_element_array_paged(app_el, "AXWindows", MAX_DISCOVERY_WINDOWS);
@@ -546,7 +556,7 @@ fn select_target_window(
                         break;
                     }
                     if ax_window_id(win.as_ptr()) == Some(target_wid) {
-                        return Ok((win.clone(), target_wid));
+                        return Ok((win.clone(), target_wid, None));
                     }
                 }
             }
@@ -570,8 +580,9 @@ fn select_target_window(
             && apply_deadline_timeout(candidate.as_ptr(), deadline)
             && !is_sharing_indicator(candidate.as_ptr(), Some(deadline))
             && let Some(wid) = ax_window_id(candidate.as_ptr())
+            && let Ok(Some(info)) = find_nonnegative_layer_window_by_id(pid, wid)
         {
-            return Ok((candidate, wid));
+            return Ok((candidate, wid, Some(info)));
         }
     }
     if apply_deadline_timeout(app_el, deadline) {
@@ -583,8 +594,10 @@ fn select_target_window(
             if is_sharing_indicator(candidate.as_ptr(), Some(deadline)) {
                 continue;
             }
-            if let Some(wid) = ax_window_id(candidate.as_ptr()) {
-                return Ok((candidate, wid));
+            if let Some(wid) = ax_window_id(candidate.as_ptr())
+                && let Ok(Some(info)) = find_nonnegative_layer_window_by_id(pid, wid)
+            {
+                return Ok((candidate, wid, Some(info)));
             }
         }
     }
@@ -692,8 +705,7 @@ impl AxWalker<'_> {
         let subrole_res = batch_string_checked(&batch, 1);
         let title_res = batch_optional_label_checked(&batch, 2);
         let desc_res = batch_optional_label_checked(&batch, 3);
-        let help_res = batch_optional_label_checked(&batch, 10);
-        let placeholder_res = batch_optional_label_checked(&batch, 11);
+        let help_res = batch_optional_label_checked(&batch, 8);
         let raw_role_nonblank =
             raw_role_res.as_ref().ok().and_then(|v| v.as_deref()).map(str::trim).filter(|s| !s.is_empty());
         let role_unclassified = raw_role_res.is_err() || raw_role_nonblank.is_none();
@@ -702,7 +714,6 @@ impl AxWalker<'_> {
         let title = title_res.as_ref().ok().and_then(|v| v.clone());
         let desc = desc_res.as_ref().ok().and_then(|v| v.clone());
         let help = help_res.as_ref().ok().and_then(|v| v.clone());
-        let placeholder = placeholder_res.as_ref().ok().and_then(|v| v.clone());
         if (parent_is_menubar && role_unclassified)
             || ((parent_is_menubar || raw_role == "AXMenuBarItem")
                 && (title_res.is_err()
@@ -714,11 +725,7 @@ impl AxWalker<'_> {
         let enabled = batch_bool(&batch, 4).unwrap_or(true);
         let focused = batch_bool(&batch, 5).unwrap_or(false);
         let selected = batch_bool(&batch, 6).unwrap_or(false);
-        let raw_expanded = batch_bool(&batch, 12);
-        let element_busy = batch_bool(&batch, 13).unwrap_or(false);
-        let loaded = batch_bool(&batch, 14);
-        let num_chars = batch_i64(&batch, 15);
-        let geom_base: isize = if self.include_menu_shortcuts { 20 } else { 16 };
+        let geom_base: isize = if self.include_menu_shortcuts { 13 } else { 9 };
         let (pos, size) = if self.include_geometry {
             (
                 batch_ref(&batch, geom_base).and_then(ax_value_point),
@@ -732,15 +739,28 @@ impl AxWalker<'_> {
             Some("AXSecureTextField") => "AXSecureTextField".to_string(),
             _ => raw_role,
         };
-        // Only expose `expanded` on genuinely expandable/disclosure controls so Electron/Chromium
-        // `AXGroup`/`AXWebArea`/`AXStaticText` nodes stop spamming `(collapsed)` and bogus expand verbs.
-        let expanded = if is_expandable_role(&role, subrole.as_deref()) { raw_expanded } else { None };
-        let label = choose_label(title.as_deref(), desc.as_deref(), help.as_deref(), placeholder.as_deref());
         let secure = role_unclassified
             || subrole_res.is_err()
             || is_password_node(&role, false)
             || subrole.as_deref().is_some_and(|s| is_password_node(s, false));
         let label_sensitive_target = is_text_input_role(&role) || is_value_bearing_role(&role);
+        let (placeholder_res, num_chars) = if label_sensitive_target && !secure {
+            if let Some(meta_batch) =
+                text_meta_attr_array().and_then(|keys| copy_multiple_attributes(el.as_ptr(), keys.as_ptr()))
+            {
+                (batch_optional_label_checked(&meta_batch, 0), batch_i64(&meta_batch, 1))
+            } else {
+                (Err(-1), None)
+            }
+        } else {
+            (Ok(None), None)
+        };
+        let placeholder = placeholder_res.as_ref().ok().and_then(|v| v.clone());
+        // Only expose `expanded` on genuinely expandable/disclosure controls so Electron/Chromium
+        // `AXGroup`/`AXWebArea`/`AXStaticText` nodes stop spamming `(collapsed)` and bogus expand verbs.
+        let expanded =
+            if is_expandable_role(&role, subrole.as_deref()) { copy_ax_bool_or_int(el.as_ptr(), "AXExpanded") } else { None };
+        let label = choose_label(title.as_deref(), desc.as_deref(), help.as_deref(), placeholder.as_deref());
         let sensitive = label_sensitive_target
             && (title_res.is_err()
                 || desc_res.is_err()
@@ -751,7 +771,19 @@ impl AxWalker<'_> {
                     .into_iter()
                     .flatten()
                     .any(is_sensitive_field_label));
-        let mut busy = element_busy || (role == "AXWebArea" && loaded == Some(false));
+        let mut busy = if matches!(role.as_str(), "AXWebArea" | "AXBusyIndicator") {
+            if let Some(status_batch) =
+                busy_status_attr_array().and_then(|keys| copy_multiple_attributes(el.as_ptr(), keys.as_ptr()))
+            {
+                let element_busy = batch_bool(&status_batch, 0).unwrap_or(false);
+                let loaded = batch_bool(&status_batch, 1);
+                element_busy || (role == "AXWebArea" && loaded == Some(false))
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         if role == "AXBusyIndicator" {
             // A spinner proven hidden never marks the tree busy, even if it reports `AXElementBusy`.
             busy = !is_hidden_spinner(el.as_ptr(), self.window_bounds, self.deadline);
@@ -795,10 +827,10 @@ impl AxWalker<'_> {
         let shortcut = if is_menu_role(&role) {
             let (cmd_char_res, cmd_mods_res, cmd_vk_res, cmd_glyph_res) = if self.include_menu_shortcuts {
                 (
-                    batch_string_checked(&batch, 16),
-                    batch_i64_checked(&batch, 17),
-                    batch_i64_checked(&batch, 18),
-                    batch_i64_checked(&batch, 19),
+                    batch_string_checked(&batch, 9),
+                    batch_i64_checked(&batch, 10),
+                    batch_i64_checked(&batch, 11),
+                    batch_i64_checked(&batch, 12),
                 )
             } else if let Some(menu_batch) = menu_shortcut_attr_array()
                 .and_then(|keys| copy_multiple_attributes(el.as_ptr(), keys.as_ptr()))
@@ -866,7 +898,7 @@ impl AxWalker<'_> {
                 || dup_parent_static_text);
         if skippable_web_wrapper {
             if !dup_parent_static_text {
-                let (child_elements, children_complete) = extract_batch_children(&batch, &role);
+                let (child_elements, children_complete) = extract_batch_children(el.as_ptr(), &batch, &role);
                 if !children_complete {
                     self.mark_incomplete("accessibility child coverage incomplete");
                 }
@@ -922,7 +954,7 @@ impl AxWalker<'_> {
             let mut via_predicate =
                 if limit > 0 { web_area_search_predicate(el.as_ptr(), limit) } else { Vec::new() };
             let mut fallback_children =
-                if via_predicate.is_empty() { extract_batch_children(&batch, &role) } else { (Vec::new(), true) };
+                if via_predicate.is_empty() { extract_batch_children(el.as_ptr(), &batch, &role) } else { (Vec::new(), true) };
             // If an `AXWebArea` exposes 0 children and manual accessibility wasn't enabled yet
             // (e.g. Brave/Edge/Arc/custom Chromium bundle), enable it once and re-probe.
             if via_predicate.is_empty()
@@ -947,7 +979,7 @@ impl AxWalker<'_> {
                 (via_predicate, below_limit)
             }
         } else {
-            extract_batch_children(&batch, &role)
+            extract_batch_children(el.as_ptr(), &batch, &role)
         };
         if !children_complete {
             self.mark_incomplete("accessibility child coverage incomplete");
@@ -1135,6 +1167,34 @@ fn menu_shortcut_attr_array() -> Option<CfRef> {
         .get_or_init(|| {
             let mut owned = Vec::with_capacity(MENU_SHORTCUT_BATCH_ATTR_NAMES.len());
             for name in MENU_SHORTCUT_BATCH_ATTR_NAMES {
+                owned.push(cf_string(name)?);
+            }
+            let ptrs: Vec<CFTypeRef> = owned.iter().map(CfRef::as_ptr).collect();
+            cf_array_from_refs(&ptrs)
+        })
+        .clone()
+}
+
+fn text_meta_attr_array() -> Option<CfRef> {
+    static TEXT_META: OnceLock<Option<CfRef>> = OnceLock::new();
+    TEXT_META
+        .get_or_init(|| {
+            let mut owned = Vec::with_capacity(TEXT_META_BATCH_ATTR_NAMES.len());
+            for name in TEXT_META_BATCH_ATTR_NAMES {
+                owned.push(cf_string(name)?);
+            }
+            let ptrs: Vec<CFTypeRef> = owned.iter().map(CfRef::as_ptr).collect();
+            cf_array_from_refs(&ptrs)
+        })
+        .clone()
+}
+
+fn busy_status_attr_array() -> Option<CfRef> {
+    static BUSY_STATUS: OnceLock<Option<CfRef>> = OnceLock::new();
+    BUSY_STATUS
+        .get_or_init(|| {
+            let mut owned = Vec::with_capacity(BUSY_STATUS_BATCH_ATTR_NAMES.len());
+            for name in BUSY_STATUS_BATCH_ATTR_NAMES {
                 owned.push(cf_string(name)?);
             }
             let ptrs: Vec<CFTypeRef> = owned.iter().map(CfRef::as_ptr).collect();
