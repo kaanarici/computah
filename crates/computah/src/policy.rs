@@ -195,14 +195,18 @@ pub fn blocked_app_reason(app_id: &str) -> Option<&'static str> {
     if lower.is_empty() {
         return None;
     }
-    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    let base = lower
+        .rsplit_once('#')
+        .filter(|(_, tail)| !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(lower.as_str(), |(head, _)| head);
+    let stem = base.strip_suffix(".exe").unwrap_or(base);
     for (exact, reason) in BLOCKED_EXACT {
-        if lower == *exact || stem == *exact {
+        if base == *exact || stem == *exact {
             return Some(reason);
         }
     }
     for (prefix, reason) in BLOCKED_PREFIXES {
-        if lower.starts_with(prefix) || stem.starts_with(prefix) {
+        if base.starts_with(prefix) || stem.starts_with(prefix) {
             return Some(reason);
         }
     }

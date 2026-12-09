@@ -187,7 +187,7 @@ fn node_verbs(node: &AxNode, blocked_by_policy: bool, secondary_actions: &[Strin
             | "document_text"
             | "datefield"
             | "date_field"
-    ) || (node.flags.settable && matches!(role.as_str(), "control" | "text" | "spin_button"));
+    ) || (node.flags.settable && matches!(role.as_str(), "control" | "text" | "spin_button" | "document"));
     let is_checkable = node.flags.checked.is_some()
         || matches!(
             role.as_str(),

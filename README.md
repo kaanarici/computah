@@ -66,13 +66,13 @@ Measured via `node bench/primitives.mjs` (n = 10 after 2 warmups, 0 focus steals
 
 | Operation | Native Driver (p50) | Full MCP `repl` (p50) |
 |---|---:|---:|
-| `displays` (3 monitors) | 0.18 ms | 22.6 ms |
-| `apps` (with code identity) | 1.55 ms | — |
-| `windows` (with bounds) | 8.67 ms | — |
-| `observe` / `readNodes` (Calculator) | 16.7 ms | 49.2 ms |
-| `screenshot` (window-scoped) | 31.7 ms | 56.9 ms |
-| Background `read` + `click` | — | 54.8 ms |
-| MCP server cold `initialize` | — | 130.1 ms |
+| `displays` (3 monitors) | 0.19 ms | 20.3 ms |
+| `apps` (with code identity) | 1.49 ms | — |
+| `windows` (with bounds) | 4.94 ms | — |
+| `observe` / `readNodes` (Calculator) | 13.5 ms | 44.7 ms |
+| `screenshot` (window-scoped) | 32.4 ms | 58.2 ms |
+| Background `read` + `click` | — | 57.6 ms |
+| MCP server cold `initialize` | — | 138.5 ms |
 
 Run the regression benchmark suite locally:
 
@@ -88,15 +88,18 @@ node bench/compare.mjs bench/results/baseline-primitives.json bench/results/cand
 |---|---|---|---|---|---|
 | **macOS 15+** | AXUIElement (batched + Chromium AX) | AX actions + targeted `CGEvent` | SkyLight / `ScreenCaptureKit` | Active displays + `Size->Pos` commit settle | `flock` + `CGEventTap` Escape abort |
 | **Windows 10 1903+ / 11** | UI Automation (`CUIAutomation8` cache + cold Chromium warm-up) | UIA patterns (`Invoke`/`Toggle`/`Value`/`Scroll`/`TextPattern`) + legacy `PostMessageW` | `PrintWindow(PW_RENDERFULLCONTENT)` | `PerMonitorAwareV2` + `GetDpiForMonitor` | Handle-bound `LockFileEx` + `WH_KEYBOARD_LL` Escape abort |
-| **Linux (X11 / Xvfb)** | AT-SPI2 over `zbus` | AT-SPI2 actions + `EditableText` + `ScrollTo` | XComposite backing pixmap | XRandR 1.5 monitors + EWMH (`_NET_FRAME_EXTENTS`) | `flock` + XTest + Escape abort |
+| **Linux (X11 / Xvfb)** | AT-SPI2 over `zbus` (multi-PID disambiguation + unresponsive-peer backoff) | AT-SPI2 actions + `EditableText` (`SelectText` / surgical replace) + `Value` scrollbar / `ScrollTo` | XComposite backing pixmap | XRandR 1.5 monitors + EWMH (`_NET_FRAME_EXTENTS`) | `flock` + XTest + Escape abort |
 
 All verification below was **self-run by the authors** on real OS environments (not independently audited):
 
-- **macOS (Apple Silicon):** `bench/primitives.mjs` + `bench/workflows.mjs` pass 100% with a 50 Hz AppKit/CoreGraphics witness recording **0 focus steals and 0 cursor moves** across 159 continuous samples, alongside live 3-monitor Chrome/TextEdit/Calculator tests.
+- **macOS (Apple Silicon):** `bench/primitives.mjs` + `bench/workflows.mjs` pass 100% (`3/3` workflows, 50 Hz AppKit/CoreGraphics witness recording **0 focus steals and 0 cursor moves** across 150 continuous samples), alongside live 3-monitor Chrome/TextEdit/Calculator tests.
 - **Linux (Ubuntu 24.04 X11):**
-  - Official `earakely-scale/agentenv-cua-driver-bench` (`f6bf217`, deterministic zero-model runs): passed Gate 3 conformance (`probe: 1`, 25.3 s) and 5 official `grade.py`-verified BenchLab E2E tasks — `IR-01` foreground (`grade: 1`, 3.3 s), `IR-02` background (`grade: 1`, 3.1 s, **8/8 `user_undisturbed` criteria `true`**, `background_completion: true`), `MB-09` drag reorder (`grade: 1`, 4.0 s), `MB-10` hover reveal (`grade: 1`, 2.4 s), and `MB-11` tooltip dwell (`grade: 1`, 3.6 s).
-  - Occluded Google Chrome SPA torture (**5/5 pass**, 35/35 nested links, open Shadow DOM, `<iframe>`, `<dialog>`, password/OTP refusals, 82 KB XComposite PNG in 159 ms, 0 focus steals) and dual-monitor occluded GTK3 torture (**11/11 pass**, 0 focus steals, `flock` `SIGKILL` crash takeover).
-- **Windows 11 24H2 (QEMU/KVM):** 3-toolkit occluded torture (**13/13 pass**): cold Microsoft Edge (35/35 nested SPA links + open Shadow DOM + `<iframe>` + `<dialog>` + 66 KB `PrintWindow` PNG in 424 ms, password/OTP refusals), UWP Calculator (`137 × 29 + 42 = 4,015`), dual-window Notepad Unicode isolation, `SetFrame` + `window_moved` fail-closed, and 2-process `LockFileEx` crash takeover. *(Honest caveat: Windows `observe`, `PrintWindow`, and `SetFrame` are focus- and cursor-silent, while WinUI 3/UWP/Chromium UIA providers may self-activate on `Invoke`/`SetValue` — see [docs/driver.md](docs/driver.md).)*
+  - Official `earakely-scale/agentenv-cua-driver-bench` (`f6bf217`, deterministic zero-model runs): passed Gate 3 conformance (`probe: 1`, 25.3 s) and **all 7 official `grade.py`-verified BenchLab modes** — `IR-01` (`grade: 1`, 3.3 s), `IR-02` (`grade: 1` in both fg and bg — bg achieved **8/8 `user_undisturbed` criteria `true`**, `background_completion: true`, 3.1 s), `IR-03` (`grade: 1`), `IR-04` (`grade: 1`), `MB-09` drag reorder (`grade: 1`, 4.0 s), `MB-10` hover reveal (`grade: 1`, 2.4 s), and `MB-11` tooltip dwell (`grade: 1`, 3.6 s). *(Note: on Xfce/xfwm4, BenchLab's own modal dialogs in `IR-01`/`IR-03`/`IR-04` self-activate under xfwm4 as documented upstream; `task=1.0`, `gui_only=true`, `pointer=true`, `clipboard=true` all pass.)*
+  - Official real-app background probes (`CDB-s02`, `CDB-s03`, `CDB-s04` with `bench-sentinel` armed): **0 sentinel disturbance** across all three suites (`active=true`, `key=true`, `clip=1`, `mouse=[960,540]`, `above_n=0`); `GnuCash` observed 53 untruncated nodes + occlusion-proof screenshot in 339 ms; `CDB-s04` (`Margin Lantern Manual`, `Rillwatch Cases`, `BenchChromium`) probed all 3 occluded apps in 814 ms; `CDB-s02` multi-PID Electron apps (`Copperfield Mail`, `Signal Quay Chat`, `Daymark Calendar`) captured in 149–154 ms each. *(Honest caveat: LibreOffice Calc `soffice.bin` observes 33 clean untruncated nodes while occluded, but when already occluded before its first XComposite redirect its VCL/GTK3 backend ignores synthetic `Expose` so `computah` fails closed with `covered_target` rather than returning stale framebuffer pixels.)*
+  - Occluded GTK3 background `SelectText` (11 ms) -> surgical Unicode/newline `type_text` (6 ms) -> background AT-SPI2 `Scroll` on pane (24 ms) and inner row (23 ms) all confirmed with **0 focus steals**, plus occluded Google Chrome SPA torture (**5/5 pass**, 35/35 nested links, 82 KB XComposite PNG in 159 ms) and dual-monitor GTK3 torture (**11/11 pass**, `flock` `SIGKILL` crash takeover).
+- **Windows 11 24H2 (QEMU/KVM):**
+  - Full MCP QuickJS `repl` + native driver suite (**4/4 pass**): cold Microsoft Edge 35-story SPA first observe (456–529 ms, `PrintWindow` PNG), UWP Calculator arithmetic (`137 × 29 + 42 = 4,015`, 655 ms), WinUI 3 Notepad background `selectText` + `SendInput` surgical replacement (767 ms), and safety-floor + background clipboard refusals. Measured native p50 latencies on KVM: `displays` 0.17–0.20 ms, `apps` 0.44–0.47 ms, `windows` 0.50–0.54 ms, `observe` 57–70 ms, `screenshot` 95–141 ms.
+  - 3-toolkit occluded torture (**13/13 pass**): cold Edge (35/35 nested SPA links + open Shadow DOM + `<iframe>` + `<dialog>`), UWP Calculator, dual-window Notepad Unicode isolation, `SetFrame` + `window_moved` fail-closed, and 2-process `LockFileEx` crash takeover. *(Honest caveat: Windows `observe`, `PrintWindow`, and `SetFrame` are focus- and cursor-silent, while WinUI 3/UWP/Chromium UIA providers may self-activate on `Invoke`/`SetValue` — see [docs/driver.md](docs/driver.md).)*
 - **Formal proofs & fuzzing:** Four pure security/core kernels (`point_in_rect`, `window_moved`, `luhn_valid`, `collapse_id_ranges`) formally checked with Verus (`102 verified, 0 errors`, mutant-tested), plus 8,000+ deterministic property and stateful `ComputerEngine` fuzz trials in [property_fuzz.rs](crates/computah/tests/property_fuzz.rs).
 - **Full LLM agent benchmarks:** End-to-end LLM schedules (`agentenv-cua-driver-bench`, 90-trial macOS & Linux) are documented in [bench/README.md](bench/README.md) and will be added here only once complete, unmodified standalone runs finish with raw logs and exact model/cost breakdowns.
 

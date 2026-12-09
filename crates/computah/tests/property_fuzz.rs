@@ -17,7 +17,7 @@ use computah::policy::{
     refused_key_chord_in_mode,
 };
 use computah::protocol::{DeliveryMode, Rect, RootKind, TreeOutputMode};
-use computah::tree::{AxFlags, AxNode, AxTree, render_tree};
+use computah::tree::{AxFlags, AxNode, AxTree, render_tree, summarize_elements};
 use computah::{
     ActRequest, ActionKind, ActionTarget, ComputerEngine, ElementTarget, EndForegroundRequest, ForegroundRequest,
     MouseButton, ObserveRequest, RefusalCode, StartRequest, StopRequest, SurfaceDriver,
@@ -251,10 +251,50 @@ fn fuzz_blocked_apps_exe_and_case_bypass_resistance() {
             mutated.push_str(if rng.bool() { ".exe" } else { ".EXE" });
         }
         if rng.bool() {
+            let pid = 1 + rng.usize(65_000);
+            mutated.push_str(&format!("#{pid}"));
+        }
+        if rng.bool() {
             mutated = format!("  {mutated}  ");
         }
         assert!(blocked_app_reason(&mutated).is_some(), "blocked app bypassed with mutation {mutated:?}");
     }
+}
+
+#[test]
+fn editable_document_role_exposes_text_verbs_only_when_settable() {
+    let make = |settable: bool| AxTree {
+        root_kind: RootKind::Window,
+        window_id: 1,
+        title: "Notepad".to_string(),
+        bounds: Rect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 },
+        nodes: vec![AxNode {
+            id: 1,
+            parent_id: None,
+            depth: 0,
+            role: "document".to_string(),
+            label: "Text editor".to_string(),
+            value: Some("hello".to_string()),
+            value_total_chars: None,
+            bounds: Some(Rect { x: 0.0, y: 32.0, width: 800.0, height: 568.0 }),
+            flags: AxFlags { enabled: true, settable, ..Default::default() },
+            shortcut: None,
+            secondary_actions: Vec::new(),
+            children: Vec::new(),
+        }],
+        focused_id: Some(1),
+        traversal_complete: true,
+        incomplete_reason: None,
+    };
+
+    let editable = summarize_elements(&make(true));
+    let verbs = &editable[0].verbs;
+    assert!(verbs.iter().any(|v| v == "type"), "expected type verb on settable document: {verbs:?}");
+    assert!(verbs.iter().any(|v| v == "press"), "expected press verb on settable document: {verbs:?}");
+
+    let readonly = summarize_elements(&make(false));
+    let ro_verbs = &readonly[0].verbs;
+    assert!(!ro_verbs.iter().any(|v| v == "type"), "readonly document must not expose type: {ro_verbs:?}");
 }
 
 #[test]

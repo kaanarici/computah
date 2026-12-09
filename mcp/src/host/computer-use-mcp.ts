@@ -89,7 +89,7 @@ const NON_MUTATING_ACTIONS = new Set([
 ]);
 
 function stripAppSuffix(raw: string): string {
-  return raw.replace(/\.(?:app|exe)$/i, '');
+  return raw.replace(/#\d+$/, '').replace(/\.(?:app|exe)$/i, '');
 }
 
 function bundleTail(id: string): string | undefined {

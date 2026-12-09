@@ -17,7 +17,7 @@ use crate::protocol::{CapturedImage, Rect};
 use crate::receipt::RefusalCode;
 
 /// Maximum wait for XDamage to confirm the client repainted a newly allocated backing pixmap.
-const REPAINT_SETTLE: Duration = Duration::from_millis(300);
+const REPAINT_SETTLE: Duration = Duration::from_millis(600);
 
 /// Pixel layout of one `ZPixmap` `XImage`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

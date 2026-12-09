@@ -51,6 +51,7 @@ pub mod state {
     pub const EXPANDABLE: u32 = 9;
     pub const EXPANDED: u32 = 10;
     pub const FOCUSED: u32 = 12;
+    pub const HORIZONTAL: u32 = 14;
     pub const ICONIFIED: u32 = 15;
     pub const MODAL: u32 = 16;
     pub const SELECTED: u32 = 23;
@@ -58,6 +59,7 @@ pub mod state {
     pub const SHOWING: u32 = 25;
     pub const STALE: u32 = 27;
     pub const TRANSIENT: u32 = 28;
+    pub const VERTICAL: u32 = 29;
     pub const VISIBLE: u32 = 30;
     pub const MANAGES_DESCENDANTS: u32 = 31;
     pub const INDETERMINATE: u32 = 32;
@@ -152,6 +154,61 @@ pub(super) fn is_transport_error(err: &zbus::Error) -> bool {
 /// Incremented whenever any AT-SPI2 D-Bus call hits a transport disconnect so cached connections
 /// and discovered AT-SPI2 bus addresses are evicted and rediscovered lazily.
 static A11Y_TRANSPORT_ERR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Short cooldown for AT-SPI2 peers whose D-Bus endpoints time out repeatedly (e.g. apps that
+/// registered an ATK bridge without activating renderer accessibility), preventing 8×800 ms stalls.
+const UNRESPONSIVE_BUS_COOLDOWN: Duration = Duration::from_secs(5);
+const MAX_TRACKED_UNRESPONSIVE_BUSES: usize = 128;
+
+#[derive(Default)]
+struct BusHealth {
+    consecutive_timeouts: u8,
+    cooldown_until: Option<Instant>,
+}
+
+fn unresponsive_buses() -> &'static Mutex<HashMap<String, BusHealth>> {
+    static MAP: OnceLock<Mutex<HashMap<String, BusHealth>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_system_bus_peer(bus: &str) -> bool {
+    bus == REGISTRY_BUS || bus == "org.freedesktop.DBus" || bus == "org.a11y.Bus"
+}
+
+fn bus_in_cooldown(bus: &str) -> bool {
+    if is_system_bus_peer(bus) {
+        return false;
+    }
+    let Ok(guard) = unresponsive_buses().lock() else { return false };
+    guard.get(bus).and_then(|h| h.cooldown_until).is_some_and(|until| Instant::now() < until)
+}
+
+fn note_bus_ok(bus: &str) {
+    if is_system_bus_peer(bus) {
+        return;
+    }
+    if let Ok(mut guard) = unresponsive_buses().lock() {
+        guard.remove(bus);
+    }
+}
+
+fn note_bus_timeout(bus: &str, path: &str, method: &str) {
+    if is_system_bus_peer(bus) || method == "GetItems" {
+        return;
+    }
+    if let Ok(mut guard) = unresponsive_buses().lock() {
+        let now = Instant::now();
+        if guard.len() >= MAX_TRACKED_UNRESPONSIVE_BUSES {
+            guard.retain(|_, h| h.cooldown_until.is_some_and(|u| u > now));
+        }
+        let entry = guard.entry(bus.to_string()).or_default();
+        entry.consecutive_timeouts = entry.consecutive_timeouts.saturating_add(1);
+        let root_children_stall = path == ROOT_PATH && method == "GetChildren";
+        if root_children_stall || entry.consecutive_timeouts >= 2 {
+            entry.cooldown_until = Some(now + UNRESPONSIVE_BUS_COOLDOWN);
+        }
+    }
+}
 
 #[derive(Default)]
 struct CachedBusSlot {
@@ -394,11 +451,19 @@ pub(super) fn call<R: Type + serde::de::DeserializeOwned>(
     method: &str,
     body: &(impl serde::Serialize + DynamicType),
 ) -> Option<R> {
+    if bus_in_cooldown(&o.bus) {
+        return None;
+    }
     match conn.call_method(Some(o.bus.as_str()), o.path.as_str(), Some(iface), method, body) {
-        Ok(msg) => msg.body().deserialize::<R>().ok(),
+        Ok(msg) => {
+            note_bus_ok(&o.bus);
+            msg.body().deserialize::<R>().ok()
+        }
         Err(err) => {
             if is_transport_error(&err) {
                 A11Y_TRANSPORT_ERR_SEQ.fetch_add(1, Ordering::Release);
+            } else if is_timeout_error(&err) {
+                note_bus_timeout(&o.bus, &o.path, method);
             }
             None
         }
@@ -441,6 +506,15 @@ pub(super) fn children_bounded(conn: &Connection, o: &Obj) -> (Vec<Obj>, bool) {
 
 pub(super) fn name(conn: &Connection, o: &Obj) -> Option<String> {
     prop(conn, o, ACCESSIBLE, "Name")
+}
+
+pub(super) fn parent(conn: &Connection, o: &Obj) -> Option<Obj> {
+    let (bus, path): (String, OwnedObjectPath) = prop(conn, o, ACCESSIBLE, "Parent")?;
+    let path_str = path.as_str();
+    if bus.is_empty() || path_str.is_empty() || path_str == NULL_PATH {
+        return None;
+    }
+    Some(Obj::new(bus, path_str))
 }
 
 /// Live numeric `AtspiRole` from `GetRole` (`None` when unreachable or failed).
@@ -915,6 +989,7 @@ pub(super) struct Walk<'a> {
     pub conn: &'a Connection,
     pub deadline: Instant,
     id_table: &'a mut WindowElementIdTable,
+    skip_menubar_children: bool,
     cache: AtSpiCache,
     visited: HashSet<(String, String)>,
     pub used_ids: HashSet<u32>,
@@ -929,12 +1004,14 @@ impl<'a> Walk<'a> {
         root_bus: &str,
         deadline: Instant,
         id_table: &'a mut WindowElementIdTable,
+        skip_menubar_children: bool,
     ) -> Self {
         let cache = if Instant::now() < deadline { fetch_cache_items(conn, root_bus) } else { AtSpiCache::default() };
         Self {
             conn,
             deadline,
             id_table,
+            skip_menubar_children,
             cache,
             visited: HashSet::new(),
             used_ids: HashSet::new(),
@@ -1181,6 +1258,13 @@ impl<'a> Walk<'a> {
             out_ids.push(id);
             Some((id, idx))
         };
+
+        // On window-surface walks, skip descending into closed menu-bar subtrees (LibreOffice and
+        // GTK apps embed hundreds of hidden submenu items under `menu bar` that burn D-Bus time and
+        // node budget; agents can still inspect them explicitly via `surface: "menubar"`).
+        if self.skip_menubar_children && role == "menu bar" {
+            return;
+        }
 
         let (kids, clipped) = if let Some(c) = self.cache.nodes.get(&key).filter(|c| {
             !c.states.has(state::STALE) && !c.states.has(state::TRANSIENT) && !c.states.has(state::MANAGES_DESCENDANTS)

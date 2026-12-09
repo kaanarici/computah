@@ -1557,26 +1557,40 @@ impl XConn {
         });
         self.refresh_redirects();
 
-        // Send a synthetic Expose covering the full window without server-side XClearArea writes.
-        let exp = XExposeEvent {
-            kind: EXPOSE,
-            serial: 0,
-            send_event: 1,
-            display: self.d(),
-            window: w,
-            x: 0,
-            y: 0,
-            width: attrs.width.max(1),
-            height: attrs.height.max(1),
-            count: 0,
-        };
-        let mut expose_ev = XEvent { words: [0; 24] };
-        // SAFETY: `XEvent` is 8-aligned and 192 bytes, larger than `XExposeEvent`.
-        unsafe { ptr::write(expose_ev.words.as_mut_ptr().cast::<XExposeEvent>(), exp) };
-        let _ = self.trapped(|| {
-            // SAFETY: `expose_ev` is a fully initialized XExposeEvent; the Display is live.
-            unsafe { (self.x().send_event)(self.d(), w, 0, EXPOSURE_MASK, &mut expose_ev) };
-        });
+        // Send a synthetic Expose covering the full window (and viewable direct child subwindows for
+        // multi-subwindow toolkits such as LibreOffice VCL) without server-side XClearArea writes.
+        let mut expose_targets: Vec<(u64, c_int, c_int)> = vec![(w, attrs.width.max(1), attrs.height.max(1))];
+        if let Some((_, kids)) = self.tree(w) {
+            for kid in kids.into_iter().take(8) {
+                if let Some(ka) = self.attributes(kid)
+                    && ka.map_state == IS_VIEWABLE
+                    && ka.class == INPUT_OUTPUT
+                {
+                    expose_targets.push((kid, ka.width.max(1), ka.height.max(1)));
+                }
+            }
+        }
+        for (target_win, width, height) in expose_targets {
+            let exp = XExposeEvent {
+                kind: EXPOSE,
+                serial: 0,
+                send_event: 1,
+                display: self.d(),
+                window: target_win,
+                x: 0,
+                y: 0,
+                width,
+                height,
+                count: 0,
+            };
+            let mut expose_ev = XEvent { words: [0; 24] };
+            // SAFETY: `XEvent` is 8-aligned and 192 bytes, larger than `XExposeEvent`.
+            unsafe { ptr::write(expose_ev.words.as_mut_ptr().cast::<XExposeEvent>(), exp) };
+            let _ = self.trapped(|| {
+                // SAFETY: `expose_ev` is a fully initialized XExposeEvent; the Display is live.
+                unsafe { (self.x().send_event)(self.d(), target_win, 0, EXPOSURE_MASK, &mut expose_ev) };
+            });
+        }
         self.flush();
 
         let deadline = Instant::now() + timeout;

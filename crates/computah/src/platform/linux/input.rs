@@ -15,8 +15,8 @@ use super::atspi::{self, Obj, StateSet, call, state};
 use super::x11::{SelectionEvent, XConn, new_wake_pipe, signal_wake_pipe};
 use crate::driver::RevocationFence;
 use crate::platform::planner::{drag_duration_secs, smootherstep};
-use crate::policy::{is_password_node, is_sensitive_field_label, normalize_key_chord};
-use crate::protocol::{ActionKind, MouseButton, ScrollDirection};
+use crate::policy::{is_password_node, is_sensitive_field_label, normalize_key_chord, plain_label};
+use crate::protocol::{ActionKind, MouseButton, ScrollDirection, TextSelectionMode};
 use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode};
 
 const XK_SHIFT_L: u64 = 0xffe1;
@@ -408,9 +408,10 @@ pub(super) fn read_text(conn: &Connection, o: &Obj) -> Option<String> {
 }
 
 /// Prefer semantic AT-SPI2 `EditableText.InsertText` for targeted text entry (zero keymap mutation,
-/// full Unicode fidelity). Returns `Some(effect)` on confirmed insertion or hard security/fence
-/// refusal, or `None` when the toolkit does not support `InsertText` (or text contains Enter/Tab)
-/// so the caller can fall back cleanly to XTest.
+/// full Unicode fidelity). If a non-empty text selection is active (e.g. from `select_text`), deletes
+/// the selected range first so typing replaces only the selection. Returns `Some(effect)` on confirmed
+/// insertion or hard security/fence refusal, or `None` when the toolkit does not support `InsertText`
+/// (or text contains Enter/Tab) so the caller can fall back cleanly to XTest.
 pub(super) fn try_insert_text(
     conn: &Connection,
     o: &Obj,
@@ -429,10 +430,29 @@ pub(super) fn try_insert_text(
     }
     let byte_len = i32::try_from(text.len()).ok()?;
     let before = read_text(conn, o);
-    let caret = atspi::prop::<i32>(conn, o, "org.a11y.atspi.Text", "CaretOffset")
-        .filter(|&c| c >= 0)
-        .unwrap_or_else(|| before.as_ref().map_or(0, |b| i32::try_from(b.chars().count()).unwrap_or(0)));
+    let mut insert_at: Option<i32> = None;
+    let mut deleted_selection = false;
+    if let Some(n_sel) = call::<i32>(conn, o, "org.a11y.atspi.Text", "GetNSelections", &())
+        && n_sel > 0
+        && let Some((sel_start, sel_end)) = call::<(i32, i32)>(conn, o, "org.a11y.atspi.Text", "GetSelection", &(0i32,))
+        && sel_start >= 0
+        && sel_end > sel_start
+        && call::<bool>(conn, o, "org.a11y.atspi.EditableText", "DeleteText", &(sel_start, sel_end)) == Some(true)
+    {
+        insert_at = Some(sel_start);
+        deleted_selection = true;
+    }
+    let caret = insert_at.unwrap_or_else(|| {
+        atspi::prop::<i32>(conn, o, "org.a11y.atspi.Text", "CaretOffset")
+            .filter(|&c| c >= 0)
+            .unwrap_or_else(|| before.as_ref().map_or(0, |b| i32::try_from(b.chars().count()).unwrap_or(0)))
+    });
     if call::<bool>(conn, o, "org.a11y.atspi.EditableText", "InsertText", &(caret, text, byte_len)) != Some(true) {
+        if deleted_selection {
+            return Some(ActionEffect::unverifiable(
+                "AT-SPI2 DeleteText succeeded but InsertText returned false; refusing XTest fallback",
+            ));
+        }
         return None;
     }
     // InsertText already mutated the target; never fall back to XTest (which would double-type).
@@ -446,6 +466,258 @@ pub(super) fn try_insert_text(
         }
         _ => Some(ActionEffect::unverifiable("AT-SPI2 InsertText succeeded; read-back inconclusive")),
     }
+}
+
+/// Surgical background text selection or caret placement via `org.a11y.atspi.Text`.
+#[allow(clippy::too_many_arguments, reason = "mirrors cross-OS SelectText parameters")]
+pub(super) fn select_text(
+    conn: &Connection,
+    o: &Obj,
+    element_id: u32,
+    text: &str,
+    prefix: Option<&str>,
+    suffix: Option<&str>,
+    mode: TextSelectionMode,
+    fence: &RevocationFence,
+) -> ActionEffect {
+    if text.is_empty() {
+        return refused(RefusalCode::InvalidAction, "select_text requires non-empty text");
+    }
+    if let Err(eff) = live_guard(conn, o, true) {
+        return eff;
+    }
+    if let Err(eff) = fence.check() {
+        return eff;
+    }
+    let Some(full) = read_text(conn, o) else {
+        return refused(
+            RefusalCode::BackgroundUnavailable,
+            "target AT-SPI2 element does not expose readable Text for select_text",
+        );
+    };
+    let matches: Vec<usize> = full
+        .match_indices(text)
+        .filter(|&(idx, _)| {
+            prefix.is_none_or(|p| full[..idx].ends_with(p))
+                && suffix.is_none_or(|s| full[idx + text.len()..].starts_with(s))
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    let byte_idx = match matches.as_slice() {
+        [] => {
+            return refused(RefusalCode::InvalidAction, "select_text needle was not found in the target text");
+        }
+        [only] => *only,
+        _ => {
+            return refused(
+                RefusalCode::InvalidAction,
+                "select_text needle matched multiple occurrences; pass prefix or suffix to disambiguate",
+            );
+        }
+    };
+    let Ok(start_chars) = i32::try_from(full[..byte_idx].chars().count()) else {
+        return refused(RefusalCode::InvalidAction, "select_text start offset exceeds range");
+    };
+    let Ok(len_chars) = i32::try_from(text.chars().count()) else {
+        return refused(RefusalCode::InvalidAction, "select_text length exceeds range");
+    };
+    let Some(end_chars) = start_chars.checked_add(len_chars) else {
+        return refused(RefusalCode::InvalidAction, "select_text end offset exceeds range");
+    };
+
+    if let Err(eff) = fence.check() {
+        return eff;
+    }
+    if let Some(n_sel) = call::<i32>(conn, o, "org.a11y.atspi.Text", "GetNSelections", &()) {
+        for _ in 0..n_sel.clamp(0, 8) {
+            let _ = call::<bool>(conn, o, "org.a11y.atspi.Text", "RemoveSelection", &(0i32,));
+        }
+    }
+
+    match mode {
+        TextSelectionMode::Select => {
+            let applied = call::<bool>(conn, o, "org.a11y.atspi.Text", "AddSelection", &(start_chars, end_chars))
+                .unwrap_or(false)
+                || call::<bool>(conn, o, "org.a11y.atspi.Text", "SetSelection", &(0i32, start_chars, end_chars))
+                    .unwrap_or(false);
+            if !applied {
+                return refused(
+                    RefusalCode::BackgroundUnavailable,
+                    "AT-SPI2 Text.AddSelection/SetSelection failed on target element",
+                );
+            }
+            if let Some((s, e)) = call::<(i32, i32)>(conn, o, "org.a11y.atspi.Text", "GetSelection", &(0i32,)) {
+                if s == start_chars && e == end_chars {
+                    return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                        element_id,
+                        observed_value: text.to_string(),
+                        expected_value: Some(text.to_string()),
+                    });
+                }
+                return ActionEffect::suspected_noop(format!(
+                    "AT-SPI2 selection landed at ({s}, {e}) instead of ({start_chars}, {end_chars}) for {:?}",
+                    plain_label(text, 80)
+                ));
+            }
+            ActionEffect::unverifiable("AT-SPI2 selection applied; GetSelection read-back unavailable")
+        }
+        TextSelectionMode::Before | TextSelectionMode::After => {
+            let offset = if mode == TextSelectionMode::Before { start_chars } else { end_chars };
+            if call::<bool>(conn, o, "org.a11y.atspi.Text", "SetCaretOffset", &(offset,)) != Some(true) {
+                return refused(RefusalCode::BackgroundUnavailable, "AT-SPI2 Text.SetCaretOffset failed");
+            }
+            let expected = if mode == TextSelectionMode::Before {
+                format!("caret before {text}")
+            } else {
+                format!("caret after {text}")
+            };
+            match atspi::prop::<i32>(conn, o, "org.a11y.atspi.Text", "CaretOffset") {
+                Some(cur) if cur == offset => ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                    element_id,
+                    observed_value: expected.clone(),
+                    expected_value: Some(expected),
+                }),
+                Some(cur) => ActionEffect::suspected_noop(format!("AT-SPI2 caret landed at {cur} instead of {offset}")),
+                None => ActionEffect::unverifiable("AT-SPI2 SetCaretOffset succeeded; CaretOffset read-back unavailable"),
+            }
+        }
+    }
+}
+
+fn find_matching_scrollbar(
+    conn: &Connection,
+    root: &Obj,
+    vertical: bool,
+    depth: usize,
+    visited: &mut HashSet<(String, String)>,
+) -> Option<(Obj, f64, f64, f64)> {
+    if depth == 0 || !visited.insert((root.bus.clone(), root.path.clone())) {
+        return None;
+    }
+    let role = atspi::role_name(conn, root);
+    if role == "scroll bar" {
+        let st = atspi::states(conn, root).unwrap_or_default();
+        let orient_matches = if st.has(state::VERTICAL) || st.has(state::HORIZONTAL) {
+            if vertical { st.has(state::VERTICAL) } else { st.has(state::HORIZONTAL) }
+        } else {
+            atspi::extents(conn, root).is_some_and(|r| {
+                r.x > -1e8
+                    && r.y > -1e8
+                    && r.width > 1.0
+                    && r.height > 1.0
+                    && if vertical { r.height > r.width } else { r.width > r.height }
+            })
+        };
+        if orient_matches
+            && atspi::interfaces(conn, root).iter().any(|i| i.ends_with(".Value"))
+            && let (Some(cur), Some(min_v), Some(max_v)) = (
+                atspi::prop::<f64>(conn, root, "org.a11y.atspi.Value", "CurrentValue"),
+                atspi::prop::<f64>(conn, root, "org.a11y.atspi.Value", "MinimumValue"),
+                atspi::prop::<f64>(conn, root, "org.a11y.atspi.Value", "MaximumValue"),
+            )
+            && cur.is_finite()
+            && min_v.is_finite()
+            && max_v.is_finite()
+            && max_v > min_v
+        {
+            return Some((root.clone(), cur, min_v, max_v));
+        }
+    }
+    for child in atspi::children(conn, root).into_iter().take(48) {
+        if let Some(found) = find_matching_scrollbar(conn, &child, vertical, depth - 1, visited) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Pure background AT-SPI2 scrolling via `Value.CurrentValue` on a matching scroll bar or
+/// `Component.ScrollTo` on an off-screen element. Returns `None` when neither is exposed so callers
+/// on foreground/Xvfb can fall back cleanly.
+pub(super) fn try_scroll_atspi(
+    conn: &Connection,
+    o: &Obj,
+    element_id: u32,
+    is_element_target: bool,
+    direction: ScrollDirection,
+    amount: f64,
+    fence: &RevocationFence,
+) -> Option<ActionEffect> {
+    if !amount.is_finite() {
+        return Some(refused(RefusalCode::InvalidAction, "scroll amount must be finite"));
+    }
+    if let Err(eff) = live_guard(conn, o, false) {
+        return Some(eff);
+    }
+    if let Err(eff) = fence.check() {
+        return Some(eff);
+    }
+    let vertical = matches!(direction, ScrollDirection::Up | ScrollDirection::Down);
+    let sign = match direction {
+        ScrollDirection::Down | ScrollDirection::Right => 1.0,
+        ScrollDirection::Up | ScrollDirection::Left => -1.0,
+    };
+    let mut visited = HashSet::new();
+    let mut matched = find_matching_scrollbar(conn, o, vertical, 4, &mut visited);
+    if matched.is_none() {
+        let mut cursor = o.clone();
+        for _ in 0..4 {
+            let Some(anc) = atspi::parent(conn, &cursor) else { break };
+            let anc_role = atspi::role_name(conn, &anc);
+            if matches!(anc_role.as_str(), "application" | "desktop frame") {
+                break;
+            }
+            matched = find_matching_scrollbar(conn, &anc, vertical, 3, &mut visited);
+            if matched.is_some() || matches!(anc_role.as_str(), "frame" | "dialog" | "window") {
+                break;
+            }
+            cursor = anc;
+        }
+    }
+    if let Some((sb, cur, min_v, max_v)) = matched {
+        let min_inc = atspi::prop::<f64>(conn, &sb, "org.a11y.atspi.Value", "MinimumIncrement")
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+        let step = min_inc.max((max_v - min_v) * 0.08).max(1.0);
+        let mag = amount.abs().clamp(0.25, 25.0);
+        let target_val = (cur + sign * step * mag).clamp(min_v, max_v);
+        if (target_val - cur).abs() < f64::EPSILON {
+            return Some(ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                element_id,
+                observed_value: format!("{cur:.1}"),
+                expected_value: Some(format!("{target_val:.1}")),
+            }));
+        }
+        let val = zbus::zvariant::Value::F64(target_val);
+        if conn
+            .call_method(
+                Some(sb.bus.as_str()),
+                sb.path.as_str(),
+                Some("org.freedesktop.DBus.Properties"),
+                "Set",
+                &("org.a11y.atspi.Value", "CurrentValue", val),
+            )
+            .is_ok()
+        {
+            return match atspi::prop::<f64>(conn, &sb, "org.a11y.atspi.Value", "CurrentValue") {
+                Some(after) if (after - cur).abs() > f64::EPSILON => {
+                    Some(ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                        element_id,
+                        observed_value: format!("{after:.1}"),
+                        expected_value: Some(format!("{target_val:.1}")),
+                    }))
+                }
+                _ => Some(ActionEffect::unverifiable("AT-SPI2 scrollbar CurrentValue updated in background")),
+            };
+        }
+    }
+    if is_element_target
+        && atspi::interfaces(conn, o).iter().any(|i| i.ends_with(".Component"))
+        && call::<bool>(conn, o, "org.a11y.atspi.Component", "ScrollTo", &(0u32,)) == Some(true)
+    {
+        return Some(ActionEffect::unverifiable("AT-SPI2 Component.ScrollTo delivered in background"));
+    }
+    None
 }
 
 fn find_atspi_option_child(

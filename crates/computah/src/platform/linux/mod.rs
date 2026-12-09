@@ -594,7 +594,7 @@ impl LinuxDriver {
             .map(|mut store| store.take_if_epoch(pid, wid, observe_epoch))
             .unwrap_or_default();
 
-        let mut walk = Walk::new(conn, &root.bus, deadline, &mut id_table);
+        let mut walk = Walk::new(conn, &root.bus, deadline, &mut id_table, root_kind == RootKind::Window);
         let _ = walk.visit(root, None, 0, 0);
         let nodes = walk.nodes;
         let refs = walk.refs;
@@ -928,6 +928,24 @@ impl SurfaceDriver for LinuxDriver {
                 ));
             }
         }
+        let mut title_by_pid: HashMap<u32, String> = HashMap::new();
+        for w in &windows {
+            if !w.title.trim().is_empty() {
+                title_by_pid.entry(w.surface.pid).or_insert_with(|| w.title.clone());
+            }
+        }
+        let mut id_counts: HashMap<String, usize> = HashMap::new();
+        for a in &apps {
+            *id_counts.entry(a.app_id.to_ascii_lowercase()).or_insert(0) += 1;
+        }
+        for a in &mut apps {
+            if id_counts.get(&a.app_id.to_ascii_lowercase()).copied().unwrap_or(0) > 1 {
+                a.app_id = format!("{}#{}", a.app_id, a.pid);
+                if let Some(title) = title_by_pid.get(&a.pid) {
+                    a.name = title.clone();
+                }
+            }
+        }
         Ok(apps)
     }
 
@@ -1255,10 +1273,39 @@ impl SurfaceDriver for LinuxDriver {
         match ctx.kind {
             ActionKind::SetChecked { checked, .. } => return self.stateful(ctx, Stateful::Checked, *checked),
             ActionKind::SetExpanded { expanded, .. } => return self.stateful(ctx, Stateful::Expanded, *expanded),
-            ActionKind::SelectText { .. } => {
-                return ActionEffect::refused(
-                    RefusalCode::UnsupportedPlatform,
-                    "select_text is not yet supported on Linux",
+            ActionKind::SelectText { text, prefix, suffix, mode, .. } => {
+                let surface = self.surface(ctx.snapshot.window_id).filter(|s| s.pid == pid);
+                let (Some(r), Some(win)) = (self.retained_ref(ctx), surface.and_then(|s| s.atspi)) else {
+                    return ActionEffect::refused(
+                        RefusalCode::SurfaceIdentityUnproven,
+                        "select_text needs a snapshot-pinned AT-SPI2 element",
+                    );
+                };
+                let Ok(conn) = self.connect_a11y() else {
+                    return ActionEffect::refused(RefusalCode::BackgroundUnavailable, "AT-SPI2 D-Bus connection lost");
+                };
+                if r.obj.bus != win.bus || atspi::bus_pid(&conn, &r.obj.bus) != Some(pid) {
+                    return ActionEffect::refused(
+                        RefusalCode::SurfaceIdentityUnproven,
+                        "element no longer belongs to the leased PID",
+                    );
+                }
+                if r.is_password {
+                    return ActionEffect::refused(
+                        RefusalCode::PasswordField,
+                        "AT-SPI2 password field cannot be automated",
+                    );
+                }
+                let element_id = ctx.resolved_element.map_or(0, |e| e.element_id);
+                return input::select_text(
+                    &conn,
+                    &r.obj,
+                    element_id,
+                    text,
+                    prefix.as_deref(),
+                    suffix.as_deref(),
+                    *mode,
+                    ctx.fence,
                 );
             }
             ActionKind::SelectOption { value, .. } => {
@@ -1327,6 +1374,28 @@ impl SurfaceDriver for LinuxDriver {
             }
             _ => None,
         };
+        if let (ActionKind::TypeText { text, target: Some(_) }, Some((conn, r))) = (ctx.kind, semantic)
+            && r.supports_editable
+        {
+            let element_id = ctx.resolved_element.map_or(0, |e| e.element_id);
+            if let Some(effect) = input::try_insert_text(conn, &r.obj, element_id, text, ctx.fence) {
+                return effect;
+            }
+        }
+        if let (ActionKind::Scroll { direction, amount, .. }, DeliveryMode::Background) = (ctx.kind, ctx.delivery_mode)
+            && let Some(conn) = a11y.as_ref()
+            && let Some(win) = surface.as_ref().and_then(|s| s.atspi.as_ref())
+            && atspi::bus_pid(conn, &win.bus) == Some(pid)
+        {
+            let is_element_target = semantic.is_some();
+            let target_obj = semantic.map(|(_, r)| &r.obj).unwrap_or(win);
+            let element_id = ctx.resolved_element.map_or(0, |e| e.element_id);
+            if let Some(effect) =
+                input::try_scroll_atspi(conn, target_obj, element_id, is_element_target, *direction, *amount, ctx.fence)
+            {
+                return effect;
+            }
+        }
         let identity = if xid.is_some() || semantic.is_some() {
             LinuxSurfaceIdentity::Verified {
                 pid,

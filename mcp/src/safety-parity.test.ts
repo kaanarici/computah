@@ -23,12 +23,16 @@ test('safety parity: blocked apps cover password managers and system security', 
     makeFakeApp('SystemSettings.exe', 'Settings'),
     makeFakeApp('consent.exe', 'Consent UI'),
     makeFakeApp('gnome-keyring', 'GNOME Keyring'),
+    makeFakeApp('gnome-keyring#1234', 'GNOME Keyring'),
+    makeFakeApp('1password#42', '1Password'),
     makeFakeApp('computah', 'Computah'),
+    makeFakeApp('computah#9999', 'Computah'),
   ]) {
     assert.ok(blocked(app), `expected ${app.id} to be blocked`);
   }
   assert.equal(blocked(makeFakeApp('com.apple.TextEdit', 'TextEdit')), undefined);
   assert.equal(blocked(makeFakeApp('com.google.Chrome', 'Google Chrome')), undefined);
+  assert.equal(blocked(makeFakeApp('lighthouse-desk#1001', 'Copperfield Mail')), undefined);
 });
 
 test('safety parity: person-tier fields refuse password, OTP, CVV, and payment inputs', () => {

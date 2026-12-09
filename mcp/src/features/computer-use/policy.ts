@@ -23,7 +23,7 @@ const BLOCKED: readonly [RegExp, string][] = [
 
 /** Why an app is off limits, or undefined. */
 export const blocked = (app: AppInfo) => {
-  const id = app.id.trim().replace(/\.exe$/i, '');
+  const id = app.id.trim().replace(/#\d+$/, '').replace(/\.exe$/i, '');
   return BLOCKED.find(([re]) => re.test(id))?.[1];
 };
 

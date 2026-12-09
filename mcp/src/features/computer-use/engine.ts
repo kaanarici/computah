@@ -50,10 +50,12 @@ type EngineRuntime = {
   readonly supervisor?: HelperSupervisor;
   readonly findInstalled: FindInstalledApp;
   readonly scrubber: CardScrubber;
+  readonly now: () => number;
   readonly queue: Semaphore.Semaphore;
   readonly reads: Map<string, Read>;
   readonly appMetaById: Map<string, AppInfo>;
   readonly sessionPrefix: string;
+  appsCache?: { readonly at: number; readonly apps: readonly AppInfo[] };
   lastSelectedText?: { readonly appId: string; readonly nodeId: string };
   activeForeground: ActiveForeground | null;
   readSeq: number;
@@ -89,22 +91,37 @@ function listDisplaysNow(rt: EngineRuntime) {
   return useDriver(rt, (d) => (d.displays ? d.displays() : Effect.succeed([])));
 }
 
+const APPS_CACHE_TTL_MS = 2_000;
+
 function listAppsNow(rt: EngineRuntime) {
   return useDriver(rt, (d) => d.apps()).pipe(
     Effect.tap((all) =>
       Effect.sync(() => {
+        rt.appsCache = { at: rt.now(), apps: all };
         for (const a of all) rt.appMetaById.set(a.id, a);
       }),
     ),
   );
 }
 
+function matchRunningApp(all: readonly AppInfo[], wanted: string): AppInfo | 'ambiguous' | undefined {
+  const byId = all.find((a) => normalizeAppId(a.id) === wanted);
+  if (byId) return byId;
+  const byName = all.filter((a) => normalizeAppId(a.name) === wanted);
+  if (byName.length === 1) return byName[0]!;
+  return byName.length > 1 ? 'ambiguous' : undefined;
+}
+
 function resolveApp(rt: EngineRuntime, name: string | undefined, installed = false) {
   return Effect.gen(function* () {
+    const wanted = normalizeAppId(name ?? '');
+    if (!installed && wanted && rt.appsCache && rt.now() - rt.appsCache.at < APPS_CACHE_TTL_MS) {
+      const cached = matchRunningApp(rt.appsCache.apps, wanted);
+      if (cached && cached !== 'ambiguous') return cached;
+    }
     const all = yield* listAppsNow(rt).pipe(
       Effect.mapError((e): Refusal => ({ code: 'failed', params: { message: e.message } })),
     );
-    const wanted = normalizeAppId(name ?? '');
     const byId = all.find((a) => normalizeAppId(a.id) === wanted);
     if (byId) return byId;
     const byName = all.filter((a) => normalizeAppId(a.name) === wanted);
@@ -406,6 +423,7 @@ export function createComputerEngine(
     ...(options.supervisor ? { supervisor: options.supervisor } : {}),
     findInstalled: options.findInstalled ?? (process.platform === 'darwin' ? findInstalledMacApp : async () => undefined),
     scrubber: new CardScrubber(options.now),
+    now: options.now ?? Date.now,
     queue: Semaphore.makeUnsafe(1),
     reads: new Map(),
     appMetaById: new Map(),
@@ -424,6 +442,7 @@ export function createComputerEngine(
         const { app, steps } = yield* planCall({ reads: rt.reads, isForegroundForApp: (id) => isForegroundForApp(rt, id), resolveApp: (n, inst) => resolveApp(rt, n, inst) }, p);
 
         if (p.action === 'stop') {
+          rt.appsCache = undefined;
           return yield* rt.queue.withPermits(1)(
             Effect.gen(function* () {
               const appFilter = p.app;
@@ -557,10 +576,12 @@ export function createComputerEngine(
         });
         if (!(yield* allowed)) return yield* fail('revoked', { app: app.name });
 
-        const failed = (e: DriverError | Revoked): Refusal =>
-          e instanceof Revoked
+        const failed = (e: DriverError | Revoked): Refusal => {
+          rt.appsCache = undefined;
+          return e instanceof Revoked
             ? { code: 'revoked', params: { app: app.name } }
             : { code: 'failed', params: { message: e.message } };
+        };
 
         if (p.action === 'foreground') {
           yield* rt.queue.withPermits(1)(
