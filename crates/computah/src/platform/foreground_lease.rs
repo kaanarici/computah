@@ -34,7 +34,7 @@ pub struct ForegroundLeaseConfig {
 impl Default for ForegroundLeaseConfig {
     fn default() -> Self {
         Self {
-            lock_path: std::env::temp_dir().join("lumen-computer-foreground.lock"),
+            lock_path: std::env::temp_dir().join("computah-foreground.lock"),
             wait_ms: DEFAULT_FOREGROUND_LOCK_WAIT_MS,
         }
     }

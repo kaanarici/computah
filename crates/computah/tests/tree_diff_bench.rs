@@ -3,11 +3,11 @@
 
 use std::time::Instant;
 
-use lumen_computer::diff::{DIFF_CONTEXT_CHARS, NO_CHANGES_NOTICE, diff_trees, format_id_ranges};
-use lumen_computer::tree::{
+use computah::diff::{DIFF_CONTEXT_CHARS, NO_CHANGES_NOTICE, diff_trees, format_id_ranges};
+use computah::tree::{
     EMPTY_TREE_NOTICE, MAX_QUERY_DESCENDANTS, TREE_INCOMPLETE_NOTICE, project_query, render_tree,
 };
-use lumen_computer::{AxFlags, AxNode, AxTree, Rect, RootKind, TreeOutputMode};
+use computah::{AxFlags, AxNode, AxTree, Rect, RootKind, TreeOutputMode};
 
 fn build_synthetic_tree(list_items: u32, mutate_idx: Option<(u32, &str)>) -> AxTree {
     let bounds = Rect { x: 0.0, y: 0.0, width: 1280.0, height: 800.0 };

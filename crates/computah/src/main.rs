@@ -1,18 +1,18 @@
-//! `lumen-computer` CLI & long-running NDJSON stdio helper binary.
+//! `computah` CLI & long-running NDJSON stdio helper binary.
 //!
 //! Modes:
-//! - `lumen-computer --self-test` -> prints snake_case `{ ok, platform, protocol_version: 1, ... }`
-//! - `lumen-computer --disclaim [args...]` -> macOS in-place TCC self-disclaim (`POSIX_SPAWN_SETEXEC`)
-//! - `lumen-computer <method> [--json <params>]` -> one-shot invoke (exits non-zero when `ok == false`)
-//! - `lumen-computer` (no positional method) -> long-running NDJSON stdio command loop
+//! - `computah --self-test` -> prints snake_case `{ ok, platform, protocol_version: 1, ... }`
+//! - `computah --disclaim [args...]` -> macOS in-place TCC self-disclaim (`POSIX_SPAWN_SETEXEC`)
+//! - `computah <method> [--json <params>]` -> one-shot invoke (exits non-zero when `ok == false`)
+//! - `computah` (no positional method) -> long-running NDJSON stdio command loop
 
 use std::io::{self, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use lumen_computer::lease::{AtomicFileJournal, NonReplayableJournal};
-use lumen_computer::platform::{StartupEnv, create_native_driver};
-use lumen_computer::{ComputerEngine, DEFAULT_IDLE_EXIT_SECS, NdjsonServer, ServerMessage};
+use computah::lease::{AtomicFileJournal, NonReplayableJournal};
+use computah::platform::{StartupEnv, create_native_driver};
+use computah::{ComputerEngine, DEFAULT_IDLE_EXIT_SECS, NdjsonServer, ServerMessage};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -21,8 +21,8 @@ fn main() -> ExitCode {
     #[cfg(target_os = "macos")]
     if args.iter().any(|a| a == "--disclaim") {
         let forwarded: Vec<String> = args.into_iter().filter(|a| a != "--disclaim").collect();
-        if let Err(err) = lumen_computer::platform::macos::disclaim::exec_self_disclaimed(&forwarded) {
-            drop(writeln!(io::stderr(), "lumen-computer disclaim error: {err}"));
+        if let Err(err) = computah::platform::macos::disclaim::exec_self_disclaimed(&forwarded) {
+            drop(writeln!(io::stderr(), "computah disclaim error: {err}"));
             return ExitCode::FAILURE;
         }
         return ExitCode::FAILURE;
@@ -33,13 +33,13 @@ fn main() -> ExitCode {
     if matches!(filtered.first().copied(), Some("--help" | "-h")) {
         drop(writeln!(
             io::stdout(),
-            "lumen-computer {}\n\nUsage:\n  lumen-computer                           Run NDJSON stdio driver daemon\n  lumen-computer --self-test               Print OS capabilities and permissions JSON\n  lumen-computer <method> [--json <obj>]   Run one RPC method and exit\n  lumen-computer --disclaim [args...]      macOS TCC self-disclaim re-exec\n\nMethods: health, self_test, displays, apps, windows, start, observe, screenshot, act, foreground, release_foreground, stop, shutdown",
+            "computah {} — The native computer use driver.\n\nUsage:\n  computah                           Run NDJSON stdio driver daemon\n  computah --self-test               Print OS capabilities and permissions JSON\n  computah <method> [--json <obj>]   Run one RPC method and exit\n  computah --disclaim [args...]      macOS TCC self-disclaim re-exec\n\nMethods: health, self_test, displays, apps, windows, start, observe, screenshot, act, foreground, release_foreground, stop, shutdown",
             env!("CARGO_PKG_VERSION")
         ));
         return ExitCode::SUCCESS;
     }
     if matches!(filtered.first().copied(), Some("--version" | "-V")) {
-        drop(writeln!(io::stdout(), "lumen-computer {}", env!("CARGO_PKG_VERSION")));
+        drop(writeln!(io::stdout(), "computah {}", env!("CARGO_PKG_VERSION")));
         return ExitCode::SUCCESS;
     }
 
@@ -48,7 +48,7 @@ fn main() -> ExitCode {
         match unix_signals(filtered.first().is_none_or(|arg| arg.starts_with('-') && *arg != "--self-test")) {
             Ok(waiter) => waiter,
             Err(err) => {
-                drop(writeln!(io::stderr(), "lumen-computer signal setup error: {err}"));
+                drop(writeln!(io::stderr(), "computah signal setup error: {err}"));
                 return ExitCode::FAILURE;
             }
         };
@@ -77,7 +77,7 @@ fn main() -> ExitCode {
     let idle_secs = env.idle_exit_secs.unwrap_or(DEFAULT_IDLE_EXIT_SECS);
     let server = NdjsonServer::new(engine).with_idle_exit_secs(idle_secs);
 
-    // One-shot CLI mode: `lumen-computer <method> [--json <params>]`
+    // One-shot CLI mode: `computah <method> [--json <params>]`
     if let Some(&cmd) = filtered.first()
         && !cmd.starts_with('-')
     {
@@ -100,7 +100,7 @@ fn main() -> ExitCode {
 
     // Default long-running NDJSON stdio loop with real-time push events & idle-exit monitor.
     if let Err(err) = daemon_stdout().and_then(|stdout| server.run_stdio_daemon(stdout, wait_for_signal)) {
-        drop(writeln!(io::stderr(), "lumen-computer stdio error: {err}"));
+        drop(writeln!(io::stderr(), "computah stdio error: {err}"));
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
@@ -221,5 +221,5 @@ fn parse_cli_json_arg(rest: &[&str]) -> Result<serde_json::Value, String> {
     if rest.len() == 2 && rest[0] == "--json" {
         return serde_json::from_str(rest[1]).map_err(|err| format!("invalid --json payload: {err}"));
     }
-    Err("usage: lumen-computer [--self-test | --disclaim | <method> [--json <json>]]".to_string())
+    Err("usage: computah [--self-test | --disclaim | <method> [--json <json>]]".to_string())
 }

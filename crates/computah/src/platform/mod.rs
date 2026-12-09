@@ -48,13 +48,19 @@ impl StartupEnv {
         let xdg_current_desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
         let at_spi_bus_address = std::env::var("AT_SPI_BUS_ADDRESS").ok();
 
-        let journal_dir =
-            std::env::var("LUMEN_COMPUTER_JOURNAL_DIR").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from);
+        let first_env = |primary: &str, legacy: &str| {
+            std::env::var(primary)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| std::env::var(legacy).ok().filter(|s| !s.trim().is_empty()))
+        };
+        let journal_dir = first_env("COMPUTAH_JOURNAL_DIR", "LUMEN_COMPUTER_JOURNAL_DIR").map(PathBuf::from);
         let foreground_lock_path =
-            std::env::var("LUMEN_COMPUTER_FOREGROUND_LOCK").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from);
-        let foreground_lock_wait_ms =
-            std::env::var("LUMEN_COMPUTER_FOREGROUND_WAIT_MS").ok().and_then(|s| s.parse::<u64>().ok());
-        let idle_exit_secs = std::env::var("LUMEN_COMPUTER_IDLE_EXIT_SECS").ok().and_then(|s| s.parse::<u64>().ok());
+            first_env("COMPUTAH_FOREGROUND_LOCK", "LUMEN_COMPUTER_FOREGROUND_LOCK").map(PathBuf::from);
+        let foreground_lock_wait_ms = first_env("COMPUTAH_FOREGROUND_WAIT_MS", "LUMEN_COMPUTER_FOREGROUND_WAIT_MS")
+            .and_then(|s| s.parse::<u64>().ok());
+        let idle_exit_secs =
+            first_env("COMPUTAH_IDLE_EXIT_SECS", "LUMEN_COMPUTER_IDLE_EXIT_SECS").and_then(|s| s.parse::<u64>().ok());
         let home_dir = std::env::var("HOME").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from);
         let xdg_state_home = std::env::var("XDG_STATE_HOME").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from);
         let local_app_data = std::env::var("LOCALAPPDATA").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from);
@@ -93,27 +99,27 @@ impl StartupEnv {
         }
         #[cfg(target_os = "macos")]
         if let Some(home) = &self.home_dir {
-            return home.join("Library").join("Application Support").join("Lumen").join("computer-journal");
+            return home.join("Library").join("Application Support").join("Computah").join("journal");
         }
         #[cfg(target_os = "linux")]
         {
             if let Some(xdg) = &self.xdg_state_home {
-                return xdg.join("lumen").join("computer-journal");
+                return xdg.join("computah").join("journal");
             }
             if let Some(home) = &self.home_dir {
-                return home.join(".local").join("state").join("lumen").join("computer-journal");
+                return home.join(".local").join("state").join("computah").join("journal");
             }
         }
         #[cfg(target_os = "windows")]
         {
             if let Some(local) = &self.local_app_data {
-                return local.join("Lumen").join("computer-journal");
+                return local.join("Computah").join("journal");
             }
             if let Some(profile) = &self.user_profile {
-                return profile.join("AppData").join("Local").join("Lumen").join("computer-journal");
+                return profile.join("AppData").join("Local").join("Computah").join("journal");
             }
         }
-        std::env::temp_dir().join("lumen-computer-journal")
+        std::env::temp_dir().join("computah-journal")
     }
 
     /// Resolve the shared user-scoped OS lockfile path for cross-agent foreground coordination.
@@ -133,27 +139,27 @@ impl StartupEnv {
     fn default_foreground_lock_path(&self) -> PathBuf {
         #[cfg(target_os = "macos")]
         if let Some(home) = &self.home_dir {
-            return home.join("Library").join("Application Support").join("Lumen").join("computer-foreground.lock");
+            return home.join("Library").join("Application Support").join("Computah").join("foreground.lock");
         }
         #[cfg(target_os = "linux")]
         {
             if let Some(xdg) = &self.xdg_state_home {
-                return xdg.join("lumen").join("computer-foreground.lock");
+                return xdg.join("computah").join("foreground.lock");
             }
             if let Some(home) = &self.home_dir {
-                return home.join(".local").join("state").join("lumen").join("computer-foreground.lock");
+                return home.join(".local").join("state").join("computah").join("foreground.lock");
             }
         }
         #[cfg(target_os = "windows")]
         {
             if let Some(local) = &self.local_app_data {
-                return local.join("Lumen").join("computer-foreground.lock");
+                return local.join("Computah").join("foreground.lock");
             }
             if let Some(profile) = &self.user_profile {
-                return profile.join("AppData").join("Local").join("Lumen").join("computer-foreground.lock");
+                return profile.join("AppData").join("Local").join("Computah").join("foreground.lock");
             }
         }
-        std::env::temp_dir().join("lumen-computer-foreground.lock")
+        std::env::temp_dir().join("computah-foreground.lock")
     }
 }
 
@@ -174,6 +180,6 @@ pub fn create_native_driver(env: &StartupEnv) -> Arc<dyn SurfaceDriver> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
-        compile_error!("unsupported target OS for lumen-computer")
+        compile_error!("unsupported target OS for computah")
     }
 }

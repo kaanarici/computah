@@ -34,8 +34,8 @@ export function renderInstallInstructions(
   if (client === 'claude') {
     const quoted = args.map((a) => (/\s/.test(a) ? JSON.stringify(a) : a)).join(' ');
     return [
-      '# Register lumen-computer with Claude Code:',
-      `claude mcp add lumen-computer -- ${cmd} ${quoted}`,
+      '# Register computah with Claude Code:',
+      `claude mcp add computah -- ${cmd} ${quoted}`,
       '',
       '# Then verify permissions and displays:',
       `${cmd} ${entry} doctor`,
@@ -45,7 +45,7 @@ export function renderInstallInstructions(
   if (client === 'codex') {
     return [
       '# Add to ~/.codex/config.toml:',
-      '[mcp_servers.lumen-computer]',
+      '[mcp_servers.computah]',
       `command = ${JSON.stringify(cmd)}`,
       `args = ${JSON.stringify(args)}`,
     ].join('\n');
@@ -54,13 +54,13 @@ export function renderInstallInstructions(
   if (client === 'cursor') {
     return [
       '# Add to ~/.cursor/mcp.json (inside "mcpServers"):',
-      JSON.stringify({ 'lumen-computer': { command: cmd, args } }, null, 2),
+      JSON.stringify({ computah: { command: cmd, args } }, null, 2),
     ].join('\n');
   }
 
   return [
     '# Add to ~/.config/opencode/opencode.json (inside "mcp"):',
-    JSON.stringify({ 'lumen-computer': { type: 'local', command: [cmd, ...args], enabled: true } }, null, 2),
+    JSON.stringify({ computah: { type: 'local', command: [cmd, ...args], enabled: true } }, null, 2),
   ].join('\n');
 }
 
@@ -80,7 +80,7 @@ export function applyInstallConfig(
       ...current,
       mcpServers: {
         ...(current.mcpServers ?? {}),
-        'lumen-computer': { command: cmd, args },
+        computah: { command: cmd, args },
       },
     };
     mkdirSync(dirname(configPath), { recursive: true });
@@ -95,7 +95,7 @@ export function applyInstallConfig(
       ...current,
       mcp: {
         ...(current.mcp ?? {}),
-        'lumen-computer': { type: 'local', command: [cmd, ...args], enabled: true },
+        computah: { type: 'local', command: [cmd, ...args], enabled: true },
       },
     };
     mkdirSync(dirname(configPath), { recursive: true });
@@ -106,13 +106,13 @@ export function applyInstallConfig(
   if (client === 'codex') {
     const configPath = join(home, '.codex', 'config.toml');
     const current = existsSync(configPath) ? readFileSync(configPath, 'utf8') : '';
-    if (current.includes('[mcp_servers.lumen-computer]')) {
-      return `${configPath} already contains [mcp_servers.lumen-computer]; update it manually or remove the old block first.`;
+    if (current.includes('[mcp_servers.computah]')) {
+      return `${configPath} already contains [mcp_servers.computah]; update it manually or remove the old block first.`;
     }
-    const block = `\n[mcp_servers.lumen-computer]\ncommand = ${JSON.stringify(cmd)}\nargs = ${JSON.stringify(args)}\n`;
+    const block = `\n[mcp_servers.computah]\ncommand = ${JSON.stringify(cmd)}\nargs = ${JSON.stringify(args)}\n`;
     mkdirSync(dirname(configPath), { recursive: true });
     writeFileSync(configPath, `${current.trimEnd()}\n${block}`, 'utf8');
-    return `Appended [mcp_servers.lumen-computer] to ${configPath}`;
+    return `Appended [mcp_servers.computah] to ${configPath}`;
   }
 
   return `Run the printed command directly:\n${renderInstallInstructions(client, options)}`;

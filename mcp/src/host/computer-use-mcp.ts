@@ -270,14 +270,14 @@ function createReplRunner(engine: ComputerEngine) {
       const collectedImages: ToolImage[] = [];
       activeReplImages = collectedImages;
       lastObserveText = undefined;
-      const sentinel = `__lumen_repl_${randomBytes(8).toString('hex')}`;
+      const sentinel = `__computah_repl_${randomBytes(8).toString('hex')}`;
       const wrapped = [
         'try {',
-        `  const __lumenVal = await (async () => {\n${code}\n  })();`,
-        `  return { ${sentinel}: true, ok: true, value: __lumenVal };`,
-        '} catch (__lumenErr) {',
-        '  const __name = __lumenErr && typeof __lumenErr === "object" && typeof __lumenErr.name === "string" ? __lumenErr.name : undefined;',
-        '  const __message = __lumenErr && typeof __lumenErr === "object" && typeof __lumenErr.message === "string" ? __lumenErr.message : String(__lumenErr);',
+        `  const __computahVal = await (async () => {\n${code}\n  })();`,
+        `  return { ${sentinel}: true, ok: true, value: __computahVal };`,
+        '} catch (__computahErr) {',
+        '  const __name = __computahErr && typeof __computahErr === "object" && typeof __computahErr.name === "string" ? __computahErr.name : undefined;',
+        '  const __message = __computahErr && typeof __computahErr === "object" && typeof __computahErr.message === "string" ? __computahErr.message : String(__computahErr);',
         `  return { ${sentinel}: true, ok: false, name: __name, message: __message };`,
         '}',
       ].join('\n');

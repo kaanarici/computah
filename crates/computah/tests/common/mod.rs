@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lumen_computer::{
+use computah::{
     ActionContext, ActionEffect, ActionKind, AppInfo, AxFlags, AxNode, AxTree, CapturedImage, ComputerEngine,
     DeliveryMode, DriverError, ElementTarget, ObserveRequest, PermissionStatus, PlatformCapabilities, ReadbackEvidence,
     Rect, RefusalCode, RootKind, StartRequest, SurfaceDriver, WindowInfo,

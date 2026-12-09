@@ -10,9 +10,9 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 
-use lumen_computer::platform::planner::new_event_tap_grants;
-use lumen_computer::policy::{blocked_app_reason, refused_key_chord_in_mode};
-use lumen_computer::{
+use computah::platform::planner::new_event_tap_grants;
+use computah::policy::{blocked_app_reason, refused_key_chord_in_mode};
+use computah::{
     ActRequest, ActionKind, ActionTarget, AppInfo, AsyncEvent, ComputerEngine, DeliveryMode, EndForegroundRequest,
     ForegroundRequest, MouseButton, PreviewRequest, Rect, RefusalCode, StartRequest, SurfaceDriver,
 };
@@ -257,7 +257,7 @@ fn launch_if_closed_launches_in_background_then_leases_once_running() -> Result<
     assert_eq!(d.launched.lock().map(|g| g.len()).unwrap_or_default(), 1);
 
     // User-stopped app (once closed again) must be refused BEFORE launching anything.
-    e.stop(&lumen_computer::StopRequest {
+    e.stop(&computah::StopRequest {
         lease_id: again.lease_id,
         reason: Some("user_stop".to_string()),
         user_initiated: true,

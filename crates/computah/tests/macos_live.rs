@@ -20,30 +20,30 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use lumen_computer::platform::macos::ax::{BASE_BATCH_ATTR_NAMES, GEOMETRY_BATCH_ATTR_NAMES};
-use lumen_computer::platform::macos::capture::{
+use computah::platform::macos::ax::{BASE_BATCH_ATTR_NAMES, GEOMETRY_BATCH_ATTR_NAMES};
+use computah::platform::macos::capture::{
     CaptureBackendPreference, capture_window_with_backend, query_above_window_records, sck_cache_contains,
 };
-use lumen_computer::platform::macos::focus::{
+use computah::platform::macos::focus::{
     FocusTapDecision, MakeKeyOutcome, MakeKeyState, drive_key_focus_claim_for_test, evaluate_focus_tap_event,
     post_focus_event_for_test, system_double_click_interval,
 };
-use lumen_computer::platform::macos::focus_tap::qualify_focus_tap_for_test;
-use lumen_computer::platform::macos::foreground::test_hid_tap_sequence;
-use lumen_computer::platform::macos::frontmost_pid;
-use lumen_computer::platform::macos::input::{inspect_mouse_event_fields_for_test, next_mouse_event_number};
-use lumen_computer::platform::macos::paste::qualify_private_pasteboard_for_test;
-use lumen_computer::platform::macos::tap_list::event_tap_rows;
-use lumen_computer::platform::planner::collect_composited_window_ids;
-use lumen_computer::platform::{StartupEnv, create_native_driver};
-use lumen_computer::{
+use computah::platform::macos::focus_tap::qualify_focus_tap_for_test;
+use computah::platform::macos::foreground::test_hid_tap_sequence;
+use computah::platform::macos::frontmost_pid;
+use computah::platform::macos::input::{inspect_mouse_event_fields_for_test, next_mouse_event_number};
+use computah::platform::macos::paste::qualify_private_pasteboard_for_test;
+use computah::platform::macos::tap_list::event_tap_rows;
+use computah::platform::planner::collect_composited_window_ids;
+use computah::platform::{StartupEnv, create_native_driver};
+use computah::{
     ActRequest, ActionKind, ActionTarget, ComputerEngine, DeliveryMode, ElementTarget, HealthReport, MouseButton,
     OBSERVE_JPEG_QUALITY, ObserveRequest, PREVIEW_JPEG_QUALITY, PROTOCOL_VERSION, Rect, RefusalCode, ScrollDirection,
     SelfTestReport, ServerMessage, ShutdownResponse, StartRequest, StopRequest, WindowsRequest,
 };
 
 fn bin_path() -> &'static str {
-    env!("CARGO_BIN_EXE_lumen-computer")
+    env!("CARGO_BIN_EXE_computah")
 }
 
 #[test]
@@ -51,7 +51,7 @@ fn live_macos_self_test_snake_case_disclaim_and_nonzero_cli_exit() -> Result<(),
     let out = Command::new(bin_path())
         .arg("--self-test")
         .output()
-        .map_err(|e| format!("failed to run lumen-computer --self-test: {e}"))?;
+        .map_err(|e| format!("failed to run computah --self-test: {e}"))?;
     assert!(out.status.success(), "--self-test exited with {:?}", out.status);
     let stdout = String::from_utf8(out.stdout).map_err(|e| e.to_string())?;
     let raw: serde_json::Value = serde_json::from_str(stdout.trim()).map_err(|e| e.to_string())?;
@@ -71,6 +71,7 @@ fn live_macos_self_test_snake_case_disclaim_and_nonzero_cli_exit() -> Result<(),
     assert!(report.capabilities.self_disclaim_available);
 
     let spoofed = Command::new(bin_path())
+        .env("COMPUTAH_DISCLAIMED", "1")
         .env("LUMEN_COMPUTER_DISCLAIMED", "1")
         .arg("--self-test")
         .output()
@@ -631,12 +632,12 @@ fn live_macos_ndjson_stdio_fast_apps_and_shutdown() -> Result<(), String> {
     drop(std::fs::remove_dir_all(&journal_dir));
 
     let mut child = Command::new(bin_path())
-        .env("LUMEN_COMPUTER_JOURNAL_DIR", &journal_dir)
+        .env("COMPUTAH_JOURNAL_DIR", &journal_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("failed to spawn lumen-computer: {e}"))?;
+        .map_err(|e| format!("failed to spawn computah: {e}"))?;
 
     let mut stdin = child.stdin.take().ok_or_else(|| "missing child stdin".to_string())?;
     let stdout = child.stdout.take().ok_or_else(|| "missing child stdout".to_string())?;
@@ -653,7 +654,7 @@ fn live_macos_ndjson_stdio_fast_apps_and_shutdown() -> Result<(), String> {
     let t_cold = Instant::now();
     let apps_msg = send(r#"{"request_id":"a1","method":"apps","params":{}}"#)?;
     let cold_ms = t_cold.elapsed().as_millis();
-    let apps: Vec<lumen_computer::AppInfo> = match apps_msg {
+    let apps: Vec<computah::AppInfo> = match apps_msg {
         ServerMessage::Result { ok: true, result: Some(v), .. } => {
             serde_json::from_value(v).map_err(|e| e.to_string())?
         }

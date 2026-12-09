@@ -1,6 +1,8 @@
-# `lumen-computer`
+# `computah`
 
-Native OS computer-use driver for macOS, Windows, and Linux. Exposes a bounded, line-delimited NDJSON RPC protocol over stdio (plus one-shot CLI methods and `--self-test`).
+The native computer use driver. Fast. Cross-platform. Built in Rust.
+
+Talks natively to macOS, Windows, and Linux accessibility, window, capture, and input APIs over a bounded line-delimited NDJSON RPC protocol on stdio (plus one-shot CLI methods and `--self-test`).
 
 ## Architecture
 
@@ -27,18 +29,18 @@ Supported methods: `health`, `status`, `displays`, `apps`, `windows`, `start`, `
 
 ## Environment Variables
 
-Read once at startup (`StartupEnv::capture` in `src/platform/mod.rs`):
+Read once at startup (`StartupEnv::capture` in `src/platform/mod.rs`; legacy `LUMEN_COMPUTER_*` aliases are also accepted):
 
-- `LUMEN_COMPUTER_JOURNAL_DIR`: override write-ahead journal directory.
-- `LUMEN_COMPUTER_FOREGROUND_LOCK`: override cross-agent foreground lockfile path.
-- `LUMEN_COMPUTER_FOREGROUND_WAIT_MS`: max wait (ms) for another agent's foreground lease before returning `foreground_busy` (default `500`).
-- `LUMEN_COMPUTER_IDLE_EXIT_SECS`: optional idle auto-exit timeout in seconds.
+- `COMPUTAH_JOURNAL_DIR`: override write-ahead journal directory.
+- `COMPUTAH_FOREGROUND_LOCK`: override cross-agent foreground lockfile path.
+- `COMPUTAH_FOREGROUND_WAIT_MS`: max wait (ms) for another agent's foreground lease before returning `foreground_busy` (default `500`).
+- `COMPUTAH_IDLE_EXIT_SECS`: optional idle auto-exit timeout in seconds.
 
 ## CLI
 
 ```bash
-lumen-computer --self-test
-lumen-computer displays
-lumen-computer apps
-lumen-computer --disclaim   # macOS TCC self-disclaim re-exec (for signed .app bundles)
+computah --self-test
+computah displays
+computah apps
+computah --disclaim   # macOS TCC self-disclaim re-exec (for signed .app bundles)
 ```

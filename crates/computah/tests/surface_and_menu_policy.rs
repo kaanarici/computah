@@ -13,10 +13,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(target_os = "macos")]
-use lumen_computer::MemoryJournal;
-use lumen_computer::policy::{blocked_menu_item_reason, blocked_menu_item_reason_in_mode};
-use lumen_computer::tree::{AxFlags, AxNode, format_node_line, summarize_elements};
-use lumen_computer::{
+use computah::MemoryJournal;
+use computah::policy::{blocked_menu_item_reason, blocked_menu_item_reason_in_mode};
+use computah::tree::{AxFlags, AxNode, format_node_line, summarize_elements};
+use computah::{
     ActRequest, ActionContext, ActionEffect, ActionKind, ActionTarget, AppInfo, AxTree, CapturedImage, ComputerEngine,
     DeliveryMode, DriverError, ElementTarget, ForegroundRequest, MouseButton, ObserveRequest, ObserveSurface,
     PermissionStatus, PlatformCapabilities, Rect, RefusalCode, RootKind, StartRequest, SurfaceDriver, WindowInfo,
@@ -189,7 +189,7 @@ impl SurfaceDriver for MenuAndSurfaceDriver {
         if self.paste_preflight_macos {
             #[cfg(target_os = "macos")]
             {
-                let native = lumen_computer::create_native_driver(&lumen_computer::StartupEnv::capture());
+                let native = computah::create_native_driver(&computah::StartupEnv::capture());
                 return native.preflight_action(ctx);
             }
         }
@@ -528,7 +528,7 @@ fn menu_items_enforce_blocked_policy_transient_surfaces_preserve_lease_window_an
 #[cfg(target_os = "macos")]
 #[test]
 fn background_paste_through_engine_act_refuses_before_journal_and_preserves_pasteboard() -> Result<(), String> {
-    use lumen_computer::platform::macos::paste::pasteboard_change_count;
+    use computah::platform::macos::paste::pasteboard_change_count;
 
     let before = pasteboard_change_count().ok_or("macOS general pasteboard changeCount must be readable")?;
     let journal = Arc::new(MemoryJournal::default());
@@ -577,7 +577,7 @@ fn background_paste_through_engine_act_refuses_before_journal_and_preserves_past
 
 #[test]
 fn empty_trash_chords_blocked_while_editing_chords_allowed() {
-    use lumen_computer::policy::refused_key_chord_in_mode;
+    use computah::policy::refused_key_chord_in_mode;
 
     for blocked in [
         "shift+cmd+backspace",

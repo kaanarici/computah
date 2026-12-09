@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use lumen_computer::lease::{AtomicFileJournal, NonReplayableJournal, NonReplayableMarker};
-use lumen_computer::{
+use computah::lease::{AtomicFileJournal, NonReplayableJournal, NonReplayableMarker};
+use computah::{
     ActRequest, ActionEffect, ActionKind, ActionTarget, ComputerEngine, DeliveryMode, ElementTarget, MouseButton,
     ObserveRequest, ReadbackEvidence, ReceiptError, RefusalCode, StartRequest, StopRequest, SurfaceDriver,
 };
@@ -53,7 +53,7 @@ fn stale_snapshot_and_stale_element_refuse_without_dispatching() -> Result<(), S
     let mut latest = engine
         .observe(&ObserveRequest { lease_id: lease_id.clone(), ..ObserveRequest::default() })
         .map_err(|e| e.message)?;
-    for _ in 1..lumen_computer::lease::MAX_RETAINED_SNAPSHOTS_PER_WINDOW {
+    for _ in 1..computah::lease::MAX_RETAINED_SNAPSHOTS_PER_WINDOW {
         latest = engine
             .observe(&ObserveRequest { lease_id: lease_id.clone(), ..ObserveRequest::default() })
             .map_err(|e| e.message)?;

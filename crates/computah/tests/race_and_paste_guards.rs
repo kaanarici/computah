@@ -7,9 +7,9 @@ mod common;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use lumen_computer::platform::planner::clipboard_restore_allowed;
-use lumen_computer::tree::{AxFlags, AxNode, format_node_line, summarize_elements};
-use lumen_computer::{
+use computah::platform::planner::clipboard_restore_allowed;
+use computah::tree::{AxFlags, AxNode, format_node_line, summarize_elements};
+use computah::{
     ActRequest, ActionContext, ActionEffect, ActionKind, ActionTarget, AppInfo, AxTree, CapturedImage, ComputerEngine,
     DeliveryMode, DriverError, ForegroundRequest, ObserveRequest, ObserveSurface, PermissionStatus,
     PlatformCapabilities, Rect, RefusalCode, RootKind, StartRequest, SurfaceDriver, TreeOutputMode, WindowInfo,
@@ -261,7 +261,7 @@ fn paste_without_target_is_allowed_while_sensitive_targets_stay_refused() -> Res
         tool_call_id: None,
         kind: ActionKind::Paste {
             text: "secret".to_string(),
-            target: Some(lumen_computer::ElementTarget { element_id: 3, element_token: "forged".to_string() }),
+            target: Some(computah::ElementTarget { element_id: 3, element_token: "forged".to_string() }),
         },
     });
     assert_eq!(forged.effect.refusal_code(), Some(RefusalCode::StaleElement));
@@ -576,12 +576,12 @@ fn p0_4_observe_surface_deserializes_forwards_and_isolates_diff_baselines() -> R
 #[cfg(target_os = "macos")]
 #[test]
 fn p1_1_macos_background_paste_refused_in_preflight_before_touching_clipboard() {
-    use lumen_computer::driver::RevocationFence;
-    use lumen_computer::lease::{LeaseRecord, SnapshotRecord};
-    use lumen_computer::platform::macos::paste::pasteboard_change_count;
-    use lumen_computer::platform::{StartupEnv, create_native_driver};
-    use lumen_computer::protocol::ElementTarget;
-    use lumen_computer::tree::RenderedTree;
+    use computah::driver::RevocationFence;
+    use computah::lease::{LeaseRecord, SnapshotRecord};
+    use computah::platform::macos::paste::pasteboard_change_count;
+    use computah::platform::{StartupEnv, create_native_driver};
+    use computah::protocol::ElementTarget;
+    use computah::tree::RenderedTree;
 
     let driver = create_native_driver(&StartupEnv::capture());
     let before_count = pasteboard_change_count();
@@ -637,7 +637,7 @@ fn p1_1_macos_background_paste_refused_in_preflight_before_touching_clipboard() 
         text: "background payload".to_string(),
         target: Some(ElementTarget { element_id: 2, element_token: "tok-2".to_string() }),
     };
-    let resolved = lumen_computer::ElementSummary {
+    let resolved = computah::ElementSummary {
         element_id: 2,
         element_token: "tok-2".to_string(),
         role: "AXTextField".to_string(),

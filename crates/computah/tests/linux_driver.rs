@@ -14,14 +14,14 @@
 //! server, a session D-Bus with AT-SPI2, and `python3-gi` GTK 3. Run with
 //! `cargo test --test linux_driver -- --ignored --nocapture`.
 
-use lumen_computer::platform::png::{PNG_BUDGET, adler32, crc32, encode_rgb};
+use computah::platform::png::{PNG_BUDGET, adler32, crc32, encode_rgb};
 
-use lumen_computer::platform::planner::{
+use computah::platform::planner::{
     LinuxCaptureMethod, LinuxDispatchPlan, LinuxDisplayBackend, LinuxEnvSnapshot, LinuxSurfaceIdentity,
     VirtualCompositor, classify_linux_backend, plan_linux_action, plan_linux_capture,
 };
-use lumen_computer::policy::{blocked_app_reason, is_password_node, is_sensitive_input_field};
-use lumen_computer::{ActionKind, ActionTarget, DeliveryMode, ElementTarget, MouseButton, RefusalCode};
+use computah::policy::{blocked_app_reason, is_password_node, is_sensitive_input_field};
+use computah::{ActionKind, ActionTarget, DeliveryMode, ElementTarget, MouseButton, RefusalCode};
 
 type TestResult = Result<(), String>;
 
@@ -329,7 +329,7 @@ fn portable_linux_security_invariants_password_unproven_and_blocked_apps() {
         "gnome-keyring",
         "seahorse",
         "kwalletmanager5",
-        "lumen-computer",
+        "computah",
     ] {
         assert!(blocked_app_reason(blocked).is_some(), "{blocked} must remain blocked");
     }
@@ -384,27 +384,27 @@ mod linux_native {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use lumen_computer::platform::linux::LinuxDriver;
-    use lumen_computer::platform::linux::atspi::{
+    use computah::platform::linux::LinuxDriver;
+    use computah::platform::linux::atspi::{
         HARD_MAX_PERSISTENT_IDS_PER_WINDOW, ROLE_PASSWORD_TEXT, StateSet, WindowElementIdStore, WindowElementIdTable,
         atspi_role_name, is_atspi_cache_disabled_env, is_checkable_role, probe_dbus_address_bounded, state,
         surface_roles, traverse_graph_cycle_safe,
     };
-    use lumen_computer::platform::linux::capture::{PixelFormat, decode_zpixmap_rgb, downscale_rgb, encode_capture};
-    use lumen_computer::platform::linux::identity::{
+    use computah::platform::linux::capture::{PixelFormat, decode_zpixmap_rgb, downscale_rgb, encode_capture};
+    use computah::platform::linux::identity::{
         DesktopEntryContext, ScreenLockInputs, evaluate_screen_locked, is_disallowed_launcher_binary,
         is_safe_linux_app_id, local_display_number, match_x11_window, parse_desktop_entry,
         parse_desktop_entry_with_path, parse_desktop_exec, parse_desktop_exec_with_context,
         resolve_and_verify_executable_in_dirs,
     };
-    use lumen_computer::platform::linux::input::{
+    use computah::platform::linux::input::{
         char_keysym, chord_keysyms, effective_shift_for_caps_lock, is_restorable_clipboard_targets, key_keysym,
         resolve_chord_modifiers, resolve_keysym_in_levels,
     };
-    use lumen_computer::platform::linux::window::frame_request;
-    use lumen_computer::platform::planner::LinuxEnvSnapshot;
-    use lumen_computer::policy::is_password_node;
-    use lumen_computer::{
+    use computah::platform::linux::window::frame_request;
+    use computah::platform::planner::LinuxEnvSnapshot;
+    use computah::policy::is_password_node;
+    use computah::{
         ActRequest, ActionEffect, ActionKind, ActionTarget, ComputerEngine, DeliveryMode, ElementSummary,
         ElementTarget, EndForegroundRequest, ForegroundRequest, MouseButton, ObserveRequest, ObserveResponse,
         ObserveSurface, ReadbackEvidence, Rect, RefusalCode, ScrollDirection, StartRequest, StartupEnv, SurfaceDriver,

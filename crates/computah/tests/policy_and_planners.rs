@@ -1,16 +1,16 @@
 //! Tests for clean-room security policy and portable Windows 11 / Linux cross-OS planners.
 
-use lumen_computer::platform::planner::{
+use computah::platform::planner::{
     LinuxCaptureMethod, LinuxDispatchPlan, LinuxDisplayBackend, LinuxEnvSnapshot, LinuxSurfaceIdentity,
     VirtualCompositor, WINDOWS_UIA_CACHE_SPEC, WgcCaptureDecision, WindowsDispatchPlan, WindowsTargetMeta,
     classify_linux_backend, compute_downscale_dimensions, compute_scale_factors, plan_linux_action, plan_linux_capture,
     plan_windows_action, plan_windows_capture,
 };
-use lumen_computer::policy::{
+use computah::policy::{
     PolicyTier, blocked_app_reason, classify_action, normalize_key_chord, plain_label, refused_key_chord,
     refused_key_chord_in_mode,
 };
-use lumen_computer::{ActionKind, ActionTarget, DeliveryMode, ElementTarget, MouseButton, Rect, RefusalCode};
+use computah::{ActionKind, ActionTarget, DeliveryMode, ElementTarget, MouseButton, Rect, RefusalCode};
 
 #[test]
 fn policy_blocks_sensitive_apps_chords_and_strips_bidi_spoofing() {
@@ -222,7 +222,7 @@ fn downscale_and_scale_factor_math_preserves_aspect_ratio() {
 
 #[test]
 fn foreground_target_allows_same_pid_overlays_and_sheets_but_rejects_siblings_and_foreign_apps() {
-    use lumen_computer::platform::planner::{WindowOverlayRecord, is_same_pid_foreground_target};
+    use computah::platform::planner::{WindowOverlayRecord, is_same_pid_foreground_target};
     let bounds = Rect { x: 100.0, y: 100.0, width: 400.0, height: 300.0 };
     let above = vec![
         WindowOverlayRecord { window_id: 201, owner_pid: 500, layer: 3, bounds },

@@ -65,6 +65,7 @@ const BLOCKED_EXACT: &[(&str, &str)] = &[
     ("loginwindow", "system login window"),
     ("keychainaccess", "password manager"),
     ("passwords", "password manager"),
+    ("computah", "Computah itself cannot be controlled by the agent"),
     ("lumen", "Lumen itself cannot be controlled by the agent"),
     ("lumen-computer", "Lumen itself cannot be controlled by the agent"),
     // Cross-OS password managers & OS auth/security prompts (macOS / Windows / Linux)

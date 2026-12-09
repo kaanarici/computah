@@ -10,10 +10,11 @@ import { log } from '../../domain/log.ts';
 import { DriverError } from './driver.ts';
 import { parseHelperSelfTest } from './protocol.ts';
 
-const DEFAULT_RUNTIME_HELPER_DIR = () => join(homedir(), '.lumen-computer', 'runtime');
-const DEFAULT_RUNTIME_HELPER_APP = 'Lumen Computer.app';
-const LEGACY_RUNTIME_HELPER_APP = 'Lumen Computer Use.app';
-const DEFAULT_HELPER_BINARY_NAME = 'lumen-computer';
+const DEFAULT_RUNTIME_HELPER_DIR = () => join(homedir(), '.computah', 'runtime');
+const DEFAULT_RUNTIME_HELPER_APP = 'Computah.app';
+const LEGACY_RUNTIME_HELPER_APPS = ['Lumen Computer.app', 'Lumen Computer Use.app'] as const;
+const DEFAULT_HELPER_BINARY_NAME = 'computah';
+const LEGACY_HELPER_BINARY_NAME = 'lumen-computer';
 const STAGE_COMMAND_TIMEOUT_MS = 15_000;
 
 const LINUX_DESKTOP_ENV_VARS = [
@@ -45,6 +46,10 @@ const WINDOWS_DESKTOP_ENV_VARS = [
 ] as const;
 
 const COMMON_HELPER_ENV_VARS = [
+  'COMPUTAH_FOREGROUND_LOCK',
+  'COMPUTAH_FOREGROUND_WAIT_MS',
+  'COMPUTAH_JOURNAL_DIR',
+  'COMPUTAH_IDLE_EXIT_SECS',
   'LUMEN_COMPUTER_FOREGROUND_LOCK',
   'LUMEN_COMPUTER_FOREGROUND_WAIT_MS',
 ] as const;
@@ -70,8 +75,9 @@ export function shouldDisclaimHelper(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): boolean {
   if (platform !== 'darwin') return false;
-  if (env.LUMEN_COMPUTER_DISCLAIM === '0') return false;
-  if (env.LUMEN_COMPUTER_DISCLAIM === '1') return true;
+  const disclaim = env.COMPUTAH_DISCLAIM ?? env.LUMEN_COMPUTER_DISCLAIM;
+  if (disclaim === '0') return false;
+  if (disclaim === '1') return true;
   return command.includes('.app/Contents/MacOS/');
 }
 
@@ -199,7 +205,7 @@ export async function stageHelperBundle(options: StageHelperOptions): Promise<St
     await verifyBundleSignature(
       runner,
       stagedPath,
-      options.expectedTeamId ?? process.env.LUMEN_HELPER_TEAM_ID,
+      options.expectedTeamId ?? process.env.COMPUTAH_HELPER_TEAM_ID ?? process.env.LUMEN_HELPER_TEAM_ID,
       options.designatedRequirement,
     );
     await runner('/usr/bin/xattr', ['-dr', 'com.apple.quarantine', stagedPath]);
@@ -286,15 +292,18 @@ export type HelperDiscoveryOptions = {
 };
 
 /**
- * Resolves candidate paths for `lumen-computer` in strict precedence order:
- * 1. Explicit override (`--helper` / `LUMEN_COMPUTER_BIN`)
+ * Resolves candidate paths for `computah` (falling back to legacy `lumen-computer` builds) in strict precedence order:
+ * 1. Explicit override (`--helper` / `COMPUTAH_BIN` / `LUMEN_COMPUTER_BIN`)
  * 2. Bundled beside the package/entrypoint (`bin/`, `scriptDir`, `execDir`)
  * 3. Workspace release build (`target/release-quick`, `target/release`)
- * 4. Fixed installed `.app` bundle (`/Applications/Lumen Computer.app`, `~/.lumen-computer/runtime/...`)
+ * 4. Fixed installed `.app` bundle (`/Applications/Computah.app`, `~/.computah/runtime/...`)
  */
 export function resolveHelperBinaryCandidates(options: HelperDiscoveryOptions = {}): readonly string[] {
   const platform = options.platform ?? process.platform;
-  const binName = platform === 'win32' ? `${DEFAULT_HELPER_BINARY_NAME}.exe` : DEFAULT_HELPER_BINARY_NAME;
+  const binNames = [DEFAULT_HELPER_BINARY_NAME, LEGACY_HELPER_BINARY_NAME].map((name) =>
+    platform === 'win32' ? `${name}.exe` : name,
+  );
+  const appBundles = [DEFAULT_RUNTIME_HELPER_APP, ...LEGACY_RUNTIME_HELPER_APPS];
   const home = options.homeDir ?? homedir();
   const execDir = dirname(options.execPath ?? process.execPath);
   const scriptDir = options.scriptPath
@@ -313,34 +322,49 @@ export function resolveHelperBinaryCandidates(options: HelperDiscoveryOptions = 
   if (options.envHelperPath?.trim()) pushUnique(options.envHelperPath.trim());
 
   // 1. Bundled beside the package / entrypoint.
-  pushUnique(join(pkgRoot, 'bin', binName));
+  for (const binName of binNames) pushUnique(join(pkgRoot, 'bin', binName));
   for (const dir of [scriptDir, execDir]) {
     if (!dir) continue;
     if (platform === 'darwin') {
-      pushUnique(join(dir, DEFAULT_RUNTIME_HELPER_APP, 'Contents', 'MacOS', binName));
-      pushUnique(join(dir, LEGACY_RUNTIME_HELPER_APP, 'Contents', 'MacOS', binName));
-      pushUnique(join(dir, '..', 'Helpers', DEFAULT_RUNTIME_HELPER_APP, 'Contents', 'MacOS', binName));
-      pushUnique(join(dir, '..', 'Helpers', LEGACY_RUNTIME_HELPER_APP, 'Contents', 'MacOS', binName));
+      for (const appName of appBundles) {
+        for (const binName of binNames) {
+          pushUnique(join(dir, appName, 'Contents', 'MacOS', binName));
+          pushUnique(join(dir, '..', 'Helpers', appName, 'Contents', 'MacOS', binName));
+        }
+      }
     }
-    pushUnique(join(dir, binName));
-    pushUnique(join(dir, '..', 'Helpers', binName));
+    for (const binName of binNames) {
+      pushUnique(join(dir, binName));
+      pushUnique(join(dir, '..', 'Helpers', binName));
+    }
   }
 
   // 2. Built release artifacts inside the workspace checkout.
-  pushUnique(join(repoRoot, 'target', 'release-quick', binName));
-  pushUnique(join(repoRoot, 'target', 'release', binName));
+  for (const binName of binNames) {
+    pushUnique(join(repoRoot, 'target', 'release-quick', binName));
+    pushUnique(join(repoRoot, 'target', 'release', binName));
+  }
 
   // 3. Fixed TCC-preserving installed runtime bundle (never shadows a freshly built workspace binary).
+  const runtimeDirs = [join(home, '.computah', 'runtime'), join(home, '.lumen-computer', 'runtime')];
   if (platform === 'darwin') {
-    pushUnique(join('/Applications', DEFAULT_RUNTIME_HELPER_APP, 'Contents', 'MacOS', binName));
-    pushUnique(join(home, '.lumen-computer', 'runtime', DEFAULT_RUNTIME_HELPER_APP, 'Contents', 'MacOS', binName));
+    for (const appName of appBundles) {
+      for (const binName of binNames) {
+        pushUnique(join('/Applications', appName, 'Contents', 'MacOS', binName));
+        for (const rdir of runtimeDirs) {
+          pushUnique(join(rdir, appName, 'Contents', 'MacOS', binName));
+        }
+      }
+    }
   }
-  pushUnique(join(home, '.lumen-computer', 'runtime', binName));
+  for (const rdir of runtimeDirs) {
+    for (const binName of binNames) pushUnique(join(rdir, binName));
+  }
 
   return candidates;
 }
 
-/** Synchronously resolves the first existing `lumen-computer` helper binary on disk. */
+/** Synchronously resolves the first existing `computah` helper binary on disk. */
 export function resolveInstalledHelperPathSync(options: HelperDiscoveryOptions = {}): string | undefined {
   return resolveHelperBinaryCandidates(options).find((candidate) => existsSync(candidate));
 }

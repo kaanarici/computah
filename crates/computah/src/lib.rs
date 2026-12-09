@@ -1,4 +1,4 @@
-//! `lumen-computer`: cross-OS native computer-use core & NDJSON stdio helper.
+//! `computah`: the native computer use driver for macOS, Windows, and Linux.
 //!
 //! Provides a closed Observe -> Diff -> Act -> Receipt protocol with compile-time enforced
 //! evidence-backed receipts, monotonic lease fencing, write-ahead `non_replayable` markers,

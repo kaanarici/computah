@@ -1,11 +1,11 @@
 ---
-name: lumen-computer
-description: Background-first native desktop and browser computer use on macOS, Windows, and Linux via MCP `repl` or the `lumen-computer` CLI. Use when inspecting, clicking, typing, scrolling, moving windows across monitors, or automating native apps and browsers without stealing focus.
+name: computah
+description: The native computer use driver. Fast, cross-platform, background-first desktop and browser automation on macOS, Windows, and Linux via MCP `repl` or the `computah` CLI. Use when inspecting, clicking, typing, scrolling, moving windows across monitors, or automating native apps and browsers without stealing focus.
 ---
 
-# lumen-computer
+# computah
 
-Control native apps and browsers (Chrome, Safari, Arc, Edge, Firefox, Electron) in the background by default, without moving the user's cursor or stealing focus.
+The native computer use driver. Fast. Cross-platform. Built in Rust. Control native apps and browsers (Chrome, Safari, Arc, Edge, Firefox, Electron) in the background by default, without moving the user's cursor or stealing focus.
 
 ## Core loop (MCP `repl`)
 
@@ -26,13 +26,13 @@ One QuickJS `repl` tool exposes a single global: `computer`. Batch reads and act
 ## Direct CLI (without MCP)
 
 ```bash
-lumen-computer --self-test
-lumen-computer displays
-lumen-computer apps
-lumen-computer windows --json '{"pid":1234}'
+computah --self-test
+computah displays
+computah apps
+computah windows --json '{"pid":1234}'
 ```
 
-For multi-step sessions over stdio NDJSON, spawn `lumen-computer` with no arguments and send `{"request_id":"1","method":"...","params":{}}` lines.
+For multi-step sessions over stdio NDJSON, spawn `computah` with no arguments and send `{"request_id":"1","method":"...","params":{}}` lines.
 
 ## Safety floor
 

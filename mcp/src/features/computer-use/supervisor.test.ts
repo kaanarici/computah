@@ -254,26 +254,27 @@ test('Radar canonical NDJSON schema: structured errors, async push events, --sel
   const dir = mkdtempSync(join(tmpdir(), 'lumen-helper-discover-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const serviceDir = join(dir, 'service-dist');
-  const bundledBin = join(serviceDir, 'Lumen Computer Use.app', 'Contents', 'MacOS', 'lumen-computer');
-  mkdirSync(join(serviceDir, 'Lumen Computer Use.app', 'Contents', 'MacOS'), { recursive: true });
+  const bundledBin = join(serviceDir, 'Computah.app', 'Contents', 'MacOS', 'computah');
+  mkdirSync(join(serviceDir, 'Computah.app', 'Contents', 'MacOS'), { recursive: true });
   writeFileSync(bundledBin, '#!/bin/sh\n', 'utf8');
 
   const candidates = resolveHelperBinaryCandidates({
     homeDir: join(dir, 'empty-home'),
     execPath: join(dir, 'node-bin', 'node'),
-    scriptPath: join(serviceDir, 'lumen-service.mjs'),
+    scriptPath: join(serviceDir, 'computah-service.mjs'),
     repoRoot: join(dir, 'repo'),
     platform: 'darwin',
     envHelperPath: '',
   });
   assert.ok(candidates.includes(bundledBin));
-  assert.ok(candidates.includes(join(serviceDir, 'lumen-computer')));
+  assert.ok(candidates.includes(join(serviceDir, 'computah')));
+  assert.ok(candidates.includes(join(dir, 'repo', 'target', 'release', 'computah')));
   assert.ok(candidates.includes(join(dir, 'repo', 'target', 'release', 'lumen-computer')));
   assert.equal(
     resolveInstalledHelperPathSync({
       homeDir: join(dir, 'empty-home'),
       execPath: join(dir, 'node-bin', 'node'),
-      scriptPath: join(serviceDir, 'lumen-service.mjs'),
+      scriptPath: join(serviceDir, 'computah-service.mjs'),
       repoRoot: join(dir, 'repo'),
       platform: 'darwin',
       envHelperPath: '',
@@ -480,8 +481,8 @@ test(
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const sourceBundle = join(dir, 'src.app');
   mkdirSync(join(sourceBundle, 'Contents', 'MacOS'), { recursive: true });
-  writeFileSync(join(sourceBundle, 'Contents', 'MacOS', 'lumen-computer'), '#!/bin/sh\n');
-  const targetPath = join(dir, 'runtime', 'Lumen Computer Use.app');
+  writeFileSync(join(sourceBundle, 'Contents', 'MacOS', 'computah'), '#!/bin/sh\n');
+  const targetPath = join(dir, 'runtime', 'Computah.app');
 
   // 1. Verify exact command order: ditto -> codesign --verify -> codesign -dv (Team ID) -> xattr -> --self-test.
   const calls: string[] = [];
@@ -492,8 +493,8 @@ test(
       if (cmd === '/usr/bin/ditto') {
         const dest = args[1]!;
         mkdirSync(join(dest, 'Contents', 'MacOS'), { recursive: true });
-        writeFileSync(join(dest, 'Contents', 'MacOS', 'lumen-computer'), '#!/bin/sh\n');
-        chmodSync(join(dest, 'Contents', 'MacOS', 'lumen-computer'), 0o755);
+        writeFileSync(join(dest, 'Contents', 'MacOS', 'computah'), '#!/bin/sh\n');
+        chmodSync(join(dest, 'Contents', 'MacOS', 'computah'), 0o755);
         return { stdout: '', stderr: '' };
       }
       if (cmd === '/usr/bin/codesign' && args[0] === '--verify') {
@@ -592,7 +593,7 @@ test(
   rmSync(lockPath, { force: true });
 
   // Rollback failure on legacy non-symlink directory is logged AND surfaced in thrown error!
-  const legacyTarget = join(dir, 'legacy', 'Lumen Computer Use.app');
+  const legacyTarget = join(dir, 'legacy', 'Computah.app');
   mkdirSync(legacyTarget, { recursive: true });
   const logged: string[] = [];
   let swapCall = 0;
@@ -944,7 +945,7 @@ test('P2-10 & crash-resume: wildcard stop lookup, keepalives do not reset idle t
   assert.equal(validateActionReceipt({ effect: 'partial', delivered_count: 2, total_count: 5 }).ok, true);
 });
 
-test('Rust lumen-computer wire contract: apps, start, observe elements, JPEG data_url screenshot, and ActionKind act', async (t) => {
+test('Rust computah wire contract: apps, start, observe elements, JPEG data_url screenshot, and ActionKind act', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'lumen-rust-wire-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const rustLikeHelper = writeHelperScript(

@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 
 export const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 export const MCP_CLI = join(REPO_ROOT, 'mcp', 'dist', 'host', 'computer-use-mcp-cli.js');
-export const NATIVE_BIN = join(REPO_ROOT, 'target', 'release', process.platform === 'win32' ? 'lumen-computer.exe' : 'lumen-computer');
+export const NATIVE_BIN = join(REPO_ROOT, 'target', 'release', process.platform === 'win32' ? 'computah.exe' : 'computah');
 
 export function percentile(values, p) {
   if (values.length === 0) return 0;

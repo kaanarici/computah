@@ -187,7 +187,7 @@ function observeBaselineKey(sessionKey: string, targetApp: string, surface: Surf
 }
 
 /**
- * Supervises one `lumen-computer` NDJSON stdio child process:
+ * Supervises one `computah` NDJSON stdio child process:
  * - Global launch mutex + per-session serialization mutex
  * - O(n) chunked Buffer NDJSON line framing + 16 MiB frame cap
  * - Continuous stderr draining into a 4 KiB ring buffer (never deadlocks pipe > 64 KiB)

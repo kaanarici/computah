@@ -1,6 +1,6 @@
 # Regression Benchmark Suite
 
-Measures real-OS latency, reliability, and background-isolation invariants across both the native Rust driver (`lumen-computer`) and the full MCP QuickJS `repl` stack.
+Measures real-OS latency, reliability, and background-isolation invariants across both the native Rust driver (`computah`) and the full MCP QuickJS `repl` stack.
 
 ## Suites
 

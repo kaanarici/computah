@@ -1,14 +1,14 @@
 use std::cell::Cell;
 use std::collections::HashSet;
 
-use lumen_computer::platform::planner::{
+use computah::platform::planner::{
     WgcCaptureDecision, WindowsDispatchPlan, WindowsTargetMeta, plan_windows_action, plan_windows_capture,
 };
-use lumen_computer::{
+use computah::{
     ActionEffect, ActionKind, ActionTarget, DeliveryMode, MAX_NDJSON_LINE_BYTES, MouseButton, ReadbackEvidence, Rect,
     RefusalCode, RevocationFence,
 };
-use lumen_computer::{policy, receipt};
+use computah::{policy, receipt};
 
 #[path = "../src/platform/windows/contract.rs"]
 mod contract;
@@ -19,7 +19,7 @@ use contract::{
     WindowElementIdTable, absolute_axis, chord_to_vk, classify_clipboard_format, cursor_within_tolerance,
     is_disconnected_hresult, is_supported_windows_build, refused_windows_chord, set_binary_state,
 };
-use lumen_computer::platform::png::{PNG_BUDGET, encode_rgb, fit_bgra, rgb_from_bgra};
+use computah::platform::png::{PNG_BUDGET, encode_rgb, fit_bgra, rgb_from_bgra};
 
 fn crc32(bytes: &[u8]) -> u32 {
     !bytes.iter().fold(u32::MAX, |crc, &byte| {

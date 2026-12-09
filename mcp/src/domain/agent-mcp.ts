@@ -106,7 +106,7 @@ export const handle = (
           protocolVersion: PROTOCOL_VERSION,
           capabilities: { tools: {} },
           serverInfo: {
-            name: target.serverName ?? 'lumen-computer',
+            name: target.serverName ?? 'computah',
             version: target.serverVersion ?? '0.1.0',
           },
           instructions: target.instructions,

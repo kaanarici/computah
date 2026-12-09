@@ -6,8 +6,8 @@ use std::io::Cursor;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use lumen_computer::lease::{MemoryJournal, NonReplayableJournal};
-use lumen_computer::{
+use computah::lease::{MemoryJournal, NonReplayableJournal};
+use computah::{
     ActRequest, ActionKind, ActionTarget, ComputerEngine, DeliveryMode, ElementTarget, EndForegroundRequest,
     ForegroundRequest, HealthReport, KeepaliveRequest, MouseButton, NdjsonServer, ObserveRequest, ObserveResponse,
     PROTOCOL_VERSION, RefusalCode, ServerMessage, ShutdownResponse, StartRequest, SurfaceDriver, TreeOutputMode,

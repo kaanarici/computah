@@ -11,7 +11,7 @@ export type ForegroundControl = {
 };
 import type { Json } from '../../contracts/json.ts';
 
-/** Exact NDJSON stdio RPC methods spoken by the `lumen-computer` helper. */
+/** Exact NDJSON stdio RPC methods spoken by the `computah` helper. */
 export const HELPER_METHODS = [
   'status',
   'displays',

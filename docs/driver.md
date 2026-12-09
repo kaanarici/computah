@@ -1,8 +1,8 @@
 # Driver Architecture
 
-`lumen-computer` splits cleanly into two layers:
+`computah` splits cleanly into two layers:
 
-1. **Native OS driver (`crates/lumen-computer`, Rust, ~1.9 MB release binary)**: talks directly to OS accessibility, window management, capture, and input APIs over a bounded line-delimited NDJSON protocol on stdio.
+1. **Native OS driver (`crates/computah`, Rust, ~1.9 MB release binary)**: talks directly to OS accessibility, window management, capture, and input APIs over a bounded line-delimited NDJSON protocol on stdio.
 2. **MCP server & QuickJS REPL (`mcp/`, TypeScript/Node 24+)**: exposes a single `repl` tool backed by a frozen `computer` global inside an isolated QuickJS VM (256 MB memory cap, no `require`/`process`/`fetch`/filesystem/shell).
 
 ## Platform Backends
@@ -30,9 +30,9 @@
 
 macOS attributes Accessibility and Screen Recording permissions to the responsible process.
 
-- When `lumen-computer` runs as a plain CLI binary from a terminal or IDE, macOS charges TCC permissions to that parent terminal or IDE.
-- When packaged as a signed, notarized `Lumen Computer.app` bundle, the supervisor automatically passes `--disclaim`, which invokes `responsibility_spawnattrs_setdisclaim` + `POSIX_SPAWN_SETEXEC` (preserving the child PID) so macOS attaches Accessibility and Screen Recording grants directly to `Lumen Computer.app` and preserves them across updates.
+- When `computah` runs as a plain CLI binary from a terminal or IDE, macOS charges TCC permissions to that parent terminal or IDE.
+- When packaged as a signed, notarized `Computah.app` bundle, the supervisor automatically passes `--disclaim`, which invokes `responsibility_spawnattrs_setdisclaim` + `POSIX_SPAWN_SETEXEC` (preserving the child PID) so macOS attaches Accessibility and Screen Recording grants directly to `Computah.app` and preserves them across updates.
 
 ## Cross-Agent Concurrency
 
-Multiple agents can read and act in background mode simultaneously on different apps or monitors without touching the user's cursor or active window. Whenever an agent requests `foreground()`, the driver acquires a non-thread-affine OS file lock (`LUMEN_COMPUTER_FOREGROUND_LOCK`, configurable wait via `LUMEN_COMPUTER_FOREGROUND_WAIT_MS`, default 500 ms). Contending agents receive a typed `foreground_busy` error, and if a holder crashes, the OS kernel immediately frees the lock.
+Multiple agents can read and act in background mode simultaneously on different apps or monitors without touching the user's cursor or active window. Whenever an agent requests `foreground()`, the driver acquires a non-thread-affine OS file lock (`COMPUTAH_FOREGROUND_LOCK`, configurable wait via `COMPUTAH_FOREGROUND_WAIT_MS`, default 500 ms). Contending agents receive a typed `foreground_busy` error, and if a holder crashes, the OS kernel immediately frees the lock.

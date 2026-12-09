@@ -1294,7 +1294,7 @@ impl ClipboardAtoms {
             text_plain_utf8: conn.intern_atom("text/plain;charset=utf-8"),
             text_plain: conn.intern_atom("text/plain"),
             incr: conn.intern_atom("INCR"),
-            transfer_prop: conn.intern_atom("LUMEN_CLIPBOARD_TRANSFER"),
+            transfer_prop: conn.intern_atom("COMPUTAH_CLIPBOARD_TRANSFER"),
         }
     }
 

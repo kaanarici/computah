@@ -11,12 +11,12 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use lumen_computer::diff::diff_trees;
-use lumen_computer::driver::{ActionContext, DriverError};
-use lumen_computer::lease::{AtomicFileJournal, MAX_RETAINED_SNAPSHOTS_PER_WINDOW};
-use lumen_computer::protocol::{AsyncEvent, ProtocolError, SelfTestReport};
-use lumen_computer::tree::{MAX_LABEL_CHARS, MAX_VALUE_CHARS, project_query, render_tree, summarize_elements};
-use lumen_computer::{
+use computah::diff::diff_trees;
+use computah::driver::{ActionContext, DriverError};
+use computah::lease::{AtomicFileJournal, MAX_RETAINED_SNAPSHOTS_PER_WINDOW};
+use computah::protocol::{AsyncEvent, ProtocolError, SelfTestReport};
+use computah::tree::{MAX_LABEL_CHARS, MAX_VALUE_CHARS, project_query, render_tree, summarize_elements};
+use computah::{
     ActionEffect, AppInfo, AxFlags, AxNode, AxTree, CapturedImage, ComputerEngine, NdjsonServer, ObserveSurface,
     PermissionStatus, PlatformCapabilities, Rect, RefusalCode, RootKind, ServerMessage, SurfaceDriver, WindowInfo,
 };
@@ -916,7 +916,7 @@ fn oversized_multibyte_fields_do_not_overrun_minimum_byte_budget() {
     let mut huge = node(1, "AXTextField", &"🦀".repeat(256 * 1024));
     huge.value = Some("🧪".repeat(256 * 1024));
     let input = tree(vec![huge]);
-    let budget = lumen_computer::tree::resolve_char_budget(false, Some(1));
+    let budget = computah::tree::resolve_char_budget(false, Some(1));
     let full = render_tree(&input, budget);
     let projected = project_query(&input, "textfield", budget);
     let diff = diff_trees(&render_tree(&tree(vec![]), budget), &full);
@@ -972,7 +972,9 @@ struct Standalone {
 impl Standalone {
     fn spawn(home: &Path, args: &[&str]) -> Self {
         #[allow(clippy::disallowed_methods, reason = "optional cross-compiled test binary override")]
-        let bin = std::env::var("LUMEN_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_lumen-computer").to_string());
+        let bin = std::env::var("COMPUTAH_TEST_BIN")
+            .or_else(|_| std::env::var("LUMEN_TEST_BIN"))
+            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_computah").to_string());
         let mut child = check(
             Command::new(bin)
                 .args(args)
@@ -980,8 +982,8 @@ impl Standalone {
                 .env("HOME", home)
                 .env("USERPROFILE", home)
                 .env("LOCALAPPDATA", home)
-                .env("LUMEN_COMPUTER_JOURNAL_DIR", home.join("journal"))
-                .env("LUMEN_COMPUTER_IDLE_EXIT_SECS", "0")
+                .env("COMPUTAH_JOURNAL_DIR", home.join("journal"))
+                .env("COMPUTAH_IDLE_EXIT_SECS", "0")
                 .current_dir(home)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())

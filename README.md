@@ -1,6 +1,6 @@
-# lumen-computer
+# computah
 
-Fast, background-first native OS computer-use driver and MCP server for **macOS**, **Windows**, and **Linux**.
+**The native computer use driver. Fast. Cross-platform. Built in Rust.**
 
 Agents read accessibility trees, click/type/scroll/select text, move windows across multiple monitors, and capture occlusion-proof screenshots **in the background without stealing your active window or moving your mouse**. When an app genuinely needs focus (hovers, custom drags, clipboard shortcuts), agents acquire a crash-proof OS foreground lease (`flock` / `LockFileEx`) with hardware `Escape` abort.
 

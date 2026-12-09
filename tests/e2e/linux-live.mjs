@@ -2,13 +2,13 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import assert from 'node:assert/strict';
 
-const BINARY = process.env.LUMEN_HELPER_BIN || './target/release/lumen-computer';
-const LOCK = process.env.LUMEN_E2E_LOCK || '/tmp/lumen-ci-linux-fg.lock';
+const BINARY = process.env.COMPUTAH_HELPER_BIN || process.env.LUMEN_HELPER_BIN || './target/release/computah';
+const LOCK = process.env.COMPUTAH_E2E_LOCK || process.env.LUMEN_E2E_LOCK || '/tmp/computah-ci-linux-fg.lock';
 
 function startHelper(tag) {
   const proc = spawn(BINARY, [], {
     stdio: ['pipe', 'pipe', 'pipe'],
-    env: { ...process.env, LUMEN_COMPUTER_FOREGROUND_LOCK: LOCK, LUMEN_COMPUTER_FOREGROUND_WAIT_MS: '150' },
+    env: { ...process.env, COMPUTAH_FOREGROUND_LOCK: LOCK, COMPUTAH_FOREGROUND_WAIT_MS: '150' },
   });
   const rl = createInterface({ input: proc.stdout });
   const pending = new Map();

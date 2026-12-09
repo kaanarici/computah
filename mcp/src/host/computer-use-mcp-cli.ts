@@ -27,7 +27,7 @@ type CliArgs = {
 };
 
 function parseAllowedAppsEnv(): readonly string[] | undefined {
-  const raw = process.env.LUMEN_ALLOWED_APPS?.trim();
+  const raw = (process.env.COMPUTAH_ALLOWED_APPS ?? process.env.LUMEN_ALLOWED_APPS)?.trim();
   if (!raw) return undefined;
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -40,7 +40,7 @@ function parseAllowedAppsEnv(): readonly string[] | undefined {
       .map((s) => s.trim())
       .filter(Boolean);
   }
-  throw new Error('LUMEN_ALLOWED_APPS must be a JSON string array or comma-separated list');
+  throw new Error('COMPUTAH_ALLOWED_APPS must be a JSON string array or comma-separated list');
 }
 
 export function parseCliArgs(argv: readonly string[]): CliArgs {
@@ -48,7 +48,7 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
   const apps: string[] = [];
   let hasAppFlag = false;
   let allApps = false;
-  let helperPath: string | undefined = process.env.LUMEN_COMPUTER_BIN?.trim() || undefined;
+  let helperPath: string | undefined = (process.env.COMPUTAH_BIN ?? process.env.LUMEN_COMPUTER_BIN)?.trim() || undefined;
   let printManifest = false;
   let doctor = false;
   let json = false;
@@ -86,7 +86,7 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
       allApps = true;
     } else if (arg === '--helper') {
       const val = argv[++i];
-      if (!val || !val.trim()) throw new Error('--helper requires a path to lumen-computer');
+      if (!val || !val.trim()) throw new Error('--helper requires a path to computah');
       helperPath = val.trim();
     } else if (arg === '--print-manifest') {
       printManifest = true;
@@ -97,14 +97,15 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
     } else if (arg === '--help' || arg === '-h') {
       process.stderr.write(
         [
-          'Usage: lumen-computer [mcp|doctor] [options]',
+          'Usage: computah [mcp|doctor|install <client>] [options]',
           '',
           'Options:',
           '  --app <name|bundleId>   Allow a specific app (repeatable)',
           '  --all-apps              Allow all non-blocked apps',
           '  --transport stdio|http  MCP transport (default: stdio)',
-          '  --helper <path>         Path to native lumen-computer binary',
+          '  --helper <path>         Path to native computah binary',
           '  --doctor, doctor        Check binary, permissions, displays, and live read',
+          '  install <client>        Print MCP config (claude, codex, cursor, opencode); add --apply to write',
           '  --json                  Machine-readable JSON output for doctor',
           '  --print-manifest        Print deterministic MCP manifest JSON',
         ].join('\n') + '\n',
@@ -132,7 +133,7 @@ function formatDoctorHuman(report: Record<string, unknown>, missing: readonly st
   const ok = report.ok === true;
   const mark = (pass: boolean) => (pass ? 'PASS' : 'FAIL');
   const lines: string[] = [
-    `lumen-computer doctor (${String(report.platform)}/${String(report.arch)}, Node ${String(report.node)})`,
+    `computah doctor (${String(report.platform)}/${String(report.arch)}, Node ${String(report.node)})`,
     `[${mark(Boolean(report.helperBinary))}] Native driver: ${report.helperBinary ?? 'not found'}`,
   ];
   if (report.platform === 'darwin' && report.helperBinary) {
@@ -141,7 +142,7 @@ function formatDoctorHuman(report: Record<string, unknown>, missing: readonly st
       `[INFO] macOS TCC attribution: ${
         disclaimed
           ? 'helper .app bundle (--disclaim active; permissions stay attached across updates)'
-          : 'parent terminal / host app (use a signed Lumen Computer.app bundle for persistent standalone permissions)'
+          : 'parent terminal / host app (use a signed Computah.app bundle for persistent standalone permissions)'
       }`,
     );
   }
@@ -260,19 +261,19 @@ async function main() {
     stop();
     void server.close().catch(() => {
       process.exitCode = 1;
-      process.stderr.write('lumen-computer mcp: shutdown failed\n');
+      process.stderr.write('computah mcp: shutdown failed\n');
     });
   };
   const onStdoutError = (err: NodeJS.ErrnoException) => {
     if (err.code !== 'EPIPE' && err.code !== 'ERR_STREAM_DESTROYED') {
       process.exitCode = 1;
-      process.stderr.write('lumen-computer mcp: stdout failed\n');
+      process.stderr.write('computah mcp: stdout failed\n');
     }
     close();
   };
   const onUnhandledRejection = () => {
     process.exitCode = 1;
-    process.stderr.write('lumen-computer mcp: unexpected rejection, shutting down\n');
+    process.stderr.write('computah mcp: unexpected rejection, shutting down\n');
     close();
   };
   process.stdout.on('error', onStdoutError);
@@ -294,7 +295,7 @@ async function main() {
         : args.allowedApps.length === 0
           ? 'none (empty allowlist)'
           : args.allowedApps.join(', ');
-    process.stderr.write(`lumen-computer mcp ready (scope: ${scopeLabel})\n`);
+    process.stderr.write(`computah mcp ready (scope: ${scopeLabel})\n`);
     if (args.transport === 'stdio') {
       await server.serveStdio({ signal: abort.signal });
       return;
@@ -335,7 +336,7 @@ function isMainEntrypoint(): boolean {
 
 if (isMainEntrypoint()) {
   main().catch((err) => {
-    process.stderr.write(`lumen-computer mcp error: ${err instanceof Error ? err.message : String(err)}\n`);
+    process.stderr.write(`computah mcp error: ${err instanceof Error ? err.message : String(err)}\n`);
     process.exitCode = 1;
   });
 }

@@ -9,13 +9,13 @@ mod common;
 
 use std::sync::{Arc, Mutex};
 
-use lumen_computer::platform::planner::{
+use computah::platform::planner::{
     LinuxDispatchPlan, LinuxEnvSnapshot, LinuxSurfaceIdentity, WindowOverlayRecord, WindowsDispatchPlan,
     WindowsTargetMeta, classify_linux_backend, classify_spinner_occlusion, collect_composited_window_ids,
     drag_duration_secs, is_sharing_indicator_children, plan_linux_action, plan_windows_action, smootherstep,
 };
-use lumen_computer::policy::refused_key_chord_in_mode;
-use lumen_computer::{
+use computah::policy::refused_key_chord_in_mode;
+use computah::{
     ActRequest, ActionContext, ActionEffect, ActionKind, AppInfo, AsyncEvent, AxTree, CapturedImage, ComputerEngine,
     DeliveryMode, DriverError, ElementTarget, ObserveRequest, PermissionStatus, PlatformCapabilities, Rect,
     RefusalCode, StartRequest, SurfaceDriver, WindowInfo,

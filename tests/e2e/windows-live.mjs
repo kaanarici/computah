@@ -4,14 +4,14 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import assert from 'node:assert/strict';
 
-const BINARY = process.env.LUMEN_HELPER_BIN || '.\\target\\release\\lumen-computer.exe';
-const LOCK = process.env.LUMEN_E2E_LOCK || join(tmpdir(), 'lumen-ci-win-fg.lock');
+const BINARY = process.env.COMPUTAH_HELPER_BIN || process.env.LUMEN_HELPER_BIN || '.\\target\\release\\computah.exe';
+const LOCK = process.env.COMPUTAH_E2E_LOCK || process.env.LUMEN_E2E_LOCK || join(tmpdir(), 'computah-ci-win-fg.lock');
 
 function startHelper(tag) {
   const proc = spawn(BINARY, [], {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
-    env: { ...process.env, LUMEN_COMPUTER_FOREGROUND_LOCK: LOCK, LUMEN_COMPUTER_FOREGROUND_WAIT_MS: '200' },
+    env: { ...process.env, COMPUTAH_FOREGROUND_LOCK: LOCK, COMPUTAH_FOREGROUND_WAIT_MS: '200' },
   });
   const rl = createInterface({ input: proc.stdout });
   const pending = new Map();

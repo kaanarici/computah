@@ -1,4 +1,4 @@
-//! NDJSON stdio protocol dispatcher for `lumen-computer`.
+//! NDJSON stdio protocol dispatcher for `computah`.
 //!
 //! Speaks the locked canonical NDJSON wire protocol matching `supervisor.ts`:
 //! - Stdin: `{ "request_id": "req-1", "method": "<method>", "params": { ... } }`

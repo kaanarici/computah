@@ -65,11 +65,11 @@ test('matchesAllowedApp enforces exact cross-OS app scoping and never matches Wa
   assert.equal(matchesAllowedApp({ id: 'com.apple.finder', name: 'Finder' }, ['SampleApp']), false);
 });
 
-test('parseCliArgs parses repeatable --app, --transport, --helper, --print-manifest, --doctor, and LUMEN_ALLOWED_APPS', () => {
-  assert.deepEqual(parseCliArgs(['--app', 'SampleApp', '--app', 'SheetPad', '--helper', '/opt/lumen-computer']), {
+test('parseCliArgs parses repeatable --app, --transport, --helper, --print-manifest, --doctor, and COMPUTAH_ALLOWED_APPS', () => {
+  assert.deepEqual(parseCliArgs(['--app', 'SampleApp', '--app', 'SheetPad', '--helper', '/opt/computah']), {
     transport: 'stdio',
     allowedApps: ['SampleApp', 'SheetPad'],
-    helperPath: '/opt/lumen-computer',
+    helperPath: '/opt/computah',
     printManifest: false,
     doctor: false,
   });
@@ -500,9 +500,7 @@ test('MCP computer-use adapter: serveStdio exposes only repl, forwards screensho
 
 test('computer-use-mcp-cli.ts --print-manifest emits exact deterministic manifest matching live initialize + tools/list', async () => {
   const cliPath = fileURLToPath(new URL('./computer-use-mcp-cli.ts', import.meta.url));
-  const { stdout } = await execFileAsync(process.execPath, [cliPath, '--print-manifest'], {
-    env: { ...process.env, LUMEN_NOTIFY_SILENT: '1' },
-  });
+  const { stdout } = await execFileAsync(process.execPath, [cliPath, '--print-manifest']);
   const printed = JSON.parse(stdout) as {
     instructions: string;
     tools: { name: string; description: string; inputSchema: unknown }[];

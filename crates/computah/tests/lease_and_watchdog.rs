@@ -10,14 +10,14 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use lumen_computer::lease::{AtomicFileJournal, MemoryJournal, NonReplayableJournal};
-use lumen_computer::platform::planner::{
+use computah::lease::{AtomicFileJournal, MemoryJournal, NonReplayableJournal};
+use computah::platform::planner::{
     LinuxDispatchPlan, LinuxEnvSnapshot, LinuxSurfaceIdentity, WindowsDispatchPlan, WindowsTargetMeta,
     classify_linux_backend, plan_linux_action, plan_windows_action, should_yield_to_human,
 };
-use lumen_computer::policy::{blocked_app_info_reason, blocked_app_reason};
-use lumen_computer::tree::format_node_line;
-use lumen_computer::{
+use computah::policy::{blocked_app_info_reason, blocked_app_reason};
+use computah::tree::format_node_line;
+use computah::{
     ActRequest, ActionContext, ActionEffect, ActionKind, ActionTarget, AppInfo, AsyncEvent, AxFlags, AxNode, AxTree,
     CapturedImage, ComputerEngine, DeliveryMode, DriverError, ElementTarget, ForegroundRequest, HealthReport,
     MAX_NDJSON_LINE_BYTES, MouseButton, NdjsonServer, ObserveRequest, PROTOCOL_VERSION, PermissionStatus,
@@ -463,7 +463,7 @@ fn regression_journal_markers_never_overwrite_across_restarts() -> Result<(), St
             let content = std::fs::read_to_string(entry.path()).map_err(|e| e.to_string())?;
             for line in content.lines() {
                 if !line.trim().is_empty() {
-                    let marker: lumen_computer::NonReplayableMarker =
+                    let marker: computah::NonReplayableMarker =
                         serde_json::from_str(line).map_err(|e| e.to_string())?;
                     persisted.push(marker);
                 }
