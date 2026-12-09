@@ -21,6 +21,7 @@ export type AppInfo = {
 export type AppWindow = {
   readonly id: WindowId;
   readonly title: string;
+  readonly bounds?: Rect;
   readonly focused: boolean;
   readonly minimized: boolean;
 };

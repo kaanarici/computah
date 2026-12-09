@@ -46,8 +46,8 @@ use crate::platform::planner::{
 };
 use crate::policy::plain_label;
 use crate::protocol::{
-    ActionKind, AppInfo, CapturedImage, DeliveryMode, ObserveSurface, PermissionStatus, PlatformCapabilities, Rect,
-    RootKind, WindowInfo, WindowOperation,
+    ActionKind, AppInfo, CapturedImage, DeliveryMode, DisplayInfo, ObserveSurface, PermissionStatus,
+    PlatformCapabilities, Rect, RootKind, WindowInfo, WindowOperation,
 };
 use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode};
 use crate::tree::AxTree;
@@ -862,6 +862,22 @@ impl SurfaceDriver for LinuxDriver {
 
     fn session_security(&self) -> (bool, bool) {
         (identity::is_screen_locked(&self.dbus, self.is_live_xvfb()), false)
+    }
+
+    fn list_displays(&self) -> Result<Vec<DisplayInfo>, DriverError> {
+        let Some(geom) = self.with_x(|c| c.geometry(c.root())).flatten() else {
+            return Ok(Vec::new());
+        };
+        if geom.bounds.width <= 0.0 || geom.bounds.height <= 0.0 {
+            return Ok(Vec::new());
+        }
+        Ok(vec![DisplayInfo {
+            display_id: 1,
+            bounds: geom.bounds,
+            visible_bounds: geom.bounds,
+            scale: 1.0,
+            is_main: true,
+        }])
     }
 
     fn list_apps(&self) -> Result<Vec<AppInfo>, DriverError> {

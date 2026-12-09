@@ -21,8 +21,8 @@ use super::fence::check_fence;
 use super::ffi::{
     AXUIElementCopyAttributeValue, AXUIElementCopyElementAtPosition, AXUIElementCreateApplication,
     AXUIElementPerformAction, AXUIElementRef, AXUIElementSetAttributeValue, AXUIElementSetMessagingTimeout, CFEqual,
-    CFRange, CfRef, K_AX_ERROR_ACTION_UNSUPPORTED, K_AX_ERROR_CANNOT_COMPLETE, K_AX_ERROR_NOT_IMPLEMENTED,
-    K_AX_ERROR_SUCCESS, kCFBooleanFalse, kCFBooleanTrue,
+    CFRange, CfRef, K_AX_ERROR_ACTION_UNSUPPORTED, K_AX_ERROR_ATTRIBUTE_UNSUPPORTED, K_AX_ERROR_CANNOT_COMPLETE,
+    K_AX_ERROR_NOT_IMPLEMENTED, K_AX_ERROR_SUCCESS, kCFBooleanFalse, kCFBooleanTrue,
 };
 use super::input::background_scope;
 
@@ -54,7 +54,7 @@ pub(super) fn is_semantic_press_role(role: &str) -> bool {
 }
 
 pub(super) fn action_definitely_unrun(rc: i32) -> bool {
-    matches!(rc, K_AX_ERROR_ACTION_UNSUPPORTED | K_AX_ERROR_NOT_IMPLEMENTED)
+    matches!(rc, K_AX_ERROR_ACTION_UNSUPPORTED | K_AX_ERROR_ATTRIBUTE_UNSUPPORTED | K_AX_ERROR_NOT_IMPLEMENTED)
 }
 
 /// A scrollbar value is tied to a particular axis. Visible text ranges and a

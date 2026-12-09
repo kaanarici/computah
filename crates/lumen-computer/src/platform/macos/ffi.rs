@@ -41,6 +41,7 @@ pub const K_CF_NUMBER_SINT64_TYPE: isize = 4;
 pub const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
 
 pub const K_AX_ERROR_SUCCESS: i32 = 0;
+pub const K_AX_ERROR_FAILURE: i32 = -25200;
 pub const K_AX_ERROR_INVALID_UI_ELEMENT: i32 = -25202;
 pub const K_AX_ERROR_ATTRIBUTE_UNSUPPORTED: i32 = -25205;
 pub const K_AX_ERROR_ACTION_UNSUPPORTED: i32 = -25206;

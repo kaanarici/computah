@@ -25,10 +25,10 @@ use crate::tree::{AxFlags, AxNode, AxTree, MAX_LABEL_CHARS};
 use super::surface::{SurfaceContext, resolve_surface_root};
 
 use super::ax_filters::{
-    CheckedState, apply_deadline_timeout, batch_bool, batch_i64, batch_i64_checked, batch_ref, batch_string_checked,
-    cf_array_to_ax_elements, choose_label, copy_ax_checked_state, copy_ax_element_array_paged, copy_ax_ui_element,
-    extract_batch_children, is_hidden_spinner, is_sharing_indicator, read_secondary_actions,
-    should_read_secondary_actions,
+    CheckedState, apply_deadline_timeout, batch_bool, batch_i64, batch_i64_checked, batch_optional_label_checked,
+    batch_ref, batch_string_checked, cf_array_to_ax_elements, choose_label, copy_ax_checked_state,
+    copy_ax_element_array_paged, copy_ax_ui_element, extract_batch_children, is_hidden_spinner, is_sharing_indicator,
+    read_secondary_actions, should_read_secondary_actions,
 };
 pub(super) use super::ax_filters::{
     copy_ax_bool_or_int, copy_ax_checked_state as read_checked_state, copy_ax_element, copy_ax_f64, copy_ax_string,
@@ -646,10 +646,10 @@ impl AxWalker<'_> {
         };
         let raw_role_res = batch_string_checked(&batch, 0);
         let subrole_res = batch_string_checked(&batch, 1);
-        let title_res = batch_string_checked(&batch, 2);
-        let desc_res = batch_string_checked(&batch, 3);
-        let help_res = batch_string_checked(&batch, 10);
-        let placeholder_res = batch_string_checked(&batch, 13);
+        let title_res = batch_optional_label_checked(&batch, 2);
+        let desc_res = batch_optional_label_checked(&batch, 3);
+        let help_res = batch_optional_label_checked(&batch, 10);
+        let placeholder_res = batch_optional_label_checked(&batch, 13);
         let raw_role_nonblank =
             raw_role_res.as_ref().ok().and_then(|v| v.as_deref()).map(str::trim).filter(|s| !s.is_empty());
         let role_unclassified = raw_role_res.is_err() || raw_role_nonblank.is_none();

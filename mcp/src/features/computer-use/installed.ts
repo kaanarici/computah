@@ -1,9 +1,8 @@
 import { execFile } from 'node:child_process';
-import { lstat, readdir } from 'node:fs/promises';
+import { lstat, readdir, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { promisify } from 'node:util';
-import type { Json } from '../../contracts/json.ts';
 import { childEnv } from '../../domain/child-env.ts';
 import type { AppInfo } from './driver.ts';
 import { normalizeAppId } from './policy.ts';
@@ -12,10 +11,8 @@ import { normalizeAppId } from './policy.ts';
 export type FindInstalledApp = (query: string) => Promise<AppInfo | undefined>;
 
 const run = promisify(execFile);
-const READS_AT_ONCE = 16;
-const TOTAL_SCAN_BUDGET_MS = 2_000;
-const plistString = (value: Json | undefined): string | undefined =>
-  typeof value === 'string' ? value.trim() || undefined : undefined;
+const READS_AT_ONCE = 32;
+const TOTAL_SCAN_BUDGET_MS = 4_000;
 
 type Bundle = { readonly id: string; readonly names: readonly string[] };
 
@@ -55,10 +52,41 @@ async function withBudget<T>(
   }
 }
 
+function decodeXmlEntities(text: string): string {
+  return text
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'");
+}
+
+/** Extract top-level string values from an XML plist without failing on `<date>`/`<data>` keys. */
+function extractXmlPlistString(xml: string, key: string): string | undefined {
+  const re = new RegExp(`<key>${key}</key>\\s*<string>([^<]*)</string>`);
+  const match = re.exec(xml);
+  const value = match?.[1] ? decodeXmlEntities(match[1]).trim() : '';
+  return value || undefined;
+}
+
 type BundleRead =
   | { readonly kind: 'bundle'; readonly bundle: Bundle }
   | { readonly kind: 'skip' }
   | { readonly kind: 'truncated' };
+
+async function readPlistXml(plist: string, remaining: number): Promise<string | undefined> {
+  const buf = await readFile(plist);
+  // Most macOS app Info.plists are plain UTF-8 XML: parse in-process (~0.1 ms, zero subprocess spawn).
+  if (buf.length >= 6 && buf.subarray(0, 6).toString('ascii') === 'bplist') {
+    const { stdout } = await run('/usr/bin/plutil', ['-convert', 'xml1', '-o', '-', plist], {
+      env: childEnv(),
+      timeout: Math.min(1_000, remaining),
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    return stdout;
+  }
+  return buf.toString('utf8');
+}
 
 async function readBundle(path: string, deadline: number): Promise<BundleRead> {
   if (deadline - Date.now() <= 0) return { kind: 'truncated' };
@@ -72,18 +100,19 @@ async function readBundle(path: string, deadline: number): Promise<BundleRead> {
   const remaining = deadline - Date.now();
   if (remaining <= 0) return { kind: 'truncated' };
   try {
-    const { stdout } = await run('/usr/bin/plutil', ['-convert', 'json', '-o', '-', plist], {
-      env: childEnv(),
-      timeout: Math.min(1_000, remaining),
-    });
-    const info: Json = JSON.parse(stdout);
-    if (!info || typeof info !== 'object' || Array.isArray(info)) return { kind: 'skip' };
-    const id = plistString(info.CFBundleIdentifier);
+    const xml = await readPlistXml(plist, remaining);
+    if (!xml) return { kind: 'skip' };
+    const id = extractXmlPlistString(xml, 'CFBundleIdentifier');
     if (!id) return { kind: 'skip' };
-    const names = [plistString(info.CFBundleDisplayName), plistString(info.CFBundleName), basename(path, '.app')];
+    const names = [
+      extractXmlPlistString(xml, 'CFBundleDisplayName'),
+      extractXmlPlistString(xml, 'CFBundleName'),
+      basename(path, '.app'),
+    ];
     return { kind: 'bundle', bundle: { id, names: names.filter((name) => name !== undefined) } };
   } catch {
-    return { kind: 'truncated' };
+    // Skip malformed/unreadable individual third-party plists rather than poisoning all display-name lookups.
+    return { kind: 'skip' };
   }
 }
 
@@ -99,6 +128,7 @@ export async function findInstalledMacApp(query: string): Promise<AppInfo | unde
   const dirs = [
     '/System/Applications',
     '/System/Applications/Utilities',
+    '/System/Cryptexes/App/System/Applications',
     '/Applications',
     '/Applications/Utilities',
     join(homedir(), 'Applications'),
@@ -127,8 +157,6 @@ export async function findInstalledMacApp(query: string): Promise<AppInfo | unde
     [],
   );
   const paths = dirScan.value.flat();
-  // Always scan all discovered bundles within budget so display-name collisions in differently named `.app`
-  // directories cannot hide behind a filename-only match.
   const candidates = paths;
   const bundles: Bundle[] = [];
   let scanned = 0;
@@ -153,7 +181,6 @@ export async function findInstalledMacApp(query: string): Promise<AppInfo | unde
   if (scanned < candidates.length) truncated = true;
   const exactId = bundles.find((b) => normalizeAppId(b.id) === wanted);
   if (exactId) return { id: exactId.id, name: exactId.names[0]!, signer: 'unverified', running: false };
-  // A truncated scan cannot prove a display-name match is unique across all installed apps.
   if (truncated) return undefined;
   const byName = bundles.filter((b) => b.names.some((name) => normalizeAppId(name) === wanted));
   const hit = new Set(byName.map((b) => b.id)).size === 1 ? byName[0] : undefined;

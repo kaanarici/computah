@@ -1663,8 +1663,17 @@ function parseHelperWindows(raw: Json): readonly AppWindow[] {
   return raw.flatMap((entry) => {
     const win = asJsonObject(entry);
     const id = readWindowId(win?.window_id);
+    const bounds = parseRect(win?.bounds);
     return win?.selectable === true && id !== undefined && typeof win.title === 'string'
-      ? [{ id, title: win.title, focused: win.focused === true, minimized: win.minimized === true }]
+      ? [
+          {
+            id,
+            title: win.title,
+            ...(bounds ? { bounds } : {}),
+            focused: win.focused === true,
+            minimized: win.minimized === true,
+          },
+        ]
       : [];
   });
 }

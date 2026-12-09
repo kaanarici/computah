@@ -21,7 +21,8 @@ use super::ffi::{
     AXUIElementCopyElementAtPosition, AXUIElementCreateApplication, AXUIElementGetPid, AXUIElementGetTypeID,
     AXUIElementIsAttributeSettable, AXUIElementRef, AXUIElementSetMessagingTimeout, CFArrayGetCount, CFArrayGetTypeID,
     CFArrayGetValueAtIndex, CFEqual, CFGetTypeID, CFTypeRef, CfRef, K_AX_ERROR_ATTRIBUTE_UNSUPPORTED,
-    K_AX_ERROR_CANNOT_COMPLETE, K_AX_ERROR_NO_VALUE, K_AX_ERROR_SUCCESS,
+    K_AX_ERROR_CANNOT_COMPLETE, K_AX_ERROR_FAILURE, K_AX_ERROR_NO_VALUE, K_AX_ERROR_NOT_IMPLEMENTED,
+    K_AX_ERROR_SUCCESS,
 };
 
 const SPINNER_HIT_TEST_TIMEOUT_SECS: f32 = 0.1;
@@ -582,7 +583,7 @@ pub(super) fn batch_ref(batch: &CfRef, idx: isize) -> Option<CFTypeRef> {
 
 /// Distinguish benignly absent batch attributes (`kCFNull` / `kAXErrorNoValue` / `kAXErrorAttributeUnsupported`)
 /// from AX IPC failures or malformed values (`Err`) so security classification fails closed.
-fn batch_ref_checked(batch: &CfRef, idx: isize) -> Result<Option<CFTypeRef>, i32> {
+fn batch_ref_checked(batch: &CfRef, idx: isize, allow_appkit_label_absence: bool) -> Result<Option<CFTypeRef>, i32> {
     // SAFETY: `batch` is a CFArray returned by AXUIElementCopyMultipleAttributeValues.
     unsafe {
         if CFGetTypeID(batch.as_ptr()) != CFArrayGetTypeID() || idx < 0 || idx >= CFArrayGetCount(batch.as_ptr()) {
@@ -593,18 +594,30 @@ fn batch_ref_checked(batch: &CfRef, idx: isize) -> Result<Option<CFTypeRef>, i32
             return Ok(None);
         }
         if let Some(code) = ax_error_code(val) {
-            return if code == K_AX_ERROR_NO_VALUE || code == K_AX_ERROR_ATTRIBUTE_UNSUPPORTED {
-                Ok(None)
-            } else {
-                Err(code)
-            };
+            return if is_benign_batch_absence(code, allow_appkit_label_absence) { Ok(None) } else { Err(code) };
         }
         Ok(Some(val))
     }
 }
 
+#[must_use]
+fn is_benign_batch_absence(code: i32, allow_appkit_label_absence: bool) -> bool {
+    if code == K_AX_ERROR_NO_VALUE || code == K_AX_ERROR_ATTRIBUTE_UNSUPPORTED {
+        return true;
+    }
+    // AppKit `NSTextView` (TextEdit, Notes, etc.) routinely returns `kAXErrorFailure (-25200)` or
+    // `kAXErrorNotImplemented (-25208)` for optional label attributes like `AXDescription` even
+    // while `AXRole` succeeds cleanly in the same IPC batch. Keep `AXRole`/`AXSubrole` strict
+    // and always fail closed on IPC/element errors (`CannotComplete`, `InvalidUIElement`, etc.).
+    allow_appkit_label_absence && matches!(code, K_AX_ERROR_FAILURE | K_AX_ERROR_NOT_IMPLEMENTED)
+}
+
 pub(super) fn batch_string_checked(batch: &CfRef, idx: isize) -> Result<Option<String>, i32> {
-    batch_ref_checked(batch, idx)?.map(|val| cf_string_to_rust(val).ok_or(-1)).transpose()
+    batch_ref_checked(batch, idx, false)?.map(|val| cf_string_to_rust(val).ok_or(-1)).transpose()
+}
+
+pub(super) fn batch_optional_label_checked(batch: &CfRef, idx: isize) -> Result<Option<String>, i32> {
+    batch_ref_checked(batch, idx, true)?.map(|val| cf_string_to_rust(val).ok_or(-1)).transpose()
 }
 
 pub(super) fn batch_bool(batch: &CfRef, idx: isize) -> Option<bool> {
@@ -617,14 +630,14 @@ pub(super) fn batch_i64(batch: &CfRef, idx: isize) -> Option<i64> {
 
 /// Distinguish absent numeric batch attributes from IPC failures or malformed non-number values.
 pub(super) fn batch_i64_checked(batch: &CfRef, idx: isize) -> Result<Option<i64>, i32> {
-    batch_ref_checked(batch, idx)?.map(|val| cf_number_i64(val).ok_or(-1)).transpose()
+    batch_ref_checked(batch, idx, false)?.map(|val| cf_number_i64(val).ok_or(-1)).transpose()
 }
 
 pub(super) fn extract_batch_children(batch: &CfRef, role: &str) -> (Vec<CfRef>, bool) {
     let attrs: &[isize] = if matches!(role, "AXOutline" | "AXTable") { &[9, 8, 7] } else { &[8, 7] };
     let mut complete = true;
     for &idx in attrs {
-        match batch_ref_checked(batch, idx) {
+        match batch_ref_checked(batch, idx, false) {
             Ok(Some(array)) => {
                 let items = cf_array_to_ax_elements(array);
                 // SAFETY: The non-null borrowed value is live while the batch is held. Check the type before using it.

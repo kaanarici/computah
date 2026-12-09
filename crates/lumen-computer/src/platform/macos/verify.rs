@@ -910,6 +910,17 @@ fn set_window_frame(pid: u32, window_id: u64, target: Rect) -> ActionEffect {
     if let Err(eff) = check_fence() {
         return eff;
     }
+    // Cross-monitor macOS AX move/resize: shrink before moving when target is smaller so the
+    // destination monitor doesn't clamp the origin, then set position, then apply final size,
+    // and re-apply position once if resizing shifted the origin on the destination display.
+    let shrink_first = before.is_some_and(|b| target.width < b.width || target.height < b.height);
+    if shrink_first {
+        // SAFETY: All AX handles and values are live CF objects.
+        let _ = unsafe { AXUIElementSetAttributeValue(win_el.as_ptr(), sz_attr.as_ptr(), sz_val.as_ptr()) };
+        if let Err(eff) = check_fence() {
+            return eff;
+        }
+    }
     // SAFETY: All AX handles and values are live CF objects.
     let rc_pos = unsafe { AXUIElementSetAttributeValue(win_el.as_ptr(), pos_attr.as_ptr(), pos_val.as_ptr()) };
     if let Err(eff) = check_fence() {
@@ -923,18 +934,30 @@ fn set_window_frame(pid: u32, window_id: u64, target: Rect) -> ActionEffect {
             format!("SetFrame failed (pos={rc_pos}, size={rc_sz})"),
         );
     }
+    let mid = read_element_bounds(win_el.as_ptr());
+    if mid.is_some_and(|m| (m.x - target.x).abs() > 2.0 || (m.y - target.y).abs() > 2.0) {
+        if let Err(eff) = check_fence() {
+            return eff;
+        }
+        // SAFETY: Second position pass after destination-display resize settles multi-monitor clamping.
+        let _ = unsafe { AXUIElementSetAttributeValue(win_el.as_ptr(), pos_attr.as_ptr(), pos_val.as_ptr()) };
+    }
     let after = read_element_bounds(win_el.as_ptr());
     match (before, after) {
         (Some(b), Some(a)) if !a.moved_beyond(&target, 2.0) && b.moved_beyond(&a, 0.5) => {
             ActionEffect::confirmed_one(ReadbackEvidence::WindowStateChanged {
                 window_id,
-                state: "frame_updated".to_string(),
+                state: format!("frame_updated ({:.0}, {:.0}, {:.0}x{:.0})", a.x, a.y, a.width, a.height),
             })
         }
-        (Some(b), Some(a)) if !b.moved_beyond(&a, 0.5) => {
-            ActionEffect::suspected_noop("window bounds did not change after SetFrame")
-        }
-        (_, Some(_)) => ActionEffect::unverifiable("window bounds changed but did not match exact requested frame"),
+        (Some(b), Some(a)) if !b.moved_beyond(&a, 0.5) => ActionEffect::suspected_noop(format!(
+            "window bounds remained ({:.0}, {:.0}, {:.0}x{:.0}) after SetFrame",
+            a.x, a.y, a.width, a.height
+        )),
+        (_, Some(a)) => ActionEffect::unverifiable(format!(
+            "window bounds changed to ({:.0}, {:.0}, {:.0}x{:.0}) (requested {:.0}, {:.0}, {:.0}x{:.0})",
+            a.x, a.y, a.width, a.height, target.x, target.y, target.width, target.height
+        )),
         _ => ActionEffect::unverifiable("SetFrame dispatched but window bounds read-back was unavailable"),
     }
 }

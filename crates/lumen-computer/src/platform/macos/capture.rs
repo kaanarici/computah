@@ -93,7 +93,8 @@ fn parse_window_dict(
         cf_string_to_rust(cf_dict_get(dict, "kCGWindowName")).map(|t| plain_label(&t, 120)).unwrap_or_default();
     let on_screen = cf_bool(cf_dict_get(dict, "kCGWindowIsOnscreen")).unwrap_or(false);
     let alpha = cf_number_f64(cf_dict_get(dict, "kCGWindowAlpha")).unwrap_or(1.0);
-    let selectable = alpha > 0.01 && bounds.width >= 32.0 && bounds.height >= 32.0;
+    let is_hidden_menubar_strip = title.is_empty() && !on_screen && bounds.height <= 44.0;
+    let selectable = !is_hidden_menubar_strip && alpha > 0.01 && bounds.width >= 32.0 && bounds.height >= 32.0;
 
     Some(WindowInfo {
         window_id,
