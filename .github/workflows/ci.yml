@@ -137,7 +137,7 @@ jobs:
                 const click = await a.call(\"act\", {
                   lease_id: la.result.lease_id,
                   snapshot_id: obs.result.snapshot_id,
-                  kind: { action: \"click\", target: { kind: \"element\", element_id: btn.element_id }, button: \"left\", click_count: 1, modifiers: [] },
+                  kind: { action: \"click\", target: { kind: \"element\", element_id: btn.element_id, element_token: btn.element_token }, button: \"left\", click_count: 1, modifiers: [] },
                 });
                 assert.equal(click.ok, true, JSON.stringify(click));
                 const obs2 = await a.call(\"observe\", { lease_id: la.result.lease_id, disable_diffing: true });

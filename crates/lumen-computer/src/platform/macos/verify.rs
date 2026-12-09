@@ -947,7 +947,7 @@ fn set_window_frame(pid: u32, window_id: u64, target: Rect) -> ActionEffect {
         // macOS WindowServer commits AXPosition/AXSize asynchronously (~15-40 ms); wait briefly
         // until CGWindowList reflects the updated frame so immediate `windows()` / `screenshot()`
         // calls never observe stale pre-move coordinates.
-        let settle_deadline = std::time::Instant::now() + std::time::Duration::from_millis(160);
+        let settle_deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
         while std::time::Instant::now() < settle_deadline {
             if check_fence().is_err() {
                 break;

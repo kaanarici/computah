@@ -494,6 +494,7 @@ pub(super) fn attached_sheet_window_ids(pid: u32, window_id: u64) -> Vec<u64> {
     let Some(win_el) = find_ax_window(pid, window_id) else {
         return Vec::new();
     };
+    set_ax_timeout_secs(win_el.as_ptr(), 0.15);
     copy_ax_element_array_paged(win_el.as_ptr(), "AXSheets", 4)
         .into_iter()
         .filter(|s| super::ax_filters::ax_element_pid(s.as_ptr()) == Some(pid))

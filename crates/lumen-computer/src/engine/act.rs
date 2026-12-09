@@ -113,7 +113,9 @@ impl ComputerEngine {
         if !(snapshot.surface == ObserveSurface::Menubar && snapshot.window_id == 0) {
             match self.inner.driver.window_bounds(lease.app.pid, snapshot.window_id) {
                 Ok(Some(live_bounds)) => {
-                    if let Err(v) = LeaseManager::check_window_bounds(&snapshot, &live_bounds) {
+                    if !matches!(req.kind, crate::protocol::ActionKind::WindowOp { .. })
+                        && let Err(v) = LeaseManager::check_window_bounds(&snapshot, &live_bounds)
+                    {
                         return refuse(req, lease.generation, mode, v.code, v.reason, started, None);
                     }
                 }

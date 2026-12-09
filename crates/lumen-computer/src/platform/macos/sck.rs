@@ -18,7 +18,7 @@ use super::objc_rt::{
     ensure_sck_loaded, objc_class, objc_msgSend, objc_sel, responds_to_selector, sc_object_cb,
 };
 
-const SCK_TIMEOUT: Duration = Duration::from_secs(5);
+const SCK_TIMEOUT: Duration = Duration::from_secs(3);
 const SCK_WINDOW_CACHE_TTL: Duration = Duration::from_secs(2);
 const DEFAULT_POINT_PIXEL_SCALE: f64 = 2.0;
 
