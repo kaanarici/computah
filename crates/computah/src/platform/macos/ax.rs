@@ -183,36 +183,37 @@ impl WindowElementIdTable {
 /// Base non-geometry batched attributes (intentionally omitting `AXValue` so multi-megabyte text
 /// buffers are never pulled over AX IPC before `AXNumberOfCharacters`/`AXVisibleCharacterRange`).
 pub const BASE_BATCH_ATTR_NAMES: &[&str] = &[
-    "AXRole",                  // 0
-    "AXSubrole",               // 1
-    "AXTitle",                 // 2
-    "AXDescription",           // 3
-    "AXEnabled",               // 4
-    "AXFocused",               // 5
-    "AXSelected",              // 6
-    "AXChildren",              // 7
-    "AXVisibleChildren",       // 8
-    "AXVisibleRows",           // 9
-    "AXHelp",                  // 10
-    "AXIdentifier",            // 11
-    "AXRoleDescription",       // 12
-    "AXPlaceholderValue",      // 13
-    "AXExpanded",              // 14
-    "AXRows",                  // 15
-    "AXVisibleColumns",        // 16
-    "AXMenuItemCmdChar",       // 17
-    "AXMenuItemCmdModifiers",  // 18
-    "AXElementBusy",           // 19
-    "AXLoaded",                // 20
-    "AXNumberOfCharacters",    // 21
-    "AXMenuItemCmdVirtualKey", // 22
-    "AXMenuItemCmdGlyph",      // 23
+    "AXRole",               // 0
+    "AXSubrole",            // 1
+    "AXTitle",              // 2
+    "AXDescription",        // 3
+    "AXEnabled",            // 4
+    "AXFocused",            // 5
+    "AXSelected",           // 6
+    "AXChildren",           // 7
+    "AXVisibleChildren",    // 8
+    "AXVisibleRows",        // 9
+    "AXHelp",               // 10
+    "AXPlaceholderValue",   // 11
+    "AXExpanded",           // 12
+    "AXElementBusy",        // 13
+    "AXLoaded",             // 14
+    "AXNumberOfCharacters", // 15
+];
+
+/// Menu-shortcut attributes appended to the batch for menu/menubar surfaces (or queried lazily
+/// if a menu item appears inside a window walk).
+const MENU_SHORTCUT_BATCH_ATTR_NAMES: &[&str] = &[
+    "AXMenuItemCmdChar",       // +0
+    "AXMenuItemCmdModifiers",  // +1
+    "AXMenuItemCmdVirtualKey", // +2
+    "AXMenuItemCmdGlyph",      // +3
 ];
 
 /// Geometry attributes appended to the batch ONLY when `whole == true`.
 pub const GEOMETRY_BATCH_ATTR_NAMES: &[&str] = &[
-    "AXPosition", // 24
-    "AXSize",     // 25
+    "AXPosition", // +0
+    "AXSize",     // +1
 ];
 
 pub(super) struct WalkOutcome {
@@ -416,8 +417,9 @@ pub(super) fn walk_surface(
         super::surface::resolve_windowless_menubar(pid, app_el.as_ptr(), deadline)?
     };
 
-    let batch_keys =
-        build_batch_attr_array(whole).ok_or_else(|| DriverError::new("failed to allocate AX attribute batch array"))?;
+    let include_menu_shortcuts = matches!(surface, ObserveSurface::Menubar | ObserveSurface::Menu);
+    let batch_keys = build_batch_attr_array(include_menu_shortcuts, whole)
+        .ok_or_else(|| DriverError::new("failed to allocate AX attribute batch array"))?;
 
     let table_key = (pid, root.window_id);
     let mut id_table = take_id_table(table_key)?;
@@ -441,6 +443,7 @@ pub(super) fn walk_surface(
         traversal_complete: true,
         incomplete_reason: None,
         exhausted: false,
+        include_menu_shortcuts,
         include_geometry: whole,
         window_bounds: root.bounds,
         batch_keys,
@@ -512,28 +515,15 @@ fn select_target_window(
     if !apply_deadline_timeout(app_el, deadline) {
         return Err(DriverError::new("observe deadline exceeded before inspecting windows"));
     }
-    let windows = copy_ax_element_array_paged(app_el, "AXWindows", MAX_DISCOVERY_WINDOWS);
     if let Some(target_wid) = requested_wid {
         for attempt in 0..2 {
-            let candidate_windows = if attempt == 0 {
-                windows.clone()
-            } else {
+            if attempt > 0 {
                 std::thread::sleep(Duration::from_millis(60));
                 if !apply_deadline_timeout(app_el, deadline) {
                     break;
                 }
-                copy_ax_element_array_paged(app_el, "AXWindows", MAX_DISCOVERY_WINDOWS)
-            };
-            for win in &candidate_windows {
-                if !apply_deadline_timeout(win.as_ptr(), deadline) {
-                    break;
-                }
-                if ax_window_id(win.as_ptr()) == Some(target_wid) {
-                    return Ok((win.clone(), target_wid));
-                }
             }
-            if apply_deadline_timeout(app_el, deadline)
-                && let Some(focused) = copy_ax_ui_element(app_el, "AXFocusedWindow")
+            if let Some(focused) = copy_ax_ui_element(app_el, "AXFocusedWindow")
                 && apply_deadline_timeout(focused.as_ptr(), deadline)
                 && ax_window_id(focused.as_ptr()) == Some(target_wid)
             {
@@ -545,6 +535,17 @@ fn select_target_window(
                 && ax_window_id(main_win.as_ptr()) == Some(target_wid)
             {
                 return Ok((main_win, target_wid));
+            }
+            if apply_deadline_timeout(app_el, deadline) {
+                let candidate_windows = copy_ax_element_array_paged(app_el, "AXWindows", MAX_DISCOVERY_WINDOWS);
+                for win in &candidate_windows {
+                    if !apply_deadline_timeout(win.as_ptr(), deadline) {
+                        break;
+                    }
+                    if ax_window_id(win.as_ptr()) == Some(target_wid) {
+                        return Ok((win.clone(), target_wid));
+                    }
+                }
             }
             if !explicit_window || Instant::now() + Duration::from_millis(80) >= deadline {
                 break;
@@ -558,19 +559,30 @@ fn select_target_window(
         }
     }
 
-    let focused =
-        apply_deadline_timeout(app_el, deadline).then(|| copy_ax_ui_element(app_el, "AXFocusedWindow")).flatten();
-    let main_win =
-        apply_deadline_timeout(app_el, deadline).then(|| copy_ax_ui_element(app_el, "AXMainWindow")).flatten();
-    for candidate in [focused, main_win].into_iter().flatten().chain(windows) {
-        if !apply_deadline_timeout(candidate.as_ptr(), deadline) {
+    for attr in ["AXFocusedWindow", "AXMainWindow"] {
+        if !apply_deadline_timeout(app_el, deadline) {
             break;
         }
-        if is_sharing_indicator(candidate.as_ptr(), Some(deadline)) {
-            continue;
-        }
-        if let Some(wid) = ax_window_id(candidate.as_ptr()) {
+        if let Some(candidate) = copy_ax_ui_element(app_el, attr)
+            && apply_deadline_timeout(candidate.as_ptr(), deadline)
+            && !is_sharing_indicator(candidate.as_ptr(), Some(deadline))
+            && let Some(wid) = ax_window_id(candidate.as_ptr())
+        {
             return Ok((candidate, wid));
+        }
+    }
+    if apply_deadline_timeout(app_el, deadline) {
+        let windows = copy_ax_element_array_paged(app_el, "AXWindows", MAX_DISCOVERY_WINDOWS);
+        for candidate in windows {
+            if !apply_deadline_timeout(candidate.as_ptr(), deadline) {
+                break;
+            }
+            if is_sharing_indicator(candidate.as_ptr(), Some(deadline)) {
+                continue;
+            }
+            if let Some(wid) = ax_window_id(candidate.as_ptr()) {
+                return Ok((candidate, wid));
+            }
         }
     }
     Err(DriverError::refused(
@@ -597,6 +609,7 @@ struct AxWalker<'a> {
     traversal_complete: bool,
     incomplete_reason: Option<String>,
     exhausted: bool,
+    include_menu_shortcuts: bool,
     include_geometry: bool,
     window_bounds: Rect,
     batch_keys: CfRef,
@@ -677,7 +690,7 @@ impl AxWalker<'_> {
         let title_res = batch_optional_label_checked(&batch, 2);
         let desc_res = batch_optional_label_checked(&batch, 3);
         let help_res = batch_optional_label_checked(&batch, 10);
-        let placeholder_res = batch_optional_label_checked(&batch, 13);
+        let placeholder_res = batch_optional_label_checked(&batch, 11);
         let raw_role_nonblank =
             raw_role_res.as_ref().ok().and_then(|v| v.as_deref()).map(str::trim).filter(|s| !s.is_empty());
         let role_unclassified = raw_role_res.is_err() || raw_role_nonblank.is_none();
@@ -698,16 +711,16 @@ impl AxWalker<'_> {
         let enabled = batch_bool(&batch, 4).unwrap_or(true);
         let focused = batch_bool(&batch, 5).unwrap_or(false);
         let selected = batch_bool(&batch, 6).unwrap_or(false);
-        let raw_expanded = batch_bool(&batch, 14);
-        let cmd_char_res = batch_string_checked(&batch, 17);
-        let cmd_mods_res = batch_i64_checked(&batch, 18);
-        let element_busy = batch_bool(&batch, 19).unwrap_or(false);
-        let loaded = batch_bool(&batch, 20);
-        let num_chars = batch_i64(&batch, 21);
-        let cmd_vk_res = batch_i64_checked(&batch, 22);
-        let cmd_glyph_res = batch_i64_checked(&batch, 23);
+        let raw_expanded = batch_bool(&batch, 12);
+        let element_busy = batch_bool(&batch, 13).unwrap_or(false);
+        let loaded = batch_bool(&batch, 14);
+        let num_chars = batch_i64(&batch, 15);
+        let geom_base: isize = if self.include_menu_shortcuts { 20 } else { 16 };
         let (pos, size) = if self.include_geometry {
-            (batch_ref(&batch, 24).and_then(ax_value_point), batch_ref(&batch, 25).and_then(ax_value_size))
+            (
+                batch_ref(&batch, geom_base).and_then(ax_value_point),
+                batch_ref(&batch, geom_base + 1).and_then(ax_value_size),
+            )
         } else {
             (None, None)
         };
@@ -774,20 +787,41 @@ impl AxWalker<'_> {
         };
 
         let settable =
-            !secure && !sensitive && is_value_bearing_role(&role) && is_attr_settable(el.as_ptr(), "AXValue");
+            !secure && !sensitive && is_potentially_settable_role(&role) && is_attr_settable(el.as_ptr(), "AXValue");
         let scrollable = role == "AXScrollArea";
-        let shortcut = if is_menu_role(&role)
-            && (cmd_char_res.is_err() || cmd_mods_res.is_err() || cmd_vk_res.is_err() || cmd_glyph_res.is_err())
-        {
-            Some("\u{E000}".to_string())
+        let shortcut = if is_menu_role(&role) {
+            let (cmd_char_res, cmd_mods_res, cmd_vk_res, cmd_glyph_res) = if self.include_menu_shortcuts {
+                (
+                    batch_string_checked(&batch, 16),
+                    batch_i64_checked(&batch, 17),
+                    batch_i64_checked(&batch, 18),
+                    batch_i64_checked(&batch, 19),
+                )
+            } else if let Some(menu_batch) = menu_shortcut_attr_array()
+                .and_then(|keys| copy_multiple_attributes(el.as_ptr(), keys.as_ptr()))
+            {
+                (
+                    batch_string_checked(&menu_batch, 0),
+                    batch_i64_checked(&menu_batch, 1),
+                    batch_i64_checked(&menu_batch, 2),
+                    batch_i64_checked(&menu_batch, 3),
+                )
+            } else {
+                (Err(-1), Err(-1), Err(-1), Err(-1))
+            };
+            if cmd_char_res.is_err() || cmd_mods_res.is_err() || cmd_vk_res.is_err() || cmd_glyph_res.is_err() {
+                Some("\u{E000}".to_string())
+            } else {
+                select_menu_shortcut(
+                    &role,
+                    cmd_char_res.ok().flatten().as_deref(),
+                    cmd_mods_res.ok().flatten(),
+                    cmd_vk_res.ok().flatten(),
+                    cmd_glyph_res.ok().flatten(),
+                )
+            }
         } else {
-            select_menu_shortcut(
-                &role,
-                cmd_char_res.ok().flatten().as_deref(),
-                cmd_mods_res.ok().flatten(),
-                cmd_vk_res.ok().flatten(),
-                cmd_glyph_res.ok().flatten(),
-            )
+            None
         };
         let secondary_actions =
             if should_read_secondary_actions(&role) { read_secondary_actions(el.as_ptr()) } else { Vec::new() };
@@ -980,6 +1014,11 @@ fn is_value_bearing_role(role: &str) -> bool {
     )
 }
 
+fn is_potentially_settable_role(role: &str) -> bool {
+    is_value_bearing_role(role)
+        && !matches!(role, "AXStaticText" | "AXProgressIndicator" | "AXValueIndicator")
+}
+
 /// CGWindowID of the window that contains `el` (`AXWindow`, or `el` itself when it is a window).
 #[must_use]
 pub(super) fn element_window_id(el: AXUIElementRef) -> Option<u64> {
@@ -1062,10 +1101,18 @@ fn read_visible_text_range(el: AXUIElementRef) -> Option<String> {
     cf_string_to_rust(str_ref.as_ptr())
 }
 
-fn build_batch_attr_array_uncached(include_geometry: bool) -> Option<CfRef> {
-    let mut owned = Vec::with_capacity(BASE_BATCH_ATTR_NAMES.len() + GEOMETRY_BATCH_ATTR_NAMES.len());
+fn build_batch_attr_array_uncached(include_menu_shortcuts: bool, include_geometry: bool) -> Option<CfRef> {
+    let cap = BASE_BATCH_ATTR_NAMES.len()
+        + usize::from(include_menu_shortcuts) * MENU_SHORTCUT_BATCH_ATTR_NAMES.len()
+        + usize::from(include_geometry) * GEOMETRY_BATCH_ATTR_NAMES.len();
+    let mut owned = Vec::with_capacity(cap);
     for name in BASE_BATCH_ATTR_NAMES {
         owned.push(cf_string(name)?);
+    }
+    if include_menu_shortcuts {
+        for name in MENU_SHORTCUT_BATCH_ATTR_NAMES {
+            owned.push(cf_string(name)?);
+        }
     }
     if include_geometry {
         for name in GEOMETRY_BATCH_ATTR_NAMES {
@@ -1076,13 +1123,30 @@ fn build_batch_attr_array_uncached(include_geometry: bool) -> Option<CfRef> {
     cf_array_from_refs(&ptrs)
 }
 
-fn build_batch_attr_array(include_geometry: bool) -> Option<CfRef> {
+fn menu_shortcut_attr_array() -> Option<CfRef> {
+    static MENU_ONLY: OnceLock<Option<CfRef>> = OnceLock::new();
+    MENU_ONLY
+        .get_or_init(|| {
+            let mut owned = Vec::with_capacity(MENU_SHORTCUT_BATCH_ATTR_NAMES.len());
+            for name in MENU_SHORTCUT_BATCH_ATTR_NAMES {
+                owned.push(cf_string(name)?);
+            }
+            let ptrs: Vec<CFTypeRef> = owned.iter().map(CfRef::as_ptr).collect();
+            cf_array_from_refs(&ptrs)
+        })
+        .clone()
+}
+
+fn build_batch_attr_array(include_menu_shortcuts: bool, include_geometry: bool) -> Option<CfRef> {
     static BASE: OnceLock<Option<CfRef>> = OnceLock::new();
-    static WITH_GEOMETRY: OnceLock<Option<CfRef>> = OnceLock::new();
-    let slot = if include_geometry {
-        WITH_GEOMETRY.get_or_init(|| build_batch_attr_array_uncached(true))
-    } else {
-        BASE.get_or_init(|| build_batch_attr_array_uncached(false))
+    static WITH_MENU: OnceLock<Option<CfRef>> = OnceLock::new();
+    static WITH_GEOM: OnceLock<Option<CfRef>> = OnceLock::new();
+    static WITH_BOTH: OnceLock<Option<CfRef>> = OnceLock::new();
+    let slot = match (include_menu_shortcuts, include_geometry) {
+        (false, false) => BASE.get_or_init(|| build_batch_attr_array_uncached(false, false)),
+        (true, false) => WITH_MENU.get_or_init(|| build_batch_attr_array_uncached(true, false)),
+        (false, true) => WITH_GEOM.get_or_init(|| build_batch_attr_array_uncached(false, true)),
+        (true, true) => WITH_BOTH.get_or_init(|| build_batch_attr_array_uncached(true, true)),
     };
     slot.clone()
 }
@@ -1127,9 +1191,10 @@ mod tests {
             traversal_complete: true,
             incomplete_reason: None,
             exhausted: false,
+            include_menu_shortcuts: false,
             include_geometry: false,
             window_bounds: Rect::default(),
-            batch_keys: build_batch_attr_array(false).ok_or("batch attr array")?,
+            batch_keys: build_batch_attr_array(false, false).ok_or("batch attr array")?,
         };
         assert_eq!(walker.visit(&dead, None, 0, false), None);
         assert!(!walker.traversal_complete);

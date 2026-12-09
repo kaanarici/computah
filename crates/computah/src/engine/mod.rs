@@ -534,14 +534,19 @@ impl ComputerEngine {
     pub fn observe(&self, req: &ObserveRequest) -> Result<ObserveResponse, DriverError> {
         self.inner.touch_activity();
         let started = Instant::now();
-        let (lease, snapshot_id) = {
+        let (lease, snapshot_id, speculative_wid) = {
             let guard = self.lock_leases()?;
             let lease = guard
                 .validate_lease(&req.lease_id, req.generation, req.permission_fingerprint.as_deref())
                 .map_err(violation_to_error)?
                 .clone();
             let snap_id = guard.allocate_snapshot_id(&lease.lease_id, lease.generation);
-            (lease, snap_id)
+            let spec_wid = req.window_id.or(lease.window_id).or_else(|| {
+                (req.surface == ObserveSurface::Window)
+                    .then(|| guard.latest_snapshot(&lease.lease_id).map(|s| s.window_id))
+                    .flatten()
+            });
+            (lease, snap_id, spec_wid)
         };
         if self.inner.driver.session_security().0 {
             return Err(DriverError::refused(
@@ -567,7 +572,7 @@ impl ComputerEngine {
         }
         let mut uncommitted_guard =
             UncommittedSnapshotGuard { driver: self.inner.driver.as_ref(), snapshot_id: snapshot_id.clone(), committed: false };
-        let (tree, screenshot) = self.observe_pinned(&lease, req, max_chars, &snapshot_id)?;
+        let (tree, screenshot) = self.observe_pinned(&lease, req, max_chars, &snapshot_id, speculative_wid)?;
         let (scale_x, scale_y, image_dims) = match &screenshot {
             Some(img) => (img.scale_x, img.scale_y, Some((img.width, img.height))),
             None => self
@@ -709,27 +714,72 @@ impl ComputerEngine {
         req: &ObserveRequest,
         max_chars: usize,
         snapshot_id: &str,
+        speculative_wid: Option<u64>,
     ) -> Result<(AxTree, Option<CapturedImage>), DriverError> {
         let mut moved = None;
-        for _ in 0..2 {
-            let tree = self.inner.driver.observe_surface_tree(
-                lease.app.pid,
-                req.window_id.or(lease.window_id),
-                req.window_id.is_some(),
-                req.surface,
-                req.whole,
-                max_chars,
-                snapshot_id,
-            )?;
-            if !req.include_screenshot {
+        for attempt in 0..2 {
+            let requested_wid = req.window_id.or(lease.window_id);
+            let parallel_wid = (attempt == 0 && req.include_screenshot && cfg!(target_os = "macos"))
+                .then_some(speculative_wid)
+                .flatten();
+            let (tree, img) = if let Some(spec_wid) = parallel_wid {
+                let (tree_res, img_res) = std::thread::scope(|s| {
+                    let cap = s.spawn(|| {
+                        self.inner.driver.capture_window_with_quality(
+                            lease.app.pid,
+                            spec_wid,
+                            MAX_OBSERVE_SCREENSHOT_SIDE,
+                            OBSERVE_JPEG_QUALITY,
+                        )
+                    });
+                    let tree = self.inner.driver.observe_surface_tree(
+                        lease.app.pid,
+                        requested_wid,
+                        req.window_id.is_some(),
+                        req.surface,
+                        req.whole,
+                        max_chars,
+                        snapshot_id,
+                    );
+                    (tree, cap.join())
+                });
+                let tree = tree_res?;
+                let img = match img_res {
+                    Err(panic) => std::panic::resume_unwind(panic),
+                    Ok(Ok(img)) if img.window_id == tree.window_id => img,
+                    Ok(Err(err)) if spec_wid == tree.window_id => return Err(err),
+                    Ok(_) => self.inner.driver.capture_window_with_quality(
+                        lease.app.pid,
+                        tree.window_id,
+                        MAX_OBSERVE_SCREENSHOT_SIDE,
+                        OBSERVE_JPEG_QUALITY,
+                    )?,
+                };
+                (tree, Some(img))
+            } else {
+                let tree = self.inner.driver.observe_surface_tree(
+                    lease.app.pid,
+                    requested_wid,
+                    req.window_id.is_some(),
+                    req.surface,
+                    req.whole,
+                    max_chars,
+                    snapshot_id,
+                )?;
+                if !req.include_screenshot {
+                    return Ok((tree, None));
+                }
+                let img = self.inner.driver.capture_window_with_quality(
+                    lease.app.pid,
+                    tree.window_id,
+                    MAX_OBSERVE_SCREENSHOT_SIDE,
+                    OBSERVE_JPEG_QUALITY,
+                )?;
+                (tree, Some(img))
+            };
+            let Some(img) = img else {
                 return Ok((tree, None));
-            }
-            let img = self.inner.driver.capture_window_with_quality(
-                lease.app.pid,
-                tree.window_id,
-                MAX_OBSERVE_SCREENSHOT_SIDE,
-                OBSERVE_JPEG_QUALITY,
-            )?;
+            };
             if !tree.bounds.moved_beyond(&img.captured_bounds, WINDOW_MOVED_TOLERANCE_PT) {
                 return Ok((tree, Some(img)));
             }

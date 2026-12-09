@@ -257,6 +257,17 @@ impl ComputerEngine {
                 RefusalCode::LeaseRevoked,
                 "lease or foreground lock was revoked during dispatch; input may be partially delivered, do not replay",
             );
+        } else if effect.refusal_code().is_none()
+            && matches!(
+                req.kind,
+                crate::protocol::ActionKind::WindowOp {
+                    operation: crate::protocol::WindowOperation::SetFrame { .. }
+                }
+            )
+            && let Ok(Some(new_bounds)) = self.inner.driver.window_bounds(lease.app.pid, snapshot.window_id)
+            && let Ok(mut guard) = self.inner.leases.lock()
+        {
+            guard.rebind_window_after_set_frame(&lease.lease_id, snapshot.window_id, new_bounds);
         }
 
         ActionReceipt {

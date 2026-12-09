@@ -401,6 +401,22 @@ impl DbusPool {
             return Some(addr.clone());
         }
         let discovered = self.session().ok().and_then(|session| {
+            // Best-effort enable `org.a11y.Status` (`IsEnabled` + `ScreenReaderEnabled`) so
+            // Chromium/Electron/Firefox/GTK4 and Qt5/Qt6 (`QAccessible`) apps expose their full
+            // AT-SPI2 accessibility trees automatically.
+            for prop_name in ["IsEnabled", "ScreenReaderEnabled"] {
+                if let Err(err) = session.call_method(
+                    Some("org.a11y.Bus"),
+                    "/org/a11y/bus",
+                    Some("org.freedesktop.DBus.Properties"),
+                    "Set",
+                    &("org.a11y.Status", prop_name, zbus::zvariant::Value::Bool(true)),
+                ) && is_transport_error(&err)
+                {
+                    self.invalidate_session();
+                    break;
+                }
+            }
             match session.call_method(Some("org.a11y.Bus"), "/org/a11y/bus", Some("org.a11y.Bus"), "GetAddress", &()) {
                 Ok(reply) => reply.body().deserialize::<String>().ok().filter(|s| !s.trim().is_empty()),
                 Err(err) => {
@@ -922,6 +938,7 @@ pub fn atspi_role_name(role_id: u32) -> Option<&'static str> {
         23 => "frame",
         27 => "image",
         29 => "label",
+        30 => "layered pane",
         31 => "list",
         32 => "list item",
         33 => "menu",
@@ -936,6 +953,7 @@ pub fn atspi_role_name(role_id: u32) -> Option<&'static str> {
         43 => "push button",
         44 => "radio button",
         45 => "radio menu item",
+        47 => "root pane",
         48 => "scroll bar",
         49 => "scroll pane",
         50 => "separator",
@@ -954,11 +972,19 @@ pub fn atspi_role_name(role_id: u32) -> Option<&'static str> {
         66 => "tree table",
         68 => "viewport",
         69 => "window",
+        74 => "paragraph",
         75 => "application",
         79 => "entry",
+        81 => "heading",
         82 => "document frame",
+        86 => "section",
         87 => "link",
+        89 => "table row",
+        90 => "tree item",
         93 => "document web",
+        97 => "grouping",
+        106 => "static",
+        115 => "landmark",
         _ => return None,
     };
     Some(role)
@@ -1012,12 +1038,65 @@ fn fetch_cache_items(conn: &Connection, bus: &str) -> AtSpiCache {
     cache
 }
 
+/// Roles whose geometry is skipped during fast (`whole == false`) walks because they are
+/// structural layout/chrome containers or plain text leaves rather than interactive click targets.
+fn is_non_interactive_layout_role(role: &str) -> bool {
+    matches!(
+        role,
+        "panel"
+            | "filler"
+            | "section"
+            | "paragraph"
+            | "group"
+            | "grouping"
+            | "landmark"
+            | "table"
+            | "table row"
+            | "list"
+            | "scroll pane"
+            | "tool bar"
+            | "page tab list"
+            | "menu bar"
+            | "status bar"
+            | "separator"
+            | "static"
+            | "label"
+            | "heading"
+            | "document web"
+            | "document frame"
+            | "frame"
+            | "layered pane"
+            | "root pane"
+            | "split pane"
+            | "splitter"
+            | "viewport"
+    )
+}
+
+/// Roles that can meaningfully expose secondary AT-SPI2 actions beyond default click/activate.
+fn should_read_secondary_actions(role: &str) -> bool {
+    matches!(
+        role,
+        "combo box"
+            | "menu button"
+            | "spin button"
+            | "slider"
+            | "table row"
+            | "table cell"
+            | "tree item"
+            | "list item"
+            | "toggle button"
+            | "disclosure triangle"
+    )
+}
+
 /// Mutable state threaded through one bounded, cycle-safe walk.
 pub(super) struct Walk<'a> {
     pub conn: &'a Connection,
     pub deadline: Instant,
     id_table: &'a mut WindowElementIdTable,
     skip_menubar_children: bool,
+    include_geometry: bool,
     cache: AtSpiCache,
     visited: HashSet<(String, String)>,
     pub used_ids: HashSet<u32>,
@@ -1033,6 +1112,7 @@ impl<'a> Walk<'a> {
         deadline: Instant,
         id_table: &'a mut WindowElementIdTable,
         skip_menubar_children: bool,
+        include_geometry: bool,
     ) -> Self {
         let cache = if Instant::now() < deadline { fetch_cache_items(conn, root_bus) } else { AtSpiCache::default() };
         Self {
@@ -1040,6 +1120,7 @@ impl<'a> Walk<'a> {
             deadline,
             id_table,
             skip_menubar_children,
+            include_geometry,
             cache,
             visited: HashSet::new(),
             used_ids: HashSet::new(),
@@ -1215,7 +1296,7 @@ impl<'a> Walk<'a> {
                 }
             }
 
-            let bounds = if has(".Component") {
+            let bounds = if has(".Component") && (self.include_geometry || !is_non_interactive_layout_role(&role)) {
                 if self.budget_exhausted() {
                     return;
                 }
@@ -1224,7 +1305,7 @@ impl<'a> Walk<'a> {
                 None
             };
 
-            let secondary_actions = if supports_action && !is_password {
+            let secondary_actions = if supports_action && !is_password && should_read_secondary_actions(&role) {
                 if self.budget_exhausted() {
                     return;
                 }
@@ -1304,9 +1385,10 @@ impl<'a> Walk<'a> {
             && c.child_count >= 0
         {
             let expected = c.child_count as usize;
-            if expected == 0 {
+            if expected == 0 && role != "document web" {
                 (Vec::new(), false)
-            } else if let Some(cached_kids) = self.cache.children_by_parent.get(&key)
+            } else if expected > 0
+                && let Some(cached_kids) = self.cache.children_by_parent.get(&key)
                 && cached_kids.len() == expected
             {
                 let clipped = cached_kids.len() > MAX_CHILDREN;

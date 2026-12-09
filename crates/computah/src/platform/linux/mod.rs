@@ -582,7 +582,7 @@ impl LinuxDriver {
         (root, root_kind): (&Obj, RootKind),
         rec: &WindowRecord,
         title: String,
-        deadline: Instant,
+        (whole, deadline): (bool, Instant),
         (snapshot_slot, observe_epoch): (&str, u64),
     ) -> AxTree {
         let pid = rec.surface.pid;
@@ -594,7 +594,7 @@ impl LinuxDriver {
             .map(|mut store| store.take_if_epoch(pid, wid, observe_epoch))
             .unwrap_or_default();
 
-        let mut walk = Walk::new(conn, &root.bus, deadline, &mut id_table, root_kind == RootKind::Window);
+        let mut walk = Walk::new(conn, &root.bus, deadline, &mut id_table, root_kind == RootKind::Window, whole);
         let _ = walk.visit(root, None, 0, 0);
         let nodes = walk.nodes;
         let refs = walk.refs;
@@ -970,6 +970,8 @@ impl SurfaceDriver for LinuxDriver {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .env("ACCESSIBILITY_ENABLED", "1")
+            .env("NO_AT_BRIDGE", "0")
             .env_remove("DESKTOP_STARTUP_ID");
         if let Some(display) = self.x_display.as_deref() {
             cmd.env("DISPLAY", display);
@@ -1114,7 +1116,16 @@ impl SurfaceDriver for LinuxDriver {
             None => windows
                 .iter()
                 .filter(|w| w.viewable && !w.minimized)
-                .max_by_key(|w| (w.focused, w.surface.atspi.is_some()))
+                .max_by_key(|w| {
+                    let area = (w.bounds.width.max(0.0) * w.bounds.height.max(0.0)).round() as u64;
+                    (
+                        w.focused,
+                        w.surface.compositor_window_id.is_some(),
+                        w.surface.atspi.is_some(),
+                        !w.title.is_empty(),
+                        area,
+                    )
+                })
                 .or_else(|| windows.first()),
         }
         .cloned()
@@ -1149,7 +1160,7 @@ impl SurfaceDriver for LinuxDriver {
                 (root, RootKind::Window),
                 &target,
                 target.title.clone(),
-                deadline,
+                (whole, deadline),
                 (snapshot_slot, observe_epoch),
             ));
         }
@@ -1186,7 +1197,7 @@ impl SurfaceDriver for LinuxDriver {
                 (&found, root_kind),
                 rec,
                 title,
-                deadline,
+                (whole, deadline),
                 (snapshot_slot, observe_epoch),
             ));
         }

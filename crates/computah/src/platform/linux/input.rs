@@ -445,7 +445,16 @@ pub(super) fn try_insert_text(
     let caret = insert_at.unwrap_or_else(|| {
         atspi::prop::<i32>(conn, o, "org.a11y.atspi.Text", "CaretOffset")
             .filter(|&c| c >= 0)
-            .unwrap_or_else(|| before.as_ref().map_or(0, |b| i32::try_from(b.chars().count()).unwrap_or(0)))
+            .unwrap_or_else(|| {
+                before.as_ref().map_or(0, |b| {
+                    let len = if atspi_uses_utf16_offsets(conn, o, b) {
+                        b.encode_utf16().count()
+                    } else {
+                        b.chars().count()
+                    };
+                    i32::try_from(len).unwrap_or(0)
+                })
+            })
     });
     if call::<bool>(conn, o, "org.a11y.atspi.EditableText", "InsertText", &(caret, text, byte_len)) != Some(true) {
         if deleted_selection {
@@ -466,6 +475,21 @@ pub(super) fn try_insert_text(
         }
         _ => Some(ActionEffect::unverifiable("AT-SPI2 InsertText succeeded; read-back inconclusive")),
     }
+}
+
+/// Detect whether an AT-SPI2 `Text` provider indexes offsets in UTF-16 code units (e.g. Qt
+/// `QString`) rather than Unicode scalar values (GTK/Chromium) by comparing its reported
+/// `CharacterCount` against `full.encode_utf16().count()` when `full` contains non-BMP scalars.
+fn atspi_uses_utf16_offsets(conn: &Connection, o: &Obj, full: &str) -> bool {
+    let scalar_len = full.chars().count();
+    let utf16_len = full.encode_utf16().count();
+    if utf16_len == scalar_len {
+        return false;
+    }
+    let Ok(expected_utf16) = i32::try_from(utf16_len) else {
+        return false;
+    };
+    atspi::prop::<i32>(conn, o, "org.a11y.atspi.Text", "CharacterCount") == Some(expected_utf16)
 }
 
 /// Surgical background text selection or caret placement via `org.a11y.atspi.Text`.
@@ -515,10 +539,12 @@ pub(super) fn select_text(
             );
         }
     };
-    let Ok(start_chars) = i32::try_from(full[..byte_idx].chars().count()) else {
+    let utf16 = atspi_uses_utf16_offsets(conn, o, &full);
+    let count_units = |s: &str| if utf16 { s.encode_utf16().count() } else { s.chars().count() };
+    let Ok(start_chars) = i32::try_from(count_units(&full[..byte_idx])) else {
         return refused(RefusalCode::InvalidAction, "select_text start offset exceeds range");
     };
-    let Ok(len_chars) = i32::try_from(text.chars().count()) else {
+    let Ok(len_chars) = i32::try_from(count_units(text)) else {
         return refused(RefusalCode::InvalidAction, "select_text length exceeds range");
     };
     let Some(end_chars) = start_chars.checked_add(len_chars) else {

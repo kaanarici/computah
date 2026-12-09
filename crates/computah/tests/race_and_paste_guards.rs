@@ -618,6 +618,7 @@ fn p1_1_macos_background_paste_refused_in_preflight_before_touching_clipboard() 
         scale_y: 1.0,
         image_width: None,
         image_height: None,
+        resized_after_capture: false,
         observed_at_ms: 0,
         elements: std::collections::HashMap::new(),
         rendered: RenderedTree {

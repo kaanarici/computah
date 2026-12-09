@@ -66,13 +66,13 @@ Measured via `node bench/primitives.mjs` (n = 10 after 2 warmups, 0 focus steals
 
 | Operation | Native Driver (p50) | Full MCP `repl` (p50) |
 |---|---:|---:|
-| `displays` (3 monitors) | 0.19 ms | 7.7 ms |
-| `apps` (with code identity) | 1.29 ms | — |
-| `windows` (with bounds) | 4.95 ms | — |
-| `observe` / `readNodes` (Calculator) | 14.3 ms | 22.8 ms |
-| `screenshot` (window-scoped) | 24.6 ms | 29.7 ms |
-| Background `read` + `click` | — | 28.5 ms |
-| MCP server cold `initialize` | — | 110.4 ms |
+| `displays` (3 monitors) | 0.18 ms | 7.3 ms |
+| `apps` (with code identity) | 1.33 ms | — |
+| `windows` (with bounds) | 2.76 ms | — |
+| `observe` / `readNodes` (Calculator) | 11.5 ms | 18.3 ms |
+| `screenshot` (window-scoped) | 16.1 ms | 16.1 ms |
+| Background `read` + `click` | — | 29.7 ms |
+| MCP server cold `initialize` | — | 111.8 ms |
 
 Run the regression benchmark suite locally:
 
@@ -92,10 +92,11 @@ node bench/compare.mjs bench/results/baseline-primitives.json bench/results/cand
 
 All verification below was **self-run by the authors** on real OS environments (not independently audited):
 
-- **macOS (Apple Silicon):** `bench/primitives.mjs` + `bench/workflows.mjs` pass 100% (`3/3` workflows, 50 Hz AppKit/CoreGraphics witness recording **0 focus steals and 0 cursor moves** across 149 continuous samples), alongside live 3-monitor Chrome/TextEdit/Calculator tests.
+- **macOS (Apple Silicon):** `bench/primitives.mjs` + `bench/workflows.mjs` pass 100% (`3/3` workflows, 50 Hz AppKit/CoreGraphics witness recording **0 focus steals and 0 cursor moves** across 147 continuous samples), alongside live 3-monitor Chrome/TextEdit/Calculator tests and post-`setFrame` immediate background clicks.
 - **Linux (Ubuntu 24.04 X11):**
   - Official `earakely-scale/agentenv-cua-driver-bench` (`f6bf217`, deterministic zero-model runs): passed Gate 3 conformance (`probe: 1`, 25.3 s) and **all 7 official `grade.py`-verified BenchLab modes** — `IR-01` (`grade: 1`, 3.3 s), `IR-02` (`grade: 1` in both fg and bg — bg achieved **8/8 `user_undisturbed` criteria `true`**, `background_completion: true`, 3.1 s), `IR-03` (`grade: 1`), `IR-04` (`grade: 1`), `MB-09` drag reorder (`grade: 1`, 4.0 s), `MB-10` hover reveal (`grade: 1`, 2.4 s), and `MB-11` tooltip dwell (`grade: 1`, 3.6 s). *(Note: on Xfce/xfwm4, BenchLab's own modal dialogs in `IR-01`/`IR-03`/`IR-04` self-activate under xfwm4 as documented upstream; `task=1.0`, `gui_only=true`, `pointer=true`, `clipboard=true` all pass.)*
   - Official real-app background probes (`CDB-s02`, `CDB-s03`, `CDB-s04` with `bench-sentinel` armed): **100% pass and 0 sentinel disturbance** across all three suites (`active=true`, `key=true`, `clip=1`, `mouse=[960,540]`, `above_n=0`) — `CDB-s02` (**4/4**, 1,445 ms total: LibreOffice Calc `soffice.bin` 292 nodes in 360 ms + occlusion-proof `1180×780` screenshot in 419 ms, plus `Copperfield Mail`, `Signal Quay Chat`, and `Daymark Calendar` in 175–192 ms each), `CDB-s03` (**3/3**, 1,575 ms total: `GnuCash` 53 untruncated nodes + `1150×800` screenshot in 414 ms, `soffice.bin` 292 nodes + `1180×780` screenshot in 938 ms, `Ledger Lantern Mail` in 178 ms), and `CDB-s04` (`Margin Lantern Manual`, `Rillwatch Cases`, `BenchChromium` in 814 ms).
+  - Real-app multi-toolkit occluded suite behind a fullscreen `#ff0000` occluder (**4/4 pass**, **0 red occluder pixels**, **0 focus steals**): Google Chrome (`1050×880` clean capture, auto-enabled `org.a11y.Status`, X11 window preferred over invisible AT-SPI2 popups), GTK3 `galculator` (background `7 × 6 = 42` + `setFrame` -> immediate background `AC` clear), GTK3 `mousepad` (Unicode + surgical 2nd-occurrence `selectText` -> `OMEGA`), and Qt5 `featherpad` (UTF-16 surrogate-pair emoji `selectText` -> `DELTA` via dynamic `CharacterCount` detection).
   - Occluded LibreOffice Calc first-capture verified pixel-by-pixel on both `xfwm4 --compositor=off` (452 ms, 0 occluder pixels) and `--compositor=on` (456 ms, 0 occluder pixels), while a `SIGSTOP`-frozen occluded window still fails closed with `covered_target`. Measured Linux MCP `repl` p50 latencies (0 focus steals): `displays` 17.5 ms, occluded GTK3 `readNodes` 69.8 ms / `screenshot` 102.6 ms / `click` 71.3 ms, occluded Calc `readNodes` 308 ms / `screenshot` 383.5 ms.
   - Occluded GTK3 background `SelectText` (11 ms) -> surgical Unicode/newline `type_text` (6 ms) -> background AT-SPI2 `Scroll` on pane (24 ms) and inner row (23 ms) all confirmed with **0 focus steals**, plus occluded Google Chrome SPA torture (**5/5 pass**, 35/35 nested links, 82 KB XComposite PNG in 159 ms) and dual-monitor GTK3 torture (**11/11 pass**, `flock` `SIGKILL` crash takeover).
 - **Windows 11 24H2 (QEMU/KVM):**
