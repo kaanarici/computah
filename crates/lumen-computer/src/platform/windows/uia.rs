@@ -13,7 +13,7 @@ use windows::core::{BSTR, Interface};
 use crate::driver::{DriverError, RevocationFence};
 use crate::platform::planner::WINDOWS_UIA_CACHE_SPEC;
 use crate::policy::{blocked_menu_item_reason_in_mode, is_sensitive_field_label, plain_label};
-use crate::protocol::{DeliveryMode, ScrollDirection};
+use crate::protocol::{DeliveryMode, ScrollDirection, TextSelectionMode};
 use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode};
 use crate::tree::{AxFlags, AxNode};
 
@@ -509,6 +509,12 @@ pub(super) enum UiaOp<'a> {
     Check(bool),
     Expand(bool),
     SetValue(&'a str),
+    SelectText {
+        text: &'a str,
+        prefix: Option<&'a str>,
+        suffix: Option<&'a str>,
+        mode: TextSelectionMode,
+    },
     Scroll(ScrollDirection, f64),
 }
 
@@ -623,6 +629,101 @@ pub(super) fn dispatch(
                         Ok(_) => ActionEffect::suspected_noop("UIA value did not match expected text"),
                         Err(_) => ActionEffect::unverifiable("UIA value read-back unavailable"),
                     })
+                }
+                UiaOp::SelectText { text, prefix, suffix, mode: sel_mode } => {
+                    if text.is_empty() {
+                        return Err(ActionEffect::refused(RefusalCode::InvalidAction, "select_text requires non-empty text"));
+                    }
+                    let pattern: IUIAutomationTextPattern = el
+                        .GetCurrentPatternAs(UIA_TextPatternId)
+                        .map_err(|_| refuse("live UIA target does not support TextPattern for select_text"))?;
+                    let doc = pattern
+                        .DocumentRange()
+                        .map_err(|_| refuse("could not read UIA document text range"))?;
+                    let full = doc
+                        .GetText(-1)
+                        .map_err(|_| refuse("could not read UIA text content"))?
+                        .to_string();
+                    let matches: Vec<usize> = full
+                        .match_indices(text)
+                        .filter(|&(idx, _)| {
+                            prefix.is_none_or(|p| full[..idx].ends_with(p))
+                                && suffix.is_none_or(|s| full[idx + text.len()..].starts_with(s))
+                        })
+                        .map(|(idx, _)| idx)
+                        .collect();
+                    let byte_idx = match matches.as_slice() {
+                        [] => {
+                            return Err(ActionEffect::refused(
+                                RefusalCode::InvalidAction,
+                                "select_text needle was not found in the target text",
+                            ));
+                        }
+                        [only] => *only,
+                        _ => {
+                            return Err(ActionEffect::refused(
+                                RefusalCode::InvalidAction,
+                                "select_text needle matched multiple occurrences; pass prefix or suffix to disambiguate",
+                            ));
+                        }
+                    };
+                    let start_chars = i32::try_from(full[..byte_idx].chars().count()).map_err(|_| {
+                        ActionEffect::refused(RefusalCode::InvalidAction, "select_text offset exceeds range")
+                    })?;
+                    let len_chars = i32::try_from(text.chars().count()).map_err(|_| {
+                        ActionEffect::refused(RefusalCode::InvalidAction, "select_text length exceeds range")
+                    })?;
+                    let range = doc.Clone().map_err(|_| refuse("could not clone UIA text range"))?;
+                    range
+                        .MoveEndpointByRange(TextPatternRangeEndpoint_End, &doc, TextPatternRangeEndpoint_Start)
+                        .map_err(|_| refuse("could not position UIA text range start"))?;
+                    range
+                        .MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, start_chars + len_chars)
+                        .map_err(|_| refuse("could not advance UIA text range end"))?;
+                    range
+                        .MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, start_chars)
+                        .map_err(|_| refuse("could not advance UIA text range start"))?;
+                    let landed = range.GetText(-1).map_err(|_| refuse("could not verify UIA text range"))?.to_string();
+                    if landed != text {
+                        return Ok(ActionEffect::suspected_noop(format!(
+                            "UIA text range resolved to {:?} instead of {:?}",
+                            plain_label(&landed, 80),
+                            plain_label(text, 80)
+                        )));
+                    }
+                    match sel_mode {
+                        TextSelectionMode::Select => {}
+                        TextSelectionMode::Before => {
+                            range
+                                .MoveEndpointByRange(TextPatternRangeEndpoint_End, &range, TextPatternRangeEndpoint_Start)
+                                .map_err(|_| refuse("could not collapse UIA text range to start"))?;
+                        }
+                        TextSelectionMode::After => {
+                            range
+                                .MoveEndpointByRange(TextPatternRangeEndpoint_Start, &range, TextPatternRangeEndpoint_End)
+                                .map_err(|_| refuse("could not collapse UIA text range to end"))?;
+                        }
+                    }
+                    mutate("SelectText", &|| range.Select())?;
+                    let expected_desc = match sel_mode {
+                        TextSelectionMode::Select => text.to_string(),
+                        TextSelectionMode::Before => format!("caret before {text}"),
+                        TextSelectionMode::After => format!("caret after {text}"),
+                    };
+                    if sel_mode == TextSelectionMode::Select
+                        && let Ok(sel_arr) = pattern.GetSelection()
+                        && sel_arr.Length().unwrap_or(0) > 0
+                        && let Ok(first) = sel_arr.GetElement(0)
+                        && let Ok(observed) = first.GetText(-1)
+                    {
+                        let observed = observed.to_string();
+                        return Ok(if observed == text {
+                            readback(element_id, &observed)
+                        } else {
+                            ActionEffect::suspected_noop("UIA selected text did not match requested substring")
+                        });
+                    }
+                    Ok(readback(element_id, &expected_desc))
                 }
                 UiaOp::Scroll(direction, amount) => {
                     if !amount.is_finite() || amount <= 0.0 || amount > 100.0 {

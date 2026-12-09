@@ -12,8 +12,6 @@ use lumen_computer::{policy, receipt};
 
 #[path = "../src/platform/windows/contract.rs"]
 mod contract;
-#[path = "../src/platform/windows/png.rs"]
-mod png;
 
 use contract::{
     BinaryState, CLIPBOARD_TOTAL_BUDGET_BYTES, CURSOR_TOLERANCE_PX, ClipboardFormatKind, CycleGuard,
@@ -21,7 +19,7 @@ use contract::{
     WindowElementIdTable, absolute_axis, chord_to_vk, classify_clipboard_format, cursor_within_tolerance,
     is_disconnected_hresult, is_supported_windows_build, refused_windows_chord, set_binary_state,
 };
-use png::{PNG_BUDGET, encode_rgb, fit_bgra, rgb_from_bgra};
+use lumen_computer::platform::png::{PNG_BUDGET, encode_rgb, fit_bgra, rgb_from_bgra};
 
 fn crc32(bytes: &[u8]) -> u32 {
     !bytes.iter().fold(u32::MAX, |crc, &byte| {

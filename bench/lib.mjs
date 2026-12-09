@@ -1,0 +1,179 @@
+import { spawn } from 'node:child_process';
+import { performance } from 'node:perf_hooks';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+
+export const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
+export const MCP_CLI = join(REPO_ROOT, 'mcp', 'dist', 'host', 'computer-use-mcp-cli.js');
+export const NATIVE_BIN = join(REPO_ROOT, 'target', 'release', process.platform === 'win32' ? 'lumen-computer.exe' : 'lumen-computer');
+
+export function percentile(values, p) {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
+  return Number(sorted[idx].toFixed(2));
+}
+
+export function summarize(samples) {
+  if (samples.length === 0) return { n: 0, p50: 0, p95: 0, min: 0, max: 0 };
+  const sorted = [...samples].sort((a, b) => a - b);
+  return {
+    n: samples.length,
+    p50: percentile(sorted, 50),
+    p95: percentile(sorted, 95),
+    min: Number(sorted[0].toFixed(2)),
+    max: Number(sorted[sorted.length - 1].toFixed(2)),
+  };
+}
+
+/** Persistent low-overhead macOS witness checking frontmost app PID/name + pointer coordinates. */
+export function startMacWitness() {
+  if (process.platform !== 'darwin') {
+    return {
+      async snapshot() {
+        return null;
+      },
+      close() {},
+    };
+  }
+  const py = [
+    'import sys, json, ctypes, ctypes.util',
+    'from ctypes import c_void_p, c_double, Structure',
+    'class CGPoint(Structure): _fields_ = [("x", c_double), ("y", c_double)]',
+    'cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")',
+    'cg.CGEventCreate.argtypes = [c_void_p]; cg.CGEventCreate.restype = c_void_p',
+    'cg.CGEventGetLocation.argtypes = [c_void_p]; cg.CGEventGetLocation.restype = CGPoint',
+    'cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")',
+    'cf.CFRelease.argtypes = [c_void_p]',
+    'objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")',
+    'objc.objc_getClass.restype = c_void_p; objc.objc_getClass.argtypes = [ctypes.c_char_p]',
+    'objc.sel_registerName.restype = c_void_p; objc.sel_registerName.argtypes = [ctypes.c_char_p]',
+    'msg = ctypes.CFUNCTYPE(c_void_p, c_void_p, c_void_p)(("objc_msgSend", objc))',
+    'msg_int = ctypes.CFUNCTYPE(ctypes.c_int, c_void_p, c_void_p)(("objc_msgSend", objc))',
+    'msg_cstr = ctypes.CFUNCTYPE(ctypes.c_char_p, c_void_p, c_void_p)(("objc_msgSend", objc))',
+    'ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")',
+    'NSWorkspace = objc.objc_getClass(b"NSWorkspace")',
+    'sel_shared = objc.sel_registerName(b"sharedWorkspace")',
+    'sel_front = objc.sel_registerName(b"frontmostApplication")',
+    'sel_pid = objc.sel_registerName(b"processIdentifier")',
+    'sel_bid = objc.sel_registerName(b"bundleIdentifier")',
+    'sel_utf8 = objc.sel_registerName(b"UTF8String")',
+    'for _ in sys.stdin:',
+    '    ev = cg.CGEventCreate(None)',
+    '    pt = cg.CGEventGetLocation(ev) if ev else CGPoint(0, 0)',
+    '    if ev: cf.CFRelease(ev)',
+    '    ws = msg(NSWorkspace, sel_shared)',
+    '    app = msg(ws, sel_front) if ws else None',
+    '    pid = msg_int(app, sel_pid) if app else -1',
+    '    bid_ns = msg(app, sel_bid) if app else None',
+    '    bid = msg_cstr(bid_ns, sel_utf8).decode("utf-8", "replace") if bid_ns else ""',
+    '    sys.stdout.write(json.dumps({"pid": pid, "bundleId": bid, "x": round(pt.x, 1), "y": round(pt.y, 1)}) + "\\n")',
+    '    sys.stdout.flush()',
+  ].join('\n');
+
+  const proc = spawn('python3', ['-c', py], { stdio: ['pipe', 'pipe', 'pipe'] });
+  let buf = '';
+  const waiters = [];
+  proc.stdout.on('data', (chunk) => {
+    buf += chunk.toString('utf8');
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      const next = waiters.shift();
+      if (next) next.resolve(JSON.parse(line));
+    }
+  });
+  return {
+    snapshot() {
+      return new Promise((resolve, reject) => {
+        waiters.push({ resolve, reject });
+        proc.stdin.write('\n');
+      });
+    },
+    close() {
+      proc.kill();
+    },
+  };
+}
+
+export function startNativeClient(binary = NATIVE_BIN) {
+  const proc = spawn(binary, [], { stdio: ['pipe', 'pipe', 'pipe'] });
+  let buf = '';
+  let seq = 0;
+  const pending = new Map();
+  proc.stdout.on('data', (chunk) => {
+    buf += chunk.toString('utf8');
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.request_id && pending.has(msg.request_id)) {
+        const { resolve, t0 } = pending.get(msg.request_id);
+        pending.delete(msg.request_id);
+        resolve({ msg, ms: performance.now() - t0 });
+      }
+    }
+  });
+  return {
+    call(method, params = {}) {
+      return new Promise((resolve) => {
+        const id = String(++seq);
+        pending.set(id, { resolve, t0: performance.now() });
+        proc.stdin.write(JSON.stringify({ request_id: id, method, params }) + '\n');
+      });
+    },
+    close() {
+      proc.kill();
+    },
+  };
+}
+
+export function startMcpClient(extraArgs = []) {
+  const proc = spawn(process.execPath, [MCP_CLI, ...extraArgs], { stdio: ['pipe', 'pipe', 'pipe'] });
+  let buf = '';
+  let seq = 0;
+  const pending = new Map();
+  proc.stdout.on('data', (chunk) => {
+    buf += chunk.toString('utf8');
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        const { resolve, t0 } = pending.get(msg.id);
+        pending.delete(msg.id);
+        resolve({ msg, ms: performance.now() - t0 });
+      }
+    }
+  });
+  const rpc = (method, params = {}) =>
+    new Promise((resolve) => {
+      const id = ++seq;
+      pending.set(id, { resolve, t0: performance.now() });
+      proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+  return {
+    rpc,
+    async init() {
+      return rpc('initialize', {
+        protocolVersion: '2025-06-18',
+        capabilities: {},
+        clientInfo: { name: 'lumen-bench', version: '0.1.0' },
+      });
+    },
+    async repl(code) {
+      const res = await rpc('tools/call', { name: 'repl', arguments: { code } });
+      const text = res.msg.result?.content?.[0]?.text ?? '';
+      const isError = res.msg.result?.isError === true || Boolean(res.msg.error);
+      return { text, isError, ms: res.ms, raw: res.msg };
+    },
+    close() {
+      proc.kill();
+    },
+  };
+}

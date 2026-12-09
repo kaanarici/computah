@@ -1,86 +1,115 @@
 # lumen-computer
 
-A native, background-first OS computer-use driver (Rust) and standalone MCP server (`repl` over QuickJS) for macOS, Windows, and Linux.
+Fast, background-first native OS computer-use driver and MCP server for **macOS**, **Windows**, and **Linux**.
 
-Designed so agents can inspect and operate desktop apps **without stealing your cursor, keyboard focus, or clipboard** — and coordinate cleanly when multiple agents run concurrently on the same machine.
-
-## Architecture
-
-- **Native Rust helper (`crates/lumen-computer`)** communicating over length-bounded NDJSON stdio:
-  - **Background-first input & perception**
-    - **macOS (15+):** Batched Accessibility (AX) tree reads with structural diffing, `CGEventPostToPid` background routing, `NSEventTypeMouseEntered` hover priming, `AXSelectedChildren` / `AXPress` / `AXSetValue` semantic actions, `AXSelectedTextRange` surgical text selection (`selectText`), and SkyLight / ScreenCaptureKit occlusion-proof per-window capture.
-    - **Windows (10 1903+ / 11):** UI Automation (UIA) semantic actions + persistent COM cache, HWND capture, and Win32 input routing.
-    - **Linux:** AT-SPI2 semantics + X11/Xvfb XComposite capture and XTest input, with Wayland portal capability probing.
-  - **Zero-clipboard background mode:** Background actions never touch the user's shared system clipboard.
-  - **Explicit foreground control with hardware Escape abort:** When an app genuinely requires foreground focus, `enter_foreground()` engages a hardware Escape monitor (macOS Quartz HID tap, Windows `WH_KEYBOARD_LL`, Linux XInput2 raw key monitor) that immediately trips in-flight revocation fences and restores cursor/focus.
-  - **Crash-proof cross-agent foreground lease:** Independent agent processes run background automation concurrently with zero contention, while explicit `enter_foreground()` acquires an OS-level advisory file lock (`flock` on Unix, handle-bound `LockFileEx` on Windows). If a holder crashes or receives `SIGKILL`, the kernel releases the lease immediately.
-  - **Multi-monitor primitives:** `listDisplays()` exposes every active display's bounds, usable visible bounds (excluding menu bar / Dock / taskbar), scale factor, and primary flag; `setFrame()` moves and resizes windows across displays.
-  - **Built-in safety floor:** Credential managers, system security prompts, password fields (`AXSecureTextField` / UIA password controls), macOS Secure Input, and locked sessions are refused fail-closed in the driver.
-
-- **Standalone MCP server (`mcp/`)**:
-  - Exposes a single QuickJS-sandboxed `repl` tool with the `computer` API (`listDisplays`, `listApps`, `getApp`, `read`, `readNodes`, `find`, `screenshot`, `click`, `type`, `press`, `scroll`, `drag`, `selectText`, `setFrame`, `foreground`, `batch`, `wait`, `stop`).
-  - Supports `--transport stdio` (default) and `--transport http`, plus `--app <name-or-bundle-id>` allowlist scoping.
+Agents read accessibility trees, click/type/scroll/select text, move windows across multiple monitors, and capture occlusion-proof screenshots **in the background without stealing your active window or moving your mouse**. When an app genuinely needs focus (hovers, custom drags, clipboard shortcuts), agents acquire a crash-proof OS foreground lease (`flock` / `LockFileEx`) with hardware `Escape` abort.
 
 ## Quickstart
 
-### Requirements
+### 1. Build native driver + MCP server
 
-- **Rust** 1.89+ (edition 2024)
-- **Node.js** 24+
-- **macOS:** Grant Accessibility + Screen Recording (and Input Monitoring for foreground HID Escape lock) to your terminal / host app.
-
-### 1. Build the native driver
+Requires **Node.js 24+** and **Rust 1.89+** (prebuilt release binaries are built by `.github/workflows/release.yml`).
 
 ```bash
 cargo build --release
+cd mcp && npm install && npm run build
 ```
 
-This produces `target/release/lumen-computer` (or `target/release/lumen-computer.exe` on Windows), which the MCP server discovers automatically.
-
-### 2. Install MCP dependencies
+### 2. Verify permissions & displays
 
 ```bash
-cd mcp && npm install
+node mcp/dist/host/computer-use-mcp-cli.js doctor
 ```
 
-### 3. Run the MCP server
+On macOS, `doctor` checks Accessibility, Screen Recording, Input Monitoring (optional), displays, and live app discovery, and prints direct System Settings deep links for any missing permission.
+
+### 3. Connect your agent client
+
+Print or apply client config with `install`:
 
 ```bash
-# Restrict to specific apps (recommended):
-node mcp/src/host/computer-use-mcp-cli.ts --app "Google Chrome" --app "Notes"
+# Claude Code (one-liner)
+node mcp/dist/host/computer-use-mcp-cli.js install claude
 
-# Or allow all non-blocked apps:
-node mcp/src/host/computer-use-mcp-cli.ts
+# Codex (~/.codex/config.toml), Cursor (~/.cursor/mcp.json), or OpenCode
+node mcp/dist/host/computer-use-mcp-cli.js install codex
+node mcp/dist/host/computer-use-mcp-cli.js install cursor --apply
+node mcp/dist/host/computer-use-mcp-cli.js install opencode --apply
 ```
 
-> **Security note (headless CLI mode):** When run via `computer-use-mcp-cli.ts` without an interactive desktop host, apps matching your `--app` / `LUMEN_ALLOWED_APPS` allowlist (or all non-blocked apps if omitted) are pre-authorized. The server prints the active scope to `stderr` at startup. System credential / security apps, password inputs, and locked sessions remain blocked by the driver's safety floor.
-
-### MCP client configuration (Claude Code / Codex / Cursor / T3 Code)
-
-```json
-{
-  "mcpServers": {
-    "lumen-computer": {
-      "command": "node",
-      "args": [
-        "/path/to/lumen-computer/mcp/src/host/computer-use-mcp-cli.ts",
-        "--app",
-        "Google Chrome"
-      ]
-    }
-  }
-}
-```
-
-## Verification
+Scope a session to specific apps with repeatable `--app`:
 
 ```bash
-# Rust unit + integration tests & strict lints
-cargo test
+node mcp/dist/host/computer-use-mcp-cli.js --app Notes --app Calculator
+```
+
+## How It Works
+
+The MCP server exposes a single `repl` tool backed by an isolated **QuickJS** VM (256 MB memory cap, no `require`/`process`/`fetch`/filesystem/shell) whose only API is the frozen `computer` global:
+
+```js
+const te = computer.getApp("TextEdit");
+await te.open();
+const { nodes } = await te.readNodes();
+const editor = nodes.find((n) => n.role === "text_area");
+await te.type(editor, "Alpha beta gamma\nSecond line: beta delta");
+await te.selectText(editor, "beta", { prefix: "line: ", suffix: " delta" });
+await te.type(editor, "OMEGA"); // automatically uses keys mode to replace only the selection
+```
+
+See [docs/driver.md](docs/driver.md) for the full cross-OS architecture, wire protocol, and macOS `--disclaim` TCC model.
+
+## Measured Latency (macOS Apple Silicon, Release Build)
+
+Measured via `node bench/primitives.mjs` (n = 10 after 2 warmups, 0 focus steals, 0 cursor moves):
+
+| Operation | Native Driver (p50) | Full MCP `repl` (p50) |
+|---|---:|---:|
+| `displays` (3 monitors) | 0.18 ms | 22.6 ms |
+| `apps` (with code identity) | 1.55 ms | — |
+| `windows` (with bounds) | 8.67 ms | — |
+| `observe` / `readNodes` (Calculator) | 16.7 ms | 49.2 ms |
+| `screenshot` (window-scoped) | 31.7 ms | 56.9 ms |
+| Background `read` + `click` | — | 54.8 ms |
+| MCP server cold `initialize` | — | 130.1 ms |
+
+Run the regression benchmark suite locally:
+
+```bash
+node bench/primitives.mjs --out bench/results/baseline-primitives.json
+node bench/workflows.mjs  --out bench/results/baseline-workflows.json
+node bench/compare.mjs bench/results/baseline-primitives.json bench/results/candidate-primitives.json
+```
+
+## Cross-Platform Support
+
+| OS | Background AX | Background Input | Occlusion-Proof Capture | Multi-Monitor & DPI | Cross-Agent Foreground Lease |
+|---|---|---|---|---|---|
+| **macOS 15+** | AXUIElement (batched + Chromium AX) | AX actions + targeted `CGEvent` | SkyLight / `ScreenCaptureKit` | Active displays + `Size->Pos` commit settle | `flock` + `CGEventTap` Escape abort |
+| **Windows 10 1903+ / 11** | UI Automation (`CUIAutomation8` cache) | UIA patterns (`Invoke`/`Toggle`/`Value`/`Scroll`/`TextPattern`) + legacy `PostMessageW` | `PrintWindow(PW_RENDERFULLCONTENT)` | `PerMonitorAwareV2` + `GetDpiForMonitor` | Handle-bound `LockFileEx` + `WH_KEYBOARD_LL` Escape abort |
+| **Linux (X11 / Xvfb)** | AT-SPI2 over `zbus` | AT-SPI2 actions + `EditableText` + `ScrollTo` | XComposite backing pixmap | X11 root geometry + EWMH | `flock` + XTest + Escape abort |
+
+## Safety Floor & Threat Model
+
+- **Always blocked apps**: Password managers (`1Password`, `Bitwarden`, `Keychain Access`, `Passwords`, `KeePassXC`, `LastPass`, `Dashlane`, `Proton Pass`, etc.) and OS security settings (`System Settings`, `SecurityAgent`, `AuthorizationHost`, etc.).
+- **Always blocked fields**: Password, passcode, PIN, OTP/verification code, CVV, credit card, and secret/API key inputs are redacted (`(secret, hidden)`) and refused for input.
+- **Payment card scrubbing**: Luhn-valid 12–19 digit payment card numbers observed in text are redacted (`[redacted card]`) and pause screenshots for 10 minutes.
+- **Blocked key chords**: Destructive OS/session shortcuts (`cmd+q`, `cmd+tab`, `cmd+space`, `alt+f4`, `ctrl+alt+delete`, etc.) are always blocked. Clipboard shortcuts (`cmd+c`/`cmd+x`/`cmd+v`) are blocked in background mode so your clipboard is never disturbed.
+- **Snapshot pinning**: Every element ref and screenshot coordinate is pinned to `(lease_id, snapshot_id, generation, window_bounds)` and fails closed if the window moves or changes underneath.
+- **Direct execution in scope**: In standalone MCP mode, actions inside allowed apps that pass the safety floor execute directly without interactive confirmation prompts. Use `--app <name>` to restrict sessions to only the apps you want an agent to touch.
+
+## Development & Tests
+
+```bash
+# Rust checks & tests
 cargo clippy --all-targets -- -D warnings
+cargo test
 
-# MCP typecheck & tests
-cd mcp && npm run typecheck && npm test
+# MCP checks, build & tests
+cd mcp
+npm run typecheck
+npm run build
+npm test
 ```
 
 ## License

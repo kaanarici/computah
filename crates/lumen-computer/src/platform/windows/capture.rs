@@ -20,7 +20,8 @@ use crate::platform::planner::{WgcCaptureDecision, compute_scale_factors, plan_w
 use crate::protocol::{CapturedImage, Rect};
 use crate::receipt::RefusalCode;
 
-use super::{desktop, png, window};
+use super::{desktop, window};
+use crate::platform::png;
 
 const UNPAINTED: [u8; 4] = [0x01, 0xfe, 0x03, 0xad];
 const RESPONSIVE_PROBE_TIMEOUT_MS: u32 = 500;

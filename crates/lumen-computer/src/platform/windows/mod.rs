@@ -7,7 +7,6 @@ mod clipboard;
 mod contract;
 mod desktop;
 mod input;
-mod png;
 mod runtime_id;
 mod surface;
 mod uia;
@@ -386,6 +385,11 @@ unsafe extern "system" {
     fn DwmGetWindowAttribute(hwnd: HWND, attribute: u32, value: *mut u32, size: u32) -> HRESULT;
 }
 
+#[link(name = "shcore")]
+unsafe extern "system" {
+    fn GetDpiForMonitor(hmonitor: HMONITOR, dpi_type: u32, dpi_x: *mut u32, dpi_y: *mut u32) -> HRESULT;
+}
+
 fn os_version() -> Option<OsVersion> {
     let mut version = OsVersion {
         size: size_of::<OsVersion>() as u32,
@@ -533,6 +537,14 @@ impl SurfaceDriver for WindowsDriver {
                 if unsafe { GetMonitorInfoW(hmon, &raw mut info).as_bool() } {
                     let r = info.rcMonitor;
                     let w = info.rcWork;
+                    let mut dpi_x: u32 = 0;
+                    let mut dpi_y: u32 = 0;
+                    // SAFETY: MDT_EFFECTIVE_DPI (0) writes effective X/Y DPI for the enumerated monitor.
+                    let scale = if unsafe { GetDpiForMonitor(hmon, 0, &mut dpi_x, &mut dpi_y) }.is_ok() && dpi_x > 0 {
+                        f64::from(dpi_x) / 96.0
+                    } else {
+                        1.0
+                    };
                     ctx.next_id = ctx.next_id.saturating_add(1);
                     ctx.out.push(DisplayInfo {
                         display_id: ctx.next_id,
@@ -548,7 +560,7 @@ impl SurfaceDriver for WindowsDriver {
                             width: f64::from(w.right - w.left),
                             height: f64::from(w.bottom - w.top),
                         },
-                        scale: 1.0,
+                        scale,
                         is_main: (info.dwFlags & MONITORINFOF_PRIMARY) != 0,
                     });
                 }
@@ -982,11 +994,16 @@ impl WindowsDriver {
             ActionKind::SetExpanded { target, expanded } => {
                 return dispatch(UiaOp::Expand(*expanded), target.element_id);
             }
-            ActionKind::SelectText { .. } => {
-                return Err(ActionEffect::refused(
-                    RefusalCode::UnsupportedPlatform,
-                    "select_text is not yet supported on Windows",
-                ));
+            ActionKind::SelectText { target, text, prefix, suffix, mode } => {
+                return dispatch(
+                    UiaOp::SelectText {
+                        text,
+                        prefix: prefix.as_deref(),
+                        suffix: suffix.as_deref(),
+                        mode: *mode,
+                    },
+                    target.element_id,
+                );
             }
             ActionKind::SetValue { target, value } => return dispatch(UiaOp::SetValue(value), target.element_id),
             ActionKind::SelectOption { target, value } => {

@@ -93,7 +93,13 @@ impl ComputerEngine {
         }
 
         let resolved = match self.inner.leases.lock() {
-            Ok(guard) => match validate_action_targets(&guard, &snapshot, &req.kind, mode) {
+            Ok(guard) => match validate_action_targets(
+                &guard,
+                &snapshot,
+                &req.kind,
+                mode,
+                !matches!(self.inner.driver.platform_name(), "windows" | "linux"),
+            ) {
                 Ok(res) => res,
                 Err(v) => return refuse(req, lease.generation, mode, v.code, v.reason, started, None),
             },

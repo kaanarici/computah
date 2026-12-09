@@ -8,11 +8,11 @@ use base64::Engine as _;
 use zbus::blocking::Connection;
 
 use super::atspi::{Obj, prop};
-use super::png;
 use super::x11::{Geometry, Redirect, XConn};
 use crate::driver::DriverError;
 use crate::lease::WINDOW_MOVED_TOLERANCE_PT;
 use crate::platform::planner::{compute_downscale_dimensions, compute_scale_factors};
+use crate::platform::png;
 use crate::protocol::{CapturedImage, Rect};
 use crate::receipt::RefusalCode;
 
@@ -118,7 +118,7 @@ pub fn encode_capture(
     let (dw, dh) = compute_downscale_dimensions(width, height, max_side);
     let scaled = downscale_rgb(rgb, width as usize, height as usize, dw as usize, dh as usize)
         .ok_or_else(|| DriverError::new("captured pixel buffer does not match window geometry"))?;
-    let png = png::encode_rgb(dw, dh, &scaled).ok_or_else(|| DriverError::new("PNG encoding failed"))?;
+    let png = png::encode_rgb(dw, dh, &scaled, png::PNG_BUDGET).ok_or_else(|| DriverError::new("PNG encoding failed"))?;
     let (scale_x, scale_y) = compute_scale_factors(bounds, dw, dh);
     Ok(CapturedImage {
         data_url: format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png)),

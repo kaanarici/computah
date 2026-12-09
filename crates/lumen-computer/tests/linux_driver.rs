@@ -14,14 +14,7 @@
 //! server, a session D-Bus with AT-SPI2, and `python3-gi` GTK 3. Run with
 //! `cargo test --test linux_driver -- --ignored --nocapture`.
 
-#[cfg(not(target_os = "linux"))]
-#[path = "../src/platform/linux/png.rs"]
-mod portable_png;
-
-#[cfg(target_os = "linux")]
-use lumen_computer::platform::linux::png::{adler32, crc32, encode_rgb};
-#[cfg(not(target_os = "linux"))]
-use portable_png::{adler32, crc32, encode_rgb};
+use lumen_computer::platform::png::{PNG_BUDGET, adler32, crc32, encode_rgb};
 
 use lumen_computer::platform::planner::{
     LinuxCaptureMethod, LinuxDispatchPlan, LinuxDisplayBackend, LinuxEnvSnapshot, LinuxSurfaceIdentity,
@@ -368,16 +361,16 @@ fn png_encoder_round_trips_through_independent_decoder() -> TestResult {
                 rgb.extend([(x * 255 / w) as u8, if x < w / 2 { 200 } else { (y * 7) as u8 }, noise]);
             }
         }
-        let png = encode_rgb(w, h, &rgb).ok_or("encode_rgb returned None")?;
+        let png = encode_rgb(w, h, &rgb, PNG_BUDGET).ok_or("encode_rgb returned None")?;
         let (dw, dh, decoded) = decode_png(&png)?;
         assert_eq!((dw, dh), (w, h));
         assert_eq!(decoded, rgb, "pixel mismatch for {w}x{h}");
     }
     let flat = vec![7u8; 300 * 200 * 3];
-    let png = encode_rgb(300, 200, &flat).ok_or("encode flat")?;
+    let png = encode_rgb(300, 200, &flat, PNG_BUDGET).ok_or("encode flat")?;
     assert!(png.len() < 2_000, "flat 300x200 should compress well, got {} bytes", png.len());
-    assert!(encode_rgb(0, 5, &[]).is_none());
-    assert!(encode_rgb(2, 2, &[0; 11]).is_none());
+    assert!(encode_rgb(0, 5, &[], PNG_BUDGET).is_none());
+    assert!(encode_rgb(2, 2, &[0; 11], PNG_BUDGET).is_none());
     Ok(())
 }
 

@@ -1,4 +1,4 @@
-pub(crate) fn rgb_from_bgra(bgra: &[u8], source: (u32, u32), target: (u32, u32)) -> Option<Vec<u8>> {
+pub fn rgb_from_bgra(bgra: &[u8], source: (u32, u32), target: (u32, u32)) -> Option<Vec<u8>> {
     let (sw, sh) = (usize::try_from(source.0).ok()?, usize::try_from(source.1).ok()?);
     let (tw, th) = (usize::try_from(target.0).ok()?, usize::try_from(target.1).ok()?);
     if tw == 0 || th == 0 || tw > sw || th > sh || bgra.len() != sw.checked_mul(sh)?.checked_mul(4)? {
@@ -53,6 +53,22 @@ const fn crc_table() -> [u32; 256] {
         i += 1;
     }
     table
+}
+
+pub fn crc32(data: &[u8]) -> u32 {
+    const CRC: [u32; 256] = crc_table();
+    !data.iter().fold(u32::MAX, |c, &b| CRC[((c as u8) ^ b) as usize] ^ (c >> 8))
+}
+
+pub fn adler32(raw: &[u8]) -> u32 {
+    let (a, b) = raw.chunks(5552).fold((1u32, 0u32), |(a, b), chunk| {
+        let (a, b) = chunk.iter().fold((a, b), |(a, b), &byte| {
+            let a = a + u32::from(byte);
+            (a, b + a)
+        });
+        (a % 65521, b % 65521)
+    });
+    (b << 16) | a
 }
 
 fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) -> Option<()> {
@@ -179,14 +195,7 @@ fn deflate(raw: &[u8], budget: usize) -> Option<Vec<u8>> {
     if bits.count != 0 {
         bits.bytes.push(bits.pending as u8);
     }
-    let (a, b) = raw.chunks(5552).fold((1u32, 0u32), |(a, b), chunk| {
-        let (a, b) = chunk.iter().fold((a, b), |(a, b), &byte| {
-            let a = a + u32::from(byte);
-            (a, b + a)
-        });
-        (a % 65521, b % 65521)
-    });
-    bits.bytes.extend(((b << 16) | a).to_be_bytes());
+    bits.bytes.extend(adler32(raw).to_be_bytes());
     (bits.bytes.len() <= budget).then_some(bits.bytes)
 }
 
@@ -228,7 +237,7 @@ fn filtered_rgb(row: usize, rgb: &[u8]) -> Option<Vec<u8>> {
     Some(raw)
 }
 
-pub(crate) fn encode_rgb(width: u32, height: u32, rgb: &[u8], budget: usize) -> Option<Vec<u8>> {
+pub fn encode_rgb(width: u32, height: u32, rgb: &[u8], budget: usize) -> Option<Vec<u8>> {
     let row = usize::try_from(width).ok()?.checked_mul(3)?;
     if row == 0 || height == 0 || rgb.len() != row.checked_mul(height as usize)? {
         return None;
@@ -247,9 +256,9 @@ pub(crate) fn encode_rgb(width: u32, height: u32, rgb: &[u8], budget: usize) -> 
     Some(out)
 }
 
-pub(crate) const PNG_BUDGET: usize = (crate::MAX_NDJSON_LINE_BYTES - 256 * 1024) / 4 * 3;
+pub const PNG_BUDGET: usize = (crate::MAX_NDJSON_LINE_BYTES - 256 * 1024) / 4 * 3;
 
-pub(crate) fn fit_bgra(
+pub fn fit_bgra(
     bgra: &[u8],
     source: (u32, u32),
     mut target: (u32, u32),

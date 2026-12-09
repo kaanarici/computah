@@ -99,202 +99,41 @@ impl NdjsonServer {
     /// Execute one canonical RPC request (shared between NDJSON loop and one-shot CLI mode).
     /// Returns `(ServerMessage, should_exit)`.
     pub fn dispatch_request(&self, request_id: String, raw_method: &str, params: Value) -> (ServerMessage, bool) {
-        let method = canonical_command_name(raw_method);
-        match method {
-            "health" => {
-                self.engine.touch_activity();
-                (ok_result(request_id, self.build_health_report()), false)
-            }
-            "shutdown" => {
-                self.engine.shutdown_all();
-                (ok_result(request_id, ShutdownResponse { ok: true, shutdown: true }), true)
-            }
-            "status" => (ok_result(request_id, self.engine.status()), false),
-            "displays" => match self.engine.list_displays() {
-                Ok(displays) => (ok_result(request_id, displays), false),
-                Err(err) => (err_result(request_id, err), false),
-            },
-            "apps" => match self.engine.list_apps() {
-                Ok(apps) => (ok_result(request_id, apps), false),
-                Err(err) => (err_result(request_id, err), false),
-            },
-            "windows" => match parse_or_default::<WindowsRequest>(params) {
-                Ok(req) => match self.engine.list_windows(&req) {
-                    Ok(wins) => (ok_result(request_id, wins), false),
-                    Err(err) => (err_result(request_id, err), false),
-                },
-                Err(err) => (err_result(request_id, err), false),
-            },
-            "start" => match parse_payload::<StartRequest>(params) {
-                Ok(req) => match self.engine.start(&req) {
-                    Ok(resp) => (ok_result(request_id, resp), false),
-                    Err(err) => (err_result(request_id, err), false),
-                },
-                Err(err) => (err_result(request_id, err), false),
-            },
-            "stop" => match parse_payload::<StopRequest>(params) {
-                Ok(req) => match self.engine.stop(&req) {
-                    Ok(resp) => (ok_result(request_id, resp), false),
-                    Err(err) => (err_result(request_id, err), false),
-                },
-                Err(err) => (err_result(request_id, err), false),
-            },
-            "keepalive" => match parse_payload::<KeepaliveRequest>(params) {
-                Ok(req) => match self.engine.keepalive(&req) {
-                    Ok(resp) => (ok_result(request_id, resp), false),
-                    Err(err) => (err_result(request_id, err), false),
-                },
-                Err(err) => (err_result(request_id, err), false),
-            },
-            "observe" => match parse_payload::<ObserveRequest>(params) {
-                Ok(req) => match self.engine.observe(&req) {
-                    Ok(resp) => (ok_result(request_id, resp), false),
-                    Err(err) => (err_result(request_id, err), false),
-                },
-                Err(err) => (err_result(request_id, err), false),
-            },
-            "act" => match parse_payload::<ActRequest>(params) {
-                Ok(req) => (ok_result(request_id, self.engine.act(&req)), false),
-                Err(err) => (err_result(request_id, err), false),
-            },
-            "preview" => match parse_payload::<PreviewRequest>(params) {
-                Ok(req) => match self.engine.preview(&req) {
-                    Ok(img) => (ok_result(request_id, img), false),
-                    Err(err) => (err_result(request_id, err), false),
-                },
-                Err(err) => (err_result(request_id, err), false),
-            },
-            "foreground" => match parse_payload::<ForegroundRequest>(params) {
-                Ok(req) => match self.engine.foreground(&req) {
-                    Ok(resp) => (ok_result(request_id, resp), false),
-                    Err(err) => (err_result(request_id, err), false),
-                },
-                Err(err) => (err_result(request_id, err), false),
-            },
-            "end_foreground" => match parse_or_default::<EndForegroundRequest>(params) {
-                Ok(req) => match self.engine.end_foreground(&req) {
-                    Ok(resp) => (ok_result(request_id, resp), false),
-                    Err(err) => (err_result(request_id, err), false),
-                },
-                Err(err) => (err_result(request_id, err), false),
-            },
-            "update_permissions" => match parse_payload::<UpdatePermissionsRequest>(params) {
-                Ok(req) => {
-                    let revoked_leases = self
-                        .engine
-                        .update_permission_fingerprint(req.session_id.as_deref(), &req.permission_fingerprint);
-                    if req.reset_user_stop {
-                        if let Some(session_id) = &req.session_id {
-                            self.engine.reset_user_stop_for_session(session_id);
-                        } else {
-                            self.engine.reset_all_user_stops();
-                        }
-                    }
-                    (ok_result(request_id, UpdatePermissionsResponse { revoked_leases }), false)
-                }
-                Err(err) => (err_result(request_id, err), false),
-            },
-            unknown => (
-                ServerMessage::Result {
-                    request_id,
-                    ok: false,
-                    result: None,
-                    error: Some(ProtocolError {
-                        code: "unknown_method".to_string(),
-                        message: format!("unknown RPC method \"{unknown}\""),
-                        refusal: None,
-                    }),
-                },
-                false,
-            ),
-        }
+        self.dispatch_with(&ValueSink(request_id), raw_method, params)
     }
 
     /// Execute one canonical RPC request and serialize its NDJSON response frame in a single pass
     /// (avoiding an intermediate `serde_json::Value` tree allocation).
     /// Returns `(encoded_ndjson_line_with_newline, should_exit)`.
     fn dispatch_request_to_bytes(&self, request_id: &str, raw_method: &str, params: Value) -> (Vec<u8>, bool) {
+        self.dispatch_with(&BytesSink(request_id), raw_method, params)
+    }
+
+    fn dispatch_with<S: ReplySink>(&self, sink: &S, raw_method: &str, params: Value) -> (S::Out, bool) {
         let method = canonical_command_name(raw_method);
         match method {
             "health" => {
                 self.engine.touch_activity();
-                (encode_ok_line(request_id, &self.build_health_report()), false)
+                (sink.ok(&self.build_health_report()), false)
             }
             "shutdown" => {
                 self.engine.shutdown_all();
-                (encode_ok_line(request_id, &ShutdownResponse { ok: true, shutdown: true }), true)
+                (sink.ok(&ShutdownResponse { ok: true, shutdown: true }), true)
             }
-            "status" => (encode_ok_line(request_id, &self.engine.status()), false),
-            "displays" => match self.engine.list_displays() {
-                Ok(displays) => (encode_ok_line(request_id, &displays), false),
-                Err(err) => (encode_err_line(request_id, err), false),
-            },
-            "apps" => match self.engine.list_apps() {
-                Ok(apps) => (encode_ok_line(request_id, &apps), false),
-                Err(err) => (encode_err_line(request_id, err), false),
-            },
-            "windows" => match parse_or_default::<WindowsRequest>(params) {
-                Ok(req) => match self.engine.list_windows(&req) {
-                    Ok(wins) => (encode_ok_line(request_id, &wins), false),
-                    Err(err) => (encode_err_line(request_id, err), false),
-                },
-                Err(err) => (encode_err_line(request_id, err), false),
-            },
-            "start" => match parse_payload::<StartRequest>(params) {
-                Ok(req) => match self.engine.start(&req) {
-                    Ok(resp) => (encode_ok_line(request_id, &resp), false),
-                    Err(err) => (encode_err_line(request_id, err), false),
-                },
-                Err(err) => (encode_err_line(request_id, err), false),
-            },
-            "stop" => match parse_payload::<StopRequest>(params) {
-                Ok(req) => match self.engine.stop(&req) {
-                    Ok(resp) => (encode_ok_line(request_id, &resp), false),
-                    Err(err) => (encode_err_line(request_id, err), false),
-                },
-                Err(err) => (encode_err_line(request_id, err), false),
-            },
-            "keepalive" => match parse_payload::<KeepaliveRequest>(params) {
-                Ok(req) => match self.engine.keepalive(&req) {
-                    Ok(resp) => (encode_ok_line(request_id, &resp), false),
-                    Err(err) => (encode_err_line(request_id, err), false),
-                },
-                Err(err) => (encode_err_line(request_id, err), false),
-            },
-            "observe" => match parse_payload::<ObserveRequest>(params) {
-                Ok(req) => match self.engine.observe(&req) {
-                    Ok(resp) => (encode_ok_line(request_id, &resp), false),
-                    Err(err) => (encode_err_line(request_id, err), false),
-                },
-                Err(err) => (encode_err_line(request_id, err), false),
-            },
-            "act" => match parse_payload::<ActRequest>(params) {
-                Ok(req) => (encode_ok_line(request_id, &self.engine.act(&req)), false),
-                Err(err) => (encode_err_line(request_id, err), false),
-            },
-            "preview" => match parse_payload::<PreviewRequest>(params) {
-                Ok(req) => match self.engine.preview(&req) {
-                    Ok(img) => (encode_ok_line(request_id, &img), false),
-                    Err(err) => (encode_err_line(request_id, err), false),
-                },
-                Err(err) => (encode_err_line(request_id, err), false),
-            },
-            "foreground" => match parse_payload::<ForegroundRequest>(params) {
-                Ok(req) => match self.engine.foreground(&req) {
-                    Ok(resp) => (encode_ok_line(request_id, &resp), false),
-                    Err(err) => (encode_err_line(request_id, err), false),
-                },
-                Err(err) => (encode_err_line(request_id, err), false),
-            },
-            "end_foreground" => match parse_or_default::<EndForegroundRequest>(params) {
-                Ok(req) => match self.engine.end_foreground(&req) {
-                    Ok(resp) => (encode_ok_line(request_id, &resp), false),
-                    Err(err) => (encode_err_line(request_id, err), false),
-                },
-                Err(err) => (encode_err_line(request_id, err), false),
-            },
-            "update_permissions" => match parse_payload::<UpdatePermissionsRequest>(params) {
-                Ok(req) => {
+            "status" => (sink.ok(&self.engine.status()), false),
+            "displays" => (sink.result(self.engine.list_displays()), false),
+            "apps" => (sink.result(self.engine.list_apps()), false),
+            "windows" => (sink.result(parse_or_default::<WindowsRequest>(params).and_then(|req| self.engine.list_windows(&req))), false),
+            "start" => (sink.result(parse_payload::<StartRequest>(params).and_then(|req| self.engine.start(&req))), false),
+            "stop" => (sink.result(parse_payload::<StopRequest>(params).and_then(|req| self.engine.stop(&req))), false),
+            "keepalive" => (sink.result(parse_payload::<KeepaliveRequest>(params).and_then(|req| self.engine.keepalive(&req))), false),
+            "observe" => (sink.result(parse_payload::<ObserveRequest>(params).and_then(|req| self.engine.observe(&req))), false),
+            "act" => (sink.result(parse_payload::<ActRequest>(params).map(|req| self.engine.act(&req))), false),
+            "preview" => (sink.result(parse_payload::<PreviewRequest>(params).and_then(|req| self.engine.preview(&req))), false),
+            "foreground" => (sink.result(parse_payload::<ForegroundRequest>(params).and_then(|req| self.engine.foreground(&req))), false),
+            "end_foreground" => (sink.result(parse_or_default::<EndForegroundRequest>(params).and_then(|req| self.engine.end_foreground(&req))), false),
+            "update_permissions" => (
+                sink.result(parse_payload::<UpdatePermissionsRequest>(params).map(|req| {
                     let revoked_leases = self
                         .engine
                         .update_permission_fingerprint(req.session_id.as_deref(), &req.permission_fingerprint);
@@ -305,19 +144,16 @@ impl NdjsonServer {
                             self.engine.reset_all_user_stops();
                         }
                     }
-                    (encode_ok_line(request_id, &UpdatePermissionsResponse { revoked_leases }), false)
-                }
-                Err(err) => (encode_err_line(request_id, err), false),
-            },
+                    UpdatePermissionsResponse { revoked_leases }
+                })),
+                false,
+            ),
             unknown => (
-                encode_err_frame(
-                    request_id,
-                    ProtocolError {
-                        code: "unknown_method".to_string(),
-                        message: format!("unknown RPC method \"{unknown}\""),
-                        refusal: None,
-                    },
-                ),
+                sink.protocol_err(ProtocolError {
+                    code: "unknown_method".to_string(),
+                    message: format!("unknown RPC method \"{unknown}\""),
+                    refusal: None,
+                }),
                 false,
             ),
         }
@@ -975,6 +811,47 @@ fn encode_ok_line<T: Serialize>(request_id: &str, value: &T) -> Vec<u8> {
 fn encode_err_frame(request_id: &str, error: ProtocolError) -> Vec<u8> {
     let frame = ErrResultFrame { frame_type: "result", request_id, ok: false, error };
     encode_json_line(&frame).unwrap_or_else(|_| FALLBACK_SERIALIZE_ERR_LINE.to_vec())
+}
+
+trait ReplySink {
+    type Out;
+    fn ok<T: Serialize>(&self, value: &T) -> Self::Out;
+    fn err(&self, err: DriverError) -> Self::Out;
+    fn protocol_err(&self, error: ProtocolError) -> Self::Out;
+    fn result<T: Serialize>(&self, res: Result<T, DriverError>) -> Self::Out {
+        match res {
+            Ok(v) => self.ok(&v),
+            Err(err) => self.err(err),
+        }
+    }
+}
+
+struct ValueSink(String);
+impl ReplySink for ValueSink {
+    type Out = ServerMessage;
+    fn ok<T: Serialize>(&self, value: &T) -> ServerMessage {
+        ok_result(self.0.clone(), value)
+    }
+    fn err(&self, err: DriverError) -> ServerMessage {
+        err_result(self.0.clone(), err)
+    }
+    fn protocol_err(&self, error: ProtocolError) -> ServerMessage {
+        ServerMessage::Result { request_id: self.0.clone(), ok: false, result: None, error: Some(error) }
+    }
+}
+
+struct BytesSink<'a>(&'a str);
+impl ReplySink for BytesSink<'_> {
+    type Out = Vec<u8>;
+    fn ok<T: Serialize>(&self, value: &T) -> Vec<u8> {
+        encode_ok_line(self.0, value)
+    }
+    fn err(&self, err: DriverError) -> Vec<u8> {
+        encode_err_line(self.0, err)
+    }
+    fn protocol_err(&self, error: ProtocolError) -> Vec<u8> {
+        encode_err_frame(self.0, error)
+    }
 }
 
 fn encode_err_line(request_id: &str, err: DriverError) -> Vec<u8> {

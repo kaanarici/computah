@@ -14,7 +14,6 @@ pub mod atspi;
 pub mod capture;
 pub mod identity;
 pub mod input;
-pub mod png;
 pub mod window;
 mod x11;
 mod xlib;

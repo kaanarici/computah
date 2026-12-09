@@ -8,6 +8,12 @@ import {
   shouldDisclaimHelper,
 } from '../features/computer-use/supervisor.ts';
 import { createComputerMcpServer } from './computer-use-mcp.ts';
+import {
+  applyInstallConfig,
+  isInstallClient,
+  renderInstallInstructions,
+  type InstallClient,
+} from './install-client.ts';
 
 type CliArgs = {
   readonly transport: 'stdio' | 'http';
@@ -16,6 +22,8 @@ type CliArgs = {
   readonly printManifest: boolean;
   readonly doctor: boolean;
   readonly json?: boolean;
+  readonly installClient?: InstallClient;
+  readonly applyInstall?: boolean;
 };
 
 function parseAllowedAppsEnv(): readonly string[] | undefined {
@@ -44,11 +52,21 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
   let printManifest = false;
   let doctor = false;
   let json = false;
+  let installClient: InstallClient | undefined;
+  let applyInstall = false;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     if (arg === 'doctor' && i === 0) {
       doctor = true;
+    } else if (arg === 'install' && i === 0) {
+      const target = argv[++i];
+      if (!target || !isInstallClient(target)) {
+        throw new Error('install requires one of: claude, codex, cursor, opencode');
+      }
+      installClient = target;
+    } else if (arg === '--apply') {
+      applyInstall = true;
     } else if (arg === 'mcp' && i === 0) {
       continue;
     } else if (arg === '--stdio') {
@@ -105,6 +123,8 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
     printManifest,
     doctor,
     ...(json ? { json: true } : {}),
+    ...(installClient !== undefined ? { installClient } : {}),
+    ...(applyInstall ? { applyInstall: true } : {}),
   };
 }
 
@@ -214,6 +234,17 @@ async function runDoctor(helperPathOverride: string | undefined, asJson: boolean
 
 async function main() {
   const args = parseCliArgs(process.argv.slice(2));
+  if (args.installClient) {
+    const out = args.applyInstall
+      ? applyInstallConfig(args.installClient, {
+          ...(args.allowedApps ? { allowedApps: args.allowedApps } : {}),
+        })
+      : renderInstallInstructions(args.installClient, {
+          ...(args.allowedApps ? { allowedApps: args.allowedApps } : {}),
+        });
+    process.stdout.write(`${out}\n`);
+    return;
+  }
   if (args.doctor) {
     await runDoctor(args.helperPath, args.json === true);
     return;

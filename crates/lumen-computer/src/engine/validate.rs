@@ -26,6 +26,7 @@ pub(super) fn validate_action_targets<'a>(
     snapshot: &'a SnapshotRecord,
     kind: &ActionKind,
     mode: DeliveryMode,
+    has_top_left_traffic_lights: bool,
 ) -> Result<ResolvedTargets<'a>, LeaseViolation> {
     let mut out = ResolvedTargets::default();
     match kind {
@@ -38,10 +39,10 @@ pub(super) fn validate_action_targets<'a>(
                     return Err(LeaseViolation::new(RefusalCode::InvalidAction, err));
                 }
             }
-            resolve_target(guard, snapshot, target, mode, &mut out)?;
+            resolve_target(guard, snapshot, target, mode, has_top_left_traffic_lights, &mut out)?;
         }
         ActionKind::Hover { target } | ActionKind::Scroll { target, .. } => {
-            resolve_target(guard, snapshot, target, mode, &mut out)?;
+            resolve_target(guard, snapshot, target, mode, has_top_left_traffic_lights, &mut out)?;
         }
         ActionKind::SetValue { target, .. } => {
             let el = guard.validate_element(snapshot, target.element_id, &target.element_token)?;
@@ -144,9 +145,9 @@ pub(super) fn validate_action_targets<'a>(
             }
         }
         ActionKind::Drag { from, to } => {
-            resolve_target(guard, snapshot, from, mode, &mut out)?;
+            resolve_target(guard, snapshot, from, mode, has_top_left_traffic_lights, &mut out)?;
             let mut dest = ResolvedTargets::default();
-            resolve_target(guard, snapshot, to, mode, &mut dest)?;
+            resolve_target(guard, snapshot, to, mode, has_top_left_traffic_lights, &mut dest)?;
             out.secondary_element = dest.element;
             out.secondary_point = dest.point;
         }
@@ -160,6 +161,7 @@ fn resolve_target<'a>(
     snapshot: &'a SnapshotRecord,
     target: &ActionTarget,
     mode: DeliveryMode,
+    has_top_left_traffic_lights: bool,
     out: &mut ResolvedTargets<'a>,
 ) -> Result<(), LeaseViolation> {
     match target {
@@ -181,7 +183,8 @@ fn resolve_target<'a>(
             // In background mode, block only the macOS traffic-light close/minimize/zoom region
             // (`x < 78 && y < 28`) so browser/Electron tabs and unified toolbars remain clickable
             // while background clicks never accidentally hit window chrome controls.
-            if mode == DeliveryMode::Background
+            if has_top_left_traffic_lights
+                && mode == DeliveryMode::Background
                 && mapped.0 - snapshot.window_bounds.x < 78.0
                 && mapped.1 - snapshot.window_bounds.y < 28.0
                 && snapshot.window_bounds.height > 80.0

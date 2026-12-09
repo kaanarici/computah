@@ -1,0 +1,73 @@
+name: Release Binaries
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-native:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+            bin: lumen-computer
+            asset: lumen-computer-darwin-arm64.tar.gz
+          - os: macos-13
+            target: x86_64-apple-darwin
+            bin: lumen-computer
+            asset: lumen-computer-darwin-x64.tar.gz
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            bin: lumen-computer
+            asset: lumen-computer-linux-x64.tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: lumen-computer.exe
+            asset: lumen-computer-win32-x64.zip
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }} --bin lumen-computer
+      - name: Package Unix archive
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p dist-assets
+          tar -czf dist-assets/${{ matrix.asset }} -C target/${{ matrix.target }}/release ${{ matrix.bin }}
+          shasum -a 256 dist-assets/${{ matrix.asset }} > dist-assets/${{ matrix.asset }}.sha256
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-assets | Out-Null
+          Compress-Archive -Path target/${{ matrix.target }}/release/${{ matrix.bin }} -DestinationPath dist-assets/${{ matrix.asset }} -Force
+          (Get-FileHash dist-assets/${{ matrix.asset }} -Algorithm SHA256).Hash + "  ${{ matrix.asset }}" | Set-Content dist-assets/${{ matrix.asset }}.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist-assets/*
+
+  publish-release:
+    needs: build-native
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

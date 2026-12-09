@@ -2,6 +2,7 @@
 
 pub mod foreground_lease;
 pub mod planner;
+pub mod png;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
