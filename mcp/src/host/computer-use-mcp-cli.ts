@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { realpathSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Effect } from 'effect';
 import {
@@ -10,6 +10,7 @@ import {
 import { createComputerMcpServer } from './computer-use-mcp.ts';
 import {
   applyInstallConfig,
+  applyUninstallConfig,
   isInstallClient,
   renderInstallInstructions,
   type InstallClient,
@@ -21,11 +22,18 @@ type CliArgs = {
   readonly deniedApps?: readonly string[];
   readonly scrubCards?: boolean;
   readonly helperPath?: string;
+  readonly helperArgs?: readonly string[];
+  readonly httpPort?: number;
+  readonly tokenFile?: string;
   readonly printManifest: boolean;
   readonly doctor: boolean;
   readonly json?: boolean;
   readonly installClient?: InstallClient;
+  readonly uninstallClient?: InstallClient;
   readonly applyInstall?: boolean;
+  readonly evalCode?: string;
+  readonly evalFile?: string;
+  readonly evalStdin?: boolean;
 };
 
 function parseAppListEnv(envName: string): readonly string[] | undefined {
@@ -54,11 +62,20 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
   let allApps = false;
   let scrubCards = process.env.COMPUTAH_SCRUB_CARDS === '1';
   let helperPath: string | undefined = process.env.COMPUTAH_BIN?.trim() || undefined;
+  let helperArgs: string[] | undefined;
+  let httpPort: number | undefined;
+  let tokenFile: string | undefined;
+  let helperSsh: string | undefined;
+  let remoteBin = 'computah';
   let printManifest = false;
   let doctor = false;
   let json = false;
   let installClient: InstallClient | undefined;
+  let uninstallClient: InstallClient | undefined;
   let applyInstall = false;
+  let evalCode: string | undefined;
+  let evalFile: string | undefined;
+  let evalStdin = false;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -67,9 +84,26 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
     } else if (arg === 'install' && i === 0) {
       const target = argv[++i];
       if (!target || !isInstallClient(target)) {
-        throw new Error('install requires one of: claude, codex, cursor, opencode');
+        throw new Error('install requires one of: claude, claude-desktop, codex, cursor, opencode, antigravity');
       }
       installClient = target;
+    } else if (arg === 'uninstall' && i === 0) {
+      const target = argv[++i];
+      if (!target || !isInstallClient(target)) {
+        throw new Error('uninstall requires one of: claude, claude-desktop, codex, cursor, opencode, antigravity');
+      }
+      uninstallClient = target;
+    } else if (arg === 'eval' && i === 0) {
+      const next = argv[i + 1];
+      if (next && !next.startsWith('-')) {
+        evalCode = argv[++i];
+      } else if (!next) {
+        evalStdin = true;
+      }
+    } else if (arg === '--file' || arg === '-f') {
+      const val = argv[++i];
+      if (!val || !val.trim()) throw new Error('--file requires a script file path');
+      evalFile = val.trim();
     } else if (arg === '--apply') {
       applyInstall = true;
     } else if (arg === 'mcp' && i === 0) {
@@ -100,6 +134,25 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
       const val = argv[++i];
       if (!val || !val.trim()) throw new Error('--helper requires a path to computah');
       helperPath = val.trim();
+    } else if (arg === '--helper-ssh') {
+      const val = argv[++i];
+      if (!val || !val.trim()) throw new Error('--helper-ssh requires a destination (e.g. user@host)');
+      helperSsh = val.trim();
+    } else if (arg === '--remote-bin') {
+      const val = argv[++i];
+      if (!val || !val.trim()) throw new Error('--remote-bin requires a remote binary path');
+      remoteBin = val.trim();
+    } else if (arg === '--port') {
+      const val = argv[++i];
+      const parsed = val ? Number(val) : Number.NaN;
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+        throw new Error(`Invalid --port: ${val ?? '(missing)'} (expected 1..65535)`);
+      }
+      httpPort = parsed;
+    } else if (arg === '--token-file') {
+      const val = argv[++i];
+      if (!val || !val.trim()) throw new Error('--token-file requires a file path');
+      tokenFile = val.trim();
     } else if (arg === '--print-manifest') {
       printManifest = true;
     } else if (arg === '--doctor') {
@@ -109,7 +162,7 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
     } else if (arg === '--help' || arg === '-h') {
       process.stderr.write(
         [
-          'Usage: computah [mcp|doctor|install <client>] [options]',
+          'Usage: computah [mcp|doctor|eval <code>|install <client>|uninstall <client>] [options]',
           '',
           'Options:',
           '  --app <name|bundleId>   Allow a specific app (repeatable)',
@@ -117,10 +170,16 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
           '  --all-apps              Allow all non-blocked apps',
           '  --scrub-cards           Redact Luhn payment card numbers and pause screenshots',
           '  --transport stdio|http  MCP transport (default: stdio)',
+          '  --port <1..65535>       Loopback port for --http (127.0.0.1 only; pair with tailscale serve or ssh -L)',
+          '  --token-file <path>     Read Bearer token for --http from a file instead of generating a random one',
           '  --helper <path>         Path to native computah binary',
+          '  --helper-ssh <u@host>   Drive a remote Linux/VM host over SSH stdio (`ssh -T -o BatchMode=yes`)',
+          '  --remote-bin <path>     Remote computah binary path for --helper-ssh (default: computah)',
           '  --doctor, doctor        Check binary, permissions, displays, and live read',
-          '  install <client>        Print MCP config (claude, codex, cursor, opencode); add --apply to write',
-          '  --json                  Machine-readable JSON output for doctor',
+          '  eval <code> | -f <file> Run a one-shot QuickJS script against the `computer` API',
+          '  install <client>        Print MCP config (claude, claude-desktop, codex, cursor, opencode, antigravity); --apply to write',
+          '  uninstall <client>      Remove computah MCP config from a client',
+          '  --json                  Machine-readable JSON output for doctor/eval',
           '  --print-manifest        Print deterministic MCP manifest JSON',
         ].join('\n') + '\n',
       );
@@ -130,6 +189,10 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
     }
   }
 
+  if (helperSsh) {
+    helperPath = 'ssh';
+    helperArgs = ['-T', '-o', 'BatchMode=yes', helperSsh, remoteBin];
+  }
   const allowedApps = allApps ? undefined : hasAppFlag ? apps : parseAppListEnv('COMPUTAH_ALLOWED_APPS');
   const deniedApps = hasDenyFlag ? denied : parseAppListEnv('COMPUTAH_DENY_APPS');
   return {
@@ -138,11 +201,18 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
     ...(deniedApps !== undefined ? { deniedApps } : {}),
     ...(scrubCards ? { scrubCards: true } : {}),
     ...(helperPath !== undefined ? { helperPath } : {}),
+    ...(helperArgs !== undefined ? { helperArgs } : {}),
+    ...(httpPort !== undefined ? { httpPort } : {}),
+    ...(tokenFile !== undefined ? { tokenFile } : {}),
     printManifest,
     doctor,
     ...(json ? { json: true } : {}),
     ...(installClient !== undefined ? { installClient } : {}),
+    ...(uninstallClient !== undefined ? { uninstallClient } : {}),
     ...(applyInstall ? { applyInstall: true } : {}),
+    ...(evalCode !== undefined ? { evalCode } : {}),
+    ...(evalFile !== undefined ? { evalFile } : {}),
+    ...(evalStdin ? { evalStdin: true } : {}),
   };
 }
 
@@ -187,7 +257,7 @@ function formatDoctorHuman(report: Record<string, unknown>, missing: readonly st
   return `${lines.join('\n')}\n`;
 }
 
-async function runDoctor(helperPathOverride: string | undefined, asJson: boolean): Promise<void> {
+export async function runDoctor(helperPathOverride: string | undefined, asJson: boolean): Promise<void> {
   const binaryPath = helperPathOverride ?? resolveInstalledHelperPathSync();
   const report: Record<string, unknown> = {
     platform: process.platform,
@@ -252,6 +322,10 @@ async function runDoctor(helperPathOverride: string | undefined, asJson: boolean
 
 async function main() {
   const args = parseCliArgs(process.argv.slice(2));
+  if (args.uninstallClient) {
+    process.stdout.write(`${applyUninstallConfig(args.uninstallClient)}\n`);
+    return;
+  }
   if (args.installClient) {
     const out = args.applyInstall
       ? applyInstallConfig(args.installClient, {
@@ -267,11 +341,43 @@ async function main() {
     await runDoctor(args.helperPath, args.json === true);
     return;
   }
+  if (args.evalCode !== undefined || args.evalFile !== undefined || args.evalStdin) {
+    const code =
+      args.evalFile !== undefined
+        ? readFileSync(args.evalFile, 'utf8')
+        : args.evalCode !== undefined
+          ? args.evalCode
+          : readFileSync(0, 'utf8');
+    if (!code.trim()) {
+      throw new Error('eval requires JavaScript code as an argument, via --file, or on stdin');
+    }
+    const server = await createComputerMcpServer({
+      ...(args.allowedApps !== undefined ? { allowedApps: args.allowedApps } : {}),
+      ...(args.deniedApps !== undefined ? { deniedApps: args.deniedApps } : {}),
+      ...(args.scrubCards ? { scrubCards: true } : {}),
+      ...(args.helperPath !== undefined ? { helperPath: args.helperPath } : {}),
+      ...(args.helperArgs !== undefined ? { helperArgs: args.helperArgs } : {}),
+    });
+    try {
+      const result = await server.target.engine.runTool(1, 'repl', { code });
+      const text = result.text ?? '';
+      if (args.json) {
+        process.stdout.write(`${JSON.stringify({ ok: !result.isError, text, images: result.images?.length ?? 0 }, null, 2)}\n`);
+      } else if (text) {
+        process.stdout.write(`${text.endsWith('\n') ? text : `${text}\n`}`);
+      }
+      if (result.isError) process.exitCode = 1;
+    } finally {
+      await server.close();
+    }
+    return;
+  }
   const server = await createComputerMcpServer({
     ...(args.allowedApps !== undefined ? { allowedApps: args.allowedApps } : {}),
     ...(args.deniedApps !== undefined ? { deniedApps: args.deniedApps } : {}),
     ...(args.scrubCards ? { scrubCards: true } : {}),
     ...(args.helperPath !== undefined ? { helperPath: args.helperPath } : {}),
+    ...(args.helperArgs !== undefined ? { helperArgs: args.helperArgs } : {}),
   });
 
   const abort = new AbortController();
@@ -319,10 +425,17 @@ async function main() {
       await server.serveStdio({ signal: abort.signal });
       return;
     }
+    const httpToken = args.tokenFile ? readFileSync(args.tokenFile, 'utf8').trim() : undefined;
+    if (args.tokenFile && !httpToken) {
+      throw new Error(`--token-file ${args.tokenFile} is empty`);
+    }
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
-          const served = yield* server.serveHttp();
+          const served = yield* server.serveHttp({
+            ...(args.httpPort !== undefined ? { port: args.httpPort } : {}),
+            ...(httpToken !== undefined ? { token: httpToken } : {}),
+          });
           process.stdout.write(`${JSON.stringify({ url: served.url, token: served.token })}\n`);
           yield* Effect.callback<void>((resume) => {
             if (abort.signal.aborted) return resume(Effect.void);

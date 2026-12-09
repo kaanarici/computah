@@ -200,9 +200,15 @@ const authorized = (req: IncomingMessage, token: string) => {
   return given.length === want.length && timingSafeEqual(given, want);
 };
 
-export const serveHttp = (target: Target) =>
+export type HttpOptions = {
+  readonly port?: number;
+  readonly token?: string;
+};
+
+export const serveHttp = (target: Target, options: HttpOptions = {}) =>
   Effect.gen(function* () {
-    const token = randomBytes(24).toString('base64url');
+    const token = options.token?.trim() || randomBytes(24).toString('base64url');
+    const port = options.port ?? 0;
     const sessions = new Set<string>();
     let closing = false;
     const server = yield* Effect.acquireRelease(
@@ -249,7 +255,7 @@ export const serveHttp = (target: Target) =>
           );
         });
         s.once('error', (cause) => resume(Effect.fail(new ListenError({ cause }))));
-        s.listen(0, '127.0.0.1', () => resume(Effect.succeed(s)));
+        s.listen(port, '127.0.0.1', () => resume(Effect.succeed(s)));
       }),
       (s) =>
         Effect.callback<void>((resume) => {

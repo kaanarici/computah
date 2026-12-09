@@ -5,6 +5,7 @@ import {
   McpToolError,
   serveHttp,
   serveStdio,
+  type HttpOptions,
   type McpEngine,
   type StdioOptions,
   type Target,
@@ -355,10 +356,11 @@ function createReplRunner(engine: ComputerEngine) {
   return { run, close };
 }
 
-type ComputerMcpOptions = {
+export type ComputerMcpOptions = {
   readonly driver?: Layer.Layer<Driver>;
   readonly supervisor?: HelperSupervisor;
   readonly helperPath?: string;
+  readonly helperArgs?: readonly string[];
   readonly allowedApps?: readonly string[];
   readonly deniedApps?: readonly string[];
   readonly scrubCards?: boolean;
@@ -366,7 +368,7 @@ type ComputerMcpOptions = {
   readonly now?: () => number;
 };
 
-type ComputerMcpServer = {
+export type ComputerMcpServer = {
   readonly target: Target;
   readonly allowedApps: readonly string[] | undefined;
   readonly manifest: () => Promise<{
@@ -378,7 +380,7 @@ type ComputerMcpServer = {
     }[];
   }>;
   readonly serveStdio: (opts?: StdioOptions) => Promise<void>;
-  readonly serveHttp: () => ReturnType<typeof serveHttp>;
+  readonly serveHttp: (opts?: HttpOptions) => ReturnType<typeof serveHttp>;
   readonly close: () => Promise<void>;
 };
 
@@ -400,7 +402,10 @@ export async function createComputerMcpServer(options: ComputerMcpOptions = {}):
   } else {
     const binary = options.helperPath ?? resolveInstalledHelperPathSync();
     if (binary) {
-      ownedSupervisor ??= new HelperSupervisor({ command: binary });
+      ownedSupervisor ??= new HelperSupervisor({
+        command: binary,
+        ...(options.helperArgs ? { args: options.helperArgs } : {}),
+      });
       baseDriver = makeHelperDriver(ownedSupervisor);
     } else {
       baseDriver = NoDriver;
@@ -446,7 +451,7 @@ export async function createComputerMcpServer(options: ComputerMcpOptions = {}):
       tools: toolSpecs.map((t) => ({ name: t.name, description: t.description, inputSchema: t.parameters })),
     }),
     serveStdio: (opts) => serveStdio(target, opts),
-    serveHttp: () => serveHttp(target),
+    serveHttp: (opts) => serveHttp(target, opts),
     close: () =>
       (closing ??= (async () => {
         try {

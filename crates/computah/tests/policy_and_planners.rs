@@ -260,3 +260,15 @@ fn punctuation_key_chords_normalize_and_are_permitted() {
     assert_eq!(normalize_key_chord("ctrl+grave").as_deref(), Ok("ctrl+`"));
     assert!(refused_key_chord("cmd+,").is_none());
 }
+
+#[test]
+fn linux_screen_reader_flag_avoids_launching_orca_on_gnome_family_unless_opted_in() {
+    use computah::platform::planner::should_enable_linux_screen_reader;
+
+    for de in ["GNOME", "ubuntu:GNOME", "COSMIC", "X-Cinnamon", "MATE", "pop:GNOME"] {
+        assert!(!should_enable_linux_screen_reader(Some(de), false), "{de} must not auto-launch Orca");
+        assert!(should_enable_linux_screen_reader(Some(de), true), "{de} honors explicit opt-in");
+    }
+    assert!(should_enable_linux_screen_reader(Some("XFCE"), false));
+    assert!(should_enable_linux_screen_reader(None, false));
+}

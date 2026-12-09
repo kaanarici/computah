@@ -16,12 +16,16 @@ use super::validate::resolve_app;
 const LAUNCH_WAIT: Duration = Duration::from_secs(12);
 const LAUNCH_POLL: Duration = Duration::from_millis(150);
 
-/// Reverse-DNS bundle ID shape; also keeps the argument from ever reading as an `open` flag.
+/// Launchable cross-OS app identifier shape: reverse-DNS bundle ID (`com.apple.TextEdit`),
+/// Windows executable name (`notepad.exe`), or Windows AUMID (`Microsoft.WindowsNotepad_8wekyb3d8bbwe!App`).
+/// Rejects leading flags (`-`), whitespace, path traversal, and shell metacharacters.
 fn is_launchable_bundle_id(id: &str) -> bool {
-    id.len() <= 255
+    !id.is_empty()
+        && id.len() <= 255
         && id.contains('.')
+        && !id.contains("..")
         && id.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '!'))
 }
 
 impl ComputerEngine {

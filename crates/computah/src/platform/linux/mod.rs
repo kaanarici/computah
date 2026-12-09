@@ -353,13 +353,18 @@ impl Drop for LinuxDriver {
         {
             holder.stop();
         }
+        self.dbus.restore_a11y_status();
     }
 }
 
 impl LinuxDriver {
     #[must_use]
     pub fn new(env: &StartupEnv) -> Self {
-        let dbus = DbusPool::new(env.linux.at_spi_bus_address.clone());
+        let allow_screen_reader = crate::platform::planner::should_enable_linux_screen_reader(
+            env.linux.xdg_current_desktop.as_deref(),
+            env.linux.enable_screen_reader,
+        );
+        let dbus = DbusPool::new(env.linux.at_spi_bus_address.clone(), allow_screen_reader);
         let mut snap = env.linux.clone();
         let portals = probe_desktop_portals(&dbus);
         snap.has_remote_desktop_portal = portals.remote_desktop_version.is_some();
@@ -698,7 +703,7 @@ impl LinuxDriver {
         let editable = matches!(ctx.kind, ActionKind::TypeText { .. });
         // Prefer semantic AT-SPI2 EditableText.InsertText for targeted editable TypeText (zero keymap
         // mutation, full Unicode fidelity); fall back cleanly to XTest if unavailable or control keys.
-        if let (ActionKind::TypeText { text, target: Some(_) }, Some((conn, r))) = (ctx.kind, semantic)
+        if let (ActionKind::TypeText { text, target: Some(_), .. }, Some((conn, r))) = (ctx.kind, semantic)
             && r.supports_editable
         {
             let element_id = ctx.resolved_element.map_or(0, |e| e.element_id);
@@ -732,7 +737,7 @@ impl LinuxDriver {
                 ActionEffect::refused(RefusalCode::BackgroundUnavailable, "X11 display connection unavailable")
             });
         // Typed text into a known editable element is confirmed by reading its contents back.
-        if let (ActionKind::TypeText { text, target: Some(_) }, Some((conn, r)), ActionEffect::Unverifiable { .. }) =
+        if let (ActionKind::TypeText { text, target: Some(_), .. }, Some((conn, r)), ActionEffect::Unverifiable { .. }) =
             (ctx.kind, semantic, &effect)
             && r.supports_editable
             && let Some(observed) = input::read_text(conn, &r.obj).filter(|o| o.contains(text.as_str()))
@@ -975,6 +980,14 @@ impl SurfaceDriver for LinuxDriver {
             .env_remove("DESKTOP_STARTUP_ID");
         if let Some(display) = self.x_display.as_deref() {
             cmd.env("DISPLAY", display);
+            if self.started_as_xvfb {
+                // Keep GTK/Qt/Electron apps pinned inside Xvfb even when the host has an active
+                // Wayland session (`trycua/cua#9339`).
+                cmd.env_remove("WAYLAND_DISPLAY")
+                    .env("GDK_BACKEND", "x11")
+                    .env("QT_QPA_PLATFORM", "xcb")
+                    .env("ELECTRON_OZONE_PLATFORM_HINT", "x11");
+            }
         }
         let mut child = cmd
             .spawn()
@@ -1407,7 +1420,7 @@ impl SurfaceDriver for LinuxDriver {
             }
             _ => None,
         };
-        if let (ActionKind::TypeText { text, target: Some(_) }, Some((conn, r))) = (ctx.kind, semantic)
+        if let (ActionKind::TypeText { text, target: Some(_), .. }, Some((conn, r))) = (ctx.kind, semantic)
             && r.supports_editable
         {
             let element_id = ctx.resolved_element.map_or(0, |e| e.element_id);

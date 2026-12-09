@@ -52,6 +52,7 @@ impl StartupEnv {
         let foreground_lock_path = non_empty("COMPUTAH_FOREGROUND_LOCK").map(PathBuf::from);
         let foreground_lock_wait_ms = non_empty("COMPUTAH_FOREGROUND_WAIT_MS").and_then(|s| s.parse::<u64>().ok());
         let idle_exit_secs = non_empty("COMPUTAH_IDLE_EXIT_SECS").and_then(|s| s.parse::<u64>().ok());
+        let enable_screen_reader = non_empty("COMPUTAH_LINUX_SCREEN_READER").as_deref() == Some("1");
         let home_dir = std::env::var("HOME").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from);
         let xdg_state_home = std::env::var("XDG_STATE_HOME").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from);
         let local_app_data = std::env::var("LOCALAPPDATA").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from);
@@ -72,6 +73,7 @@ impl StartupEnv {
                 xdg_session_type,
                 xdg_current_desktop,
                 at_spi_bus_address,
+                enable_screen_reader,
                 is_xvfb: false,
                 is_weston_headless: false,
                 has_xcomposite: false,

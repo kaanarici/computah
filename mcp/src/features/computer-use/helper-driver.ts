@@ -290,7 +290,14 @@ export function buildActionKind(step: Step, element?: CachedElementRef, secondar
   if (step.verb === 'type') {
     const useKeys =
       step.mode === 'keys' || !elRef || (step.nodeFlags !== undefined && !step.nodeFlags.includes('settable'));
-    if (useKeys) return { action: 'type_text', text: step.value ?? '', ...(elRef ? { target: elRef } : {}) };
+    if (useKeys) {
+      return {
+        action: 'type_text',
+        text: step.value ?? '',
+        ...(elRef ? { target: elRef } : {}),
+        ...(step.newlineMode ? { newline_mode: step.newlineMode } : {}),
+      };
+    }
     return { action: 'set_value', target: elRef, value: step.value ?? '' };
   }
   if (step.verb === 'paste') return { action: 'paste', text: step.value ?? '', ...(elRef ? { target: elRef } : {}) };

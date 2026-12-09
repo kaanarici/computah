@@ -517,11 +517,12 @@ pub(super) fn dispatch_action(
             post_scroll_event(&target, pt, *direction, *amount, last_self_input, ax_element.zip(ctx.resolved_element))
         }
         // Always the verified keyboard path: never a read-modify-write of `AXValue`.
-        ActionKind::TypeText { text, .. } => post_unicode_text(
+        ActionKind::TypeText { text, newline_mode, .. } => post_unicode_text(
             pid,
             window_id,
             win_bounds,
             text,
+            *newline_mode,
             mode,
             last_self_input,
             make_key,
@@ -1059,7 +1060,15 @@ fn fallback_set_value_via_keys(
         } else {
             value
         };
-        let typed = post_unicode_text_acquired(pid, window_id, payload, mode, last_self_input, Some((el, summary)));
+        let typed = post_unicode_text_acquired(
+            pid,
+            window_id,
+            payload,
+            crate::protocol::NewlineMode::Enter,
+            mode,
+            last_self_input,
+            Some((el, summary)),
+        );
         drop(scope);
         if typed.is_confirmed() || typed.refusal_code().is_some() {
             return typed;

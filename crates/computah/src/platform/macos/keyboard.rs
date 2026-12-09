@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::protocol::{DeliveryMode, ElementSummary, Rect};
+use crate::protocol::{DeliveryMode, ElementSummary, NewlineMode, Rect};
 use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode};
 
 use super::ax::copy_ax_string;
@@ -156,7 +156,7 @@ pub(super) fn post_key_pair(
 enum TextSegment {
     Ascii(String),
     Unicode(Vec<u16>),
-    ControlKey(u16),
+    ControlKey(u16, u64),
 }
 
 /// Map a printable ASCII character (`0x20..=0x7E`) to its US-ANSI macOS virtual keycode and
@@ -268,7 +268,7 @@ fn macos_ascii_key(ch: char) -> Option<(u16, u64)> {
 /// Split typed text so `\r\n`, `\r`, `\n` become real Return (`36`) key events, `\t` becomes a
 /// real Tab (`48`) key event, printable ASCII runs use real ANSI virtual keycodes + shift flags,
 /// and non-ASCII characters use Unicode string injection.
-fn split_text_segments(text: &str) -> Vec<TextSegment> {
+fn split_text_segments(text: &str, newline_mode: NewlineMode) -> Vec<TextSegment> {
     let mut out = Vec::new();
     let mut ascii_buf = String::new();
     let mut uni_buf: Vec<u16> = Vec::new();
@@ -280,22 +280,26 @@ fn split_text_segments(text: &str) -> Vec<TextSegment> {
             out.push(TextSegment::Unicode(std::mem::take(uni)));
         }
     };
+    let newline_flags = match newline_mode {
+        NewlineMode::Enter => 0,
+        NewlineMode::ShiftEnter => K_CG_EVENT_FLAG_MASK_SHIFT,
+    };
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
-        let keycode = match ch {
+        let control = match ch {
             '\r' => {
                 if chars.peek() == Some(&'\n') {
                     chars.next();
                 }
-                Some(36u16)
+                Some((36u16, newline_flags))
             }
-            '\n' => Some(36u16),
-            '\t' => Some(48u16),
+            '\n' => Some((36u16, newline_flags)),
+            '\t' => Some((48u16, 0)),
             _ => None,
         };
-        if let Some(kc) = keycode {
+        if let Some((kc, flags)) = control {
             flush(&mut out, &mut ascii_buf, &mut uni_buf);
-            out.push(TextSegment::ControlKey(kc));
+            out.push(TextSegment::ControlKey(kc, flags));
         } else if macos_ascii_key(ch).is_some() {
             if !uni_buf.is_empty() {
                 out.push(TextSegment::Unicode(std::mem::take(&mut uni_buf)));
@@ -330,11 +334,12 @@ pub(super) fn post_unicode_text_acquired(
     pid: u32,
     window_id: u64,
     text: &str,
+    newline_mode: NewlineMode,
     mode: DeliveryMode,
     last_self_input: &Mutex<Option<Instant>>,
     readback_target: Option<(&CfRef, &ElementSummary)>,
 ) -> ActionEffect {
-    let segments = split_text_segments(text);
+    let segments = split_text_segments(text, newline_mode);
     if segments.is_empty() {
         return ActionEffect::suspected_noop("type_text received empty string");
     }
@@ -343,7 +348,7 @@ pub(super) fn post_unicode_text_acquired(
         .map(|s| match s {
             TextSegment::Ascii(a) => u32::try_from(a.len()).unwrap_or(u32::MAX),
             TextSegment::Unicode(u) => u32::try_from(u.len()).unwrap_or(u32::MAX),
-            TextSegment::ControlKey(_) => 1,
+            TextSegment::ControlKey(_, _) => 1,
         })
         .fold(0u32, u32::saturating_add);
     let target_el = readback_target.map(|(el, _)| el);
@@ -389,10 +394,10 @@ pub(super) fn post_unicode_text_acquired(
                     delivered = delivered.saturating_add(u32::try_from(chunk.len()).unwrap_or(0));
                 }
             }
-            TextSegment::ControlKey(keycode) => {
+            TextSegment::ControlKey(keycode, flags) => {
                 let check_target = if should_pin_chunk_target(navigated, delivered) { target_el } else { None };
                 let posted = recheck_keyboard_recipient(pid, window_id, background, check_target)
-                    .and_then(|()| post_key_pair(pid, window_id, mode, *keycode, 0, None));
+                    .and_then(|()| post_key_pair(pid, window_id, mode, *keycode, *flags, None));
                 if let Err(eff) = posted {
                     stopped = Some(eff);
                     break 'outer;
@@ -452,6 +457,7 @@ pub(super) fn post_unicode_text(
     window_id: u64,
     win_bounds: Rect,
     text: &str,
+    newline_mode: NewlineMode,
     mode: DeliveryMode,
     last_self_input: &Mutex<Option<Instant>>,
     make_key: &MakeKeyState,
@@ -467,7 +473,7 @@ pub(super) fn post_unicode_text(
             Ok(t) => t,
             Err(eff) => return eff,
         };
-    post_unicode_text_acquired(pid, window_id, text, mode, last_self_input, readback_target)
+    post_unicode_text_acquired(pid, window_id, text, newline_mode, mode, last_self_input, readback_target)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -664,18 +670,27 @@ mod tests {
 
     #[test]
     fn text_segments_split_ascii_unicode_and_control_keys() {
-        let segs = split_text_segments("a\nb\r\nc\td—é");
+        let segs = split_text_segments("a\nb\r\nc\td—é", crate::protocol::NewlineMode::Enter);
         assert_eq!(
             segs,
             vec![
                 TextSegment::Ascii("a".to_string()),
-                TextSegment::ControlKey(36),
+                TextSegment::ControlKey(36, 0),
                 TextSegment::Ascii("b".to_string()),
-                TextSegment::ControlKey(36),
+                TextSegment::ControlKey(36, 0),
                 TextSegment::Ascii("c".to_string()),
-                TextSegment::ControlKey(48),
+                TextSegment::ControlKey(48, 0),
                 TextSegment::Ascii("d".to_string()),
                 TextSegment::Unicode("—é".encode_utf16().collect()),
+            ]
+        );
+        let shift_segs = split_text_segments("x\ny", crate::protocol::NewlineMode::ShiftEnter);
+        assert_eq!(
+            shift_segs,
+            vec![
+                TextSegment::Ascii("x".to_string()),
+                TextSegment::ControlKey(36, super::K_CG_EVENT_FLAG_MASK_SHIFT),
+                TextSegment::Ascii("y".to_string()),
             ]
         );
     }

@@ -497,12 +497,32 @@ pub struct LinuxEnvSnapshot {
     pub xdg_session_type: Option<String>,
     pub xdg_current_desktop: Option<String>,
     pub at_spi_bus_address: Option<String>,
+    pub enable_screen_reader: bool,
     pub is_xvfb: bool,
     pub is_weston_headless: bool,
     pub has_xcomposite: bool,
     pub has_libei: bool,
     pub has_remote_desktop_portal: bool,
     pub has_screencast_portal: bool,
+}
+
+/// Decide whether setting `org.a11y.Status.ScreenReaderEnabled = true` is safe on this desktop.
+///
+/// On GNOME, Ubuntu, COSMIC, Cinnamon, and MATE, flipping `ScreenReaderEnabled` immediately
+/// auto-launches the Orca screen reader aloud and persists the setting in dconf (`trycua/cua#7600`).
+/// Only enable it on those desktops when explicitly opted in (`COMPUTAH_LINUX_SCREEN_READER=1`).
+#[must_use]
+pub fn should_enable_linux_screen_reader(xdg_current_desktop: Option<&str>, explicit_opt_in: bool) -> bool {
+    if explicit_opt_in {
+        return true;
+    }
+    let Some(raw) = xdg_current_desktop else {
+        return true;
+    };
+    let lower = raw.to_ascii_lowercase();
+    !["gnome", "ubuntu", "cosmic", "cinnamon", "mate"]
+        .iter()
+        .any(|de| lower.split(':').any(|part| part.trim().contains(de)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

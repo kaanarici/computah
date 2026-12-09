@@ -943,7 +943,14 @@ Gtk.main()
             .map_err(|e| format!("foreground: {e:?}"))?;
         let text = "Hi Computah é€";
         let eff =
-            s.act(DeliveryMode::Foreground, ActionKind::TypeText { text: text.into(), target: Some(target(&entry)) })?;
+            s.act(
+                DeliveryMode::Foreground,
+                ActionKind::TypeText {
+                    text: text.into(),
+                    target: Some(target(&entry)),
+                    newline_mode: computah::protocol::NewlineMode::Enter,
+                },
+            )?;
         assert!(
             matches!(&eff, ActionEffect::Confirmed { evidence }
             if matches!(evidence.first(), Some(ReadbackEvidence::ValueReadback { observed_value, .. }) if observed_value.contains(text))),

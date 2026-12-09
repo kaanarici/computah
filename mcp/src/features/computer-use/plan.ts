@@ -191,6 +191,7 @@ function buildStepObject(
     ...(s.clicks !== undefined ? { clicks: s.clicks } : {}),
     ...(s.modifiers !== undefined && s.modifiers.length > 0 ? { modifiers: s.modifiers } : {}),
     ...(s.mode !== undefined ? { mode: s.mode } : {}),
+    ...(s.newlineMode !== undefined ? { newlineMode: s.newlineMode } : {}),
     ...(s.selectionMode !== undefined ? { selectionMode: s.selectionMode } : {}),
     ...(s.prefix !== undefined ? { prefix: s.prefix } : {}),
     ...(s.suffix !== undefined ? { suffix: s.suffix } : {}),

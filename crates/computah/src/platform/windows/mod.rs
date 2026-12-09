@@ -23,15 +23,16 @@ use std::thread::{self, JoinHandle};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
 use windows::Win32::System::Threading::{
-    GetCurrentThreadId, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW,
+    CreateProcessW, GetCurrentThreadId, GetProcessTimes, OpenProcess, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, STARTF_USESHOWWINDOW,
+    STARTUPINFOW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, EnumWindows, GW_OWNER, GetForegroundWindow, GetMessageW, GetWindow, GetWindowTextW,
     GetWindowThreadProcessId, HC_ACTION, HHOOK, IsIconic, IsWindowVisible, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
-    PM_NOREMOVE, PeekMessageW, PostQuitMessage, PostThreadMessageW, SetForegroundWindow, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN,
+    PM_NOREMOVE, PeekMessageW, PostQuitMessage, PostThreadMessageW, SW_SHOWNOACTIVATE, SetForegroundWindow,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN,
 };
 use windows::core::{BOOL, HRESULT, PCWSTR, PWSTR};
 
@@ -652,6 +653,66 @@ impl SurfaceDriver for WindowsDriver {
     fn window_bounds(&self, pid: u32, window_id: u64) -> Result<Option<Rect>, DriverError> {
         let _physical_pixels = window::PhysicalPixels::enter()?;
         Ok(window::verified_hwnd(window_id, pid).ok().and_then(window::bounds))
+    }
+
+    fn launch_app_background(
+        &self,
+        bundle_id: &str,
+        deadline: std::time::Instant,
+        shutting_down: &AtomicBool,
+    ) -> Result<(), DriverError> {
+        desktop::require_unlocked()?;
+        if shutting_down.load(Ordering::Acquire) {
+            return Err(DriverError::refused(
+                RefusalCode::LeaseRevoked,
+                "helper is shutting down; cancelled background launch",
+            ));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(DriverError::new(format!("launch deadline already elapsed before starting {bundle_id}")));
+        }
+        let cmdline = if bundle_id.contains('!') {
+            format!("explorer.exe shell:AppsFolder\\{bundle_id}")
+        } else {
+            bundle_id.to_string()
+        };
+        let mut wide: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+        let si = STARTUPINFOW {
+            cb: u32::try_from(std::mem::size_of::<STARTUPINFOW>()).unwrap_or(0),
+            dwFlags: STARTF_USESHOWWINDOW,
+            wShowWindow: u16::try_from(SW_SHOWNOACTIVATE.0).unwrap_or(4),
+            ..Default::default()
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+        // SAFETY: `wide` is a mutable NUL-terminated UTF-16 command line buffer owned for the
+        // duration of `CreateProcessW`, and handles in `pi` are closed immediately on success.
+        let res = unsafe {
+            CreateProcessW(
+                PCWSTR::null(),
+                Some(PWSTR(wide.as_mut_ptr())),
+                None,
+                None,
+                false,
+                PROCESS_CREATION_FLAGS(0),
+                None,
+                PCWSTR::null(),
+                &si,
+                &mut pi,
+            )
+        };
+        if let Err(err) = res {
+            return Err(DriverError::new(format!("CreateProcessW({cmdline}) failed: {err}")));
+        }
+        // SAFETY: Both handles were freshly created by `CreateProcessW`.
+        unsafe {
+            if !pi.hThread.is_invalid() {
+                drop(CloseHandle(pi.hThread));
+            }
+            if !pi.hProcess.is_invalid() {
+                drop(CloseHandle(pi.hProcess));
+            }
+        }
+        Ok(())
     }
 
     fn verify_app_identity(&self, app: &AppInfo) -> Result<(), RefusalCode> {

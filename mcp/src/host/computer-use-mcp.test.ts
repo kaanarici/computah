@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { request } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -10,8 +13,10 @@ import { Effect, Layer } from 'effect';
 import { handle } from '../domain/agent-mcp.ts';
 import { Driver, DriverError, type AppInfo, type Shot, type Step, type Tree } from '../features/computer-use/driver.ts';
 import { HelperSupervisor } from '../features/computer-use/supervisor.ts';
+import { createComputah } from '../index.ts';
 import { parseCliArgs } from './computer-use-mcp-cli.ts';
 import { COMPUTER_MCP_INSTRUCTIONS, createComputerMcpServer, matchesAllowedApp } from './computer-use-mcp.ts';
+import { applyInstallConfig, applyUninstallConfig } from './install-client.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -1145,4 +1150,135 @@ test('REPL exposes structured readNodes/find, preserves store() writes when a la
   const recovered = await runRepl(`return load("checkpoint");`);
   assert.equal(recovered.isError, false, recovered.text);
   assert.deepEqual(JSON.parse(recovered.text), { tab: 'Summary', done: true });
+});
+
+test('install and uninstall cleanly round-trip across cursor, opencode, codex, antigravity, and claude-desktop without disturbing other servers', () => {
+  const home = mkdtempSync(join(tmpdir(), 'computah-install-test-'));
+  try {
+    // Pre-populate existing user entries in cursor + codex to ensure we never clobber them.
+    mkdirSync(join(home, '.cursor'), { recursive: true });
+    writeFileSync(
+      join(home, '.cursor', 'mcp.json'),
+      JSON.stringify({ mcpServers: { other: { command: 'node', args: ['other.js'] } } }, null, 2),
+    );
+    mkdirSync(join(home, '.codex'), { recursive: true });
+    writeFileSync(
+      join(home, '.codex', 'config.toml'),
+      '[mcp_servers.other]\ncommand = "node"\nargs = ["other.js"]\n',
+    );
+
+    for (const client of ['cursor', 'opencode', 'codex', 'antigravity', 'claude-desktop'] as const) {
+      const msg = applyInstallConfig(client, { homeDir: home, entryPath: '/tmp/computah-cli.js', allowedApps: ['Notes'] });
+      assert.match(msg, /Updated|Appended/);
+      const rmMsg = applyUninstallConfig(client, { homeDir: home });
+      assert.match(rmMsg, /Removed/);
+    }
+
+    const cursorAfter = JSON.parse(readFileSync(join(home, '.cursor', 'mcp.json'), 'utf8'));
+    assert.deepEqual(cursorAfter.mcpServers, { other: { command: 'node', args: ['other.js'] } });
+    const codexAfter = readFileSync(join(home, '.codex', 'config.toml'), 'utf8');
+    assert.match(codexAfter, /\[mcp_servers\.other\]/);
+    assert.doesNotMatch(codexAfter, /\[mcp_servers\.computah\]/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('parseCliArgs handles eval, uninstall, --deny-app, --scrub-cards, and createComputah SDK eval()', async () => {
+  const evalArgs = parseCliArgs(['eval', 'return 42;', '--json', '--deny-app', 'Mail', '--scrub-cards']);
+  assert.equal(evalArgs.evalCode, 'return 42;');
+  assert.equal(evalArgs.json, true);
+  assert.deepEqual(evalArgs.deniedApps, ['Mail']);
+  assert.equal(evalArgs.scrubCards, true);
+
+  const uninstallArgs = parseCliArgs(['uninstall', 'antigravity']);
+  assert.equal(uninstallArgs.uninstallClient, 'antigravity');
+
+  const remoteArgs = parseCliArgs([
+    '--http',
+    '--port',
+    '4318',
+    '--token-file',
+    '/tmp/tok',
+    '--helper-ssh',
+    'user@box',
+    '--remote-bin',
+    '/opt/computah',
+  ]);
+  assert.equal(remoteArgs.transport, 'http');
+  assert.equal(remoteArgs.httpPort, 4318);
+  assert.equal(remoteArgs.tokenFile, '/tmp/tok');
+  assert.equal(remoteArgs.helperPath, 'ssh');
+  assert.deepEqual(remoteArgs.helperArgs, ['-T', '-o', 'BatchMode=yes', 'user@box', '/opt/computah']);
+
+  const cu = await createComputah({
+    driver: makeFakeDriver({
+      apps: [{ id: 'com.demo.app', name: 'DemoApp', signer: 'Apple', running: true }],
+      tree: { title: 'Demo', nodes: [] },
+      shot: { data: '', mimeType: 'image/png', width: 1, height: 1 },
+    }),
+  });
+  try {
+    const res = await cu.eval('return await computer.listApps();');
+    assert.equal(res.ok, true, res.text);
+    assert.match(res.text, /DemoApp/);
+  } finally {
+    await cu.close();
+  }
+});
+
+test('setFrame({ displayId }) resolves target display visibleBounds (including negative origins)', async () => {
+  const seenBounds: { x: number; y: number; width: number; height: number }[] = [];
+  const cu = await createComputah({
+    driver: Layer.succeed(Driver, {
+      kind: 'memory',
+      permissions: () => Effect.succeed({ accessibility: 'granted', screen: 'granted' }),
+      displays: () =>
+        Effect.succeed([
+          {
+            id: 1,
+            bounds: { x: 0, y: 0, width: 1800, height: 1169 },
+            visibleBounds: { x: 0, y: 39, width: 1800, height: 1130 },
+            scale: 2,
+            isMain: true,
+          },
+          {
+            id: 5,
+            bounds: { x: 843, y: -1440, width: 2560, height: 1440 },
+            visibleBounds: { x: 843, y: -1440, width: 2560, height: 1440 },
+            scale: 1,
+            isMain: false,
+          },
+        ]),
+      apps: () => Effect.succeed([{ id: 'com.demo.app', name: 'DemoApp', signer: 'Apple', running: true }]),
+      windows: () => Effect.succeed([{ id: 7, title: 'Doc', focused: true, minimized: false }]),
+      open: () => Effect.void,
+      read: () => Effect.succeed({ title: 'Doc', windowId: 7, nodes: [] }),
+      act: (_app, step) =>
+        Effect.sync(() => {
+          if (step.verb === 'set_frame' && step.bounds) seenBounds.push(step.bounds);
+          return {
+            effect: 'confirmed' as const,
+            evidence: { kind: 'window_state_changed' as const, detail: 'frame_updated' },
+          };
+        }),
+      screenshot: () => Effect.succeed({ data: '', mimeType: 'image/png', width: 1, height: 1 }),
+    }),
+  });
+  try {
+    const res = await cu.eval(`
+      const app = computer.getApp("DemoApp");
+      await app.readNodes();
+      await app.setFrame({ displayId: 5, x: 40, y: 60, width: 1000, height: 700 });
+      await app.setFrame({ displayId: 5, width: 1000, height: 700 });
+      return "ok";
+    `);
+    assert.equal(res.ok, true, res.text);
+    assert.deepEqual(seenBounds, [
+      { x: 883, y: -1380, width: 1000, height: 700 },
+      { x: 1623, y: -1070, width: 1000, height: 700 },
+    ]);
+  } finally {
+    await cu.close();
+  }
 });

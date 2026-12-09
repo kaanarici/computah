@@ -6,7 +6,7 @@ Agents read accessibility trees, click/type/scroll/select text, move windows acr
 
 ## Quickstart (Install from Repo)
 
-Requires **Node.js 24+** and **Rust 1.89+** (prebuilt release binaries are configured in `.github/workflows/release.yml`).
+Requires **Node.js 20+** and **Rust 1.89+** (prebuilt release binaries are configured in `.github/workflows/release.yml`).
 
 ```bash
 git clone https://github.com/kaanarici/computah.git && cd computah
@@ -24,17 +24,24 @@ On macOS, `doctor` checks Accessibility, Screen Recording, Input Monitoring (opt
 
 ### Connect your agent client
 
-Print or apply client config with `install`:
+Print, apply, or cleanly remove client config with `install` / `uninstall`:
 
 ```bash
-# Claude Code (one-liner)
+# Claude Code, Claude Desktop, Codex, Cursor, OpenCode, or Antigravity
 node mcp/dist/host/computer-use-mcp-cli.js install claude
-
-# Codex (~/.codex/config.toml), Cursor (~/.cursor/mcp.json), or OpenCode
-node mcp/dist/host/computer-use-mcp-cli.js install codex
+node mcp/dist/host/computer-use-mcp-cli.js install codex --apply
 node mcp/dist/host/computer-use-mcp-cli.js install cursor --apply
-node mcp/dist/host/computer-use-mcp-cli.js install opencode --apply
+node mcp/dist/host/computer-use-mcp-cli.js install antigravity --apply
+node mcp/dist/host/computer-use-mcp-cli.js uninstall cursor
 ```
+
+Run a one-shot script from the terminal without MCP setup:
+
+```bash
+node mcp/dist/host/computer-use-mcp-cli.js eval 'return await computer.listDisplays();' --json
+```
+
+Embed directly from **Node/TypeScript** (`import { createComputah } from "computah-driver"`) or **Python** (zero-dependency client in [sdk/python](sdk/python/README.md)).
 
 Scope a session to specific apps with repeatable `--app`, block additional apps with `--deny-app` (or `COMPUTAH_DENY_APPS`), or enable optional payment-card screenshot scrubbing with `--scrub-cards` (`COMPUTAH_SCRUB_CARDS=1`):
 
@@ -43,7 +50,7 @@ node mcp/dist/host/computer-use-mcp-cli.js --app Notes --app Calculator
 node mcp/dist/host/computer-use-mcp-cli.js --deny-app "System Settings" --scrub-cards
 ```
 
-Give your agent [SKILL.md](SKILL.md) as its operating guide.
+Give your agent [SKILL.md](SKILL.md) as its operating guide. For multi-monitor `displayId` placement, remote SSH/Tailscale driving, and isolated desktops, see [docs/remote-and-spaces.md](docs/remote-and-spaces.md).
 
 ## How It Works
 

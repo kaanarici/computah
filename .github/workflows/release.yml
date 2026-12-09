@@ -21,7 +21,7 @@ jobs:
             target: aarch64-apple-darwin
             bin: computah
             asset: computah-darwin-arm64.tar.gz
-          - os: macos-13
+          - os: macos-14
             target: x86_64-apple-darwin
             bin: computah
             asset: computah-darwin-x64.tar.gz
@@ -29,10 +29,18 @@ jobs:
             target: x86_64-unknown-linux-gnu
             bin: computah
             asset: computah-linux-x64.tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            bin: computah
+            asset: computah-linux-arm64.tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             bin: computah.exe
             asset: computah-win32-x64.zip
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            bin: computah.exe
+            asset: computah-win32-arm64.zip
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -40,19 +48,32 @@ jobs:
           targets: ${{ matrix.target }}
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }} --bin computah
+      - name: Smoke-test native binary
+        if: matrix.target != 'x86_64-apple-darwin'
+        shell: bash
+        run: |
+          ./target/${{ matrix.target }}/release/${{ matrix.bin }} --self-test | grep -q '"protocol_version"'
       - name: Package Unix archive
         if: runner.os != 'Windows'
         run: |
           mkdir -p dist-assets
           tar -czf dist-assets/${{ matrix.asset }} -C target/${{ matrix.target }}/release ${{ matrix.bin }}
-          shasum -a 256 dist-assets/${{ matrix.asset }} > dist-assets/${{ matrix.asset }}.sha256
+          (
+            cd dist-assets
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
+            else
+              shasum -a 256 "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
+            fi
+          )
       - name: Package Windows archive
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist-assets | Out-Null
           Compress-Archive -Path target/${{ matrix.target }}/release/${{ matrix.bin }} -DestinationPath dist-assets/${{ matrix.asset }} -Force
-          (Get-FileHash dist-assets/${{ matrix.asset }} -Algorithm SHA256).Hash + "  ${{ matrix.asset }}" | Set-Content dist-assets/${{ matrix.asset }}.sha256
+          $hash = (Get-FileHash dist-assets/${{ matrix.asset }} -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  ${{ matrix.asset }}" | Set-Content -NoNewline -Path dist-assets/${{ matrix.asset }}.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
@@ -61,12 +82,18 @@ jobs:
   publish-release:
     needs: build-native
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
+      - name: Generate combined SHA256SUMS.txt
+        run: |
+          (
+            cd artifacts
+            sha256sum computah-*.tar.gz computah-*.zip > SHA256SUMS.txt
+          )
       - uses: softprops/action-gh-release@v2
         with:
           files: artifacts/*

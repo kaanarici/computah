@@ -603,6 +603,14 @@ pub enum TextSelectionMode {
     After,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NewlineMode {
+    #[default]
+    Enter,
+    ShiftEnter,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum ActionKind {
@@ -630,6 +638,8 @@ pub enum ActionKind {
         text: String,
         #[serde(default)]
         target: Option<ElementTarget>,
+        #[serde(default)]
+        newline_mode: NewlineMode,
     },
     Paste {
         text: String,

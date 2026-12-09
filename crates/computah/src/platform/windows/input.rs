@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::driver::ActionContext;
 use crate::lease::WINDOW_MOVED_TOLERANCE_PT;
 use crate::platform::planner::{drag_duration_secs, smootherstep};
-use crate::protocol::{ActionKind, DeliveryMode, MouseButton, Rect, ScrollDirection};
+use crate::protocol::{ActionKind, DeliveryMode, MouseButton, NewlineMode, Rect, ScrollDirection};
 use crate::receipt::{ActionEffect, RefusalCode};
 
 use super::contract::{absolute_axis, chord_to_vk, cursor_within_tolerance, refused_windows_chord};
@@ -298,6 +298,7 @@ fn require_idle(keys: &[VIRTUAL_KEY]) -> Delivery {
 fn type_text(
     session: &mut Session<'_, '_>,
     text: &str,
+    newline_mode: NewlineMode,
     mut focus: IUIAutomationElement,
     primary: Option<&IUIAutomationElement>,
     verify_focus: impl Fn(Option<&IUIAutomationElement>) -> Delivery<IUIAutomationElement>,
@@ -312,10 +313,10 @@ fn type_text(
                 if chars.peek() == Some(&'\n') {
                     chars.next();
                 }
-                Some(VK_RETURN)
+                Some((VK_RETURN, newline_mode == NewlineMode::ShiftEnter))
             }
-            '\n' => Some(VK_RETURN),
-            '\t' => Some(VK_TAB),
+            '\n' => Some((VK_RETURN, newline_mode == NewlineMode::ShiftEnter)),
+            '\t' => Some((VK_TAB, false)),
             _ => None,
         };
         if !units.is_empty() && (control.is_some() || units.len() + scalar.len_utf16() > UTF16_CHUNK) {
@@ -324,12 +325,21 @@ fn type_text(
             session.unicode(&units, &mut events)?;
             units.clear();
         }
-        if let Some(vk) = control {
+        if let Some((vk, with_shift)) = control {
             verify_focus(Some(&focus))?;
-            require_idle(&[vk])?;
-            session.press(Held::Key(vk))?;
-            session.delivered += 1;
-            session.release()?;
+            if with_shift {
+                require_idle(&[VK_SHIFT, vk])?;
+                session.press(Held::Key(VK_SHIFT))?;
+                session.press(Held::Key(vk))?;
+                session.delivered += 1;
+                session.release()?;
+                session.release()?;
+            } else {
+                require_idle(&[vk])?;
+                session.press(Held::Key(vk))?;
+                session.delivered += 1;
+                session.release()?;
+            }
             focus = verify_focus(primary)?;
         } else {
             units.extend_from_slice(scalar.encode_utf16(&mut [0; 2]));
@@ -484,12 +494,12 @@ pub(super) fn foreground(
                 }
                 session.delivered += 1;
             }
-            ActionKind::TypeText { text, .. } => {
+            ActionKind::TypeText { text, newline_mode, .. } => {
                 if text.is_empty() {
                     return Ok(ActionEffect::suspected_noop("empty text payload"));
                 }
                 let focus = focus_target(&session)?;
-                type_text(&mut session, text, focus, primary, verify_focus)?;
+                type_text(&mut session, text, *newline_mode, focus, primary, verify_focus)?;
             }
             ActionKind::Paste { text, .. } => {
                 if text.is_empty() {

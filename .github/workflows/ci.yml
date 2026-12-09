@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   macos:
     runs-on: macos-latest
@@ -16,20 +20,25 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - name: Rust clippy & tests
+      - name: Rust clippy, tests & release build
         run: |
           cargo clippy --all-targets -- -D warnings
           cargo test
           cargo build --release
-      - name: MCP typecheck & tests
+      - name: MCP typecheck, build & tests
         working-directory: mcp
         run: |
           npm ci
           npm run typecheck
+          npm run build
           npm test
+      - name: Python SDK tests
+        working-directory: sdk/python
+        run: |
+          COMPUTAH_HELPER_BIN=../../target/release/computah python3 -m unittest discover -v
 
   linux:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -41,7 +50,7 @@ jobs:
       - name: Install Xvfb, AT-SPI2, and GTK3 test dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq xvfb dbus-x11 at-spi2-core python3-gi gir1.2-gtk-3.0 openbox x11-utils
+          sudo apt-get install -y -qq xvfb dbus-x11 at-spi2-core libatk-adaptor python3-gi gir1.2-gtk-3.0 openbox x11-utils
       - name: Rust clippy, tests & release build
         run: |
           cargo clippy --all-targets -- -D warnings
@@ -54,9 +63,26 @@ jobs:
             export DISPLAY=:99
             export GTK_MODULES=gail:atk-bridge
             export NO_AT_BRIDGE=0
+            export GDK_BACKEND=x11
+            unset WAYLAND_DISPLAY
+            cleanup() {
+              status=$?
+              if [ "$status" -ne 0 ]; then
+                for f in /tmp/xvfb.log /tmp/openbox.log /tmp/atspi.log /tmp/gtk.log; do
+                  echo "=== $f ==="
+                  cat "$f" 2>/dev/null || true
+                done
+              fi
+              kill ${APP_PID:-} ${OB_PID:-} ${XVFB_PID:-} 2>/dev/null || true
+              exit "$status"
+            }
+            trap cleanup EXIT
             Xvfb :99 -screen 0 1440x900x24 -ac +extension Composite +extension RANDR >/tmp/xvfb.log 2>&1 &
             XVFB_PID=$!
-            sleep 1
+            for _ in $(seq 1 30); do
+              if xdpyinfo -display :99 >/dev/null 2>&1; then break; fi
+              sleep 0.2
+            done
             openbox >/tmp/openbox.log 2>&1 &
             OB_PID=$!
             if [ -x /usr/libexec/at-spi-bus-launcher ]; then
@@ -64,39 +90,26 @@ jobs:
             elif [ -x /usr/lib/at-spi2-core/at-spi-bus-launcher ]; then
               /usr/lib/at-spi2-core/at-spi-bus-launcher --launch-immediately >/tmp/atspi.log 2>&1 &
             fi
-            sleep 1
-            python3 -c "
-          import gi
-          gi.require_version(\"Gtk\", \"3.0\")
-          from gi.repository import Gtk
-          w = Gtk.Window(title=\"CI GTK Test\")
-          w.set_default_size(640, 420)
-          b = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-          l = Gtk.Label(label=\"Clicks: 0\")
-          btn = Gtk.Button(label=\"Increment Counter\")
-          c = [0]
-          def on_click(_):
-              c[0] += 1
-              l.set_text(f\"Clicks: {c[0]}\")
-          btn.connect(\"clicked\", on_click)
-          b.pack_start(l, False, False, 0)
-          b.pack_start(btn, False, False, 0)
-          w.add(b)
-          w.connect(\"destroy\", Gtk.main_quit)
-          w.show_all()
-          Gtk.main()
-          " >/tmp/gtk.log 2>&1 &
+            sleep 0.5
+            /usr/bin/python3 tests/e2e/linux-gtk-app.py >/tmp/gtk.log 2>&1 &
             APP_PID=$!
-            sleep 2
+            for _ in $(seq 1 40); do
+              if xprop -root _NET_CLIENT_LIST 2>/dev/null | grep -q "0x"; then break; fi
+              sleep 0.25
+            done
             APP_PID=$APP_PID node tests/e2e/linux-live.mjs
-            kill $APP_PID $OB_PID $XVFB_PID 2>/dev/null || true
           '
-      - name: MCP typecheck & tests
+      - name: MCP typecheck, build & tests
         working-directory: mcp
         run: |
           npm ci
           npm run typecheck
+          npm run build
           npm test
+      - name: Python SDK tests
+        working-directory: sdk/python
+        run: |
+          COMPUTAH_HELPER_BIN=../../target/release/computah python3 -m unittest discover -v
 
   windows:
     runs-on: windows-latest
@@ -123,9 +136,16 @@ jobs:
           } finally {
             Stop-Process -Id $np.Id -Force -ErrorAction SilentlyContinue
           }
-      - name: MCP typecheck & tests
+      - name: MCP typecheck, build & tests
         working-directory: mcp
         run: |
           npm ci
           npm run typecheck
+          npm run build
           npm test
+      - name: Python SDK tests
+        working-directory: sdk/python
+        shell: pwsh
+        run: |
+          $env:COMPUTAH_HELPER_BIN = (Resolve-Path ..\..\target\release\computah.exe).Path
+          python -m unittest discover -v

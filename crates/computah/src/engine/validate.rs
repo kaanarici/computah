@@ -111,7 +111,7 @@ pub(super) fn validate_action_targets<'a>(
             check_element_security(el, mode)?;
             out.element = Some(el);
         }
-        ActionKind::TypeText { text, target } => {
+        ActionKind::TypeText { text, target, .. } => {
             if text.len() > 4096 {
                 return Err(LeaseViolation::new(
                     RefusalCode::InvalidAction,
