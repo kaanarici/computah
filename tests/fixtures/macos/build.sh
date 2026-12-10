@@ -3,7 +3,7 @@
 set -eu
 cd "$(dirname "$0")"
 mkdir -p build
-swiftc -O -o build/fixture Fixture.swift
+swiftc -O -target "$(uname -m)-apple-macos13" -o build/fixture Fixture.swift
 for name in ComputahFixture ComputahCover; do
   app="build/$name.app/Contents"
   mkdir -p "$app/MacOS"
