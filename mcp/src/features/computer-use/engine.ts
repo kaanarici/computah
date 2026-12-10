@@ -57,6 +57,7 @@ type EngineRuntime = {
   readonly appMetaById: Map<string, AppInfo>;
   readonly windowTitles: Map<string, string>;
   readonly bareWindows: Set<string>;
+  readonly bareApps: Set<string>;
   readonly sessionPrefix: string;
   appsCache?: { readonly at: number; readonly apps: readonly AppInfo[] };
   lastSelectedText?: { readonly appId: string; readonly nodeId: string };
@@ -222,8 +223,9 @@ export function isBareWindowTree(tree: Tree): boolean {
     }
     if (
       (roleLower === 'axstatictext' || roleLower === 'static_text' || roleLower === 'text') &&
-      titleTrimmed !== '' &&
-      (labelTrimmed === titleTrimmed || (labelTrimmed === '' && valueTrimmed === titleTrimmed))
+      ((labelTrimmed === '' && valueTrimmed === '') ||
+        (titleTrimmed !== '' &&
+          (labelTrimmed === titleTrimmed || (labelTrimmed === '' && valueTrimmed === titleTrimmed))))
     ) {
       continue;
     }
@@ -315,10 +317,11 @@ function evictStaleWindowReads(rt: EngineRuntime, appId: string, wid: WindowId |
 }
 
 function rememberBareWindow(rt: EngineRuntime, appId: string, tree: Tree): void {
-  if (tree.windowId === undefined) return;
+  if (tree.windowId === undefined || tree.traversalComplete === false) return;
   const key = windowTitleKey(appId, tree.windowId);
   if (isBareWindowTree(tree)) {
     rt.bareWindows.add(key);
+    rt.bareApps.add(normalizeAppId(appId));
   } else {
     rt.bareWindows.delete(key);
   }
@@ -816,6 +819,7 @@ export function createComputerEngine(
     appMetaById: new Map(),
     windowTitles: new Map(),
     bareWindows: new Set(),
+    bareApps: new Set(),
     sessionPrefix: `standalone:${randomBytes(4).toString('hex')}`,
     activeForeground: null,
     readSeq: 0,
@@ -1076,8 +1080,9 @@ export function createComputerEngine(
         if (p.action === 'screenshot') {
           const targetRead = latestWindowReadForApp(rt.reads, app.id, p.windowId);
           const knownBare =
-            targetRead?.windowId !== undefined &&
-            rt.bareWindows.has(windowTitleKey(app.id, targetRead.windowId));
+            (targetRead?.windowId !== undefined &&
+              rt.bareWindows.has(windowTitleKey(app.id, targetRead.windowId))) ||
+            rt.bareApps.has(normalizeAppId(app.id));
           let shotMeta: CallMeta = {
             ...meta,
             ...(p.ocr === true || (p.ocr !== false && knownBare) ? { includeOcr: true } : {}),

@@ -396,9 +396,7 @@ export function buildActionKind(step: Step, element?: CachedElementRef, secondar
       if (step.nodeFlags?.includes('settable')) return { action: 'set_value', target: elRef, value: step.value };
       return { action: 'select_option', target: elRef, value: step.value };
     }
-    if (step.nodeSecondaryActions?.includes('AXShowMenu')) {
-      return { action: 'select_option', target: elRef, value: '' };
-    }
+    return { action: 'select_option', target: elRef, value: '' };
   }
   return {
     action: 'click',

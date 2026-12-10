@@ -265,10 +265,9 @@ export function recordRead(
     prevWindowRead &&
     sameWindowId(prevWindowRead.windowId, t.windowId) &&
     windowGeometry(prevWindowRead) &&
-    (!snapshotPin ||
-      !prevWindowRead.snapshotPin ||
-      (prevWindowRead.snapshotPin.leaseId === snapshotPin.leaseId &&
-        prevWindowRead.snapshotPin.generation === snapshotPin.generation)) &&
+    (!snapshotPin || !prevWindowRead.snapshotPin || prevWindowRead.snapshotPin.leaseId === snapshotPin.leaseId) &&
+    (t.scaleX === undefined || prevWindowRead.nativeScaleX === undefined || Math.abs(prevWindowRead.nativeScaleX - t.scaleX) < 0.01) &&
+    (t.scaleY === undefined || prevWindowRead.nativeScaleY === undefined || Math.abs(prevWindowRead.nativeScaleY - t.scaleY) < 0.01) &&
     t.bounds !== undefined &&
     boundsWithinTolerance(prevWindowRead.bounds, t.bounds, 1.0)
       ? {

@@ -36,6 +36,24 @@ export type PlanContext = {
 };
 
 const POINT_VERBS = new Set(['click', 'hover', 'scroll', 'drag']);
+const SELECTABLE_OPTION_ROLES = new Set([
+  'menu_item',
+  'menu item',
+  'menuitem',
+  'axmenuitem',
+  'radio_menu_item',
+  'radio menu item',
+  'check_menu_item',
+  'check menu item',
+  'list_item',
+  'list item',
+  'listitem',
+  'option',
+]);
+
+function isSelectableOptionRole(role: string | undefined): boolean {
+  return role !== undefined && SELECTABLE_OPTION_ROLES.has(role.trim().toLowerCase());
+}
 
 function verbLine(s: StepArgs, app: AppInfo, n?: Node, toN?: Node): string {
   const target = describeTarget(n, s.point, app);
@@ -76,6 +94,7 @@ function validateStepFields(s: StepArgs, node?: Node): Refusal | undefined {
   if (node) {
     const allowed =
       node.verbs.includes(s.action) ||
+      (s.action === 'select' && node.verbs.includes('click') && isSelectableOptionRole(node.role)) ||
       (s.action === 'type' && s.mode === 'keys' && node.verbs.includes('press')) ||
       (s.action === 'paste' && node.verbs.includes('type')) ||
       (s.action === 'select_text' && node.verbs.includes('type')) ||
@@ -122,10 +141,17 @@ function buildStepObject(
   snapshotPin: SnapshotPin | undefined,
 ): Step {
   const val = stepValue(s);
+  const directOptionClick =
+    s.action === 'select' &&
+    node !== undefined &&
+    !node.verbs.includes('select') &&
+    node.verbs.includes('click') &&
+    isSelectableOptionRole(node.role) &&
+    !(val && val.trim().length > 0);
   return {
-    verb: s.action,
+    verb: directOptionClick ? 'click' : s.action,
     ...(node ? { node: node.id } : {}),
-    ...(val !== undefined ? { value: val } : {}),
+    ...(!directOptionClick && val !== undefined ? { value: val } : {}),
     ...(s.button !== undefined ? { button: s.button } : {}),
     ...(s.clicks !== undefined ? { clicks: s.clicks } : {}),
     ...(s.modifiers !== undefined && s.modifiers.length > 0 ? { modifiers: s.modifiers } : {}),

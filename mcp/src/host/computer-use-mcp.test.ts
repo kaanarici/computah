@@ -2619,3 +2619,134 @@ test('bare windows surface calibrated OCR, app.ocr()/app.zoom()/find() OCR fallb
     await cu.close();
   }
 });
+
+test('untitled bare dialogs get OCR, calibration survives generation bumps, and select() works on menu items & empty combo boxes', async () => {
+  let gen = 1;
+  const recordedSteps: { readonly verb: string; readonly node?: string; readonly value?: string }[] = [];
+  const driver = Layer.succeed(Driver, {
+    kind: 'memory',
+    permissions: () => Effect.succeed({ accessibility: 'granted', screen: 'granted' }),
+    apps: () =>
+      Effect.succeed([
+        { id: 'org.example.dialog', name: 'DialogApp', signer: 'Test', running: true },
+        { id: 'org.example.combo', name: 'ComboApp', signer: 'Test', running: true },
+      ]),
+    windows: (appId) =>
+      Effect.succeed([
+        {
+          id: appId === 'org.example.dialog' ? 77 : 88,
+          title: appId === 'org.example.dialog' ? '' : 'Combo',
+          bounds: { x: 100, y: 100, width: 530, height: 251 },
+          focused: true,
+          minimized: false,
+        },
+      ]),
+    open: () => Effect.void,
+    read: (appId) => {
+      if (appId === 'org.example.dialog') {
+        return Effect.succeed({
+          title: '',
+          windowId: 77,
+          leaseId: 'lease-d',
+          snapshotId: `snap-${gen}`,
+          generation: gen,
+          bounds: { x: 100, y: 100, width: 530, height: 251 },
+          scaleX: 2,
+          scaleY: 2,
+          traversalComplete: true,
+          nodes: [
+            { id: '1', role: 'AXWindow', label: '', depth: 0, verbs: ['click'] },
+            { id: '2', role: 'AXButton', label: '', depth: 1, verbs: ['click'] },
+            { id: '3', role: 'AXStaticText', label: '', depth: 1, verbs: [] },
+          ],
+        });
+      }
+      return Effect.succeed({
+        title: 'Combo',
+        windowId: 88,
+        leaseId: 'lease-c',
+        snapshotId: 'snap-c',
+        generation: 1,
+        bounds: { x: 0, y: 0, width: 400, height: 300 },
+        traversalComplete: true,
+        nodes: [
+          { id: '1', role: 'frame', label: 'Combo', depth: 0, verbs: [] },
+          { id: '2', role: 'combo_box', label: 'Team', depth: 1, verbs: ['select', 'click'] },
+          { id: '3', role: 'menu_item', label: 'Research', depth: 2, verbs: ['click'] },
+        ],
+      });
+    },
+    screenshot: () =>
+      Effect.succeed({
+        data: 'iVBORw0KGgo=',
+        mimeType: 'image/jpeg',
+        width: 530,
+        height: 251,
+        tree: {
+          title: '',
+          windowId: 77,
+          leaseId: 'lease-d',
+          snapshotId: `snap-${gen}`,
+          generation: gen,
+          bounds: { x: 100, y: 100, width: 530, height: 251 },
+          scaleX: 2,
+          scaleY: 2,
+          imageWidth: 530,
+          imageHeight: 251,
+          traversalComplete: true,
+          nodes: [
+            { id: '1', role: 'AXWindow', label: '', depth: 0, verbs: ['click'] },
+            { id: '2', role: 'AXButton', label: '', depth: 1, verbs: ['click'] },
+            { id: '3', role: 'AXStaticText', label: '', depth: 1, verbs: [] },
+          ],
+          ocr: [{ text: 'Save Changes', x: 380, y: 200, width: 100, height: 24, cx: 430, cy: 212, confidence: 0.99 }],
+        },
+      }),
+    act: (_appId, step) => {
+      recordedSteps.push({ verb: step.verb, node: step.node, value: step.value });
+      return Effect.succeed({ effect: 'unverifiable', summary: 'ok' });
+    },
+  });
+
+  const cu = await createComputah({ driver });
+  try {
+    // 1. Untitled bare dialog (empty AXStaticText "") gets automatic OCR
+    const dlgRes = await cu.eval(`
+      const d = computer.getApp("DialogApp");
+      const text = await d.read();
+      if (!text.includes("Save Changes")) throw new Error("expected OCR on untitled bare dialog: " + text);
+      return "ok";
+    `);
+    assert.equal(dlgRes.ok, true, dlgRes.text);
+
+    // 2. Generation bump on same window + identical bounds preserves calibration for coordinate clicks
+    gen = 2;
+    const clickRes = await cu.eval(`
+      const d = computer.getApp("DialogApp");
+      await d.read({ includeScreenshot: false });
+      await d.click({ x: 430, y: 212 });
+      return "ok";
+    `);
+    assert.equal(clickRes.ok, true, clickRes.text);
+
+    // 3. select() on click-only menu_item normalizes empty value to click and non-empty to select
+    const comboRes = await cu.eval(`
+      const c = computer.getApp("ComboApp");
+      await c.read();
+      const [item] = await c.find({ role: "menu_item", label: "Research" });
+      await c.select(item.ref);
+      await c.select(item.ref, "Research");
+      const [box] = await c.find({ role: "combo_box", label: "Team" });
+      await c.select(box.ref, "");
+      return "ok";
+    `);
+    assert.equal(comboRes.ok, true, comboRes.text);
+    assert.deepEqual(recordedSteps.slice(-3), [
+      { verb: 'click', node: '3', value: undefined },
+      { verb: 'select', node: '3', value: 'Research' },
+      { verb: 'select', node: '2', value: '' },
+    ]);
+  } finally {
+    await cu.close();
+  }
+});

@@ -771,7 +771,15 @@ fn capture_window_impl(
     let full_scale_y = bounds_before.height / f64::from(full_out_h.max(1));
 
     let (encode_source, applied_region, ocr_boxes) = if let Some(req_region) = region {
-        let clamped = clamp_screenshot_region(req_region, full_out_w, full_out_h)?;
+        let clamped = clamp_screenshot_region(req_region, full_out_w, full_out_h).map_err(|err| {
+            DriverError::refused(
+                RefusalCode::InvalidCoordinate,
+                format!(
+                    "{} (observed window {window_id}; call screenshot() or listWindows() if a dialog opened)",
+                    err.message
+                ),
+            )
+        })?;
         let rx = f64::from(src_w) / f64::from(full_out_w.max(1));
         let ry = f64::from(src_h) / f64::from(full_out_h.max(1));
         let crop_rect = CGRect {
