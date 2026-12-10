@@ -31,8 +31,8 @@ use super::ax_filters::{
     is_hidden_spinner, is_sharing_indicator, read_secondary_actions, should_read_secondary_actions,
 };
 pub(super) use super::ax_filters::{
-    copy_ax_bool_or_int, copy_ax_checked_state as read_checked_state, copy_ax_element, copy_ax_f64, copy_ax_string,
-    is_attr_settable, read_element_bounds, set_ax_timeout_secs,
+    copy_ax_bool_or_int, copy_ax_checked_state as read_checked_state, copy_ax_element, copy_ax_f64, copy_ax_i64,
+    copy_ax_string, is_attr_settable, read_element_bounds, set_ax_timeout_secs,
 };
 pub(super) use super::ax_security::{check_live_element, check_live_point_target, rebind_stale_ax_element};
 use super::ax_security::{is_blocked_menubar_labels, select_menu_shortcut};
@@ -1417,7 +1417,7 @@ pub(super) fn read_element_text(
     }
 
     let limit = max_chars.clamp(1, MAX_READ_TEXT_CHARS);
-    if let Some(total_raw) = copy_ax_bool_or_int(el, "AXNumberOfCharacters")
+    if let Some(total_raw) = copy_ax_i64(el, "AXNumberOfCharacters")
         && total_raw >= 0
     {
         let total = usize::try_from(total_raw).unwrap_or(usize::MAX);

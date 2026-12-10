@@ -474,6 +474,18 @@ pub(super) fn copy_ax_bool_or_int(el: AXUIElementRef, attr: &str) -> Option<bool
     cf_bool(val.as_ptr()).or_else(|| cf_number_i64(val.as_ptr()).map(|n| n != 0))
 }
 
+pub(super) fn copy_ax_i64(el: AXUIElementRef, attr: &str) -> Option<i64> {
+    let cf_attr = cf_string(attr)?;
+    let mut out: CFTypeRef = ptr::null();
+    // SAFETY: `el` and `cf_attr` are valid live CF objects.
+    let rc = unsafe { AXUIElementCopyAttributeValue(el, cf_attr.as_ptr(), &mut out) };
+    if rc != K_AX_ERROR_SUCCESS {
+        return None;
+    }
+    let val = CfRef::from_owned(out)?;
+    cf_number_i64(val.as_ptr())
+}
+
 pub(super) fn copy_ax_f64(el: AXUIElementRef, attr: &str) -> Option<f64> {
     let cf_attr = cf_string(attr)?;
     let mut out: CFTypeRef = ptr::null();

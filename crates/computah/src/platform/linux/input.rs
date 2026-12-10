@@ -1107,22 +1107,26 @@ fn find_atspi_option_child(
 }
 
 /// Try selecting a matching option directly via `org.a11y.atspi.Selection.SelectChild(index)` on
-/// `container` (or a child `menu`/`list` container such as GTK3 `GtkComboBox` -> `menu` -> `menu item`),
-/// which updates the combo box in background mode without opening a stuck popup menu or stealing focus.
+/// `container` (or on a direct `list`/`list box` child — never on a `menu`/`popup menu` shell,
+/// where `SelectChild` only highlights the unmapped menu item without activating GTK's `"changed"`
+/// signal). For GTK3 `GtkComboBox` (`combo_box` -> `menu` -> `menu_item`), calling `SelectChild`
+/// on the `combo_box` itself updates the active index and emits `"changed"` without opening a popup.
 fn try_select_child_via_selection_iface(
     conn: &Connection,
     container: &Obj,
     want: &str,
     fence: &RevocationFence,
-) -> Result<Option<(Obj, String)>, ActionEffect> {
-    let mut containers = vec![container.clone()];
+) -> Result<Option<(Obj, Obj, String)>, ActionEffect> {
+    let mut pairs: Vec<(Obj, Obj)> = vec![(container.clone(), container.clone())];
     for child in atspi::children(conn, container).into_iter().take(8) {
         let role = atspi::role_name(conn, &child);
-        if matches!(role.as_str(), "menu" | "list" | "list box" | "popup menu") {
-            containers.push(child);
+        if matches!(role.as_str(), "menu" | "popup menu") {
+            pairs.push((child, container.clone()));
+        } else if matches!(role.as_str(), "list" | "list box") {
+            pairs.push((child.clone(), child));
         }
     }
-    for holder in containers {
+    for (holder, sel_target) in pairs {
         let kids = atspi::children(conn, &holder);
         if kids.is_empty() {
             continue;
@@ -1150,9 +1154,9 @@ fn try_select_child_via_selection_iface(
         };
         live_guard(conn, &opt_obj, false)?;
         fence.check()?;
-        let ok = call::<bool>(conn, &holder, "org.a11y.atspi.Selection", "SelectChild", &(idx_i32,)).unwrap_or(false);
+        let ok = call::<bool>(conn, &sel_target, "org.a11y.atspi.Selection", "SelectChild", &(idx_i32,)).unwrap_or(false);
         if ok {
-            return Ok(Some((opt_obj, label)));
+            return Ok(Some((sel_target, opt_obj, label)));
         }
     }
     Ok(None)
@@ -1180,12 +1184,26 @@ pub(super) fn select_option(
     }
     match try_select_child_via_selection_iface(conn, o, want, fence) {
         Err(eff) => return eff,
-        Ok(Some((opt_obj, label))) => {
+        Ok(Some((sel_target, opt_obj, label))) => {
             let deadline = Instant::now() + Duration::from_millis(120);
             loop {
                 let parent_text = read_text(conn, o).or_else(|| atspi::name(conn, o));
-                let opt_selected = atspi::states(conn, &opt_obj).is_some_and(|st| st.has(state::SELECTED));
-                if opt_selected || parent_text.as_deref().is_some_and(|t| t.trim().eq_ignore_ascii_case(&label)) {
+                let selected_child_matches = call::<(String, zbus::zvariant::OwnedObjectPath)>(
+                    conn,
+                    &sel_target,
+                    "org.a11y.atspi.Selection",
+                    "GetSelectedChild",
+                    &(0_i32,),
+                )
+                .map(|(bus, path)| Obj::new(bus, path.to_string()))
+                .and_then(|sel| atspi::name(conn, &sel))
+                .is_some_and(|n| n.trim().eq_ignore_ascii_case(&label));
+                let opt_selected =
+                    sel_target != *o && atspi::states(conn, &opt_obj).is_some_and(|st| st.has(state::SELECTED));
+                if selected_child_matches
+                    || opt_selected
+                    || parent_text.as_deref().is_some_and(|t| t.trim().eq_ignore_ascii_case(&label))
+                {
                     return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
                         element_id,
                         observed_value: label,
