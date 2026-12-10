@@ -38,12 +38,12 @@ fn policy_blocks_sensitive_apps_chords_and_strips_bidi_spoofing() {
     assert!(blocked_app_reason("com.apple.Notes").is_none());
 
     assert_eq!(normalize_key_chord("Super_L + Shift_L + a").ok().as_deref(), Some("shift+cmd+a"));
-    assert!(refused_key_chord("Control+Super_L+q").is_some());
+    assert!(refused_key_chord_for_platform("Control+Super_L+q", PlatformOs::MacOs).is_some());
     assert!(refused_key_chord("Ctrl+Alt+Delete").is_some());
-    assert!(refused_key_chord("Super_L+q").is_none());
-    assert!(refused_key_chord("Alt+F4").is_none());
-    assert!(refused_key_chord("Super_L+k").is_none());
-    assert!(refused_key_chord("Super_L+backspace").is_none());
+    assert!(refused_key_chord_for_platform("Super_L+q", PlatformOs::MacOs).is_none());
+    assert!(refused_key_chord_for_platform("Alt+F4", PlatformOs::Windows).is_none());
+    assert!(refused_key_chord_for_platform("Super_L+k", PlatformOs::MacOs).is_none());
+    assert!(refused_key_chord_for_platform("Super_L+backspace", PlatformOs::MacOs).is_none());
     // Per-OS chord tables: macOS keeps cmd+l for browser address bars; Windows/Linux block win+l/super+l/alt+tab.
     assert!(refused_key_chord_for_platform("cmd+l", PlatformOs::MacOs).is_none());
     assert!(refused_key_chord_for_platform("cmd+tab", PlatformOs::MacOs).is_some());

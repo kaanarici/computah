@@ -72,6 +72,12 @@ fn security_guards_block_apps_passwords_secure_input_lock_chords_and_titlebar() 
     });
     assert_eq!(r_cvv.effect.refusal_code(), Some(RefusalCode::SensitiveField));
 
+    #[cfg(target_os = "macos")]
+    let lock_chord = "Control_L+Super_L+q";
+    #[cfg(target_os = "windows")]
+    let lock_chord = "Win+L";
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let lock_chord = "Super_L+L";
     let r_chord = engine.act(&ActRequest {
         lease_id: lease_id.clone(),
         snapshot_id: obs.snapshot_id.clone(),
@@ -79,7 +85,7 @@ fn security_guards_block_apps_passwords_secure_input_lock_chords_and_titlebar() 
         permission_fingerprint: None,
         delivery_mode: None,
         tool_call_id: None,
-        kind: ActionKind::PressKey { chord: "Control_L+Super_L+q".to_string(), target: None },
+        kind: ActionKind::PressKey { chord: lock_chord.to_string(), target: None },
     });
     assert_eq!(r_chord.effect.refusal_code(), Some(RefusalCode::BlockedKeyChord));
 

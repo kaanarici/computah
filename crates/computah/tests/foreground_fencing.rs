@@ -11,7 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use computah::platform::planner::new_event_tap_grants;
-use computah::policy::{blocked_app_reason, refused_key_chord_in_mode};
+use computah::policy::{PlatformOs, blocked_app_reason, refused_key_chord_in_mode_for_platform};
 use computah::{
     ActRequest, ActionKind, ActionTarget, AppInfo, AsyncEvent, ComputerEngine, DeliveryMode, EndForegroundRequest,
     ForegroundRequest, MouseButton, PreviewRequest, Rect, RefusalCode, StartRequest, SurfaceDriver,
@@ -220,8 +220,14 @@ fn event_tap_mask_predicate_fails_closed() {
 #[test]
 fn paste_and_clipboard_chords_are_blocked_in_background_in_any_modifier_order() {
     for chord in ["alt+shift+cmd+v", "cmd+shift+alt+v", "cmd+alt+v", "ctrl+cmd+v", "alt+cmd+c", "shift+cmd+x"] {
-        assert!(refused_key_chord_in_mode(chord, DeliveryMode::Background).is_some(), "{chord}");
-        assert!(refused_key_chord_in_mode(chord, DeliveryMode::Foreground).is_none(), "{chord}");
+        assert!(refused_key_chord_in_mode_for_platform(chord, DeliveryMode::Background, PlatformOs::MacOs).is_some(), "{chord}");
+        assert!(refused_key_chord_in_mode_for_platform(chord, DeliveryMode::Foreground, PlatformOs::MacOs).is_none(), "{chord}");
+    }
+    for platform in [PlatformOs::Windows, PlatformOs::Linux] {
+        for chord in ["alt+shift+ctrl+v", "ctrl+shift+v", "ctrl+c", "shift+ctrl+x"] {
+            assert!(refused_key_chord_in_mode_for_platform(chord, DeliveryMode::Background, platform).is_some(), "{chord} ({platform:?})");
+            assert!(refused_key_chord_in_mode_for_platform(chord, DeliveryMode::Foreground, platform).is_none(), "{chord} ({platform:?})");
+        }
     }
     assert!(blocked_app_reason("org.keepassxc.keepassxc").is_some());
 }

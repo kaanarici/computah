@@ -13,8 +13,8 @@ use std::sync::atomic::Ordering;
 use common::HarnessDriver;
 use computah::{diff_trees, format_changed_line, format_id_ranges};
 use computah::policy::{
-    blocked_app_reason, is_clipboard_key_chord_for_platform, normalize_key_chord, plain_label, refused_key_chord,
-    refused_key_chord_in_mode,
+    PlatformOs, blocked_app_reason, is_clipboard_key_chord_for_platform, normalize_key_chord, plain_label,
+    refused_key_chord_for_platform, refused_key_chord_in_mode_for_platform,
 };
 use computah::{DeliveryMode, Rect, RootKind, TreeOutputMode};
 use computah::{AxFlags, AxNode, AxTree, render_tree, summarize_elements};
@@ -122,14 +122,21 @@ fn fuzz_key_chord_normalization_idempotence_and_bypass_resistance() {
     ];
 
     // 1. Blocked chords must NEVER be bypassed by modifier reordering, aliasing, casing, or whitespace.
-    let blocked_specs: &[(&[usize], &[&str])] = &[
-        (&[3], &["tab", "Tab", "space", " "]),
-        (&[0, 3], &["q", "Q", "power"]),
-        (&[0, 1], &["delete", "Del", "DELETE"]),
-        (&[2, 3], &["backspace", "delete", "Del"]),
+    let blocked_specs: &[(PlatformOs, &[usize], &[&str])] = &[
+        (PlatformOs::MacOs, &[3], &["tab", "Tab", "space", " "]),
+        (PlatformOs::MacOs, &[0, 3], &["q", "Q", "power"]),
+        (PlatformOs::MacOs, &[0, 1], &["delete", "Del", "DELETE"]),
+        (PlatformOs::MacOs, &[2, 3], &["backspace", "delete", "Del"]),
+        (PlatformOs::Windows, &[3], &["l", "L", "r", "d", "x"]),
+        (PlatformOs::Windows, &[1], &["tab", "Tab"]),
+        (PlatformOs::Windows, &[0, 2], &["escape", "Esc"]),
+        (PlatformOs::Windows, &[0, 1], &["delete", "Del"]),
+        (PlatformOs::Linux, &[3], &["l", "L"]),
+        (PlatformOs::Linux, &[1], &["tab", "Tab"]),
+        (PlatformOs::Linux, &[0, 1], &["delete", "backspace", "l"]),
     ];
     for _ in 0..2_000 {
-        let (mod_idxs, keys) = blocked_specs[rng.usize(blocked_specs.len())];
+        let (platform, mod_idxs, keys) = blocked_specs[rng.usize(blocked_specs.len())];
         let mut chosen: Vec<&str> = mod_idxs
             .iter()
             .map(|&mi| {
@@ -151,16 +158,16 @@ fn fuzz_key_chord_normalization_idempotence_and_bypass_resistance() {
         }
         let raw = format!("{}+{key}", chosen.join("+"));
         assert!(
-            refused_key_chord(&raw).is_some(),
-            "bypassed global blocked chord with alias permutation: {raw:?}"
+            refused_key_chord_for_platform(&raw, platform).is_some(),
+            "bypassed global blocked chord with alias permutation on {platform:?}: {raw:?}"
         );
         assert!(
-            refused_key_chord_in_mode(&raw, DeliveryMode::Foreground).is_some(),
-            "bypassed foreground blocked chord: {raw:?}"
+            refused_key_chord_in_mode_for_platform(&raw, DeliveryMode::Foreground, platform).is_some(),
+            "bypassed foreground blocked chord on {platform:?}: {raw:?}"
         );
         assert!(
-            refused_key_chord_in_mode(&raw, DeliveryMode::Background).is_some(),
-            "bypassed background blocked chord: {raw:?}"
+            refused_key_chord_in_mode_for_platform(&raw, DeliveryMode::Background, platform).is_some(),
+            "bypassed background blocked chord on {platform:?}: {raw:?}"
         );
     }
 

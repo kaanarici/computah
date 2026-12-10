@@ -14,7 +14,7 @@ use computah::platform::planner::{
     WindowsTargetMeta, classify_linux_backend, classify_spinner_occlusion, collect_composited_window_ids,
     drag_duration_secs, is_sharing_indicator_children, plan_linux_action, plan_windows_action, smootherstep,
 };
-use computah::policy::refused_key_chord_in_mode;
+use computah::policy::{PlatformOs, refused_key_chord_in_mode_for_platform};
 use computah::{
     ActRequest, ActionContext, ActionEffect, ActionKind, AppInfo, AsyncEvent, AxTree, CapturedImage, ComputerEngine,
     DeliveryMode, DriverError, ElementTarget, ObserveRequest, PermissionStatus, PlatformCapabilities, Rect,
@@ -115,9 +115,13 @@ fn occluded_spinner_and_sharing_indicator_filters_match_ground_truth() {
 fn paste_action_preserves_cmd_v_block_and_cross_os_zero_focus_steal_planners() -> Result<(), String> {
     // Raw `PressKey("cmd+v")` MUST remain blocked in Background mode (zero clipboard disturbance),
     // while allowed under an explicit Foreground lock.
-    assert!(refused_key_chord_in_mode("cmd+v", DeliveryMode::Background).is_some());
-    assert!(refused_key_chord_in_mode("shift+cmd+v", DeliveryMode::Background).is_some());
-    assert!(refused_key_chord_in_mode("cmd+v", DeliveryMode::Foreground).is_none());
+    assert!(refused_key_chord_in_mode_for_platform("cmd+v", DeliveryMode::Background, PlatformOs::MacOs).is_some());
+    assert!(refused_key_chord_in_mode_for_platform("shift+cmd+v", DeliveryMode::Background, PlatformOs::MacOs).is_some());
+    assert!(refused_key_chord_in_mode_for_platform("cmd+v", DeliveryMode::Foreground, PlatformOs::MacOs).is_none());
+    for platform in [PlatformOs::Windows, PlatformOs::Linux] {
+        assert!(refused_key_chord_in_mode_for_platform("ctrl+v", DeliveryMode::Background, platform).is_some());
+        assert!(refused_key_chord_in_mode_for_platform("ctrl+v", DeliveryMode::Foreground, platform).is_none());
+    }
 
     // Engine accepts `ActionKind::Paste` on normal text fields, refuses password/CVV targets!
     let d = HarnessDriver::new();

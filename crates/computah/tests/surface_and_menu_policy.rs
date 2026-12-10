@@ -577,7 +577,7 @@ fn background_paste_through_engine_act_refuses_before_journal_and_preserves_past
 
 #[test]
 fn empty_trash_chords_blocked_while_editing_chords_allowed() {
-    use computah::policy::refused_key_chord_in_mode;
+    use computah::policy::{PlatformOs, refused_key_chord_in_mode_for_platform};
 
     for blocked in [
         "shift+cmd+backspace",
@@ -588,16 +588,19 @@ fn empty_trash_chords_blocked_while_editing_chords_allowed() {
         "alt+cmd+delete",
     ] {
         assert!(
-            refused_key_chord_in_mode(blocked, DeliveryMode::Background).is_some(),
+            refused_key_chord_in_mode_for_platform(blocked, DeliveryMode::Background, PlatformOs::MacOs).is_some(),
             "{blocked} must be refused in Background"
         );
         assert!(
-            refused_key_chord_in_mode(blocked, DeliveryMode::Foreground).is_some(),
+            refused_key_chord_in_mode_for_platform(blocked, DeliveryMode::Foreground, PlatformOs::MacOs).is_some(),
             "{blocked} must be refused in Foreground"
         );
     }
     for allowed in ["cmd+backspace", "cmd+delete", "cmd+l", "cmd+h"] {
-        assert!(refused_key_chord_in_mode(allowed, DeliveryMode::Background).is_none(), "{allowed} must stay allowed");
+        assert!(
+            refused_key_chord_in_mode_for_platform(allowed, DeliveryMode::Background, PlatformOs::MacOs).is_none(),
+            "{allowed} must stay allowed"
+        );
     }
 }
 
