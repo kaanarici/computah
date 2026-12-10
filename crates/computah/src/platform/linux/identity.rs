@@ -178,12 +178,12 @@ pub fn disambiguate_linux_apps(apps: &mut [AppInfo], primary_titles: &HashMap<u3
             .and_then(|p| Path::new(p).file_name())
             .and_then(|n| n.to_str())
             .unwrap_or("");
-        if matches!(exe_name.to_ascii_lowercase().as_str(), "soffice.bin" | "soffice")
+        if is_libreoffice_exe(exe_name)
             && is_libreoffice_suite_wrapper(&a.name)
             && let Some(title) = primary_titles.get(&a.pid)
-            && let Some(comp) = infer_libreoffice_component_from_title(title)
+            && let Some(product) = infer_libreoffice_component_from_title(title).and_then(libreoffice_product_name)
         {
-            a.name = comp.to_string();
+            a.name = product.to_string();
         }
         let generic = is_generic_runtime(&a.app_id)
             || is_generic_runtime(&a.name)
@@ -310,6 +310,30 @@ pub fn infer_libreoffice_component_from_title(title: &str) -> Option<&'static st
     }
 }
 
+/// Stable `app_id` of the LibreOffice suite process (`soffice.bin`), which hosts every component.
+pub const LIBREOFFICE_APP_ID: &str = "libreoffice";
+
+fn is_libreoffice_exe(exe_name: &str) -> bool {
+    matches!(exe_name.to_ascii_lowercase().as_str(), "soffice.bin" | "soffice")
+}
+
+/// Product name (`"LibreOffice Calc"`) for a component id or class (`libreoffice-calc`, `LibreOffice Calc`).
+#[must_use]
+pub fn libreoffice_product_name(component: &str) -> Option<&'static str> {
+    let lower = component.trim().to_ascii_lowercase();
+    let part = lower.strip_prefix("libreoffice-").or_else(|| lower.strip_prefix("libreoffice "))?;
+    [
+        ("calc", "LibreOffice Calc"),
+        ("writer", "LibreOffice Writer"),
+        ("impress", "LibreOffice Impress"),
+        ("draw", "LibreOffice Draw"),
+        ("base", "LibreOffice Base"),
+        ("math", "LibreOffice Math"),
+    ]
+    .into_iter()
+    .find_map(|(k, v)| (k == part).then_some(v))
+}
+
 /// Infer the specific LibreOffice component (`libreoffice-calc`, `libreoffice-writer`, etc.) from
 /// immutable `/proc/<pid>/cmdline` flags (`--calc`, `--writer`, ...) or launched document extensions
 /// when `WM_CLASS` only reports a suite wrapper (`soffice` / `libreoffice-startcenter`).
@@ -353,7 +377,7 @@ fn read_libreoffice_component(pid: u32, exe: Option<&str>) -> Option<String> {
         .and_then(|p| Path::new(p).file_name())
         .and_then(|n| n.to_str())
         .unwrap_or("");
-    if !matches!(exe_base.to_ascii_lowercase().as_str(), "soffice.bin" | "soffice") {
+    if !is_libreoffice_exe(exe_base) {
         return None;
     }
     let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
@@ -467,6 +491,25 @@ pub(super) fn resolve_app_info_full(
     // `list_apps()` and allowlist matching recognize it accurately.
     if exe.as_deref().is_some_and(exe_is_chromium_bundle) && name.eq_ignore_ascii_case("chrome") {
         name = "Chromium".to_string();
+    }
+
+    // LibreOffice runs every component in one `soffice.bin`: expose the product (`libreoffice` /
+    // `"LibreOffice Calc"`, or `"LibreOffice"` for the Start Center and suite dialogs) rather than
+    // internal names (`soffice.bin`, `libreoffice-startcenter`, `Soffice`) no user or allowlist names.
+    if exe_name.as_deref().is_some_and(is_libreoffice_exe) {
+        let component = [specific_class.as_deref(), clean_suite.as_deref(), specific_atspi.as_deref()]
+            .into_iter()
+            .flatten()
+            .find_map(libreoffice_product_name);
+        return AppInfo {
+            app_id: LIBREOFFICE_APP_ID.to_string(),
+            name: component.unwrap_or("LibreOffice").to_string(),
+            pid,
+            bundle_path: exe,
+            code_identity: None,
+            active,
+            hidden: false,
+        };
     }
 
     let app_id = match exe_name {
@@ -1613,8 +1656,8 @@ mod tests {
             Some("libreoffice-calc".into()),
             false,
         );
-        assert_eq!(info.app_id, "soffice.bin");
-        assert_eq!(info.name, "libreoffice-calc");
+        assert_eq!(info.app_id, "libreoffice");
+        assert_eq!(info.name, "LibreOffice Calc");
         assert_eq!(
             super::super::x11::choose_wm_class_name(Some("libreoffice-calc".into()), Some("Soffice".into())),
             Some("libreoffice-calc".into())
@@ -1659,8 +1702,8 @@ mod tests {
             Some("libreoffice-calc".into()),
             true,
         );
-        assert_eq!(upgraded.app_id, "soffice.bin");
-        assert_eq!(upgraded.name, "libreoffice-calc");
+        assert_eq!(upgraded.app_id, "libreoffice");
+        assert_eq!(upgraded.name, "LibreOffice Calc");
 
         // Specific visible WM_CLASS (e.g. Writer opened later) beats launch-time cmdline component.
         let specific_wins = super::resolve_app_info_full(
@@ -1673,7 +1716,7 @@ mod tests {
             Some("libreoffice-calc".into()),
             true,
         );
-        assert_eq!(specific_wins.name, "libreoffice-writer");
+        assert_eq!(specific_wins.name, "LibreOffice Writer");
 
         // Generic "LibreOffice" AT-SPI2 app name and VCLSalFrame WM_CLASS defer to specific component.
         assert_eq!(
@@ -1690,7 +1733,7 @@ mod tests {
             None,
             true,
         );
-        assert_eq!(generic_atspi.name, "libreoffice-calc");
+        assert_eq!(generic_atspi.name, "LibreOffice Calc");
 
         // StartCenter-launched soffice.bin upgraded from primary window title when WM_CLASS stayed generic.
         assert_eq!(
@@ -1709,8 +1752,48 @@ mod tests {
         )];
         let titles = std::collections::HashMap::from([(505u32, "budget.ods — LibreOffice Calc".to_string())]);
         super::disambiguate_linux_apps(&mut apps, &titles);
-        assert_eq!(apps[0].app_id, "soffice.bin");
-        assert_eq!(apps[0].name, "libreoffice-calc");
+        assert_eq!(apps[0].app_id, "libreoffice");
+        assert_eq!(apps[0].name, "LibreOffice Calc");
+    }
+
+    #[test]
+    fn libreoffice_suite_without_component_is_named_libreoffice_not_internal_classes() {
+        let lo = |atspi: &str, class: Option<&str>, suite: Option<&str>| {
+            super::resolve_app_info_full(
+                600,
+                Some("/usr/lib/libreoffice/program/soffice.bin".into()),
+                Some("soffice.bin".into()),
+                Some(atspi.into()),
+                class.map(Into::into),
+                None,
+                suite.map(Into::into),
+                true,
+            )
+        };
+        // Start Center (`libreoffice-startcenter`) and suite dialogs (`Soffice`, e.g. Document Recovery).
+        for class in [Some("libreoffice-startcenter"), Some("Soffice"), Some("VCLSalFrame"), None] {
+            let info = lo("soffice", class, None);
+            assert_eq!((info.app_id.as_str(), info.name.as_str()), ("libreoffice", "LibreOffice"), "{class:?}");
+        }
+        // Snap / other prefixes keep the same identity; the exe stays pinned in bundle_path.
+        let snap = super::resolve_app_info(
+            601,
+            Some("/snap/libreoffice/350/lib/libreoffice/program/soffice.bin".into()),
+            None,
+            None,
+            Some("libreoffice-impress".into()),
+            false,
+        );
+        assert_eq!((snap.app_id.as_str(), snap.name.as_str()), ("libreoffice", "LibreOffice Impress"));
+        assert_eq!(snap.bundle_path.as_deref(), Some("/snap/libreoffice/350/lib/libreoffice/program/soffice.bin"));
+        // A Start Center process whose document frame title names a component is upgraded.
+        let mut apps = vec![lo("soffice", Some("libreoffice-startcenter"), None)];
+        let titles = std::collections::HashMap::from([(600u32, "notes.odt — LibreOffice Writer".to_string())]);
+        super::disambiguate_linux_apps(&mut apps, &titles);
+        assert_eq!(apps[0].name, "LibreOffice Writer");
+        assert_eq!(super::libreoffice_product_name("LibreOffice Math"), Some("LibreOffice Math"));
+        assert_eq!(super::libreoffice_product_name("libreoffice-startcenter"), None);
+        assert_eq!(super::libreoffice_product_name("calc"), None);
     }
 
     #[test]
