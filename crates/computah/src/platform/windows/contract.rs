@@ -333,3 +333,20 @@ pub(crate) fn set_binary_state(
         Err(effect) => effect,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::WindowElementIdTable;
+    use std::collections::HashSet;
+
+    #[test]
+    fn id_table_tracks_length() {
+        let mut table = WindowElementIdTable::default();
+        assert_eq!(table.len(), 0);
+        let mut used = HashSet::new();
+        let first = table.id_for(Some(&[1, 2]), &mut used);
+        used.clear();
+        assert_eq!(table.id_for(Some(&[1, 2]), &mut used), first);
+        assert_eq!(table.len(), 1);
+    }
+}
