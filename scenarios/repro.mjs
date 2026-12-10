@@ -67,15 +67,17 @@ function launchFixture(mode) {
 function witness() {
   const w = (bench.startWitness ?? bench.startMacWitness)();
   if (OS !== 'darwin') return w;
-  const frontPid = () =>
+  const front = () =>
     new Promise((resolve) =>
-      execFile('sh', ['-c', 'lsappinfo info -only pid "$(lsappinfo front)"'], (e, out) =>
-        resolve(Number(/pid"?\s*=\s*(\d+)/.exec(out ?? '')?.[1] ?? -1)),
+      execFile('sh', ['-c', 'lsappinfo info -only pid -only bundleid "$(lsappinfo front)"'], (e, out = '') =>
+        resolve({ pid: Number(/pid\s*=\s*(\d+)/.exec(out)?.[1] ?? -1), bundleId: /bundleID="([^"]*)"/.exec(out)?.[1] ?? '' }),
       ),
     );
+  const frontPid = async () => (await front()).pid;
   return {
     async snapshot() {
-      return { ...(await w.snapshot()), pid: await frontPid() };
+      const { x, y } = (await w.snapshot()) ?? {};
+      return { ...(await front()), x, y };
     },
     async watch(fn) {
       const base = await frontPid();
