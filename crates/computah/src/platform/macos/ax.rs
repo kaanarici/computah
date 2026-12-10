@@ -652,39 +652,53 @@ fn select_target_window(
         }
     }
 
-    for attr in ["AXFocusedWindow", "AXMainWindow"] {
-        if !apply_deadline_timeout(app_el, deadline) {
-            break;
-        }
-        if let Some(candidate) = copy_ax_ui_element(app_el, attr)
-            && apply_deadline_timeout(candidate.as_ptr(), deadline)
-            && !is_sharing_indicator(candidate.as_ptr(), Some(deadline))
-            && let Some(wid) = ax_window_id(candidate.as_ptr())
-            && let Ok(Some(info)) = find_nonnegative_layer_window_by_id(pid, wid)
-        {
-            return Ok((candidate, wid, Some(info)));
-        }
-    }
-    if apply_deadline_timeout(app_el, deadline) {
-        for attr in ["AXWindows", "AXChildren"] {
+    let discover_default_window = || -> Option<(CfRef, u64, Option<WindowInfo>)> {
+        for attr in ["AXFocusedWindow", "AXMainWindow"] {
             if !apply_deadline_timeout(app_el, deadline) {
                 break;
             }
-            let windows = copy_ax_element_array_paged(app_el, attr, MAX_DISCOVERY_WINDOWS);
-            for candidate in windows {
-                if !apply_deadline_timeout(candidate.as_ptr(), deadline) {
+            if let Some(candidate) = copy_ax_ui_element(app_el, attr)
+                && apply_deadline_timeout(candidate.as_ptr(), deadline)
+                && !is_sharing_indicator(candidate.as_ptr(), Some(deadline))
+                && let Some(wid) = ax_window_id(candidate.as_ptr())
+                && let Ok(Some(info)) = find_nonnegative_layer_window_by_id(pid, wid)
+            {
+                return Some((candidate, wid, Some(info)));
+            }
+        }
+        if apply_deadline_timeout(app_el, deadline) {
+            for attr in ["AXWindows", "AXChildren"] {
+                if !apply_deadline_timeout(app_el, deadline) {
                     break;
                 }
-                if is_sharing_indicator(candidate.as_ptr(), Some(deadline)) {
-                    continue;
-                }
-                if let Some(wid) = ax_window_id(candidate.as_ptr())
-                    && let Ok(Some(info)) = find_nonnegative_layer_window_by_id(pid, wid)
-                    && (attr == "AXWindows" || super::capture::is_supported_cg_window(&info))
-                {
-                    return Ok((candidate, wid, Some(info)));
+                let windows = copy_ax_element_array_paged(app_el, attr, MAX_DISCOVERY_WINDOWS);
+                for candidate in windows {
+                    if !apply_deadline_timeout(candidate.as_ptr(), deadline) {
+                        break;
+                    }
+                    if is_sharing_indicator(candidate.as_ptr(), Some(deadline)) {
+                        continue;
+                    }
+                    if let Some(wid) = ax_window_id(candidate.as_ptr())
+                        && let Ok(Some(info)) = find_nonnegative_layer_window_by_id(pid, wid)
+                        && (attr == "AXWindows" || super::capture::is_supported_cg_window(&info))
+                    {
+                        return Some((candidate, wid, Some(info)));
+                    }
                 }
             }
+        }
+        None
+    };
+    if let Some(found) = discover_default_window() {
+        return Ok(found);
+    }
+    if Instant::now() + Duration::from_millis(120) < deadline {
+        // Retry once after a brief settle so transient GTK3/AppKit modal-dialog swaps do not
+        // misreport the app as off-space while the replacement window is still mapping.
+        std::thread::sleep(Duration::from_millis(80));
+        if let Some(found) = discover_default_window() {
+            return Ok(found);
         }
     }
     let off_space_count = list_cg_windows(Some(pid))

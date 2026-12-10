@@ -490,6 +490,20 @@ function runSteps(
         s.node?.id === prevSel.nodeId
           ? { ...s.step, mode: 'keys' }
           : s.step;
+      const isEmptyKeystrokeNoop =
+        effectiveStep.verb === 'type' &&
+        (effectiveStep.value ?? '') === '' &&
+        (!s.node ||
+          effectiveStep.mode === 'keys' ||
+          (s.node.flags !== undefined && !s.node.flags.includes('settable')));
+      if (isEmptyKeystrokeNoop) {
+        rt.lastSelectedText = undefined;
+        done += 1;
+        effect = 'unverifiable';
+        lastSummary = 'skipped empty keystroke text';
+        outcomes.push({ effect, summary: lastSummary });
+        continue;
+      }
       let r = yield* Effect.result(
         useDriver(rt, (d) => d.act(app.id, effectiveStep, { ...meta, actionId: `${callId}:${done + 1}` }), allowed),
       );

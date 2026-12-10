@@ -11,13 +11,15 @@ use crate::protocol::{DeliveryMode, ElementSummary, NewlineMode, Rect};
 use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode};
 
 use super::ax::copy_ax_string;
-use super::cf_helpers::optional_spis;
+use super::ax_security::{MenuShortcutLookup, find_background_menu_shortcut_item};
+use super::cf_helpers::{cf_string, optional_spis};
 use super::fence::check_fence;
 use super::ffi::{
-    CGEventCreateKeyboardEvent, CGEventKeyboardSetUnicodeString, CGEventPost, CGEventPostToPid, CGEventSetFlags,
-    CGEventSetIntegerValueField, CfRef, K_CG_EVENT_FLAG_MASK_ALTERNATE, K_CG_EVENT_FLAG_MASK_COMMAND,
-    COMPUTAH_SYNTHETIC_EVENT_MAGIC, K_CG_EVENT_FLAG_MASK_CONTROL, K_CG_EVENT_FLAG_MASK_SHIFT,
-    K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, K_CG_EVENT_SOURCE_USER_DATA, K_CG_EVENT_WINDOW_ID,
+    AXUIElementPerformAction, CGEventCreateKeyboardEvent, CGEventKeyboardSetUnicodeString, CGEventPost,
+    CGEventPostToPid, CGEventSetFlags, CGEventSetIntegerValueField, CfRef, COMPUTAH_SYNTHETIC_EVENT_MAGIC,
+    K_AX_ERROR_ACTION_UNSUPPORTED, K_AX_ERROR_ATTRIBUTE_UNSUPPORTED, K_AX_ERROR_SUCCESS,
+    K_CG_EVENT_FLAG_MASK_ALTERNATE, K_CG_EVENT_FLAG_MASK_COMMAND, K_CG_EVENT_FLAG_MASK_CONTROL,
+    K_CG_EVENT_FLAG_MASK_SHIFT, K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, K_CG_EVENT_SOURCE_USER_DATA, K_CG_EVENT_WINDOW_ID,
     K_CG_HID_EVENT_TAP,
 };
 use super::focus::{BackgroundFocusScope, MakeKeyState};
@@ -550,6 +552,12 @@ pub(super) fn post_key_chord(
         }
         Err(eff) => return eff,
     };
+    if mode == DeliveryMode::Background
+        && should_try_background_menu_shortcut(normalized, flags)
+        && let Some(effect) = try_dispatch_background_menu_shortcut(pid, normalized, mode, last_self_input)
+    {
+        return effect;
+    }
     if let Err(eff) = post_key_pair(pid, window_id, mode, keycode, flags, unicode_slice) {
         return eff;
     }
@@ -564,6 +572,56 @@ pub(super) fn post_key_chord(
         *guard = Some(Instant::now());
     }
     ActionEffect::unverifiable(format!("key chord \"{normalized}\" delivered"))
+}
+
+/// Command shortcuts other than focused-field select/clipboard chords (`cmd+a`/`c`/`v`/`x`)
+/// can be dispatched directly through an enabled `AXMenuItem` in background mode so non-Cocoa
+/// toolkits whose `[NSMenu performKeyEquivalent:]` ignores background `CGEventPostToPid`
+/// (e.g. LibreOffice VCL) still execute Save/Undo/View shortcuts without stealing focus.
+#[must_use]
+fn should_try_background_menu_shortcut(normalized: &str, flags: u64) -> bool {
+    (flags & K_CG_EVENT_FLAG_MASK_COMMAND) != 0
+        && !matches!(normalized, "cmd+a" | "cmd+c" | "cmd+v" | "cmd+x")
+}
+
+fn try_dispatch_background_menu_shortcut(
+    pid: u32,
+    normalized: &str,
+    mode: DeliveryMode,
+    last_self_input: &Mutex<Option<Instant>>,
+) -> Option<ActionEffect> {
+    let (item, title) = match find_background_menu_shortcut_item(pid, normalized, mode) {
+        MenuShortcutLookup::Found { element, title } => (element, title),
+        MenuShortcutLookup::Blocked(reason) => return Some(ActionEffect::refused(RefusalCode::BlockedKeyChord, reason)),
+        MenuShortcutLookup::None => return None,
+    };
+    if let Err(eff) = check_fence() {
+        return Some(eff);
+    }
+    let act = cf_string("AXPress")?;
+    super::foreground::record_self_input();
+    // SAFETY: `item` and `act` are live CF objects verified to belong to `pid`.
+    let rc = unsafe { AXUIElementPerformAction(item.as_ptr(), act.as_ptr()) };
+    if rc == K_AX_ERROR_SUCCESS {
+        if check_fence().is_ok() {
+            thread::sleep(Duration::from_millis(15));
+        }
+        if let Ok(mut guard) = last_self_input.lock() {
+            *guard = Some(Instant::now());
+        }
+        return Some(ActionEffect::unverifiable(format!(
+            "key chord \"{normalized}\" dispatched via AXMenuItem \"{title}\""
+        )));
+    }
+    if matches!(rc, K_AX_ERROR_ACTION_UNSUPPORTED | K_AX_ERROR_ATTRIBUTE_UNSUPPORTED) {
+        return None;
+    }
+    if let Ok(mut guard) = last_self_input.lock() {
+        *guard = Some(Instant::now());
+    }
+    Some(ActionEffect::unverifiable(format!(
+        "key chord \"{normalized}\" AXPress on AXMenuItem \"{title}\" returned AXError {rc}; skipping raw key fallback to avoid double-trigger"
+    )))
 }
 
 /// Command/control/alt shortcuts and navigation/commit keys (`Return`, `Escape`, `Tab`, arrows)
@@ -857,5 +915,22 @@ mod tests {
         assert!(!chord_allows_window_level_fallback("a", 0));
         assert!(!chord_allows_window_level_fallback("a", K_CG_EVENT_FLAG_MASK_SHIFT));
         assert!(!chord_allows_window_level_fallback("backspace", 0));
+    }
+
+    #[test]
+    fn background_menu_shortcut_filter_keeps_field_clipboard_on_cgevent() {
+        assert!(super::should_try_background_menu_shortcut("cmd+s", K_CG_EVENT_FLAG_MASK_COMMAND));
+        assert!(super::should_try_background_menu_shortcut("cmd+z", K_CG_EVENT_FLAG_MASK_COMMAND));
+        assert!(super::should_try_background_menu_shortcut(
+            "shift+cmd+z",
+            K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_MASK_SHIFT
+        ));
+        assert!(super::should_try_background_menu_shortcut("cmd+2", K_CG_EVENT_FLAG_MASK_COMMAND));
+        assert!(!super::should_try_background_menu_shortcut("cmd+a", K_CG_EVENT_FLAG_MASK_COMMAND));
+        assert!(!super::should_try_background_menu_shortcut("cmd+c", K_CG_EVENT_FLAG_MASK_COMMAND));
+        assert!(!super::should_try_background_menu_shortcut("cmd+v", K_CG_EVENT_FLAG_MASK_COMMAND));
+        assert!(!super::should_try_background_menu_shortcut("cmd+x", K_CG_EVENT_FLAG_MASK_COMMAND));
+        assert!(!super::should_try_background_menu_shortcut("ctrl+s", K_CG_EVENT_FLAG_MASK_CONTROL));
+        assert!(!super::should_try_background_menu_shortcut("return", 0));
     }
 }

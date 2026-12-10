@@ -2320,3 +2320,59 @@ test('untargeted keyboard actions rebind cleanly after a transient modal window 
     await cu.close();
   }
 });
+
+test('empty keystroke type("") succeeds as a clean no-op while settable ref type(ref, "") still clears', async () => {
+  const seenSteps: Array<{ verb: string; node?: string; value?: string; mode?: string }> = [];
+  const driver = Layer.succeed(Driver, {
+    kind: 'memory',
+    apps: () => Effect.succeed([{ id: 'org.example.calc', name: 'Calc', signer: '', running: true }]),
+    windows: () =>
+      Effect.succeed([{ id: 64, title: 'Sheet', bounds: { x: 0, y: 0, width: 800, height: 600 }, focused: true, minimized: false }]),
+    permissions: () => Effect.succeed({ accessibility: 'granted', screen: 'granted' }),
+    open: () => Effect.void,
+    read: () =>
+      Effect.succeed({
+        title: 'Sheet',
+        windowId: 64,
+        leaseId: 'lease-1',
+        snapshotId: 'snap-64',
+        generation: 1,
+        bounds: { x: 0, y: 0, width: 800, height: 600 },
+        traversalComplete: true,
+        nodes: [
+          { id: '1', role: 'AXWindow', label: 'Sheet', depth: 0, verbs: [] },
+          { id: '2', role: 'AXTextField', label: 'Cell', value: 'old', depth: 1, flags: ['settable'], verbs: ['type'] },
+        ],
+      }),
+    screenshot: () => Effect.die('unexpected screenshot'),
+    act: (_app, step) => {
+      seenSteps.push({
+        verb: step.verb,
+        ...(step.node ? { node: step.node } : {}),
+        ...(step.value !== undefined ? { value: step.value } : {}),
+        ...(step.mode ? { mode: step.mode } : {}),
+      });
+      return Effect.succeed({ effect: 'unverifiable', summary: 'ok' });
+    },
+  });
+
+  const cu = await createComputah({ driver });
+  try {
+    const res = await cu.eval(`
+      const c = computer.getApp("Calc");
+      await c.read();
+      await c.type("", { mode: "keys" });
+      await c.type("hello", { mode: "keys" });
+      const cell = (await c.find({ label: "Cell" }))[0];
+      await c.type(cell, "");
+      return "ok";
+    `);
+    assert.equal(res.ok, true, res.text);
+    assert.deepEqual(seenSteps, [
+      { verb: 'type', value: 'hello', mode: 'keys' },
+      { verb: 'type', node: '2', value: '' },
+    ]);
+  } finally {
+    await cu.close();
+  }
+});

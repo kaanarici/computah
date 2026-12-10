@@ -99,11 +99,6 @@ function validateStepFields(s: StepArgs, node?: Node): Refusal | undefined {
   }
   if (s.action === 'type') {
     if (s.text === undefined) return { code: 'invalid', params: { message: 'type needs text' } };
-    const usesKeysOnly =
-      !node || s.mode === 'keys' || (node.flags !== undefined && !node.flags.includes('settable'));
-    if (s.text === '' && usesKeysOnly) {
-      return { code: 'invalid', params: { message: 'type needs non-empty text unless clearing a settable element ref' } };
-    }
   }
   if (s.action === 'secondary_action') {
     if (!s.actionName?.trim()) return { code: 'invalid', params: { message: 'secondary_action needs actionName' } };

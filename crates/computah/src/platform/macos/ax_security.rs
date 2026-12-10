@@ -13,16 +13,16 @@ use std::time::{Duration, Instant};
 use crate::platform::planner::is_same_pid_foreground_target;
 use crate::policy::{
     blocked_menu_item_reason_in_mode, is_apple_menu_label, is_menu_role, is_password_node, is_sensitive_field_label,
-    is_text_input_role,
+    is_text_input_role, normalize_key_chord,
 };
 use crate::protocol::{DeliveryMode, Rect};
 use crate::receipt::{ActionEffect, RefusalCode};
 
 use super::ax::{attached_sheet_window_ids, copy_ax_bool_or_int, element_window_id, find_ax_window};
 use super::ax_filters::{
-    apply_deadline_timeout, ax_element_pid_checked, batch_i64_checked, batch_optional_label_checked,
-    batch_string_checked, batch_subrole_checked, copy_ax_element_array_paged, copy_ax_raw, is_attr_settable,
-    read_element_bounds,
+    apply_deadline_timeout, ax_element_pid_checked, batch_bool, batch_i64, batch_i64_checked,
+    batch_optional_label_checked, batch_string_checked, batch_subrole_checked, copy_ax_element_array_paged,
+    copy_ax_raw, copy_ax_string, copy_ax_ui_element, is_attr_settable, read_element_bounds,
 };
 use super::capture::{find_nonnegative_layer_window_by_id, query_above_window_records};
 use super::cf_helpers::{
@@ -1279,6 +1279,167 @@ pub(super) fn select_menu_shortcut(
     candidates.into_iter().next()
 }
 
+fn menu_shortcut_dispatch_attr_array() -> Option<&'static CfRef> {
+    static ATTRS: OnceLock<Option<CfRef>> = OnceLock::new();
+    ATTRS
+        .get_or_init(|| {
+            build_static_attr_array(&[
+                "AXRole",
+                "AXTitle",
+                "AXEnabled",
+                "AXMenuItemCmdChar",
+                "AXMenuItemCmdModifiers",
+                "AXMenuItemCmdVirtualKey",
+                "AXMenuItemCmdGlyph",
+            ])
+        })
+        .as_ref()
+}
+
+/// Outcome of scanning an application's `AXMenuBar` for a background `Cmd+<key>` menu shortcut.
+pub(super) enum MenuShortcutLookup {
+    Found { element: CfRef, title: String },
+    Blocked(String),
+    None,
+}
+
+const MENU_SHORTCUT_LOOKUP_BUDGET: Duration = Duration::from_millis(150);
+const MAX_MENU_SHORTCUT_NODES: usize = 384;
+const MAX_MENU_SHORTCUT_DEPTH: usize = 4;
+
+/// Pure matcher verifying a menu item's decoded shortcut matches `target_normalized` without
+/// conflating `Fn`/Globe (`1 << 4`) modifiers with plain Command shortcuts.
+#[must_use]
+pub(super) fn menu_item_matches_shortcut(
+    target_normalized: &str,
+    cmd_char: Option<&str>,
+    cmd_mods: Option<i64>,
+    cmd_vk: Option<i64>,
+    cmd_glyph: Option<i64>,
+) -> Option<String> {
+    if cmd_mods.is_some_and(|m| (m & (1 << 4)) != 0) {
+        return None;
+    }
+    let raw = select_menu_shortcut("AXMenuItem", cmd_char, cmd_mods, cmd_vk, cmd_glyph)?;
+    let norm = normalize_key_chord(&raw).ok()?;
+    (norm == target_normalized).then_some(raw)
+}
+
+/// Walk `pid`'s native `AXMenuBar` (skipping the Apple menu and unreadable top-level entries) to
+/// locate a unique enabled `AXMenuItem` bound to `normalized` (e.g. `cmd+s`, `cmd+z`). Enforces
+/// menu policy blocks fail-closed before returning any match.
+pub(super) fn find_background_menu_shortcut_item(
+    pid: u32,
+    normalized: &str,
+    mode: DeliveryMode,
+) -> MenuShortcutLookup {
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        return MenuShortcutLookup::None;
+    };
+    let Some(attrs) = menu_shortcut_dispatch_attr_array() else {
+        return MenuShortcutLookup::None;
+    };
+    let deadline = Instant::now() + MENU_SHORTCUT_LOOKUP_BUDGET;
+    // SAFETY: Creates an owned (+1) AX application handle for `pid`.
+    let Some(app_el) = CfRef::from_owned(unsafe { AXUIElementCreateApplication(pid_i32) }) else {
+        return MenuShortcutLookup::None;
+    };
+    if !apply_deadline_timeout(app_el.as_ptr(), deadline) {
+        return MenuShortcutLookup::None;
+    }
+    let Some(bar) = copy_ax_ui_element(app_el.as_ptr(), "AXMenuBar") else {
+        return MenuShortcutLookup::None;
+    };
+    if ax_element_pid_checked(bar.as_ptr()).ok() != Some(pid)
+        || !apply_deadline_timeout(bar.as_ptr(), deadline)
+    {
+        return MenuShortcutLookup::None;
+    }
+
+    let mut queue: VecDeque<(CfRef, usize)> = VecDeque::new();
+    for (idx, top_item) in copy_ax_element_array_paged(bar.as_ptr(), "AXChildren", 32).into_iter().enumerate() {
+        if idx == 0 {
+            continue;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        if ax_element_pid_checked(top_item.as_ptr()).ok() != Some(pid) {
+            continue;
+        }
+        let (_, skip) = classify_menubar_item(top_item.as_ptr(), deadline);
+        if skip {
+            continue;
+        }
+        queue.push_back((top_item, 1));
+    }
+
+    let mut visited = 0usize;
+    let mut found: Option<(CfRef, String)> = None;
+    let mut ambiguous = false;
+    while let Some((el, depth)) = queue.pop_front() {
+        if visited >= MAX_MENU_SHORTCUT_NODES || Instant::now() >= deadline {
+            break;
+        }
+        visited += 1;
+        if !apply_deadline_timeout(el.as_ptr(), deadline) {
+            break;
+        }
+        if depth >= 3
+            && let Ok(batch) = copy_batch(el.as_ptr(), attrs)
+            && batch_string_checked(&batch, 0).ok().flatten().as_deref() == Some("AXMenuItem")
+        {
+            let title = batch_string_checked(&batch, 1).ok().flatten().unwrap_or_default();
+            let enabled = batch_bool(&batch, 2);
+            let cmd_char = batch_string_checked(&batch, 3).ok().flatten();
+            let cmd_mods = batch_i64(&batch, 4);
+            let cmd_vk = batch_i64(&batch, 5);
+            let cmd_glyph = batch_i64(&batch, 6);
+            if let Some(raw_sc) =
+                menu_item_matches_shortcut(normalized, cmd_char.as_deref(), cmd_mods, cmd_vk, cmd_glyph)
+            {
+                if let Some(reason) = blocked_menu_item_reason_in_mode("AXMenuItem", &title, Some(&raw_sc), mode) {
+                    return MenuShortcutLookup::Blocked(reason.to_string());
+                }
+                if enabled == Some(true) {
+                    if found.is_some() {
+                        ambiguous = true;
+                        break;
+                    }
+                    found = Some((el.clone(), title));
+                }
+            }
+        }
+        if depth >= MAX_MENU_SHORTCUT_DEPTH {
+            continue;
+        }
+        let max_children = if depth == 1 { 4 } else { 64 };
+        for child in copy_ax_element_array_paged(el.as_ptr(), "AXChildren", max_children) {
+            if Instant::now() >= deadline {
+                break;
+            }
+            if ax_element_pid_checked(child.as_ptr()).ok() != Some(pid) {
+                continue;
+            }
+            if depth == 1
+                && apply_deadline_timeout(child.as_ptr(), deadline)
+                && copy_ax_string(child.as_ptr(), "AXRole").as_deref() != Some("AXMenu")
+            {
+                continue;
+            }
+            queue.push_back((child, depth + 1));
+        }
+    }
+
+    if ambiguous {
+        return MenuShortcutLookup::None;
+    }
+    match found {
+        Some((element, title)) => MenuShortcutLookup::Found { element, title },
+        None => MenuShortcutLookup::None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1486,5 +1647,15 @@ mod tests {
         assert_eq!(rebind_search_query("Ione Pell Oct 10, 4:08 PM…"), "Ione Pell Oct 10, 4:08 PM");
         assert_eq!(rebind_short_search_query("Ione Pell Oct 10, 4:08 PM"), Some("Ione Pell"));
         assert_eq!(rebind_short_search_query("Ione Pell"), None);
+    }
+
+    #[test]
+    fn menu_item_shortcut_matching_respects_modifiers_and_fn_bit() {
+        assert!(menu_item_matches_shortcut("cmd+s", Some("S"), Some(0), None, None).is_some());
+        assert!(menu_item_matches_shortcut("cmd+z", Some("Z"), Some(0), None, None).is_some());
+        assert!(menu_item_matches_shortcut("shift+cmd+z", Some("Z"), Some(1), None, None).is_some());
+        assert!(menu_item_matches_shortcut("cmd+s", Some("S"), Some(1), None, None).is_none());
+        assert!(menu_item_matches_shortcut("cmd+s", Some("S"), Some(1 << 3), None, None).is_none());
+        assert!(menu_item_matches_shortcut("cmd+c", Some("C"), Some(1 << 4), None, None).is_none());
     }
 }
