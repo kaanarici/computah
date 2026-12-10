@@ -1,0 +1,8 @@
+{
+  "id": "linux-shared-xvfb-coord-click",
+  "class": "shared-Xvfb coordinate click refused despite AT-SPI action",
+  "os": "linux",
+  "fixture": "coords",
+  "status": "known-failing",
+  "expected": "on a shared Xvfb in background mode, a coordinate click on a control with an AT-SPI action uses that action; only a point with no action is refused"
+}
