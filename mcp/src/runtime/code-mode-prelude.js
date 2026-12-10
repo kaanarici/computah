@@ -381,6 +381,11 @@ const { computer } = (function (__tools) {
       throw new TypeError(action + "() received undefined/null target (check that find() matched an element).");
     }
     if (refOrTextOrOpts && typeof refOrTextOrOpts === "object") {
+      if (typeof textOrOpts === "string" && refOrTextOrOpts.text === undefined) {
+        const extra =
+          typeof refOrTextOrOpts.windowId === "number" ? { windowId: refOrTextOrOpts.windowId } : undefined;
+        return mergeOpts(appBase, extra, opts, { text: textOrOpts });
+      }
       return mergeOpts(appBase, refOrTextOrOpts);
     }
     if (typeof refOrTextOrOpts === "string") {
@@ -851,7 +856,13 @@ const { computer } = (function (__tools) {
       },
       screenshot(appId, opts) {
         if (appId && typeof appId === "object") {
+          if (!appId.app) {
+            throw new Error('screenshot() requires an app: call app.screenshot() or computer.screenshot("AppName").');
+          }
           return callTool("computer", mergeOpts({ action: "screenshot" }, appId));
+        }
+        if (typeof appId !== "string" || !appId.trim()) {
+          throw new Error('screenshot() requires an app: call app.screenshot() or computer.screenshot("AppName").');
         }
         return callTool("computer", mergeOpts({ action: "screenshot", app: appId }, opts));
       },

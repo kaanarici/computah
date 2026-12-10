@@ -391,16 +391,30 @@ fn verify_point_via_exhaustive_window_scan(
         if ax_element_pid_checked(cur.as_ptr()).ok() != Some(pid) {
             return Err(original_err);
         }
-        match check_live_element_probe(cur.as_ptr(), mode) {
-            Ok(_) => {}
+        let cur_role = match check_live_element_probe(cur.as_ptr(), mode) {
+            Ok(role) => role,
             Err(PointProbeError::Refusal(sec_eff)) => {
                 // Fail closed if this password/sensitive/blocked node covers `pt` OR has unreadable bounds.
                 let covers_pt = read_element_bounds(cur.as_ptr()).is_none_or(|b| b.contains(pt.0, pt.1));
                 if covers_pt {
                     return Err(sec_eff);
                 }
+                continue;
             }
             Err(PointProbeError::Ax(..)) => return Err(original_err),
+        };
+        // Skip descending into clipped layout/table containers whose own live bounds exclude `pt`
+        // so large spreadsheets or tables (e.g. LibreOffice Calc) never exhaust the scan budget on
+        // off-point cells while every container covering `pt` is still scanned exhaustively.
+        if matches!(
+            cur_role.as_str(),
+            "AXTable" | "AXOutline" | "AXRow" | "AXColumn" | "AXScrollArea" | "AXSplitGroup" | "AXGroup" | "AXWebArea"
+        ) && let Some(b) = read_element_bounds(cur.as_ptr())
+            && b.width > 0.0
+            && b.height > 0.0
+            && !b.contains(pt.0, pt.1)
+        {
+            continue;
         }
         let Ok(children) = copy_ax_children_strict(cur.as_ptr(), deadline) else {
             return Err(original_err);
@@ -790,6 +804,17 @@ fn rebind_search_query(expected_label: &str) -> &str {
     trimmed[..end].trim()
 }
 
+#[must_use]
+fn rebind_short_search_query(search_q: &str) -> Option<&str> {
+    let mut words = search_q.split_whitespace();
+    let _first = words.next()?;
+    let second = words.next()?;
+    let _third = words.next()?;
+    let end = (second.as_ptr() as usize + second.len()).saturating_sub(search_q.as_ptr() as usize);
+    let prefix = search_q.get(..end)?.trim();
+    (prefix.chars().count() >= 4 && prefix.len() < search_q.len()).then_some(prefix)
+}
+
 fn live_label_matches_exact(el: AXUIElementRef, expected_label: &str) -> bool {
     if normalize_rebind_label(expected_label).is_empty() {
         return false;
@@ -1025,11 +1050,19 @@ pub(super) fn rebind_stale_ax_element(
             // Fast single-IPC Chromium/Electron search avoids burning the 300 ms rebind budget on
             // deep DOM wrapper groups when rebinding stale buttons/checkboxes on compact reads.
             let search_q = rebind_search_query(expected_label);
-            let hits = if search_q.is_empty() {
+            let mut hits = if search_q.is_empty() {
                 Vec::new()
             } else {
                 super::ax::web_area_search_predicate(cur.as_ptr(), 32, false, Some(search_q))
             };
+            // Multi-child web rows (e.g. `AXCheckBox` combining name + date + subject `AXStaticText`
+            // children) do not match a concatenated full-label `AXSearchText` query; fall back to
+            // the leading 2-word token so Chromium locates the leaf child and enqueues its parent.
+            if hits.is_empty()
+                && let Some(short_q) = rebind_short_search_query(search_q)
+            {
+                hits = super::ax::web_area_search_predicate(cur.as_ptr(), 32, false, Some(short_q));
+            }
             if !hits.is_empty() {
                 for hit in hits {
                     if let Ok(Some(parent)) = copy_ax_parent_strict(hit.as_ptr(), deadline)
@@ -1426,5 +1459,7 @@ mod tests {
         ));
         assert!(!labels_match_exact("Don't Save changes", "Save…"));
         assert_eq!(rebind_search_query("Ione Pell Oct 10, 4:08 PM…"), "Ione Pell Oct 10, 4:08 PM");
+        assert_eq!(rebind_short_search_query("Ione Pell Oct 10, 4:08 PM"), Some("Ione Pell"));
+        assert_eq!(rebind_short_search_query("Ione Pell"), None);
     }
 }
