@@ -15,7 +15,7 @@ use super::ax::{
     check_live_element, copy_ax_bool_or_int, copy_ax_element, copy_ax_f64, copy_ax_string, element_window_id,
     is_attr_settable, read_checked_state, read_element_bounds, set_ax_timeout_secs,
 };
-use super::capture::find_nonnegative_layer_window_by_id;
+use super::capture::{find_nonnegative_layer_window_by_id, query_above_window_records};
 use super::ax_filters::{CheckedState, ax_element_pid, ax_element_pid_checked, copy_ax_element_array_paged, copy_ax_parent};
 use super::cf_helpers::{ax_create_range, ax_value_range, cf_array_from_refs, cf_string};
 use super::fence::check_fence;
@@ -266,11 +266,20 @@ fn check_button_not_occluded_by_modal(
     if unsafe { CFEqual(hit.as_ptr(), el) != 0 } {
         return Ok(());
     }
-    // If hit-testing at `el`'s center landed on a DIFFERENT same-app window (e.g. a floating
-    // notification panel or sheet stacked above this window), refuse with its exact windowId and
-    // title so callers can immediately `read({ windowId })` instead of blind-clicking underneath.
+    // Buttons inside an attached sheet/modal/popover itself remain clickable even if the
+    // parent document window sits in the same window group.
+    if is_element_in_modal(el) {
+        return Ok(());
+    }
+    // If hit-testing at `el`'s center landed on a DIFFERENT same-app window that is ACTUALLY
+    // stacked ABOVE `el`'s window in WindowServer Z-order (e.g. a floating notification panel or
+    // sheet covering a main window — never a parent document window behind an attached AXSheet),
+    // refuse with its exact windowId and title so callers can immediately `read({ windowId })`.
     if let (Some(el_wid), Some(hit_wid)) = (element_window_id(el), element_window_id(hit.as_ptr()))
         && hit_wid != el_wid
+        && u32::try_from(el_wid)
+            .ok()
+            .is_some_and(|w| query_above_window_records(w).iter().any(|rec| u64::from(rec.window_id) == hit_wid))
     {
         let cover_title = find_nonnegative_layer_window_by_id(pid, hit_wid)
             .ok()

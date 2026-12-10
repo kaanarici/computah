@@ -18,7 +18,7 @@ use crate::policy::{
 use crate::protocol::{DeliveryMode, Rect};
 use crate::receipt::{ActionEffect, RefusalCode};
 
-use super::ax::{attached_sheet_window_ids, element_window_id, find_ax_window};
+use super::ax::{attached_sheet_window_ids, copy_ax_bool_or_int, element_window_id, find_ax_window};
 use super::ax_filters::{
     apply_deadline_timeout, ax_element_pid_checked, batch_i64_checked, batch_optional_label_checked,
     batch_string_checked, batch_subrole_checked, copy_ax_element_array_paged, copy_ax_raw, is_attr_settable,
@@ -26,15 +26,16 @@ use super::ax_filters::{
 };
 use super::capture::{find_nonnegative_layer_window_by_id, query_above_window_records};
 use super::cf_helpers::{
-    ax_window_id, cf_array_from_refs, cf_string, cf_string_to_rust, query_session_security,
+    ax_window_id, cf_array_from_refs, cf_string, cf_string_to_rust, frontmost_application_pid, query_session_security,
 };
 use super::fence::check_fence;
 use super::ffi::{
     AXUIElementCopyAttributeValue, AXUIElementCopyElementAtPosition, AXUIElementCopyMultipleAttributeValues,
-    AXUIElementCreateApplication, AXUIElementGetTypeID, AXUIElementRef, AXUIElementSetMessagingTimeout, CFArrayGetCount,
-    CFArrayGetTypeID, CFArrayGetValueAtIndex, CFEqual, CFGetTypeID, CFHash, CFTypeRef, CfRef,
-    K_AX_ERROR_ATTRIBUTE_UNSUPPORTED, K_AX_ERROR_CANNOT_COMPLETE, K_AX_ERROR_INVALID_UI_ELEMENT,
-    K_AX_ERROR_NOT_IMPLEMENTED, K_AX_ERROR_NO_VALUE, K_AX_ERROR_SUCCESS,
+    AXUIElementCreateApplication, AXUIElementGetTypeID, AXUIElementRef, AXUIElementSetAttributeValue,
+    AXUIElementSetMessagingTimeout, CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex, CFEqual, CFGetTypeID,
+    CFHash, CFTypeRef, CfRef, K_AX_ERROR_ATTRIBUTE_UNSUPPORTED, K_AX_ERROR_CANNOT_COMPLETE,
+    K_AX_ERROR_INVALID_UI_ELEMENT, K_AX_ERROR_NOT_IMPLEMENTED, K_AX_ERROR_NO_VALUE, K_AX_ERROR_SUCCESS,
+    kCFBooleanFalse,
 };
 
 const HIT_PARENT_TIMEOUT_SECS: f32 = 0.35;
@@ -416,6 +417,45 @@ fn verify_point_via_exhaustive_window_scan(
 /// Hit-test a pointer coordinate against `pid`'s live AX tree and verify the hit element, its
 /// window identity (for non-menu hits), and up to 24 `AXParent` hops (checking password roles and
 /// menu-item policy on ancestors without falsely blocking whole windows for sensitive page titles).
+/// Unhide a Cmd+H-hidden macOS app (`AXHidden = false`) behind the user's frontmost window so
+/// background pointer/keyboard verification can resolve its windows without stealing focus.
+fn unhide_hidden_app_in_background(pid: u32, expected_window_id: u64) -> bool {
+    if check_fence().is_err() {
+        return false;
+    }
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: Creates owned AX application handle for `pid`.
+    let Some(app_el) = CfRef::from_owned(unsafe { AXUIElementCreateApplication(pid_i32) }) else {
+        return false;
+    };
+    // SAFETY: Bounds the AXHidden probe and write.
+    unsafe {
+        let _ = AXUIElementSetMessagingTimeout(app_el.as_ptr(), HIT_PARENT_TIMEOUT_SECS);
+    }
+    if copy_ax_bool_or_int(app_el.as_ptr(), "AXHidden") != Some(true) {
+        return false;
+    }
+    let user_pid = frontmost_application_pid().filter(|&u| u != pid && u != std::process::id());
+    let Some(attr) = cf_string("AXHidden") else {
+        return false;
+    };
+    if check_fence().is_err() {
+        return false;
+    }
+    // SAFETY: `app_el`, `attr`, and `kCFBooleanFalse` are valid live CF objects.
+    let rc = unsafe { AXUIElementSetAttributeValue(app_el.as_ptr(), attr.as_ptr(), kCFBooleanFalse) };
+    if rc != K_AX_ERROR_SUCCESS {
+        return false;
+    }
+    thread::sleep(Duration::from_millis(80));
+    if let Some(u_pid) = user_pid {
+        super::focus::restore_user_z_order_if_jumped(u_pid, pid, expected_window_id);
+    }
+    true
+}
+
 pub(super) fn check_live_point_target(
     pid: u32,
     expected_window_id: u64,
@@ -423,7 +463,7 @@ pub(super) fn check_live_point_target(
     mode: DeliveryMode,
 ) -> Result<(), ActionEffect> {
     let mut terminal_hit_cannot_complete = false;
-    let res = verify_point_with_recovery(
+    let mut res = verify_point_with_recovery(
         |deadline| {
             let outcome = check_live_point_target_once(pid, expected_window_id, pt, mode, deadline);
             terminal_hit_cannot_complete =
@@ -432,6 +472,21 @@ pub(super) fn check_live_point_target(
         },
         check_fence,
     );
+    if res.as_ref().err().and_then(ActionEffect::refusal_code) == Some(RefusalCode::CoveredTarget)
+        && mode == DeliveryMode::Background
+        && unhide_hidden_app_in_background(pid, expected_window_id)
+    {
+        terminal_hit_cannot_complete = false;
+        res = verify_point_with_recovery(
+            |deadline| {
+                let outcome = check_live_point_target_once(pid, expected_window_id, pt, mode, deadline);
+                terminal_hit_cannot_complete =
+                    matches!(outcome, Err(PointProbeError::Ax("hit-test", K_AX_ERROR_CANNOT_COMPLETE)));
+                outcome
+            },
+            check_fence,
+        );
+    }
     match res {
         Ok(()) => Ok(()),
         Err(eff) if terminal_hit_cannot_complete => {

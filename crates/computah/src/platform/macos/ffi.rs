@@ -27,6 +27,7 @@ pub type CGImageRef = *mut c_void;
 pub type CGColorSpaceRef = *mut c_void;
 pub type CGContextRef = *mut c_void;
 pub type CGImageDestinationRef = *mut c_void;
+pub type CGImageSourceRef = *const c_void;
 pub type SecCodeRef = *const c_void;
 
 pub const K_SEC_CS_SIGNING_INFORMATION: u32 = 1 << 1;
@@ -278,6 +279,7 @@ unsafe extern "C" {
 
     pub fn CFDataGetTypeID() -> usize;
     pub fn CFNullGetTypeID() -> usize;
+    pub fn CFDataCreate(alloc: CFTypeRef, bytes: *const u8, length: isize) -> CFDataRef;
     pub fn CFDataCreateMutable(alloc: CFTypeRef, capacity: isize) -> CFMutableDataRef;
     pub fn CFDataGetLength(data: CFDataRef) -> isize;
     pub fn CFDataGetBytePtr(data: CFDataRef) -> *const u8;
@@ -433,6 +435,12 @@ unsafe extern "C" {
     ) -> CGImageDestinationRef;
     pub fn CGImageDestinationAddImage(dest: CGImageDestinationRef, image: CGImageRef, properties: CFDictionaryRef);
     pub fn CGImageDestinationFinalize(dest: CGImageDestinationRef) -> u8;
+    pub fn CGImageSourceCreateWithData(data: CFDataRef, options: CFDictionaryRef) -> CGImageSourceRef;
+    pub fn CGImageSourceCreateImageAtIndex(
+        source: CGImageSourceRef,
+        index: usize,
+        options: CFDictionaryRef,
+    ) -> CGImageRef;
 }
 
 #[link(name = "Security", kind = "framework")]

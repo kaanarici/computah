@@ -21,7 +21,14 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::ptr;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -38,14 +45,15 @@ use super::cf_helpers::{
     optional_spis, process_path,
 };
 use super::ffi::{
-    CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex, CFDataCreateMutable, CFDataGetBytePtr, CFDataGetLength,
-    CFDictionaryCreate, CFGetTypeID, CFTypeRef, CGBitmapContextCreate, CGBitmapContextCreateImage,
+    CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex, CFDataCreate, CFDataCreateMutable, CFDataGetBytePtr,
+    CFDataGetLength, CFDictionaryCreate, CFGetTypeID, CFTypeRef, CGBitmapContextCreate, CGBitmapContextCreateImage,
     CGColorSpaceCreateDeviceRGB, CGColorSpaceCreateWithName, CGContextDrawImage, CGContextSetInterpolationQuality,
     CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayModeGetPixelWidth, CGDisplayModeGetWidth,
     CGGetActiveDisplayList, CGGetDisplaysWithPoint, CGImageDestinationAddImage, CGImageDestinationCreateWithData,
-    CGImageDestinationFinalize, CGImageGetHeight, CGImageGetTypeID, CGImageGetWidth, CGImageRef, CGMainDisplayID,
-    CGPoint, CGRect, CGSize, CGWindowListCopyWindowInfo, CfRef, K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
-    K_CG_INTERPOLATION_HIGH, K_CG_WINDOW_IMAGE_BEST_RESOLUTION, K_CG_WINDOW_IMAGE_BOUNDS_IGNORE_FRAMING,
+    CGImageDestinationFinalize, CGImageGetHeight, CGImageGetTypeID, CGImageGetWidth, CGImageRef,
+    CGImageSourceCreateImageAtIndex, CGImageSourceCreateWithData, CGMainDisplayID, CGPoint, CGRect, CGSize,
+    CGWindowListCopyWindowInfo, CfRef, K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST, K_CG_INTERPOLATION_HIGH,
+    K_CG_WINDOW_IMAGE_BEST_RESOLUTION, K_CG_WINDOW_IMAGE_BOUNDS_IGNORE_FRAMING,
     K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS, K_CG_WINDOW_LIST_OPTION_ALL, K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW,
     K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ABOVE_WINDOW, K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY, K_SLS_HW_CAPTURE_OPTIONS,
     kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, kCGColorSpaceSRGB,
@@ -645,14 +653,30 @@ pub fn capture_window_with_backend(
                 None => {
                     // Never fall back if window ownership or bounds changed.
                     verify_window_unchanged(pid, window_id, bounds_before)?;
-                    match sck() {
-                        Some(found) => found,
-                        None => {
-                            verify_window_unchanged(pid, window_id, bounds_before)?;
-                            cg().ok_or_else(|| {
-                                fail("window capture failed (grant Screen Recording permission or verify window backing store)")
-                            })?
+                    if running_inside_app_bundle() {
+                        match sck() {
+                            Some(found) => found,
+                            None => {
+                                verify_window_unchanged(pid, window_id, bounds_before)?;
+                                cg().ok_or_else(|| {
+                                    fail(
+                                        "window capture failed (grant Screen Recording permission or verify window backing store)",
+                                    )
+                                })?
+                            }
                         }
+                    } else {
+                        // Bare (non-.app) CLI binaries on macOS 15+ hit an infinite ReplayKit
+                        // `RPDaemonProxy issueSandboxExtensionForMainBundleRead` reconnect storm if
+                        // ScreenCaptureKit initializes in-process inside a long-lived daemon. Use
+                        // Apple's signed `/usr/sbin/screencapture -x -o -l <wid>` subprocess instead.
+                        capture_via_screencapture_cli(wid_u32)
+                            .map(|img| (img, "screencapture_cli"))
+                            .ok_or_else(|| {
+                                fail(
+                                    "window capture failed (grant Screen Recording permission or verify window backing store)",
+                                )
+                            })?
                     }
                 }
             },
@@ -705,7 +729,13 @@ fn is_sheet_candidate_bounds(bounds: Rect) -> bool {
     bounds.width >= 64.0 && bounds.height >= 40.0
 }
 
+const SKYLIGHT_CAPTURE_TIMEOUT: Duration = Duration::from_millis(1_500);
+static SKYLIGHT_STALLED: AtomicBool = AtomicBool::new(false);
+
 fn capture_via_skylight(pid: u32, wid: u32, bounds: Rect) -> Option<CfRef> {
+    if SKYLIGHT_STALLED.load(Ordering::Acquire) {
+        return None;
+    }
     let spis = optional_spis();
     let cid_fn = spis.sls_main_connection_id?;
     let cap_fn = spis.sls_hw_capture_window_list?;
@@ -738,11 +768,43 @@ fn capture_via_skylight(pid: u32, wid: u32, bounds: Rect) -> Option<CfRef> {
     let bounds_by_id: HashMap<u32, Rect> = above.iter().map(|r| (r.window_id, r.bounds)).collect();
     let count = i32::try_from(ids.len()).ok()?;
 
-    // SAFETY: Runtime-probed SkyLight SPIs with verified macOS C ABI signature; returns an owned
-    // CFArrayRef (+1) whose elements are borrowed CGImageRefs verified via `CGImageGetTypeID`.
+    // Run `SLSHWCaptureWindowListInRect` with a bounded 1.5 s timeout so a SkyLight WindowServer
+    // surface stall never deadlocks the caller or wedges `--serve-socket` while holding `CaptureLock`.
+    if SKYLIGHT_STALLED.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return None;
+    }
+    let ids_for_thread = ids.clone();
+    let rect_for_thread = CGRect::from_rect(bounds);
+    let (tx, rx) = mpsc::sync_channel::<usize>(1);
+    if thread::Builder::new()
+        .name("computah-skylight-cap".to_string())
+        .spawn(move || {
+            // SAFETY: Runtime-probed SkyLight SPIs with verified macOS C ABI signature; returns
+            // an owned CFArrayRef (+1) transferred to the caller via raw pointer address (or
+            // released here if the caller already timed out).
+            let raw = unsafe {
+                let cid = cid_fn();
+                cap_fn(cid, ids_for_thread.as_ptr(), count, K_SLS_HW_CAPTURE_OPTIONS, rect_for_thread)
+            };
+            SKYLIGHT_STALLED.store(false, Ordering::Release);
+            if tx.send(raw as usize).is_err() {
+                drop(CfRef::from_owned(raw));
+            }
+        })
+        .is_err()
+    {
+        SKYLIGHT_STALLED.store(false, Ordering::Release);
+        return None;
+    }
+    let Ok(arr_addr) = rx.recv_timeout(SKYLIGHT_CAPTURE_TIMEOUT) else {
+        // Leave `SKYLIGHT_STALLED = true` until the stalled SkyLight call unblocks so at most one
+        // thread can ever wait in SkyLight while callers fall straight through to ScreenCaptureKit.
+        return None;
+    };
+    let arr_raw = arr_addr as *const std::ffi::c_void;
+
+    // SAFETY: `arr_raw` is an owned CFArrayRef (+1) transferred from the capture worker above.
     let img = unsafe {
-        let cid = cid_fn();
-        let arr_raw = cap_fn(cid, ids.as_ptr(), count, K_SLS_HW_CAPTURE_OPTIONS, CGRect::from_rect(bounds));
         let arr = CfRef::from_owned(arr_raw)?;
         if CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID() {
             return None;
@@ -867,20 +929,110 @@ pub fn skylight_image_matches(img_w: f64, img_h: f64, bounds: Rect) -> bool {
         && img_w >= SKYLIGHT_MIN_WIDTH_RATIO * bounds.width
 }
 
-/// Legacy last tier: only accepted when the image is not entirely transparent black (an unreadable
-/// backing store comes back as a blank frame instead of an error).
-fn capture_via_cg_window_list(wid: u32) -> Option<CfRef> {
-    let cap_fn = optional_spis().cg_window_list_create_image?;
-    // SAFETY: Dynamically resolved `CGWindowListCreateImage` returns an owned (+1) CGImageRef or NULL.
-    let raw = unsafe {
-        cap_fn(
-            CGRect::NULL,
-            K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW,
-            wid,
-            K_CG_WINDOW_IMAGE_BOUNDS_IGNORE_FRAMING | K_CG_WINDOW_IMAGE_BEST_RESOLUTION,
-        )
+const SCREENCAPTURE_CLI_TIMEOUT: Duration = Duration::from_millis(2_500);
+static SCREENCAPTURE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// True when the current executable lives inside a macOS `.app` bundle (`.app/Contents/MacOS/`).
+fn running_inside_app_bundle() -> bool {
+    static IN_BUNDLE: OnceLock<bool> = OnceLock::new();
+    *IN_BUNDLE.get_or_init(|| {
+        std::env::current_exe().ok().is_some_and(|exe| exe.to_string_lossy().contains(".app/Contents/MacOS/"))
+    })
+}
+
+struct TempCaptureFile(PathBuf);
+
+impl Drop for TempCaptureFile {
+    fn drop(&mut self) {
+        drop(std::fs::remove_file(&self.0));
+    }
+}
+
+/// Out-of-process fallback for bare CLI binaries using Apple's signed `/usr/sbin/screencapture`.
+/// Bounded to 2.5 s and uses a private `0o600` temp file that is always unlinked on drop.
+fn capture_via_screencapture_cli(wid: u32) -> Option<CfRef> {
+    let seq = SCREENCAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("computah-cap-{}-{seq}.png", std::process::id()));
+    let _file = OpenOptions::new().create_new(true).write(true).mode(0o600).open(&path).ok()?;
+    drop(_file);
+    let guard = TempCaptureFile(path);
+
+    let mut child = Command::new("/usr/sbin/screencapture")
+        .args(["-x", "-o", "-l", &wid.to_string(), "-t", "png"])
+        .arg(&guard.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + SCREENCAPTURE_CLI_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) | Err(_) => return None,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    drop(child.kill());
+                    drop(child.wait());
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+    let bytes = std::fs::read(&guard.0).ok()?;
+    let len = isize::try_from(bytes.len()).ok().filter(|&n| n > 0)?;
+    // SAFETY: `bytes` stays live across `CFDataCreate` (which copies the buffer); all CF handles are owned.
+    let img = unsafe {
+        let cf_data = CfRef::from_owned(CFDataCreate(ptr::null(), bytes.as_ptr(), len))?;
+        let src = CfRef::from_owned(CGImageSourceCreateWithData(cf_data.as_ptr(), ptr::null()))?;
+        CfRef::from_owned(CGImageSourceCreateImageAtIndex(src.as_ptr(), 0, ptr::null()).cast_const())?
     };
-    CfRef::from_owned(raw.cast()).filter(image_has_visible_pixels)
+    image_has_visible_pixels(&img).then_some(img)
+}
+
+const CG_CAPTURE_TIMEOUT: Duration = Duration::from_millis(1_500);
+static CG_CAPTURE_STALLED: AtomicBool = AtomicBool::new(false);
+
+/// Legacy last tier: only accepted when the image is not entirely transparent black (an unreadable
+/// backing store comes back as a blank frame instead of an error). Bounded with a 1.5 s timeout
+/// because macOS 15+ proxies `CGWindowListCreateImage` through ScreenCaptureKit / `replayd` with
+/// no internal deadline.
+fn capture_via_cg_window_list(wid: u32) -> Option<CfRef> {
+    if CG_CAPTURE_STALLED.load(Ordering::Acquire) {
+        return None;
+    }
+    let cap_fn = optional_spis().cg_window_list_create_image?;
+    if CG_CAPTURE_STALLED.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return None;
+    }
+    let (tx, rx) = mpsc::sync_channel::<usize>(1);
+    if thread::Builder::new()
+        .name("computah-cg-cap".to_string())
+        .spawn(move || {
+            // SAFETY: Dynamically resolved `CGWindowListCreateImage` returns an owned (+1) CGImageRef or NULL.
+            let raw = unsafe {
+                cap_fn(
+                    CGRect::NULL,
+                    K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW,
+                    wid,
+                    K_CG_WINDOW_IMAGE_BOUNDS_IGNORE_FRAMING | K_CG_WINDOW_IMAGE_BEST_RESOLUTION,
+                )
+            };
+            CG_CAPTURE_STALLED.store(false, Ordering::Release);
+            if tx.send(raw as usize).is_err() {
+                drop(CfRef::from_owned(raw.cast()));
+            }
+        })
+        .is_err()
+    {
+        CG_CAPTURE_STALLED.store(false, Ordering::Release);
+        return None;
+    }
+    let Ok(raw_addr) = rx.recv_timeout(CG_CAPTURE_TIMEOUT) else {
+        return None;
+    };
+    CfRef::from_owned(raw_addr as *const std::ffi::c_void).filter(image_has_visible_pixels)
 }
 
 /// Downsample to 32x32 RGBA and report whether any byte is non-zero.

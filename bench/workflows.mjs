@@ -165,11 +165,11 @@ try {
     }),
   );
 
-  // 3. Safety floor refusals (1Password + Keychain Access)
+  // 3. Safety floor refusals (Apple Passwords + Keychain Access)
   workflows.push(
     await runWorkflow('safety_floor_refusals', async () => {
       const res = await mcp.repl(`
-        const probes = ["com.1password.1password", "com.apple.keychainaccess", "Keychain Access"];
+        const probes = ["com.apple.Passwords", "com.apple.keychainaccess", "Keychain Access"];
         const out = [];
         for (const target of probes) {
           try {
@@ -184,8 +184,8 @@ try {
       if (res.isError) throw new Error(res.text);
       const parsed = JSON.parse(res.text);
       for (const item of parsed) {
-        if (!/off limits/i.test(item.msg)) {
-          throw new Error(`Expected 'off limits' refusal for ${item.target}, got: ${item.msg}`);
+        if (!/off limits|is blocked|blocked_app/i.test(item.msg)) {
+          throw new Error(`Expected safety-floor refusal for ${item.target}, got: ${item.msg}`);
         }
       }
       return `${parsed.length}/3 security-sensitive apps refused`;
