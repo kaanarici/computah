@@ -6,6 +6,7 @@ use windows::Win32::Foundation::{HWND, S_FALSE, S_OK};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor};
 use windows::core::{BSTR, Interface};
@@ -22,7 +23,7 @@ use super::contract::{
 };
 use super::logic::{
     RebindCandidate, RebindTarget, evaluate_value_pattern_readback, normalize_uia_name, option_label_matches,
-    select_rebind_candidate,
+    select_rebind_candidate, splice_char_range,
 };
 use super::runtime_id;
 use super::window::{
@@ -140,7 +141,10 @@ pub(super) fn build_cache_request(uia: &IUIAutomation) -> windows::core::Result<
             UIA_AriaRolePropertyId,
             UIA_IsDialogPropertyId,
             UIA_ExpandCollapseExpandCollapseStatePropertyId,
+            UIA_LegacyIAccessibleDefaultActionPropertyId,
             UIA_LegacyIAccessibleRolePropertyId,
+            UIA_LegacyIAccessibleStatePropertyId,
+            UIA_LegacyIAccessibleValuePropertyId,
             UIA_WindowIsModalPropertyId,
         ] {
             request.AddProperty(id)?;
@@ -223,6 +227,8 @@ pub(super) struct CachedWinElement {
     pub(super) supports_scroll: bool,
     pub(super) supports_select: bool,
     pub(super) supports_expand: bool,
+    pub(super) supports_legacy_action: bool,
+    pub(super) supports_legacy_value: bool,
     runtime_id: Vec<i32>,
     control_type: UIA_CONTROLTYPE_ID,
     automation_id: String,
@@ -645,7 +651,9 @@ pub(super) enum UiaOp<'a> {
     Toggle,
     Check(bool),
     Expand(bool),
+    ExpandToggle,
     SetValue(&'a str),
+    TypeTextBackground(&'a str),
     SelectOption(&'a str),
     SelectText {
         text: &'a str,
@@ -687,6 +695,26 @@ fn fenced_mutate(
     })
 }
 
+const STATE_SYSTEM_READONLY: u32 = 0x0000_0040;
+
+fn current_editable_value(el: &IUIAutomationElement) -> Option<String> {
+    // SAFETY: Read-only UIA queries on a verified element.
+    unsafe {
+        if let Ok(pattern) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            && let Ok(val) = pattern.CurrentValue()
+        {
+            return Some(val.to_string());
+        }
+        if let Ok(legacy) =
+            el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
+            && let Ok(val) = legacy.CurrentValue()
+        {
+            return Some(val.to_string());
+        }
+        None
+    }
+}
+
 fn set_value_with_readback(
     root: &WindowRoot<'_>,
     el: &IUIAutomationElement,
@@ -695,22 +723,84 @@ fn set_value_with_readback(
     mode: DeliveryMode,
     fence: &RevocationFence,
 ) -> Result<ActionEffect, ActionEffect> {
-    // SAFETY: Reads live ValuePattern writability and invokes SetValue with fenced read-back.
+    // SAFETY: Reads live ValuePattern (or LegacyIAccessiblePattern) writability and invokes SetValue with fenced read-back.
     unsafe {
-        let pattern: IUIAutomationValuePattern = el
-            .GetCurrentPatternAs(UIA_ValuePatternId)
-            .map_err(|_| refuse("live UIA target does not support ValuePattern"))?;
-        if !pattern.CurrentIsReadOnly().is_ok_and(|v| !v.as_bool()) {
-            return Err(refuse("UIA value is read-only or writability could not be verified"));
+        if let Ok(pattern) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+            if !pattern.CurrentIsReadOnly().is_ok_and(|v| !v.as_bool()) {
+                return Err(refuse("UIA value is read-only or writability could not be verified"));
+            }
+            let text = BSTR::from(value);
+            let write_err = fenced_mutate(root, el, mode, fence, "SetValue", || pattern.SetValue(&text)).err();
+            if root.check(el, None, mode).is_err() {
+                return Ok(ActionEffect::unverifiable("live UIA security state changed after SetValue"));
+            }
+            let observed = pattern.CurrentValue().ok().map(|actual| actual.to_string());
+            return Ok(evaluate_value_pattern_readback(element_id, value, observed.as_deref(), write_err));
+        }
+        let legacy: IUIAutomationLegacyIAccessiblePattern = el
+            .GetCurrentPatternAs(UIA_LegacyIAccessiblePatternId)
+            .map_err(|_| refuse("live UIA target supports neither ValuePattern nor LegacyIAccessiblePattern"))?;
+        let role = el.CurrentControlType().unwrap_or_default();
+        if !(input_role(role) || role == UIA_DocumentControlTypeId) {
+            return Err(refuse("live UIA target is not an editable text control"));
+        }
+        if !legacy.CurrentState().is_ok_and(|st| (st & STATE_SYSTEM_READONLY) == 0) {
+            return Err(refuse("LegacyIAccessible value is read-only or writability could not be verified"));
         }
         let text = BSTR::from(value);
-        let write_err = fenced_mutate(root, el, mode, fence, "SetValue", || pattern.SetValue(&text)).err();
+        let write_err =
+            fenced_mutate(root, el, mode, fence, "LegacyIAccessible.SetValue", || legacy.SetValue(&text)).err();
         if root.check(el, None, mode).is_err() {
-            return Ok(ActionEffect::unverifiable("live UIA security state changed after SetValue"));
+            return Ok(ActionEffect::unverifiable("live UIA security state changed after LegacyIAccessible SetValue"));
         }
-        let observed = pattern.CurrentValue().ok().map(|actual| actual.to_string());
+        let observed = legacy.CurrentValue().ok().map(|actual| actual.to_string());
         Ok(evaluate_value_pattern_readback(element_id, value, observed.as_deref(), write_err))
     }
+}
+
+fn type_text_background(
+    root: &WindowRoot<'_>,
+    el: &IUIAutomationElement,
+    element_id: u32,
+    text: &str,
+    mode: DeliveryMode,
+    fence: &RevocationFence,
+) -> Result<ActionEffect, ActionEffect> {
+    if text.is_empty() {
+        return Ok(ActionEffect::suspected_noop("empty text payload"));
+    }
+    // 1. If the element exposes TextPattern with an active selection (e.g. after select_text),
+    //    splice `text` into the selected range and commit via ValuePattern/LegacyIAccessible.
+    // SAFETY: Read-only UIA TextPattern selection inspection on the verified element.
+    let spliced: Option<String> = unsafe {
+        el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok().and_then(|tp| {
+            let sel_arr = tp.GetSelection().ok()?;
+            if sel_arr.Length().ok()? <= 0 {
+                return None;
+            }
+            let sel = sel_arr.GetElement(0).ok()?;
+            let doc = tp.DocumentRange().ok()?;
+            let full = current_editable_value(el).or_else(|| doc.GetText(-1).ok().map(|b| b.to_string()))?;
+            let prefix_range = doc.Clone().ok()?;
+            prefix_range
+                .MoveEndpointByRange(TextPatternRangeEndpoint_End, &sel, TextPatternRangeEndpoint_Start)
+                .ok()?;
+            let start_chars = prefix_range.GetText(-1).ok()?.to_string().chars().count();
+            let sel_chars = sel.GetText(-1).ok()?.to_string().chars().count();
+            splice_char_range(&full, start_chars, start_chars.saturating_add(sel_chars), text)
+        })
+    };
+    if let Some(next_value) = spliced {
+        return set_value_with_readback(root, el, element_id, &next_value, mode, fence);
+    }
+    // 2. If the field is currently empty, writing `text` via set_value loses nothing.
+    if current_editable_value(el).is_some_and(|cur| cur.is_empty()) {
+        return set_value_with_readback(root, el, element_id, text, mode, fence);
+    }
+    Err(refuse(
+        "Windows background type_text requires an empty field or prior select_text; use set_value for full-field \
+         replacement or request foreground mode",
+    ))
 }
 
 fn combo_selection_matches(el: &IUIAutomationElement, wanted: &str) -> Option<bool> {
@@ -760,6 +850,7 @@ fn find_option_in_subtree(
             req.AddProperty(UIA_NamePropertyId)?;
             req.AddPattern(UIA_SelectionItemPatternId)?;
             req.AddPattern(UIA_InvokePatternId)?;
+            req.AddPattern(UIA_LegacyIAccessiblePatternId)?;
             Ok(req)
         })
     }) else {
@@ -798,10 +889,13 @@ fn find_option_in_subtree(
                         .GetCachedPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
                         .is_ok();
                     let has_inv = child.GetCachedPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).is_ok();
+                    let has_legacy = child
+                        .GetCachedPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
+                        .is_ok();
                     let is_option_role = ct == UIA_ListItemControlTypeId
                         || ct == UIA_MenuItemControlTypeId
                         || ct == UIA_TreeItemControlTypeId;
-                    let is_item_candidate = has_sel || (has_inv && is_option_role);
+                    let is_item_candidate = has_sel || ((has_inv || has_legacy) && is_option_role);
                     let name = child.CachedName().ok().map(|b| b.to_string()).unwrap_or_default();
                     (same_pid, rid, is_item_candidate, name)
                 };
@@ -966,6 +1060,21 @@ fn select_option_dispatch(
                 None => ActionEffect::unverifiable("combo box option invoked without read-back confirmation"),
             });
         }
+        let legacy_opt =
+            // SAFETY: Queries LegacyIAccessiblePattern on the verified same-PID option.
+            unsafe { item.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId) };
+        if let Ok(legacy) = legacy_opt {
+            fenced_mutate(root, el, mode, fence, "LegacyDoDefaultActionOption", || {
+                // SAFETY: Executes default action on the verified option element.
+                unsafe { legacy.DoDefaultAction() }
+            })?;
+            drop(collapse_guard);
+            return Ok(match combo_selection_matches(el, wanted) {
+                Some(true) => readback(element_id, wanted),
+                Some(false) => ActionEffect::suspected_noop("combo box value did not change to requested option"),
+                None => ActionEffect::unverifiable("combo box option legacy action dispatched without read-back"),
+            });
+        }
     }
 
     drop(collapse_guard);
@@ -1014,11 +1123,19 @@ pub(super) fn dispatch(
         (|| -> Result<ActionEffect, ActionEffect> {
             match op {
                 UiaOp::Invoke => {
-                    let pattern: IUIAutomationInvokePattern = el
-                        .GetCurrentPatternAs(UIA_InvokePatternId)
-                        .map_err(|_| refuse("live UIA target does not support InvokePattern"))?;
-                    mutate("Invoke", &|| pattern.Invoke())?;
-                    Ok(ActionEffect::unverifiable("UIA Invoke dispatched without effect read-back"))
+                    if let Ok(pattern) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+                        mutate("Invoke", &|| pattern.Invoke())?;
+                        Ok(ActionEffect::unverifiable("UIA Invoke dispatched without effect read-back"))
+                    } else if let Ok(legacy) = el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                        UIA_LegacyIAccessiblePatternId,
+                    ) {
+                        mutate("LegacyIAccessible.DoDefaultAction", &|| legacy.DoDefaultAction())?;
+                        Ok(ActionEffect::unverifiable(
+                            "UIA LegacyIAccessible DoDefaultAction dispatched without effect read-back",
+                        ))
+                    } else {
+                        Err(refuse("live UIA target supports neither InvokePattern nor LegacyIAccessiblePattern"))
+                    }
                 }
                 UiaOp::Select => {
                     let pattern: IUIAutomationSelectionItemPattern = el
@@ -1069,7 +1186,19 @@ pub(super) fn dispatch(
                         Ok(pattern.CurrentExpandCollapseState().ok().and_then(expand_state))
                     }))
                 }
+                UiaOp::ExpandToggle => {
+                    let pattern: IUIAutomationExpandCollapsePattern = el
+                        .GetCurrentPatternAs(UIA_ExpandCollapsePatternId)
+                        .map_err(|_| refuse("live UIA target does not support ExpandCollapsePattern"))?;
+                    let before = pattern.CurrentExpandCollapseState().ok().and_then(expand_state);
+                    let desired = !before.unwrap_or(false);
+                    Ok(set_binary_state(element_id, BinaryState::Expanded, before, desired, || {
+                        mutate("ExpandCollapse", &|| if desired { pattern.Expand() } else { pattern.Collapse() })?;
+                        Ok(pattern.CurrentExpandCollapseState().ok().and_then(expand_state))
+                    }))
+                }
                 UiaOp::SetValue(value) => set_value_with_readback(root, el, element_id, value, mode, fence),
+                UiaOp::TypeTextBackground(text) => type_text_background(root, el, element_id, text, mode, fence),
                 UiaOp::SelectOption(value) => select_option_dispatch(root, el, element_id, value, mode, fence),
                 UiaOp::SelectText { text, prefix, suffix, mode: sel_mode } => {
                     if text.is_empty() {
@@ -1309,18 +1438,46 @@ impl<'a> TreeWalk<'a> {
             let toggle = el.GetCachedPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).ok();
             let expand = el.GetCachedPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId).ok();
             let value = el.GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok();
+            let legacy = el
+                .GetCachedPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
+                .ok();
             let read_only = value.as_ref().and_then(|p| p.CachedIsReadOnly().ok());
+            let legacy_state = legacy.as_ref().and_then(|p| p.CachedState().ok());
+            let legacy_writable = legacy.is_some()
+                && (input_role(control_type) || control_type == UIA_DocumentControlTypeId)
+                && legacy_state.is_some_and(|st| (st & STATE_SYSTEM_READONLY) == 0);
             let sensitive = role.is_none()
                 || name.as_deref().is_none_or(|name| {
                     is_sensitive_field_label(name)
-                        && (input_role(control_type) || (value.is_some() && !read_only.is_some_and(|v| v.as_bool())))
+                        && (input_role(control_type)
+                            || (value.is_some() && !read_only.is_some_and(|v| v.as_bool()))
+                            || legacy_writable)
                 });
             let protected = secure || sensitive;
-            let settable = !protected && read_only.is_some_and(|v| !v.as_bool());
+            let supports_legacy_action = !protected
+                && legacy
+                    .as_ref()
+                    .and_then(|p| p.CachedDefaultAction().ok())
+                    .is_some_and(|a| !a.to_string().trim().is_empty());
+            let supports_legacy_value = !protected && legacy_writable;
+            let settable = !protected && (read_only.is_some_and(|v| !v.as_bool()) || supports_legacy_value);
             let value_text = if protected {
                 None
             } else {
-                value.as_ref().and_then(|p| p.CachedValue().ok()).map(|b| plain_label(&b.to_string(), 256))
+                value
+                    .as_ref()
+                    .and_then(|p| p.CachedValue().ok())
+                    .map(|b| plain_label(&b.to_string(), 256))
+                    .or_else(|| {
+                        (input_role(control_type) || control_type == UIA_DocumentControlTypeId)
+                            .then(|| {
+                                legacy
+                                    .as_ref()
+                                    .and_then(|p| p.CachedValue().ok())
+                                    .map(|b| plain_label(&b.to_string(), 256))
+                            })
+                            .flatten()
+                    })
             };
             let selected = select.as_ref().is_some_and(|p| p.CachedIsSelected().is_ok_and(|v| v.as_bool()));
             let checked = toggle.as_ref().and_then(|p| p.CachedToggleState().ok()).and_then(toggle_state);
@@ -1337,6 +1494,7 @@ impl<'a> TreeWalk<'a> {
                 && checked.is_none()
                 && expanded.is_none()
                 && !invoke
+                && !supports_legacy_action
                 && toggle.is_none()
                 && select.is_none()
                 && shortcut.is_none();
@@ -1364,7 +1522,7 @@ impl<'a> TreeWalk<'a> {
                 let id = self.id_table.id_for(cached_rid.as_deref(), &mut self.used_ids);
                 let index = self.nodes.len();
                 let pinned = (!protected).then(|| cached_rid.zip(el.CachedAutomationId().ok())).flatten();
-                let secondary_actions = [("invoke", invoke), ("select", select.is_some())]
+                let secondary_actions = [("invoke", invoke || supports_legacy_action), ("select", select.is_some())]
                     .into_iter()
                     .filter(|&(_, supported)| supported && pinned.is_some())
                     .map(|(name, _)| name.to_string())
@@ -1381,6 +1539,8 @@ impl<'a> TreeWalk<'a> {
                             supports_scroll: scroll,
                             supports_select: select.is_some(),
                             supports_expand: expand.is_some(),
+                            supports_legacy_action,
+                            supports_legacy_value,
                             runtime_id,
                             control_type,
                             automation_id: automation_id.to_string(),
@@ -1558,5 +1718,106 @@ fn role_name(id: UIA_CONTROLTYPE_ID) -> &'static str {
         UIA_TableControlTypeId | UIA_DataGridControlTypeId => "table",
         UIA_GroupControlTypeId | UIA_PaneControlTypeId => "group",
         _ => "control",
+    }
+}
+
+fn scroll_pattern_matches_axis(el: &IUIAutomationElement, direction: ScrollDirection) -> Option<bool> {
+    // SAFETY: Read-only UIA ScrollPattern query on a verified same-window element.
+    unsafe {
+        let pattern = el.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId).ok()?;
+        let scrollable = match direction {
+            ScrollDirection::Up | ScrollDirection::Down => {
+                pattern.CurrentVerticallyScrollable().ok().is_some_and(|b| b.as_bool())
+            }
+            ScrollDirection::Left | ScrollDirection::Right => {
+                pattern.CurrentHorizontallyScrollable().ok().is_some_and(|b| b.as_bool())
+            }
+        };
+        Some(scrollable)
+    }
+}
+
+/// Resolve a UIA scrollable container inside `root` for background `scroll`:
+/// 1. If `start` is given, walk up its raw ancestors inside `root` for the nearest `ScrollPattern`.
+/// 2. Otherwise (e.g. window-center point scroll), query `UIA_IsScrollPatternAvailablePropertyId`
+///    under `root` and pick the smallest axis-scrollable container covering `point` (or the largest
+///    axis-scrollable container in the window).
+pub(super) fn find_scrollable_target(
+    uia: &IUIAutomation,
+    root: &WindowRoot<'_>,
+    start: Option<&IUIAutomationElement>,
+    point: Option<(f64, f64)>,
+    direction: ScrollDirection,
+) -> Option<IUIAutomationElement> {
+    // SAFETY: Read-only UIA ancestor walk and bounded subtree FindAll within the verified window root.
+    unsafe {
+        let mut fallback: Option<IUIAutomationElement> = None;
+        if let Some(el) = start {
+            let mut cur = el.clone();
+            for _ in 0..32 {
+                if let Some(axis_ok) = scroll_pattern_matches_axis(&cur, direction) {
+                    if axis_ok {
+                        return Some(cur);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(cur.clone());
+                    }
+                }
+                if uia.CompareElements(&root.root, &cur).is_ok_and(|b| b.as_bool()) {
+                    break;
+                }
+                let Ok(parent) = root.walker.GetParentElement(&cur) else {
+                    break;
+                };
+                cur = parent;
+            }
+            if fallback.is_some() {
+                return fallback;
+            }
+        }
+
+        let cond = uia.CreatePropertyCondition(UIA_IsScrollPatternAvailablePropertyId, &VARIANT::from(true)).ok()?;
+        let matches = root.root.FindAll(TreeScope_Subtree, &cond).ok()?;
+        let count = matches.Length().unwrap_or(0).min(64);
+        let mut best_containing: Option<(bool, f64, IUIAutomationElement)> = None;
+        let mut best_largest: Option<(bool, f64, IUIAutomationElement)> = None;
+        for i in 0..count {
+            let Ok(cand) = matches.GetElement(i) else { continue };
+            let pid_ok = cand
+                .CurrentProcessId()
+                .ok()
+                .and_then(|v| u32::try_from(v).ok())
+                .is_some_and(|p| pid_matches(p, root.pid, root.core_pid));
+            if !pid_ok || cand.CurrentIsOffscreen().is_ok_and(|b| b.as_bool()) {
+                continue;
+            }
+            let Some(axis_ok) = scroll_pattern_matches_axis(&cand, direction) else {
+                continue;
+            };
+            let rect = cand.CurrentBoundingRectangle().ok().map(rect_from_raw);
+            let area = rect.map_or(0.0, |r| r.width.max(0.0) * r.height.max(0.0));
+            if area <= 0.0 {
+                continue;
+            }
+            if let (Some(pt), Some(r)) = (point, rect)
+                && r.contained_point(pt).is_some()
+            {
+                let replace = match &best_containing {
+                    None => true,
+                    Some((prev_axis, prev_area, _)) => (axis_ok && !*prev_axis) || (axis_ok == *prev_axis && area < *prev_area),
+                };
+                if replace {
+                    best_containing = Some((axis_ok, area, cand.clone()));
+                }
+            }
+            let replace_large = match &best_largest {
+                None => true,
+                Some((prev_axis, prev_area, _)) => (axis_ok && !*prev_axis) || (axis_ok == *prev_axis && area > *prev_area),
+            };
+            if replace_large {
+                best_largest = Some((axis_ok, area, cand));
+            }
+        }
+        best_containing.map(|(_, _, el)| el).or_else(|| best_largest.map(|(_, _, el)| el))
     }
 }

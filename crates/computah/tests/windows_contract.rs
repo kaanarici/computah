@@ -23,7 +23,7 @@ use logic::{
     chromium_needs_warmup, classify_window_style, composite_bgra_overlay, evaluate_value_pattern_readback,
     has_populated_document, is_generic_windows_runtime, is_overlay_popup_candidate, is_tiny_ghost_window,
     normalize_uia_name, option_label_matches, resolve_windows_app_query, select_default_window,
-    select_rebind_candidate, strip_pid_suffix, windows_exe_file_and_stem, windows_launch_command,
+    select_rebind_candidate, splice_char_range, strip_pid_suffix, windows_exe_file_and_stem, windows_launch_command,
 };
 
 fn win(window_id: u64, pid: u32, title: &str, layer: i32, focused: bool, bounds: Rect) -> WindowInfo {
@@ -719,4 +719,35 @@ fn combobox_option_matching_and_value_pattern_readback_enforce_fail_closed_contr
     assert!(matches!(evaluate_value_pattern_readback(7, "hello", None, None), ActionEffect::Unverifiable { .. }));
     let err_effect = ActionEffect::unverifiable("COM error");
     assert_eq!(evaluate_value_pattern_readback(7, "hello", Some("old"), Some(err_effect.clone())), err_effect);
+}
+
+#[test]
+fn colliding_non_generic_executables_disambiguate_by_pid_and_title_while_single_stays_plain() {
+    let windows = vec![
+        win(1, 501, "Inbox — Mail", 0, true, rect(0.0, 0.0, 1000.0, 700.0)),
+        win(2, 502, "Team Chat", 0, false, rect(100.0, 50.0, 1000.0, 700.0)),
+        win(3, 600, "Notes.txt - Notepad", 0, false, rect(200.0, 100.0, 800.0, 600.0)),
+    ];
+    let apps = build_windows_apps(&windows, |pid| match pid {
+        501 => Some((r"C:\Apps\custom-shell.exe".to_string(), 10)),
+        502 => Some((r"C:\Apps\custom-shell.exe".to_string(), 20)),
+        600 => Some((r"C:\Windows\notepad.exe".to_string(), 30)),
+        _ => None,
+    });
+    assert_eq!(apps.len(), 3);
+    assert!(apps.iter().any(|a| a.app_id == "custom-shell.exe#501" && a.name == "Inbox — Mail"));
+    assert!(apps.iter().any(|a| a.app_id == "custom-shell.exe#502" && a.name == "Team Chat"));
+    assert!(apps.iter().any(|a| a.app_id == "notepad.exe" && a.name == "notepad"));
+    assert_eq!(resolve_windows_app_query(&apps, "Team Chat").map(|a| a.pid), Some(502));
+    assert_eq!(resolve_windows_app_query(&apps, "custom-shell.exe"), None);
+    assert_eq!(resolve_windows_app_query(&apps, "custom-shell.exe#501").map(|a| a.pid), Some(501));
+}
+
+#[test]
+fn splice_char_range_handles_unicode_selection_and_rejects_out_of_bounds() {
+    assert_eq!(splice_char_range("Alpha 🚀 beta gamma", 8, 12, "OMEGA").as_deref(), Some("Alpha 🚀 OMEGA gamma"));
+    assert_eq!(splice_char_range("hello", 5, 5, "!").as_deref(), Some("hello!"));
+    assert_eq!(splice_char_range("hello", 0, 5, "world").as_deref(), Some("world"));
+    assert_eq!(splice_char_range("hello", 4, 2, "x"), None);
+    assert_eq!(splice_char_range("hello", 0, 6, "x"), None);
 }

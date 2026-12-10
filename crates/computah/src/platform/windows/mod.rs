@@ -760,10 +760,10 @@ impl SurfaceDriver for WindowsDriver {
                         "Windows paste is foreground-only",
                     ));
                 }
-                ActionKind::TypeText { .. } => {
+                ActionKind::TypeText { target: None, .. } => {
                     return Err(DriverError::refused(
                         RefusalCode::BackgroundUnavailable,
-                        "Windows type_text is foreground-only; use set_value for full-field replacement",
+                        "Windows type_text without a target element is foreground-only; pass an element ref or use set_value",
                     ));
                 }
                 ActionKind::PressKey { .. }
@@ -796,7 +796,41 @@ impl SurfaceDriver for WindowsDriver {
                 ctx.fence.revoke();
             }
         }
-        self.act(ctx).unwrap_or_else(|effect| effect)
+        let target_pid = ctx.lease.app.pid;
+        let prior_fg = (ctx.delivery_mode == DeliveryMode::Background)
+            .then(|| {
+                // SAFETY: Read-only Win32 query of current foreground window and its owning PID.
+                unsafe {
+                    let fg = GetForegroundWindow();
+                    if fg.0.is_null() {
+                        return None;
+                    }
+                    let mut fg_pid = 0u32;
+                    (GetWindowThreadProcessId(fg, Some(&mut fg_pid)) != 0 && fg_pid != target_pid)
+                        .then_some((fg.0 as usize as u64, fg_pid))
+                }
+            })
+            .flatten();
+        let effect = self.act(ctx).unwrap_or_else(|effect| effect);
+        if ctx.delivery_mode == DeliveryMode::Background
+            && let Some((prior_id, prior_pid)) = prior_fg
+        {
+            // SAFETY: Restores prior foreground window only if our background target stole focus.
+            unsafe {
+                let now_fg = GetForegroundWindow();
+                let mut now_pid = 0u32;
+                if !now_fg.0.is_null()
+                    && GetWindowThreadProcessId(now_fg, Some(&mut now_pid)) != 0
+                    && now_pid == target_pid
+                    && let Ok(prior_hwnd) = window::verified_hwnd(prior_id, prior_pid)
+                    && IsWindowVisible(prior_hwnd).as_bool()
+                    && !IsIconic(prior_hwnd).as_bool()
+                {
+                    let _restored = SetForegroundWindow(prior_hwnd);
+                }
+            }
+        }
+        effect
     }
 
     fn enter_foreground(&self, foreground_id: &str, _reason: &str) -> Result<(), DriverError> {
@@ -1023,8 +1057,16 @@ impl WindowsDriver {
                 );
             }
             ActionKind::SetValue { target, value } => return dispatch(UiaOp::SetValue(value), target.element_id),
+            ActionKind::TypeText { target: Some(target), text, .. }
+                if ctx.delivery_mode == DeliveryMode::Background =>
+            {
+                return dispatch(UiaOp::TypeTextBackground(text), target.element_id);
+            }
             ActionKind::SelectOption { target, value } => {
-                if primary.as_ref().is_some_and(|p| p.supports_value || p.supports_expand || p.is_combo_box()) {
+                if primary
+                    .as_ref()
+                    .is_some_and(|p| p.supports_value || p.supports_legacy_value || p.supports_expand || p.is_combo_box())
+                {
                     return dispatch(UiaOp::SelectOption(value), target.element_id);
                 }
                 return Err(ActionEffect::refused(
@@ -1040,12 +1082,46 @@ impl WindowsDriver {
             ActionKind::Click { button: MouseButton::Left, click_count: 1, modifiers, .. }
                 if ctx.delivery_mode == DeliveryMode::Background && modifiers.is_empty() =>
             {
-                if let (Some(el), Some(p)) = (ctx.resolved_element, &primary)
-                    && p.supports_select
-                    && !p.supports_toggle
-                    && !p.supports_invoke
+                if let (Some(el), Some(p)) = (ctx.resolved_element, &primary) {
+                    if p.is_combo_box() && !p.supports_toggle {
+                        return Err(ActionEffect::refused(
+                            RefusalCode::BackgroundUnavailable,
+                            "direct background click on a combo box requires foreground mode; use select(ref, optionLabel) to pick an option in the background",
+                        ));
+                    }
+                    if p.supports_select && !p.supports_toggle && !p.supports_invoke {
+                        return dispatch(UiaOp::Select, el.element_id);
+                    }
+                    if p.supports_legacy_action && !p.supports_toggle && !p.supports_invoke && !p.supports_select {
+                        return dispatch(UiaOp::Invoke, el.element_id);
+                    }
+                    if p.supports_expand && !p.supports_toggle && !p.supports_invoke && !p.supports_select {
+                        return dispatch(UiaOp::ExpandToggle, el.element_id);
+                    }
+                }
+            }
+            ActionKind::Scroll { direction, amount, .. } if ctx.delivery_mode == DeliveryMode::Background => {
+                if let Some(el_sum) = ctx.resolved_element
+                    && primary.as_ref().is_some_and(|p| p.supports_scroll)
                 {
-                    return dispatch(UiaOp::Select, el.element_id);
+                    return dispatch(UiaOp::Scroll(*direction, *amount), el_sum.element_id);
+                }
+                let root = uia::WindowRoot::new(uia, hwnd, pid)?;
+                let start = primary
+                    .as_ref()
+                    .and_then(|c| uia::resolve_target(uia, hwnd, pid, Some(c), ctx.delivery_mode).ok());
+                if let Some(scrollable) =
+                    uia::find_scrollable_target(uia, &root, start.as_ref(), ctx.resolved_point, *direction)
+                {
+                    let el_id = ctx.resolved_element.map_or(0, |e| e.element_id);
+                    return Ok(uia::dispatch(
+                        &root,
+                        &scrollable,
+                        el_id,
+                        UiaOp::Scroll(*direction, *amount),
+                        ctx.delivery_mode,
+                        ctx.fence,
+                    ));
                 }
             }
             _ => {}

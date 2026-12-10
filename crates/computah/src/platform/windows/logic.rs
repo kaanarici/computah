@@ -140,6 +140,8 @@ where
     }
 
     let mut apps = Vec::with_capacity(grouped.len());
+    let mut primary_titles: Vec<Option<String>> = Vec::with_capacity(grouped.len());
+    let mut id_counts: HashMap<String, usize> = HashMap::new();
     for ((pid, uwp_title), wins) in grouped {
         let identity = id_cache.get(&pid).and_then(|v| v.as_ref());
         let code_identity = identity.map(|(path, creation)| format!("{path}@{creation}"));
@@ -155,19 +157,35 @@ where
             (id, title)
         } else if let Some(file) = exe_file.filter(|f| is_generic_windows_runtime(f)) {
             let id = format!("{file}#{pid}");
-            let display = primary_title.unwrap_or_else(|| file.to_string());
+            let display = primary_title.clone().unwrap_or_else(|| file.to_string());
             (id, display)
         } else {
             let id = exe_file.map_or_else(|| format!("pid-{pid}"), ToString::to_string);
             let display = exe_stem
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
-                .or(primary_title)
+                .or_else(|| primary_title.clone())
                 .unwrap_or_else(|| format!("process-{pid}"));
             (id, display)
         };
 
+        *id_counts.entry(app_id.to_ascii_lowercase()).or_insert(0) += 1;
+        primary_titles.push(primary_title);
         apps.push(AppInfo { app_id, name, pid, bundle_path: exe_path, code_identity, active, hidden });
+    }
+
+    // Disambiguate colliding multi-instance executables (e.g. multiple apps sharing one custom-named
+    // Electron/runtime shell binary) with `<exe>#<pid>` and their primary window title.
+    for (app, title) in apps.iter_mut().zip(primary_titles) {
+        if !app.app_id.starts_with("uwp:")
+            && !app.app_id.contains('#')
+            && id_counts.get(&app.app_id.to_ascii_lowercase()).copied().unwrap_or(0) > 1
+        {
+            app.app_id = format!("{}#{}", app.app_id, app.pid);
+            if let Some(window_title) = title {
+                app.name = window_title;
+            }
+        }
     }
 
     apps.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.app_id.cmp(&b.app_id)).then_with(|| a.pid.cmp(&b.pid)));
@@ -768,4 +786,37 @@ pub(crate) fn evaluate_value_pattern_readback(
         }
         None => write_error.unwrap_or_else(|| ActionEffect::unverifiable("UIA value read-back unavailable")),
     }
+}
+
+/// Splice `replacement` into `full` over the inclusive-start, exclusive-end Unicode scalar range
+/// `[start_chars, end_chars)`. Returns `None` if bounds are invalid or out of range.
+#[allow(dead_code, reason = "consumed by windows/uia.rs on target_os = windows and tested cross-platform")]
+pub(crate) fn splice_char_range(
+    full: &str,
+    start_chars: usize,
+    end_chars: usize,
+    replacement: &str,
+) -> Option<String> {
+    if start_chars > end_chars {
+        return None;
+    }
+    let char_count = full.chars().count();
+    if end_chars > char_count {
+        return None;
+    }
+    let start_byte = if start_chars == char_count {
+        full.len()
+    } else {
+        full.char_indices().nth(start_chars)?.0
+    };
+    let end_byte = if end_chars == char_count {
+        full.len()
+    } else {
+        full.char_indices().nth(end_chars)?.0
+    };
+    let mut out = String::with_capacity(full.len() - (end_byte - start_byte) + replacement.len());
+    out.push_str(&full[..start_byte]);
+    out.push_str(replacement);
+    out.push_str(&full[end_byte..]);
+    Some(out)
 }
