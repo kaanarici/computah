@@ -214,11 +214,12 @@ const { computer } = (function (__tools) {
           : { action: "read", app: appId, surface: surfaceOrOpts, disableDiffing: true };
       return mergeOpts(base, extraOpts);
     }
+    const merged = mergeOpts(surfaceOrOpts, extraOpts);
     const base =
-      surfaceOrOpts && typeof surfaceOrOpts === "object" && surfaceOrOpts.disableDiffing !== undefined
+      merged.disableDiffing !== undefined
         ? { action: "read", app: appId }
         : { action: "read", app: appId, disableDiffing: true };
-    return mergeOpts(base, surfaceOrOpts);
+    return mergeOpts(base, merged);
   }
 
   async function readStructured(args) {

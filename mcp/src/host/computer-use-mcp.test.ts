@@ -1230,9 +1230,9 @@ test('REPL exposes structured readNodes/find, preserves store() writes when a la
   // 1. Structured readNodes/find + computer.read().slice() + foreground() returning fresh state.
   const structured = await runRepl(`
     const calc = computer.getApp("SheetPad");
-    const data = await calc.readNodes({ windowId: 12 });
-    const boxes = await calc.find({ role: "AXTextField", label: "Search Field" }, { windowId: 12 });
-    const head = (await computer.read("SheetPad", { windowId: 12 })).slice(0, 8);
+    const data = await calc.readNodes(undefined, { windowId: 77 });
+    const boxes = await calc.find({ role: "AXTextField", label: "Search Field" }, undefined, { windowId: 77 });
+    const head = (await computer.read("SheetPad", undefined, { windowId: 77 })).slice(0, 8);
     const fg = await calc.foreground({ windowId: 12 });
     return {
       windowId: data.windowId,
@@ -1252,7 +1252,7 @@ test('REPL exposes structured readNodes/find, preserves store() writes when a la
     head: string;
     fgHasWindow: boolean;
   };
-  assert.equal(parsed.windowId, 12);
+  assert.equal(parsed.windowId, 77);
   assert.equal(parsed.firstNode.value, 'Q1');
   assert.equal(parsed.firstNode.bounds?.width, 80);
   assert.match(parsed.foundRef, /^@[0-9a-f]+:e1$/);
