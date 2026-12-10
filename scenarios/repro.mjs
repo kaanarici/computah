@@ -70,7 +70,11 @@ function witness() {
   const front = () =>
     new Promise((resolve) =>
       execFile('sh', ['-c', 'lsappinfo info -only pid -only bundleid "$(lsappinfo front)"'], (e, out = '') =>
-        resolve({ pid: Number(/pid\s*=\s*(\d+)/.exec(out)?.[1] ?? -1), bundleId: /bundleID="([^"]*)"/.exec(out)?.[1] ?? '' }),
+        // Two formats: `"pid"=381 "CFBundleIdentifier"="…"` and `pid = 381 … bundleID="…"`.
+        resolve({
+          pid: Number(/"?pid"?\s*=\s*(\d+)/.exec(out)?.[1] ?? -1),
+          bundleId: /(?:"CFBundleIdentifier"|bundleID)="([^"]*)"/.exec(out)?.[1] ?? '',
+        }),
       ),
     );
   const frontPid = async () => (await front()).pid;
@@ -173,6 +177,8 @@ async function runOne(s) {
       result = 'fail';
       observed = { witness: 'background run stole focus or moved the pointer', script: observed };
     }
+    if ((s.restoresFront || s.strictWitness) && wit.frontPids?.includes(-1))
+      return { result: 'error', observed: 'frontmost-app probe failed (lsappinfo)', witness: wit };
     if (s.restoresFront && !wit.focusStole) return { result: 'error', observed: 'foreground() never took frontmost, so nothing was exercised', witness: wit };
     if (s.restoresFront && result === 'pass' && front && wit.frontAfter?.pid !== front.pid) {
       result = 'fail';
