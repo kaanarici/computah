@@ -3,6 +3,6 @@
   "class": "covered-window background drag",
   "os": "darwin",
   "fixture": "drag",
-  "status": "known-failing",
+  "status": "pass",
   "expected": "a background drag onto a point covered by another app is refused or lands on the real target, never in the covering app"
 }
