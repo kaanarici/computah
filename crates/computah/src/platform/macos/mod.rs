@@ -522,6 +522,7 @@ impl SurfaceDriver for MacOsDriver {
         let mut windows = capture::list_windows(pid)?;
         if let Some(target_pid) = pid {
             ax::classify_offscreen_windows(target_pid, &mut windows);
+            capture::mark_focused_window(&mut windows, ax::ax_focused_window_id(target_pid));
         }
         windows.sort_by(|a, b| {
             b.on_screen

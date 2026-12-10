@@ -329,14 +329,43 @@ pub(super) fn list_windows(filter_pid: Option<u32>) -> Result<Vec<WindowInfo>, D
             }
         }
     }
-    if let Some(idx) = out
-        .iter()
-        .position(|w| w.on_screen && w.layer == 0)
-        .or_else(|| out.iter().position(|w| w.on_screen))
-    {
-        out[idx].focused = true;
-    }
+    mark_focused_window(&mut out, None);
     Ok(out)
+}
+
+/// The one window both `listWindows` and a default `read` treat as an app's focused window.
+/// `windows` is front-to-back. The AX-focused window wins unless a newer (higher `CGWindowID`)
+/// same-PID layer-0 window sits at the CG z-top and overlaps it: a dialog stacked over a parent
+/// that a stray background click made key. Without an AX-focused window, the CG z-top wins.
+#[must_use]
+pub(super) fn preferred_focused_window(windows: &[WindowInfo], ax_focused: Option<u64>) -> Option<u64> {
+    let top = windows
+        .iter()
+        .find(|w| w.on_screen && w.layer == 0)
+        .or_else(|| windows.iter().find(|w| w.on_screen));
+    let Some(focused) = ax_focused.and_then(|id| windows.iter().find(|w| w.window_id == id)) else {
+        return top.map(|w| w.window_id);
+    };
+    match top {
+        Some(top)
+            if focused.layer == 0
+                && top.layer == 0
+                && top.pid == focused.pid
+                && top.window_id > focused.window_id
+                && top.bounds.intersects(&focused.bounds) =>
+        {
+            Some(top.window_id)
+        }
+        _ => Some(focused.window_id),
+    }
+}
+
+/// Set `focused` on exactly the window `preferred_focused_window` picks.
+pub(super) fn mark_focused_window(windows: &mut [WindowInfo], ax_focused: Option<u64>) {
+    let chosen = preferred_focused_window(windows, ax_focused);
+    for w in windows {
+        w.focused = Some(w.window_id) == chosen;
+    }
 }
 
 /// Look up one window directly via `kCGWindowListOptionIncludingWindow` (O(1) single-window
@@ -1465,5 +1494,50 @@ mod tests {
         assert!(!is_supported_cg_window(&make(3, true, false, 260.0, 140.0)));
         assert!(!is_supported_cg_window(&make(24, true, true, 260.0, 140.0)));
         assert!(!is_supported_cg_window(&make(101, true, true, 260.0, 140.0)));
+    }
+
+    fn win(window_id: u64, pid: u32, layer: i32, bounds: Rect) -> crate::protocol::WindowInfo {
+        crate::protocol::WindowInfo {
+            window_id,
+            pid,
+            title: String::new(),
+            bounds,
+            focused: false,
+            selectable: true,
+            minimized: false,
+            off_space: false,
+            on_screen: true,
+            layer,
+        }
+    }
+
+    #[test]
+    fn newer_stacked_dialog_beats_stale_ax_focused_parent() {
+        use super::{mark_focused_window, preferred_focused_window};
+        let parent = Rect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 };
+        let dialog = Rect { x: 200.0, y: 150.0, width: 400.0, height: 300.0 };
+        // Front-to-back: dialog 129 (newer) over parent 111, AX says the parent is focused.
+        let mut windows = vec![win(129, 7, 0, dialog), win(111, 7, 0, parent)];
+        assert_eq!(preferred_focused_window(&windows, Some(111)), Some(129));
+        assert_eq!(preferred_focused_window(&windows, Some(129)), Some(129));
+        assert_eq!(preferred_focused_window(&windows, None), Some(129));
+        mark_focused_window(&mut windows, Some(111));
+        assert!(windows[0].focused && !windows[1].focused);
+    }
+
+    #[test]
+    fn ax_focus_kept_when_top_is_older_disjoint_or_a_panel() {
+        use super::preferred_focused_window;
+        let a = Rect { x: 0.0, y: 0.0, width: 500.0, height: 400.0 };
+        let far = Rect { x: 900.0, y: 0.0, width: 300.0, height: 300.0 };
+        // Older window raised to the top: AX focus stays.
+        assert_eq!(preferred_focused_window(&[win(100, 7, 0, a), win(200, 7, 0, a)], Some(200)), Some(200));
+        // Newer top window that does not overlap the focused one: AX focus stays.
+        assert_eq!(preferred_focused_window(&[win(300, 7, 0, far), win(200, 7, 0, a)], Some(200)), Some(200));
+        // AX-focused floating panel (layer > 0) is never displaced by a layer-0 window.
+        assert_eq!(preferred_focused_window(&[win(300, 7, 0, a), win(200, 7, 8, a)], Some(200)), Some(200));
+        // Unknown AX focus falls back to the CG z-top layer-0 window.
+        assert_eq!(preferred_focused_window(&[win(5, 7, 8, a), win(4, 7, 0, a)], Some(999)), Some(4));
+        assert_eq!(preferred_focused_window(&[], Some(1)), None);
     }
 }

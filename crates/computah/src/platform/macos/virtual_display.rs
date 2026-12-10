@@ -127,6 +127,22 @@ impl VirtualDisplayRegistry {
                 .and_then(|all| all.into_iter().find(|d| d.display_id == display_id));
         }
 
+        if hi_dpi && published.as_ref().is_some_and(|d| !is_hi_dpi(d)) {
+            // WindowServer can publish before switching to the backing mode; give it a moment.
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < deadline && published.as_ref().is_some_and(|d| !is_hi_dpi(d)) {
+                std::thread::sleep(Duration::from_millis(40));
+                if let Some(d) = list_displays().unwrap_or_default().into_iter().find(|d| d.display_id == display_id) {
+                    published = Some(d);
+                }
+            }
+            if let Some(d) = published.as_ref().filter(|d| !is_hi_dpi(d)) {
+                let message = hi_dpi_refusal(d);
+                drop(handle);
+                return Err(DriverError::new(message));
+            }
+        }
+
         if let Some(found) = published {
             if let Ok(mut guard) = self.displays.lock() {
                 guard.insert(display_id, OwnedVirtualDisplay { _handle: handle });
@@ -161,6 +177,18 @@ impl VirtualDisplayRegistry {
             guard.clear();
         }
     }
+}
+
+fn is_hi_dpi(display: &DisplayInfo) -> bool {
+    display.scale >= 1.5
+}
+
+fn hi_dpi_refusal(display: &DisplayInfo) -> String {
+    format!(
+        "hiDpi was requested but macOS gave virtual display {} a {}x mode ({}x{} pt); the display was removed. \
+         Retry with hiDpi: false to accept a 1x display",
+        display.display_id, display.scale, display.bounds.width, display.bounds.height
+    )
 }
 
 fn configure_session_display_layout(display_id: u32, x: i32, y: i32) -> Result<(), DriverError> {
@@ -335,5 +363,9 @@ mod tests {
             },
         ];
         assert_eq!(virtual_display_origin(&existing), (3403, -1440));
+        assert!(is_hi_dpi(&existing[0]));
+        assert!(!is_hi_dpi(&existing[1]));
+        let msg = hi_dpi_refusal(&existing[1]);
+        assert!(msg.contains("1x mode (2560x1440 pt)") && msg.contains("hiDpi: false"), "{msg}");
     }
 }
