@@ -257,7 +257,9 @@ pub(super) fn check_element_not_occluded_by_modal(
     // Fast-path check for attached `AXSheets` (e.g. Save/Open/Confirm sheet blocking the entire
     // parent window, even for controls outside the sheet's bounding box). Only incurs AX IPC when
     // another same-PID window actually sits above `window_id` in WindowServer Z-order.
-    let above = u32::try_from(window_id).ok().map(query_above_window_records).unwrap_or_default();
+    // Window 0 would list every on-screen window as "above" and send the sheet probe hunting for a
+    // window that does not exist.
+    let above = u32::try_from(window_id).ok().filter(|&w| w != 0).map(query_above_window_records).unwrap_or_default();
     let has_same_pid_above = above.iter().any(|rec| rec.owner_pid == pid && u64::from(rec.window_id) != window_id);
     if has_same_pid_above {
         let sheets = super::ax::attached_sheet_window_ids(pid, window_id);
@@ -519,24 +521,14 @@ pub(super) fn try_focus_element_background(el: AXUIElementRef) -> bool {
     }
 }
 
-pub(super) fn try_semantic_click(
-    el: AXUIElementRef,
-    element_id: u32,
-    role: &str,
-    pid: u32,
-    win_bounds: Rect,
-) -> Option<ActionEffect> {
+/// Callers must already have run `check_element_not_occluded_by_modal` against the leased window.
+pub(super) fn try_semantic_click(el: AXUIElementRef, element_id: u32, role: &str) -> Option<ActionEffect> {
     if is_background_popup_trigger_role(role) {
         return None;
     }
     let in_web_pressable = !is_semantic_press_role(role) && is_element_in_web_area(el) && element_advertises_press(el);
     if !is_semantic_press_role(role) && !in_web_pressable {
         return None;
-    }
-    if role == "AXButton"
-        && let Err(eff) = check_element_not_occluded_by_modal(el, element_id, role, pid, 0, win_bounds)
-    {
-        return Some(eff);
     }
     let is_tab_or_radio = role.contains("Radio") || matches!(role, "AXTab" | "AXTabButton");
     let before_checked = if role.contains("CheckBox") || role.contains("Radio") {

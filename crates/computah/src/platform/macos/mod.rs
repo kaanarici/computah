@@ -49,8 +49,9 @@ use crate::receipt::{ActionEffect, RefusalCode};
 use crate::tree::AxTree;
 
 use self::cf_helpers::{
-    bundle_identifier_for_path, bundle_root_from_exec, is_responsible_self, macos_product_version, optional_spis,
-    pid_code_identity, process_path, query_session_security, verify_pid_code_identity,
+    bundle_identifier_for_path, bundle_root_from_exec, frontmost_application_pid, is_responsible_self,
+    macos_product_version, optional_spis, pid_code_identity, process_path, query_session_security,
+    verify_pid_code_identity,
 };
 use self::fence::{FenceScope, check_fence};
 use self::ffi::{AXIsProcessTrusted, CGPreflightListenEventAccess, CGPreflightScreenCaptureAccess, CfRef};
@@ -77,10 +78,57 @@ pub fn is_self_responsible() -> bool {
     cf_helpers::is_responsible_self()
 }
 
+/// `open -g` does not stop an app from activating itself once it finishes launching (TextEdit
+/// does). For a few seconds, put the user's app back in front whenever the launched app takes it,
+/// unless the user touched input since the launch or an agent holds a foreground reservation.
+fn return_focus_after_launch(user_pid: u32, bundle_id: String, since_ms: u64) {
+    let watch = move || {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+            let Some(front) = frontmost_application_pid() else {
+                continue;
+            };
+            if front == user_pid {
+                continue;
+            }
+            let launched_is_front = process_path(front)
+                .as_deref()
+                .and_then(bundle_root_from_exec)
+                .and_then(|root| bundle_identifier_for_path(&root))
+                .is_some_and(|id| id == bundle_id);
+            if !launched_is_front
+                || FOREGROUND_HELD.load(Ordering::Acquire)
+                || foreground::hid_interacted_since(since_ms, None)
+            {
+                return;
+            }
+            focus::restore_user_z_order_if_jumped(user_pid, front, 0);
+        }
+    };
+    drop(thread::Builder::new().name("computah-launch-focus".to_string()).spawn(watch));
+}
+
+fn is_helper_service_path(exec_path: &str) -> bool {
+    exec_path.contains(".xpc/") || exec_path.contains(".appex/")
+}
+
+/// Set while any foreground reservation holds the native lock, so the post-launch focus watcher
+/// never fights an activation the agent asked for.
+static FOREGROUND_HELD: AtomicBool = AtomicBool::new(false);
+
+/// The app the user had frontmost when a foreground reservation began, and the app it activated.
+struct ReturnFocus {
+    foreground_id: String,
+    user_pid: u32,
+    target_pid: Option<u32>,
+}
+
 #[derive(Default)]
 struct ForegroundSlot {
     active: Option<(String, ForegroundGuard)>,
     retired: VecDeque<String>,
+    return_focus: Option<ReturnFocus>,
 }
 
 impl ForegroundSlot {
@@ -433,8 +481,15 @@ impl SurfaceDriver for MacOsDriver {
                 .map(ToString::to_string)
                 .unwrap_or(fallback_name);
             let code_identity = code_info.map(|c| c.code_identity);
-
-            apps.push(AppInfo { app_id, name, pid, bundle_path, code_identity, active, hidden });
+            let app = AppInfo { app_id, name, pid, bundle_path, code_identity, active, hidden };
+            // XPC view services and app extensions own windows but are not apps an agent can drive.
+            // Blocked ones stay listed so the engine still hides their windows.
+            if exec_path.as_deref().is_some_and(is_helper_service_path)
+                && crate::policy::blocked_app_info_reason(&app).is_none()
+            {
+                continue;
+            }
+            apps.push(app);
         }
         disambiguate_macos_apps(&mut apps, &title_by_pid);
         apps.sort_by(|a, b| a.name.cmp(&b.name).then(a.pid.cmp(&b.pid)));
@@ -485,6 +540,8 @@ impl SurfaceDriver for MacOsDriver {
         deadline: Instant,
         shutting_down: &AtomicBool,
     ) -> Result<(), DriverError> {
+        let user_pid = frontmost_application_pid().filter(|&p| p != std::process::id());
+        let since_ms = crate::lease::now_epoch_ms();
         let mut child = Command::new("/usr/bin/open")
             .args(["-g", "-b", bundle_id])
             .stdin(Stdio::null())
@@ -494,7 +551,12 @@ impl SurfaceDriver for MacOsDriver {
             .map_err(|err| DriverError::new(format!("failed to run /usr/bin/open: {err}")))?;
         loop {
             match child.try_wait() {
-                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(status)) if status.success() => {
+                    if let Some(user_pid) = user_pid {
+                        return_focus_after_launch(user_pid, bundle_id.to_string(), since_ms);
+                    }
+                    return Ok(());
+                }
                 Ok(Some(status)) => {
                     return Err(DriverError::new(format!("/usr/bin/open -g -b {bundle_id} failed ({status})")));
                 }
@@ -856,6 +918,7 @@ impl SurfaceDriver for MacOsDriver {
     }
 
     fn enter_foreground(&self, foreground_id: &str, _reason: &str) -> Result<(), DriverError> {
+        let user_pid = frontmost_application_pid().filter(|&p| p != std::process::id());
         let cross_agent = CrossAgentForegroundLease::acquire_with_config(&self.foreground_lease_cfg, foreground_id)?;
         let on_escape = self.escape_callback.lock().ok().and_then(|g| g.clone());
         let guard = ForegroundGuard::engage(foreground_id, Arc::clone(&self.escaped), on_escape, cross_agent)?;
@@ -864,6 +927,11 @@ impl SurfaceDriver for MacOsDriver {
                 if slot.retired.iter().any(|id| id == foreground_id) {
                     Err(guard)
                 } else {
+                    FOREGROUND_HELD.store(true, Ordering::Release);
+                    if let Some(user_pid) = user_pid {
+                        slot.return_focus =
+                            Some(ReturnFocus { foreground_id: foreground_id.to_string(), user_pid, target_pid: None });
+                    }
                     Ok(slot.active.replace((foreground_id.to_string(), guard)))
                 }
             }
@@ -892,6 +960,11 @@ impl SurfaceDriver for MacOsDriver {
         // Real foreground activation sends OS deactivation events to background apps, so any prior
         // background key-window priming must be re-run before the next background mutation.
         focus::clear_all_primed_key_windows();
+        if let Ok(mut slot) = self.foreground.lock()
+            && let Some(ret) = slot.return_focus.as_mut().filter(|r| r.foreground_id == foreground_id)
+        {
+            ret.target_pid = Some(pid);
+        }
         let is_live = || {
             self.foreground
                 .lock()
@@ -904,9 +977,24 @@ impl SurfaceDriver for MacOsDriver {
     /// Tear down only the native lock owned by `foreground_id`; any other id is a no-op, so a late
     /// release for an old reservation can never drop a newer tap (and an unowned tap never lingers).
     fn leave_foreground(&self, foreground_id: &str) {
-        let owned = self.foreground.lock().ok().and_then(|mut slot| slot.retire(foreground_id));
+        let (owned, return_focus) = self.foreground.lock().map_or((None, None), |mut slot| {
+            let owned = slot.retire(foreground_id);
+            if slot.active.is_none() {
+                FOREGROUND_HELD.store(false, Ordering::Release);
+            }
+            let ret = slot.return_focus.take_if(|r| r.foreground_id == foreground_id);
+            (owned, ret)
+        });
         if let Some(mut guard) = owned {
             guard.release();
+        }
+        // Hand focus back only while the app we activated is still frontmost: if the user switched
+        // elsewhere meanwhile, their choice wins.
+        if let Some(ReturnFocus { user_pid, target_pid: Some(target), .. }) = return_focus
+            && user_pid != target
+            && frontmost_application_pid() == Some(target)
+        {
+            focus::restore_user_z_order_if_jumped(user_pid, target, 0);
         }
     }
 
@@ -986,8 +1074,25 @@ impl SurfaceDriver for MacOsDriver {
 
 #[cfg(test)]
 mod tests {
-    use super::PidCleanupState;
+    use super::{PidCleanupState, is_helper_service_path};
     use crate::receipt::RefusalCode;
+
+    #[test]
+    fn helper_services_and_extensions_are_not_listed_as_apps() {
+        assert!(is_helper_service_path(
+            "/System/Library/PrivateFrameworks/TextInputUIMacHelper.framework/Versions/A/XPCServices/\
+             CursorUIViewService.xpc/Contents/MacOS/CursorUIViewService"
+        ));
+        assert!(is_helper_service_path(
+            "/System/Library/Frameworks/AppKit.framework/Versions/C/XPCServices/\
+             com.apple.appkit.xpc.openAndSavePanelService.xpc/Contents/MacOS/com.apple.appkit.xpc.openAndSavePanelService"
+        ));
+        assert!(is_helper_service_path(
+            "/Applications/Foo.app/Contents/PlugIns/Share.appex/Contents/MacOS/Share"
+        ));
+        assert!(!is_helper_service_path("/System/Applications/TextEdit.app/Contents/MacOS/TextEdit"));
+        assert!(!is_helper_service_path("/Applications/CodexBar.app/Contents/MacOS/CodexBar"));
+    }
 
     #[test]
     fn late_observe_after_unlease_cannot_reinsert_id_table_or_chromium_ax() -> Result<(), String> {

@@ -507,7 +507,7 @@ fn classify_hid_activity(elapsed_secs: f64, idle_secs: f64, since_self_secs: Opt
     true
 }
 
-fn hid_interacted_since(since_epoch_ms: u64, last_self_input: Option<Instant>) -> bool {
+pub(super) fn hid_interacted_since(since_epoch_ms: u64, last_self_input: Option<Instant>) -> bool {
     let now_ms = now_epoch_ms();
     let elapsed_secs = now_ms.saturating_sub(since_epoch_ms) as f64 / 1000.0;
     if elapsed_secs <= 0.02 {
