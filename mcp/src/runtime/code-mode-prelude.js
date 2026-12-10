@@ -709,10 +709,17 @@ const { computer } = (function (__tools) {
         return makeAppHandle(appId);
       },
       open(appId, opts) {
+        if (appId && typeof appId === "object") {
+          return callTool("computer", mergeOpts({ action: "open" }, appId));
+        }
         return callTool("computer", mergeOpts({ action: "open", app: appId }, opts));
       },
       async listWindows(appId, opts) {
-        const res = await __computerStructured(mergeOpts({ action: "windows", app: appId }, opts));
+        const args =
+          appId && typeof appId === "object"
+            ? mergeOpts({ action: "windows" }, appId)
+            : mergeOpts({ action: "windows", app: appId }, opts);
+        const res = await __computerStructured(args);
         return Array.isArray(res && res.details && res.details.windows) ? res.details.windows : [];
       },
       read(appId, surfaceOrOpts, extraOpts) {
@@ -802,9 +809,15 @@ const { computer } = (function (__tools) {
         return callTool("computer", mergeOpts({ action: "wait" }, msOrAppOrOpts));
       },
       screenshot(appId, opts) {
+        if (appId && typeof appId === "object") {
+          return callTool("computer", mergeOpts({ action: "screenshot" }, appId));
+        }
         return callTool("computer", mergeOpts({ action: "screenshot", app: appId }, opts));
       },
       foreground(appId, opts) {
+        if (appId && typeof appId === "object") {
+          return callTool("computer", mergeOpts({ action: "foreground" }, appId));
+        }
         return callTool("computer", mergeOpts({ action: "foreground", app: appId }, opts));
       },
       endForeground() {
@@ -819,6 +832,19 @@ const { computer } = (function (__tools) {
     },
     "computer",
   );
+
+  if (typeof globalThis.setTimeout !== "function") {
+    globalThis.setTimeout = function setTimeout(fn, ms) {
+      const delay = Math.max(50, Math.min(5000, Number(ms) || 50));
+      Promise.resolve(computer.wait(delay)).then(() => {
+        if (typeof fn === "function") fn();
+      });
+      return 0;
+    };
+  }
+  if (typeof globalThis.clearTimeout !== "function") {
+    globalThis.clearTimeout = function clearTimeout() {};
+  }
 
   return Object.freeze({ computer });
 })(tools);

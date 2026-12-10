@@ -1104,7 +1104,7 @@ pub(super) fn perform_select_option(
                 })
                 .ok();
         }
-        let deadline = Instant::now() + Duration::from_millis(280);
+        let deadline = Instant::now() + Duration::from_millis(750);
         loop {
             if let Err(eff) = check_fence() {
                 cancel_open_popup(menu_el.as_ref(), el);
@@ -1200,7 +1200,7 @@ pub(super) fn perform_select_option(
         );
     }
 
-    let readback_deadline = Instant::now() + Duration::from_millis(150);
+    let readback_deadline = Instant::now() + Duration::from_millis(400);
     let mut last_observed: Option<String> = None;
     loop {
         if let Some(observed) = copy_ax_string(el, "AXValue").or_else(|| copy_ax_string(el, "AXTitle")) {

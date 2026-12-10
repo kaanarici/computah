@@ -1347,6 +1347,48 @@ fn read_visible_text_range(el: AXUIElementRef) -> Option<String> {
 }
 
 const MAX_FALLBACK_FULL_VALUE_CHARS: usize = 262_144;
+const MAX_CONTAINER_TEXT_NODES: usize = 256;
+
+fn collect_container_text(root: AXUIElementRef, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut visited: HashSet<usize> = HashSet::new();
+    let mut stack: Vec<CfRef> = copy_ax_element_array_paged(root, "AXChildren", 64);
+    stack.reverse();
+    let mut scanned = 0usize;
+    while let Some(node) = stack.pop() {
+        if scanned >= MAX_CONTAINER_TEXT_NODES || out.chars().count() >= max_chars {
+            break;
+        }
+        // SAFETY: `node` is a live `AXUIElementRef`.
+        let h = unsafe { CFHash(node.as_ptr()) };
+        if !visited.insert(h) {
+            continue;
+        }
+        scanned += 1;
+        set_ax_timeout_secs(node.as_ptr(), PER_CALL_MAX_TIMEOUT_SECS);
+        if check_live_element(node.as_ptr(), DeliveryMode::Background).is_err() {
+            continue;
+        }
+        let role = copy_ax_string(node.as_ptr(), "AXRole").unwrap_or_default();
+        if matches!(role.as_str(), "AXStaticText" | "AXTextArea" | "AXTextField" | "AXSearchField" | "AXHeading") {
+            let piece = copy_ax_string(node.as_ptr(), "AXValue")
+                .filter(|s| !s.is_empty())
+                .or_else(|| copy_ax_string(node.as_ptr(), "AXDescription").filter(|s| !s.is_empty()))
+                .or_else(|| copy_ax_string(node.as_ptr(), "AXTitle").filter(|s| !s.is_empty()));
+            if let Some(txt) = piece {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&txt);
+                continue;
+            }
+        }
+        let mut kids = copy_ax_element_array_paged(node.as_ptr(), "AXChildren", 64);
+        kids.reverse();
+        stack.extend(kids);
+    }
+    out
+}
 
 fn read_text_range(el: AXUIElementRef, location: usize, length: usize) -> Option<String> {
     if length == 0 {
@@ -1417,15 +1459,20 @@ pub(super) fn read_element_text(
     }
 
     let limit = max_chars.clamp(1, MAX_READ_TEXT_CHARS);
+    // Only use `AXNumberOfCharacters` + `AXStringForRange` when `total > 0` and `AXStringForRange`
+    // returns non-empty text; Chromium/Electron `AXStaticText` nodes frequently report
+    // `AXNumberOfCharacters == 0` or empty `AXStringForRange` while holding full text in `AXValue`.
     if let Some(total_raw) = copy_ax_i64(el, "AXNumberOfCharacters")
-        && total_raw >= 0
+        && total_raw > 0
     {
         let total = usize::try_from(total_raw).unwrap_or(usize::MAX);
         if from >= total {
             return Ok((String::new(), Some(total), false));
         }
         let want = (total - from).min(limit);
-        if let Some(chunk) = read_text_range(el, from, want) {
+        if let Some(chunk) = read_text_range(el, from, want)
+            && !chunk.is_empty()
+        {
             let normalized = if chunk.contains('\r') {
                 chunk.replace("\r\n", "\n").replace('\r', "\n")
             } else {
@@ -1441,10 +1488,24 @@ pub(super) fn read_element_text(
         }
     }
 
-    let raw = copy_ax_string(el, "AXValue")
-        .filter(|s| !s.is_empty())
-        .or_else(|| copy_ax_string(el, "AXTitle"))
-        .unwrap_or_default();
+    let role = copy_ax_string(el, "AXRole").unwrap_or_default();
+    let is_container = matches!(
+        role.as_str(),
+        "AXGroup" | "AXScrollArea" | "AXWebArea" | "AXSection" | "AXDocument" | "AXList" | "AXTable"
+    );
+    let mut raw = copy_ax_string(el, "AXValue").filter(|s| !s.is_empty()).unwrap_or_default();
+    if raw.is_empty() && is_container {
+        raw = collect_container_text(el, from.saturating_add(limit).saturating_add(1));
+    }
+    if raw.is_empty() {
+        raw = copy_ax_string(el, "AXDescription")
+            .filter(|s| !s.is_empty())
+            .or_else(|| copy_ax_string(el, "AXTitle").filter(|s| !s.is_empty()))
+            .unwrap_or_default();
+    }
+    if raw.is_empty() && !is_container {
+        raw = collect_container_text(el, from.saturating_add(limit).saturating_add(1));
+    }
     let (sliced, total, truncated) = crate::engine::slice_chars_window(&raw, from, limit);
     Ok((sliced, Some(total), truncated))
 }
