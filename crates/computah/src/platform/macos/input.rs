@@ -22,9 +22,9 @@ use super::ax::{
     read_element_bounds, rebind_stale_ax_element, set_ax_timeout_secs,
 };
 use super::ax_actions::{
-    action_definitely_unrun, classify_scroll_readback, is_element_in_modal, perform_ax_action_with_readback,
-    perform_ax_set_value, perform_foreground_menu_press, perform_select_option, perform_select_text,
-    perform_set_checked, perform_set_expanded, poll_toggle_or_selected_change, read_scroll_metric,
+    action_definitely_unrun, classify_scroll_readback, is_background_popup_trigger_role, is_element_in_modal,
+    perform_ax_action_with_readback, perform_ax_set_value, perform_foreground_menu_press, perform_select_option,
+    perform_select_text, perform_set_checked, perform_set_expanded, poll_toggle_or_selected_change, read_scroll_metric,
     try_select_via_parent_selected_children, try_semantic_click,
 };
 use super::ax_filters::CheckedState;
@@ -457,6 +457,19 @@ pub(super) fn dispatch_action(
             eff
         }
         ActionKind::Click { button, click_count, modifiers, .. } => {
+            if mode == DeliveryMode::Background
+                && let Some(summary) = ctx.resolved_element
+                && is_background_popup_trigger_role(&summary.role)
+            {
+                return ActionEffect::refused(
+                    RefusalCode::BackgroundUnavailable,
+                    format!(
+                        "clicking {} [{}] in background mode opens a modal menu that steals user focus; \
+                         use select(ref, value) to choose an option or call foreground() first",
+                        summary.role, summary.element_id
+                    ),
+                );
+            }
             let mut active_el = ax_element.cloned();
             if *button == MouseButton::Left
                 && *click_count == 1

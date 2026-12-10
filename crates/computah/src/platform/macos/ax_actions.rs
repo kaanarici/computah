@@ -30,10 +30,13 @@ use super::input::background_scope;
 const DISPATCH_READ_TIMEOUT_SECS: f32 = 0.25;
 const DISPATCH_MUTATE_TIMEOUT_SECS: f32 = 1.0;
 
-/// Roles for which macOS `AXPress` performs a genuine semantic activation.
+/// Roles for which macOS `AXPress` performs a genuine semantic activation in background mode.
 /// Text inputs, table rows/cells, static text, images, and generic containers often return
 /// `kAXErrorSuccess` to `AXPress` as a silent no-op without focusing the caret or selecting
 /// the row, so they take the background pointer-click path instead.
+/// `AXPopUpButton` and `AXMenuButton` are excluded because pressing them in background mode opens
+/// a modal `NSMenu` that stays up across turns and steals key-window focus; callers must use
+/// `select_option` (protected by `background_scope` + popup Z-order guard) or `foreground()`.
 #[must_use]
 pub(super) fn is_semantic_press_role(role: &str) -> bool {
     matches!(
@@ -49,9 +52,14 @@ pub(super) fn is_semantic_press_role(role: &str) -> bool {
             | "AXTabButton"
             | "AXTab"
             | "AXIncrementor"
-            | "AXPopUpButton"
-            | "AXMenuButton"
     )
+}
+
+/// Roles whose direct activation opens a modal `NSMenu` that steals user key-window focus if left
+/// open across background calls; callers should use `select_option` or enter `foreground()`.
+#[must_use]
+pub(super) fn is_background_popup_trigger_role(role: &str) -> bool {
+    matches!(role, "AXPopUpButton" | "AXMenuButton")
 }
 
 pub(super) fn action_definitely_unrun(rc: i32) -> bool {
@@ -1284,7 +1292,7 @@ pub(super) fn perform_select_text(
 mod tests {
     use crate::protocol::TextSelectionMode;
 
-    use super::{compute_utf16_selection_range, is_semantic_press_role};
+    use super::{compute_utf16_selection_range, is_background_popup_trigger_role, is_semantic_press_role};
 
     #[test]
     fn utf16_selection_range_handles_prefix_suffix_modes_and_emoji() {
@@ -1303,7 +1311,11 @@ mod tests {
         assert!(is_semantic_press_role("AXCheckBox"));
         assert!(is_semantic_press_role("AXRadioButton"));
         assert!(is_semantic_press_role("AXMenuItem"));
-        assert!(is_semantic_press_role("AXPopUpButton"));
+        assert!(!is_semantic_press_role("AXPopUpButton"));
+        assert!(!is_semantic_press_role("AXMenuButton"));
+        assert!(is_background_popup_trigger_role("AXPopUpButton"));
+        assert!(is_background_popup_trigger_role("AXMenuButton"));
+        assert!(!is_background_popup_trigger_role("AXButton"));
         assert!(!is_semantic_press_role("AXTextField"));
         assert!(!is_semantic_press_role("AXTextArea"));
         assert!(!is_semantic_press_role("AXRow"));
