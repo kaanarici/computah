@@ -42,8 +42,9 @@ const NS_APP_ACTIVATE_ALL_AND_IGNORING_OTHERS: usize = (1 << 0) | (1 << 1);
 const MAX_FOCUS_DESCENDANT_HOPS: usize = 12;
 
 /// Request activation via AppKit `NSRunningApplication.activateWithOptions:` so non-native
-/// cross-platform apps reliably become frontmost even when `AXFrontmost` is ignored.
-fn activate_running_application(pid: i32) -> bool {
+/// cross-platform apps (and apps with no windows, such as Finder on the desktop) reliably become
+/// frontmost even when `AXFrontmost` is ignored.
+pub(super) fn activate_running_application(pid: i32, options: usize) -> bool {
     let _pool = AutoreleasePool::new();
     if !ensure_appkit_loaded() {
         return false;
@@ -68,7 +69,7 @@ fn activate_running_application(pid: i32) -> bool {
         }
         let activate: extern "C" fn(*mut c_void, *mut c_void, usize) -> u8 =
             std::mem::transmute(objc_msgSend as *const c_void);
-        activate(app, sel_activate, NS_APP_ACTIVATE_ALL_AND_IGNORING_OTHERS) != 0
+        activate(app, sel_activate, options) != 0
     }
 }
 
@@ -94,7 +95,7 @@ fn activate_app_and_raise_window_inner(pid: u32, window_id: Option<u64>, fenced:
     let Ok(pid_i32) = i32::try_from(pid) else {
         return Ok(());
     };
-    let activated = activate_running_application(pid_i32);
+    let activated = activate_running_application(pid_i32, NS_APP_ACTIVATE_ALL_AND_IGNORING_OTHERS);
     // SAFETY: Creates owned AX application handle and requests frontmost + window raise.
     if let Some(app_el) = CfRef::from_owned(unsafe { AXUIElementCreateApplication(pid_i32) }) {
         // SAFETY: `app_el` is a live AXUIElementRef.

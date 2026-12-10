@@ -498,6 +498,11 @@ pub(super) fn restore_user_z_order_if_jumped(user_pid: u32, target_pid: u32, tar
                     let _ = AXUIElementSetAttributeValue(app_el.as_ptr(), attr.as_ptr(), kCFBooleanTrue);
                 }
             }
+            // AXFrontmost reports success but does nothing for an app with no windows (Finder on
+            // the desktop); AppKit activation, without raising every window, does.
+            if stole_frontmost && !frontmost_within(user_pid, Duration::from_millis(150)) {
+                super::verify::activate_running_application(user_i32, 0);
+            }
             let user_win = copy_ax_element(app_el.as_ptr(), "AXFocusedWindow")
                 .or_else(|| copy_ax_element(app_el.as_ptr(), "AXMainWindow"));
             if let Some(win) = user_win
@@ -510,6 +515,19 @@ pub(super) fn restore_user_z_order_if_jumped(user_pid: u32, target_pid: u32, tar
                 }
             }
         }
+    }
+}
+
+fn frontmost_within(pid: u32, wait: Duration) -> bool {
+    let deadline = Instant::now() + wait;
+    loop {
+        if frontmost_application_pid() == Some(pid) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(15));
     }
 }
 

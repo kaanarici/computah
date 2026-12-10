@@ -9,7 +9,7 @@ use std::sync::{Mutex, OnceLock};
 
 use super::ffi::{
     AXUIElementCopyAttributeValue, AXUIElementCreateSystemWide, AXUIElementGetPid, AXUIElementRef, AXValueCreate,
-    AXValueGetType, AXValueGetTypeID, AXValueGetValue, CFArrayCreate, CFArrayRef, CFBooleanGetTypeID,
+    AXValueGetType, AXValueGetTypeID, AXValueGetValue, CFArrayCreate, CFArrayGetCount, CFArrayGetTypeID, CFArrayRef, CFBooleanGetTypeID,
     CFBooleanGetValue, CFBundleCreate, CFBundleGetIdentifier, CFDataGetBytePtr, CFDataGetLength, CFDataGetTypeID,
     CFDictionaryCreate, CFDictionaryGetValue, CFDictionaryRef, CFGetTypeID, CFNullGetTypeID, CFNumberCreate,
     CFNumberGetTypeID, CFNumberGetValue, CFRange, CFStringCreateWithBytes, CFStringGetBytes, CFStringGetLength,
@@ -38,6 +38,7 @@ pub(super) struct OptionalSpis {
     pub is_secure_event_input_enabled: Option<unsafe extern "C" fn() -> u8>,
     pub sls_main_connection_id: Option<unsafe extern "C" fn() -> u32>,
     pub sls_hw_capture_window_list: Option<unsafe extern "C" fn(u32, *const u32, i32, u32, CGRect) -> CFArrayRef>,
+    pub sls_copy_spaces_for_windows: Option<unsafe extern "C" fn(u32, i32, CFArrayRef) -> CFArrayRef>,
     pub responsibility_setdisclaim: Option<unsafe extern "C" fn(*mut c_void, c_int) -> c_int>,
     pub responsibility_get_pid: Option<unsafe extern "C" fn(c_int) -> c_int>,
 }
@@ -69,11 +70,36 @@ pub(super) fn optional_spis() -> &'static OptionalSpis {
                 is_secure_event_input_enabled: dlsym_fn(carbon, "IsSecureEventInputEnabled"),
                 sls_main_connection_id: dlsym_fn(skylight, "SLSMainConnectionID"),
                 sls_hw_capture_window_list: dlsym_fn(skylight, "SLSHWCaptureWindowListInRect"),
+                sls_copy_spaces_for_windows: dlsym_fn(skylight, "SLSCopySpacesForWindows"),
                 responsibility_setdisclaim: dlsym_fn(libsys, "responsibility_spawnattrs_setdisclaim"),
                 responsibility_get_pid: dlsym_fn(libsys, "responsibility_get_pid_responsible_for_pid"),
             }
         }
     })
+}
+
+/// True when WindowServer places `window_id` on no Space at all: the app closed or ordered it out
+/// but kept the window object. Minimized, hidden-app and other-Space windows all keep a Space.
+/// `false` when the SPI is unavailable.
+#[must_use]
+pub(super) fn window_is_ordered_out(window_id: u64) -> bool {
+    let spis = optional_spis();
+    let (Some(cid), Some(copy)) = (spis.sls_main_connection_id, spis.sls_copy_spaces_for_windows) else {
+        return false;
+    };
+    let Some(num) = i32::try_from(window_id).ok().and_then(cf_number_from_i32) else {
+        return false;
+    };
+    let Some(ids) = cf_array_from_refs(&[num.as_ptr()]) else {
+        return false;
+    };
+    // SAFETY: SkyLight SPI taking the main connection, the all-Spaces mask (7) and a CFArray of
+    // CFNumber window ids; returns an owned CFArray of Space ids or NULL.
+    let Some(spaces) = CfRef::from_owned(unsafe { copy(cid(), 7, ids.as_ptr()) }) else {
+        return false;
+    };
+    // SAFETY: `spaces` is a live CFArrayRef.
+    unsafe { CFGetTypeID(spaces.as_ptr()) == CFArrayGetTypeID() && CFArrayGetCount(spaces.as_ptr()) == 0 }
 }
 
 /// Query the kernel-recorded responsible PID for `pid` (used to verify XPC view services such as

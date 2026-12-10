@@ -32,3 +32,16 @@ To run `computah` against Scale's CUA Driver Bench v2 (`earakely-scale/agentenv-
 - Expose ONLY the `repl` MCP tool (disable built-in `computer_*` pixel tools) and scope each task's `allowed_apps` to the task's target app.
 - Run the Gate 3 conformance probe first (`probe`), then the unmodified 90-trial schedule (`max_turns=45`, `timeout_seconds=360`) with no custom benchmark skills.
 - When publishing results, report them transparently as **self-run** alongside the exact model ID, harness commit, OS/VM setup, foreground vs. background pass rates, zero-disturbance (`user_undisturbed`) rates, latency, and API token/dollar cost.
+
+### One command: `bench/run/run.py`
+
+```bash
+bench/run/run.py --os linux   --commit HEAD --model claude-sonnet-5-5 --key-file KEY cdb-g02-foreground
+bench/run/run.py --os windows --commit HEAD --model claude-sonnet-5-5 --key-file KEY ir-01-r1-background
+```
+
+It starts a fresh Boat `large` VM (Windows: from the `win11-base` snapshot, Windows 11 under the VM's KVM), uploads `git archive <commit>` and `bench/run/`, and runs `remote.sh` there detached: build computah and `mcp/` from the commit (Windows: `x86_64-pc-windows-gnu`), stage them as the `lumen` driver (`bench/run/driver/`, its `mcp.json` printed by the built server) in the bench pinned by `bench/run/lock.env`, run the stock `probe` task, then each named task with its **unmodified** task file. The driver comes in through `agent-env run --set envs/<env>.driver=lumen`, and trials also get `--set envs/<env>.tools=driver`, so the agent sees only computah's `repl`. Trials run one at a time; tasks take the bench's names without the `windows-` prefix.
+
+Whatever happens, the VM's `out/` (each trial's command, exit and full `agent-env -v` log; `collect.py`'s `instances.json` and `objects.tgz`, holding every object those instances name: trajectory, grader stdout/stderr and `result.json`, snapshot, recording) is copied into `bench/results/<utc>-<os>-<sha>/` before the VM is deleted, the key is removed from the VM first, and `report.py` writes `summary.md`/`summary.json` and `trials/NN-<task>/`. Each trial is either a real grade (`passed`/`failed`, with the grader's per-check results) or **`infra_error` with its cause**: no instance, an agent turn that ended in a harness error (timeouts, transfer failures), a grade step that never ran, or a grader that wrote no reward. An `infra_error` is never counted as a 0. `meta.json` records the commit, model, harness commit (`+dirty` when `bench/run/` had local changes), bench and agent-env pins, and the VM; `out/host.json` the image, toolchain and computah binary sha256.
+
+Differences from earlier hand-built runs: no task file is generated or edited, and `allowed_apps` is left at the driver default (every non-blocked app), since the stock tasks carry no `driver_settings`. macOS is not wired yet (a Lume macOS VM needs an Apple Silicon host that allows nested virtualization).

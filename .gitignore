@@ -6,3 +6,4 @@ mcp/dist/
 bench/results/
 __pycache__/
 *.pyc
+scenarios/.base-repro.mjs

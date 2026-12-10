@@ -221,6 +221,21 @@ pub(super) fn is_element_in_modal(el: AXUIElementRef) -> bool {
     false
 }
 
+/// The app's window with `AXModal` set, as `(window id, title)`.
+fn app_modal_window(pid: u32) -> Option<(u64, String)> {
+    let pid_i32 = i32::try_from(pid).ok()?;
+    // SAFETY: Creates an owned AX application handle for read-only attribute queries.
+    let app_el = CfRef::from_owned(unsafe { AXUIElementCreateApplication(pid_i32) })?;
+    set_ax_timeout_secs(app_el.as_ptr(), 0.15);
+    copy_ax_element_array_paged(app_el.as_ptr(), "AXWindows", 32).into_iter().find_map(|win| {
+        set_ax_timeout_secs(win.as_ptr(), 0.05);
+        if copy_ax_bool_or_int(win.as_ptr(), "AXModal") != Some(true) {
+            return None;
+        }
+        Some((element_window_id(win.as_ptr())?, copy_ax_string(win.as_ptr(), "AXTitle").unwrap_or_default()))
+    })
+}
+
 /// Before dispatching a semantic mutation on a visible in-window element, verify it is not
 /// blocked by an attached `AXSheet`, a covering same-app floating/modal window, or an in-window
 /// modal dialog / overlay backdrop (e.g. confirmation modal or consent wall that appeared after
@@ -272,6 +287,19 @@ pub(super) fn check_element_not_occluded_by_modal(
                 format!(
                     "{role} [{element_id}] is blocked by an attached sheet (window {sheet_wid}); call read(\"sheet\") \
                      or read({{ windowId: {sheet_wid} }}) to inspect or dismiss it"
+                ),
+            ));
+        }
+        // An app-modal window (`runModal`, alerts) swallows input to every other window of the app,
+        // wherever it sits, so AXPress there "succeeds" without doing anything.
+        if let Some((modal_wid, title)) = app_modal_window(pid)
+            && element_window_id(el) != Some(modal_wid)
+        {
+            return Err(ActionEffect::refused(
+                RefusalCode::CoveredTarget,
+                format!(
+                    "{role} [{element_id}] is blocked by app-modal window {modal_wid} (\"{title}\"); call \
+                     read({{ windowId: {modal_wid} }}) to inspect or dismiss it"
                 ),
             ));
         }

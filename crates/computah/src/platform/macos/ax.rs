@@ -480,6 +480,17 @@ pub(super) fn walk_surface(
 
     walker.visit(&root.element, None, 0, false);
 
+    // Same-PID popups, tooltips and floating panels stacked over the window are part of what the
+    // user sees there; a window read that skips them hides their controls from `find`.
+    if surface == ObserveSurface::Window {
+        for overlay in same_pid_overlays(pid, app_el.as_ptr(), root.window_id, root.bounds, deadline) {
+            if walker.exhausted {
+                break;
+            }
+            walker.visit(&overlay, None, 0, false);
+        }
+    }
+
     // Append the app's top-level native AXMenuBar (plus any currently open dropdown menu) to
     // standard window reads so all apps — including bare GTK3/Quartz/Canvas windows — expose
     // native menu items inline (~8 nodes, <1 ms when closed).
@@ -533,6 +544,39 @@ pub(super) fn walk_surface(
         },
         elements,
     })
+}
+
+/// On-screen same-PID windows above `window_id` at a raised level (`layer > 0`) that overlap it,
+/// front to back, as AX windows (sharing indicators excluded).
+fn same_pid_overlays(pid: u32, app_el: AXUIElementRef, window_id: u64, bounds: Rect, deadline: Instant) -> Vec<CfRef> {
+    let Ok(wid) = u32::try_from(window_id) else {
+        return Vec::new();
+    };
+    let wanted: Vec<u64> = super::capture::query_above_window_records(wid)
+        .into_iter()
+        .filter(|r| r.owner_pid == pid && r.layer > 0 && r.window_id != wid && r.bounds.intersects(&bounds))
+        .map(|r| u64::from(r.window_id))
+        .collect();
+    if wanted.is_empty() || !apply_deadline_timeout(app_el, deadline) {
+        return Vec::new();
+    }
+    let mut found: Vec<(u64, CfRef)> = Vec::new();
+    for attr in ["AXWindows", "AXChildren"] {
+        for win in copy_ax_element_array_paged(app_el, attr, 64) {
+            if !apply_deadline_timeout(win.as_ptr(), deadline) {
+                break;
+            }
+            if let Some(id) = ax_window_id(win.as_ptr())
+                && wanted.contains(&id)
+                && !found.iter().any(|(f, _)| *f == id)
+                && !is_sharing_indicator(win.as_ptr(), Some(deadline))
+            {
+                found.push((id, win));
+            }
+        }
+    }
+    found.sort_by_key(|(id, _)| wanted.iter().position(|w| w == id));
+    found.into_iter().map(|(_, w)| w).collect()
 }
 
 /// Locate the exact `AXWindow` handle for `(pid, window_id)` via `_AXUIElementGetWindow`.

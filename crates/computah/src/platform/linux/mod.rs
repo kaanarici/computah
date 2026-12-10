@@ -1898,6 +1898,7 @@ impl SurfaceDriver for LinuxDriver {
             }
             _ => None,
         };
+        let mut point_hit_name: Option<Option<String>> = None;
         // Background coordinate click (`click(x, y)`): hit-test the live AT-SPI2 tree (and
         // retained snapshot bounds) so plain left clicks on actionable web/GTK/Qt controls work
         // semantically in background mode with zero focus steal or pointer movement.
@@ -1923,7 +1924,20 @@ impl SurfaceDriver for LinuxDriver {
                 &web_docs,
                 allow_popup,
             ) {
-                Ok(Some(hit)) => resolved_ref = Some(hit),
+                Ok(Some(hit)) => {
+                    point_hit_name = Some(atspi::name(conn, &hit.obj));
+                    resolved_ref = Some(hit);
+                }
+                Ok(None) if !allow_headless_virtual_background_input(self.is_owned_virtual_display()) => {
+                    return ActionEffect::refused(
+                        RefusalCode::BackgroundUnavailable,
+                        format!(
+                            "nothing at ({px:.0}, {py:.0}) exposes an AT-SPI2 action, and a background click there \
+                             would need real pointer input on a shared display; click an element from observe() \
+                             instead, or call foreground() first"
+                        ),
+                    );
+                }
                 Ok(None) => {}
                 Err(eff) => return eff,
             }
@@ -2004,14 +2018,12 @@ impl SurfaceDriver for LinuxDriver {
         match (plan, semantic) {
             (LinuxDispatchPlan::Refuse { code, reason }, _) => ActionEffect::refused(code, reason),
             (LinuxDispatchPlan::BackgroundAtSpiAction { bus_name, object_path, action_name }, Some((conn, _))) => {
-                input::invoke_action(
-                    conn,
-                    &Obj::new(bus_name, object_path),
-                    action_name.as_deref(),
-                    element_id,
-                    allow_popup,
-                    ctx.fence,
-                )
+                let obj = Obj::new(bus_name, object_path);
+                let eff = input::invoke_action(conn, &obj, action_name.as_deref(), element_id, allow_popup, ctx.fence);
+                match point_hit_name {
+                    Some(before) => input::confirm_by_name_change(conn, &obj, before, element_id, eff),
+                    None => eff,
+                }
             }
             (LinuxDispatchPlan::BackgroundAtSpiSetValue { bus_name, object_path }, Some((conn, _))) => match ctx.kind {
                 ActionKind::SetValue { value, .. } => {

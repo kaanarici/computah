@@ -1,0 +1,8 @@
+{
+  "id": "linux-recreated-window",
+  "class": "stale window handle after the app recreates its window",
+  "os": "linux",
+  "fixture": "recreate",
+  "status": "pass",
+  "expected": "after the app recreates its window, a fresh read and click find the current window and work"
+}
