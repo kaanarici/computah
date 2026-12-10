@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use computah::platform::planner::clipboard_restore_allowed;
 use computah::{AxFlags, AxNode, format_node_line, summarize_elements};
 use computah::{
-    ActRequest, ActionContext, ActionEffect, ActionKind, ActionTarget, AppInfo, AxTree, ComputerEngine, DeliveryMode,
+    ActRequest, ActionContext, ActionEffect, ActionKind, ActionTarget, AxTree, ComputerEngine, DeliveryMode,
     DriverError, ForegroundRequest, ObserveRequest, ObserveSurface, Rect, RefusalCode, RootKind, StartRequest,
     SurfaceDriver, TreeOutputMode,
 };
@@ -530,7 +530,7 @@ fn p1_1_macos_background_paste_refused_in_preflight_before_touching_clipboard() 
         lease_id: "L-paste".to_string(),
         generation: 1,
         session_id: "S-paste".to_string(),
-        app: AppInfo {
+        app: computah::AppInfo {
             app_id: "com.example.notes".to_string(),
             name: "Notes".to_string(),
             pid: 99_999_999,
