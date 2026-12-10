@@ -180,7 +180,7 @@ function treeContains(t: Tree, matches: (text: string) => boolean): boolean {
 function readTree(rt: EngineRuntime, app: AppInfo, surface: Surface, meta: CallMeta, allowed: Effect.Effect<boolean>) {
   return useDriver(rt, (d) => d.read(app.id, surface, meta), allowed).pipe(
     Effect.map((t) =>
-      recordRead(rt.reads, () => (++rt.readSeq).toString(16), app, surface, t, (s) => rt.scrubber.scrub(s)),
+      recordRead(rt.reads, () => String(++rt.readSeq), app, surface, t, (s) => rt.scrubber.scrub(s)),
     ),
   );
 }
@@ -279,7 +279,7 @@ function readPostcondition(
     if (!(yield* allowed)) return yield* new Revoked();
     return {
       status: latest.status,
-      recorded: recordRead(rt.reads, () => (++rt.readSeq).toString(16), app, 'window', latest.tree, scrub),
+      recorded: recordRead(rt.reads, () => String(++rt.readSeq), app, 'window', latest.tree, scrub),
     };
   });
 }
@@ -708,7 +708,7 @@ export function createComputerEngine(
           const shot = yield* useDriver(rt, (d) => d.screenshot(app.id, meta), allowed).pipe(Effect.mapError(failed));
           if (rt.scrubber.isScreenshotPaused()) return yield* fail('sensitive-screen', { app: app.name });
           const observed = shot.tree
-            ? recordRead(rt.reads, () => (++rt.readSeq).toString(16), app, 'window', shot.tree, (s) => rt.scrubber.scrub(s))
+            ? recordRead(rt.reads, () => String(++rt.readSeq), app, 'window', shot.tree, (s) => rt.scrubber.scrub(s))
             : undefined;
           if (rt.scrubber.isScreenshotPaused()) return yield* fail('sensitive-screen', { app: app.name });
           const heading = `Screenshot of ${app.name}, ${shot.width}×${shot.height}.`;
@@ -748,7 +748,7 @@ export function createComputerEngine(
               message: opened.last?.message ?? `${app.name} showed no window within ${Math.round(waitMs / 1000)} s`,
             });
           }
-          const recorded = recordRead(rt.reads, () => (++rt.readSeq).toString(16), app, 'window', opened.tree, (s) =>
+          const recorded = recordRead(rt.reads, () => String(++rt.readSeq), app, 'window', opened.tree, (s) =>
             rt.scrubber.scrub(s),
           );
           return { text: `Opened ${app.name}.\n${recorded.text}`, details: recorded.details } satisfies ToolResult;
@@ -817,7 +817,7 @@ export function createComputerEngine(
             ).pipe(Effect.mapError(failed));
             if (settled.tree) tree = settled.tree;
           }
-          const recorded = recordRead(rt.reads, () => (++rt.readSeq).toString(16), app, surface, tree, (s) =>
+          const recorded = recordRead(rt.reads, () => String(++rt.readSeq), app, surface, tree, (s) =>
             rt.scrubber.scrub(s),
           );
           return { text: recorded.text, details: recorded.details } satisfies ToolResult;

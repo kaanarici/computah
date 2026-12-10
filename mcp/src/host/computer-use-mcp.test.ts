@@ -1959,6 +1959,8 @@ test('app.text preserves newlines, supports from/length paging, refuses password
   try {
     const res = await cu.eval(`
       const app = computer.getApp("TextEdit");
+      const byTitle = await app.find({ role: "AXTextArea", title: "Receipt" });
+      const byName = await app.find({ name: "Document" });
       const { nodes } = await app.readNodes();
       const docNode = nodes.find((n) => n.label === "Document");
       const full = await app.text(docNode);
@@ -1977,6 +1979,8 @@ test('app.text preserves newlines, supports from/length paging, refuses password
         shotErr = String(e.message || e);
       }
       return JSON.stringify({
+        byTitleLabels: byTitle.map((n) => n.label),
+        byNameLabels: byName.map((n) => n.label),
         hasP33: full.includes("Paragraph 33: value=1032"),
         lineCount: full.split("\\n").length,
         page,
@@ -1988,6 +1992,8 @@ test('app.text preserves newlines, supports from/length paging, refuses password
     assert.equal(res.ok, true, res.text);
     assert.equal(sawReadTextCall, true);
     const parsed = JSON.parse(res.text) as {
+      byTitleLabels: string[];
+      byNameLabels: string[];
       hasP33: boolean;
       lineCount: number;
       page: string;
@@ -1995,6 +2001,8 @@ test('app.text preserves newlines, supports from/length paging, refuses password
       receipt: string;
       shotErr: string;
     };
+    assert.deepEqual(parsed.byTitleLabels, ['Receipt']);
+    assert.deepEqual(parsed.byNameLabels, ['Document']);
     assert.equal(parsed.hasP33, true);
     assert.equal(parsed.lineCount, 40);
     assert.equal(parsed.page, longDoc.slice(0, 24));

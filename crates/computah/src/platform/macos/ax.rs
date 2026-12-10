@@ -560,28 +560,6 @@ pub(super) fn attached_sheet_window_ids(pid: u32, window_id: u64) -> Vec<u64> {
         .collect()
 }
 
-fn is_modal_or_dialog_window(win: AXUIElementRef, info: &crate::protocol::WindowInfo, deadline: Instant) -> bool {
-    if info.layer > 0 {
-        return true;
-    }
-    if !apply_deadline_timeout(win, deadline) {
-        return false;
-    }
-    if copy_ax_bool_or_int(win, "AXModal") == Some(true) {
-        return true;
-    }
-    if !apply_deadline_timeout(win, deadline) {
-        return false;
-    }
-    if copy_ax_string(win, "AXRole").as_deref() == Some("AXSheet") {
-        return true;
-    }
-    matches!(
-        copy_ax_string(win, "AXSubrole").as_deref(),
-        Some("AXDialog" | "AXSystemDialog" | "AXSheet" | "AXFloatingWindow")
-    )
-}
-
 fn select_target_window(
     pid: u32,
     app_el: AXUIElementRef,
@@ -594,9 +572,10 @@ fn select_target_window(
         return Err(DriverError::new("observe deadline exceeded before inspecting windows"));
     }
     if let Some(target_wid) = requested_wid {
-        // When the caller did not explicitly pin a windowId, automatically surface a newly opened
-        // on-screen modal/dialog/sheet that currently holds the app's AXFocusedWindow (e.g. Save,
-        // Confirm, Reconcile dialogs) rather than staying stuck on the obscured main window.
+        // When the caller did not explicitly pin a windowId, automatically follow the app's
+        // current on-screen AXFocusedWindow (e.g. newly opened dialogs/sheets/sub-windows such as
+        // GTK3/AppKit dialogs that do not set AXModal or layer > 0) instead of staying stuck on an
+        // obscured earlier window. Explicit `{ windowId }` remains strictly pinned.
         if !explicit_window
             && let Some(focused) = copy_ax_ui_element(app_el, "AXFocusedWindow")
             && apply_deadline_timeout(focused.as_ptr(), deadline)
@@ -605,7 +584,7 @@ fn select_target_window(
             && fwid != target_wid
             && let Ok(Some(info)) = find_nonnegative_layer_window_by_id(pid, fwid)
             && info.on_screen
-            && is_modal_or_dialog_window(focused.as_ptr(), &info, deadline)
+            && info.selectable
         {
             return Ok((focused, fwid, Some(info)));
         }
