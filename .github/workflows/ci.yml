@@ -162,7 +162,10 @@ jobs:
         with:
           fetch-depth: 0
       - name: Scenario ids are permanent and their oracles frozen
-        run: node scenarios/repro.mjs guard --base origin/${{ github.base_ref }}
+        # Run the base branch's guard so a PR cannot loosen the guard that judges it.
+        run: |
+          git show "origin/${{ github.base_ref }}:scenarios/repro.mjs" > scenarios/.base-repro.mjs 2>/dev/null || cp scenarios/repro.mjs scenarios/.base-repro.mjs
+          node scenarios/.base-repro.mjs guard --base "origin/${{ github.base_ref }}"
 
   windows:
     runs-on: windows-latest
