@@ -605,8 +605,8 @@ impl ComputerEngine {
     pub fn observe(&self, req: &ObserveRequest) -> Result<ObserveResponse, DriverError> {
         self.inner.touch_activity();
         let started = Instant::now();
-        let (lease, snapshot_id, speculative_wid) = {
-            let guard = self.lock_leases()?;
+        let (lease, snapshot_id, speculative_wid, renewed_fg) = {
+            let mut guard = self.lock_leases()?;
             let lease = guard
                 .validate_lease(&req.lease_id, req.generation, req.permission_fingerprint.as_deref())
                 .map_err(violation_to_error)?
@@ -617,8 +617,12 @@ impl ComputerEngine {
                     .then(|| guard.latest_snapshot(&lease.lease_id).map(|s| s.window_id))
                     .flatten()
             });
-            (lease, snap_id, spec_wid)
+            let renewed = guard.renew_foreground_on_activity(&lease.lease_id);
+            (lease, snap_id, spec_wid, renewed)
         };
+        if let Some((fg_id, expires_at)) = renewed_fg {
+            self.inner.arm_watchdog(fg_id, expires_at);
+        }
         if self.inner.driver.session_security().0 {
             return Err(DriverError::refused(
                 RefusalCode::ScreenLocked,

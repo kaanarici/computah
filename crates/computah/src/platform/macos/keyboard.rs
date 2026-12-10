@@ -553,6 +553,13 @@ pub(super) fn post_key_chord(
     if let Err(eff) = post_key_pair(pid, window_id, mode, keycode, flags, unicode_slice) {
         return eff;
     }
+    let has_shortcut_mod =
+        (flags & (K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_ALTERNATE)) != 0;
+    if mode == DeliveryMode::Background && has_shortcut_mod && check_fence().is_ok() {
+        // Keep the background focus guard alive briefly so async run loops (AppKit, VCL, GTK3)
+        // dispatch Cmd/Ctrl/Alt shortcuts before `BackgroundFocusScope::drop` releases key focus.
+        thread::sleep(Duration::from_millis(15));
+    }
     if let Ok(mut guard) = last_self_input.lock() {
         *guard = Some(Instant::now());
     }

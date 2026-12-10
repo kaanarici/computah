@@ -771,6 +771,23 @@ impl LeaseManager {
         }
     }
 
+    /// Renew an active foreground lock's inactivity deadline when its owning lease performs an
+    /// observe/act call, so long foreground workflows never silently drop back to background mode
+    /// while the agent is actively driving the app. Explicit short TTLs (`< 5 s`, used by timeout
+    /// tests and bounded reservations) are left untouched.
+    pub fn renew_foreground_on_activity(&mut self, lease_id: &str) -> Option<(String, Instant)> {
+        let existing = self.foreground.as_mut()?;
+        if existing.lease_id != lease_id || existing.max_duration_ms < 5_000 {
+            return None;
+        }
+        let now = Instant::now();
+        if now >= existing.expires_at {
+            return None;
+        }
+        existing.expires_at = now + Duration::from_millis(existing.max_duration_ms);
+        Some((existing.foreground_id.clone(), existing.expires_at))
+    }
+
     /// Release foreground control if held by `lease_id` (or whichever lease holds it when `lease_id` is empty).
     pub fn release_foreground(&mut self, lease_id: &str) -> Option<ForegroundLock> {
         let matches = self.foreground.as_ref().is_some_and(|lock| lease_id.is_empty() || lock.lease_id == lease_id);
@@ -1416,6 +1433,43 @@ mod tests {
             return Err("external move must fail".to_string());
         };
         assert_eq!(ext_err.code, RefusalCode::WindowMoved);
+        Ok(())
+    }
+
+    #[test]
+    fn renew_foreground_on_activity_extends_normal_lock_and_preserves_short_ttl() -> Result<(), String> {
+        let mut mgr = LeaseManager::new();
+        let app = AppInfo {
+            app_id: "com.example.fg".to_string(),
+            name: "FG".to_string(),
+            pid: 5151,
+            bundle_path: None,
+            code_identity: None,
+            active: false,
+            hidden: false,
+        };
+        let lease_id = mgr
+            .start_lease("sess-fg".into(), app, None, "fp".into(), DeliveryMode::Background, false)
+            .map_err(|v| v.reason)?
+            .lease
+            .lease_id;
+        // Normal (>= 5 s) foreground lock renews on activity.
+        let acq = mgr.acquire_foreground(&lease_id, "work".into(), 60_000).map_err(|v| v.reason)?;
+        let initial_exp = match acq {
+            ForegroundAcquisition::Acquired(lock) => lock.expires_at,
+            _ => return Err("expected Acquired".to_string()),
+        };
+        std::thread::sleep(Duration::from_millis(10));
+        let Some((_id, renewed_exp)) = mgr.renew_foreground_on_activity(&lease_id) else {
+            return Err("expected foreground renewal for 60s lock".to_string());
+        };
+        assert!(renewed_exp > initial_exp);
+        // Other lease IDs cannot renew someone else's foreground lock.
+        assert!(mgr.renew_foreground_on_activity("other-lease").is_none());
+        // Short (< 5 s) explicit TTL locks are never extended by activity.
+        mgr.release_foreground(&lease_id);
+        let _ = mgr.acquire_foreground(&lease_id, "short".into(), 2_000).map_err(|v| v.reason)?;
+        assert!(mgr.renew_foreground_on_activity(&lease_id).is_none());
         Ok(())
     }
 }

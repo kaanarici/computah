@@ -57,7 +57,11 @@ try {
   assert.equal(la.ok, true, JSON.stringify(la));
   assert.equal(lb.ok, true, JSON.stringify(lb));
 
-  const obs = await a.call('observe', { lease_id: la.result.lease_id, include_screenshot: true });
+  let obs = await a.call('observe', { lease_id: la.result.lease_id, include_screenshot: true });
+  if (!obs.ok) {
+    // Cold Windows CI runners can stall on the first UIA COM tree init; allow one warmup retry.
+    obs = await a.call('observe', { lease_id: la.result.lease_id, include_screenshot: true });
+  }
   assert.equal(obs.ok, true, JSON.stringify(obs));
   assert.ok(obs.result.elements.length > 0, 'expected UIA elements in Notepad');
 

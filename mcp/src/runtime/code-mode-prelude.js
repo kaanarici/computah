@@ -330,6 +330,35 @@ const { computer } = (function (__tools) {
     return args;
   }
 
+  function buildPointThenActionPair(appId, pointTarget, followStep, extraOpts) {
+    const point =
+      pointTarget.point && typeof pointTarget.point === "object"
+        ? { x: pointTarget.point.x, y: pointTarget.point.y }
+        : { x: pointTarget.x, y: pointTarget.y };
+    const windowId =
+      typeof (extraOpts && extraOpts.windowId) === "number"
+        ? extraOpts.windowId
+        : typeof pointTarget.windowId === "number"
+          ? pointTarget.windowId
+          : undefined;
+    const stepOpts = extraOpts && typeof extraOpts === "object" ? Object.assign({}, extraOpts) : {};
+    delete stepOpts.windowId;
+    delete stepOpts.app;
+    const base = Object.assign({}, appId ? { app: appId } : {}, windowId !== undefined ? { windowId } : {});
+    return {
+      __pointClick: Object.assign({ action: "click", point }, base),
+      __follow: Object.assign({}, followStep, base, stepOpts),
+    };
+  }
+
+  async function callComputerAction(args) {
+    if (args && typeof args === "object" && args.__pointClick && args.__follow) {
+      await callTool("computer", args.__pointClick);
+      return callTool("computer", args.__follow);
+    }
+    return callTool("computer", args);
+  }
+
   function buildPressArgs(appId, refOrKeyOrOpts, keyOrOpts, maybeOpts, fourthOpts) {
     if (
       !appId &&
@@ -343,6 +372,14 @@ const { computer } = (function (__tools) {
     const appBase = appId ? { action: "press", app: appId } : { action: "press" };
     if (refOrKeyOrOpts && typeof refOrKeyOrOpts === "object") {
       if (typeof keyOrOpts === "string" && refOrKeyOrOpts.key === undefined) {
+        if (isPointLike(refOrKeyOrOpts) || isPointLike(refOrKeyOrOpts.point)) {
+          return buildPointThenActionPair(
+            appId,
+            refOrKeyOrOpts,
+            normalizeArgModifiers({ action: "press", key: keyOrOpts }),
+            maybeOpts,
+          );
+        }
         const extra =
           typeof refOrKeyOrOpts.windowId === "number" ? { windowId: refOrKeyOrOpts.windowId } : undefined;
         return normalizeArgModifiers(mergeOpts(appBase, extra, maybeOpts, { key: keyOrOpts }));
@@ -382,9 +419,12 @@ const { computer } = (function (__tools) {
     }
     if (refOrTextOrOpts && typeof refOrTextOrOpts === "object") {
       if (typeof textOrOpts === "string" && refOrTextOrOpts.text === undefined) {
+        if (isPointLike(refOrTextOrOpts) || isPointLike(refOrTextOrOpts.point)) {
+          return buildPointThenActionPair(appId, refOrTextOrOpts, { action, text: textOrOpts }, maybeOpts);
+        }
         const extra =
           typeof refOrTextOrOpts.windowId === "number" ? { windowId: refOrTextOrOpts.windowId } : undefined;
-        return mergeOpts(appBase, extra, opts, { text: textOrOpts });
+        return mergeOpts(appBase, extra, maybeOpts, { text: textOrOpts });
       }
       return mergeOpts(appBase, refOrTextOrOpts);
     }
@@ -665,13 +705,13 @@ const { computer } = (function (__tools) {
           return callTool("computer", buildDragArgs(appId, from, toRefOrPoint, opts));
         },
         type(refOrTextOrOpts, textOrOpts, opts) {
-          return callTool("computer", buildTextInputArgs("type", appId, refOrTextOrOpts, textOrOpts, opts));
+          return callComputerAction(buildTextInputArgs("type", appId, refOrTextOrOpts, textOrOpts, opts));
         },
         paste(refOrTextOrOpts, textOrOpts, opts) {
-          return callTool("computer", buildTextInputArgs("paste", appId, refOrTextOrOpts, textOrOpts, opts));
+          return callComputerAction(buildTextInputArgs("paste", appId, refOrTextOrOpts, textOrOpts, opts));
         },
         press(refOrKeyOrOpts, keyOrOpts, maybeOpts) {
-          return callTool("computer", buildPressArgs(appId, refOrKeyOrOpts, keyOrOpts, maybeOpts));
+          return callComputerAction(buildPressArgs(appId, refOrKeyOrOpts, keyOrOpts, maybeOpts));
         },
         select(refOrOpts, value, opts) {
           return callTool("computer", buildSimpleRefArgs("select", appId, refOrOpts, "value", value, opts));
@@ -713,7 +753,16 @@ const { computer } = (function (__tools) {
           if (typeof valueOrMs === "string") {
             return callTool("computer", mergeOpts({ action: "wait", app: appId, text: valueOrMs }, opts));
           }
-          return callTool("computer", mergeOpts({ action: "wait", app: appId }, valueOrMs));
+          const normalized =
+            valueOrMs && typeof valueOrMs === "object" && typeof valueOrMs.ms === "number" && valueOrMs.timeoutMs === undefined
+              ? Object.assign({}, valueOrMs, { timeoutMs: valueOrMs.ms })
+              : valueOrMs;
+          if (normalized && typeof normalized === "object" && "ms" in normalized) {
+            const copy = Object.assign({}, normalized);
+            delete copy.ms;
+            return callTool("computer", mergeOpts({ action: "wait", app: appId }, copy));
+          }
+          return callTool("computer", mergeOpts({ action: "wait", app: appId }, normalized));
         },
         screenshot(opts) {
           return callTool("computer", mergeOpts({ action: "screenshot", app: appId }, opts));
@@ -792,13 +841,13 @@ const { computer } = (function (__tools) {
         return callTool("computer", buildDragArgs(null, from, toRefOrPoint, opts));
       },
       type(refOrAppOrOpts, text, opts, maybeOpts) {
-        return callTool("computer", buildTextInputArgs("type", null, refOrAppOrOpts, text, opts, maybeOpts));
+        return callComputerAction(buildTextInputArgs("type", null, refOrAppOrOpts, text, opts, maybeOpts));
       },
       paste(refOrAppOrOpts, text, opts, maybeOpts) {
-        return callTool("computer", buildTextInputArgs("paste", null, refOrAppOrOpts, text, opts, maybeOpts));
+        return callComputerAction(buildTextInputArgs("paste", null, refOrAppOrOpts, text, opts, maybeOpts));
       },
       press(refOrKeyOrOpts, keyOrOpts, maybeOpts, fourthOpts) {
-        return callTool("computer", buildPressArgs(null, refOrKeyOrOpts, keyOrOpts, maybeOpts, fourthOpts));
+        return callComputerAction(buildPressArgs(null, refOrKeyOrOpts, keyOrOpts, maybeOpts, fourthOpts));
       },
       select(refOrOpts, value, opts, maybeOpts) {
         return callTool("computer", buildSimpleRefArgs("select", null, refOrOpts, "value", value, opts, maybeOpts));

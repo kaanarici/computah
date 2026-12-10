@@ -61,6 +61,10 @@ fn hold_native_drop(
     }
 }
 
+const SCROLL_MAX_PX_PER_TICK: i32 = 240;
+const SCROLL_MAX_TICKS: usize = 16;
+const SCROLL_TICK_SETTLE: Duration = Duration::from_millis(8);
+
 /// Pixel delta for one scroll request: `amount` steps of a tenth of the window extent along the
 /// scroll axis (clamped to `16..=120 px` per step), so the distance tracks the visible viewport.
 #[must_use]
@@ -75,6 +79,29 @@ pub(super) fn scroll_pixel_delta(direction: ScrollDirection, amount: f64, window
         ScrollDirection::Left => (0, px),
         ScrollDirection::Right => (0, -px),
     }
+}
+
+/// Split a large pixel scroll delta into bounded ticks (`<= 240 px`, `<= 16` ticks) so toolkits
+/// that clamp or drop huge single-event wheel deltas (LibreOffice VCL, GTK3, Qt) scroll reliably.
+#[must_use]
+pub(super) fn scroll_pixel_chunks(w1: i32, w2: i32) -> Vec<(i32, i32)> {
+    let mag = w1.abs().max(w2.abs());
+    if mag <= SCROLL_MAX_PX_PER_TICK {
+        return vec![(w1, w2)];
+    }
+    let ticks = ((mag + SCROLL_MAX_PX_PER_TICK - 1) / SCROLL_MAX_PX_PER_TICK).clamp(1, SCROLL_MAX_TICKS as i32);
+    let mut out = Vec::with_capacity(ticks as usize);
+    let mut rem1 = w1;
+    let mut rem2 = w2;
+    for i in 0..ticks {
+        let left = ticks - i;
+        let step1 = rem1 / left;
+        let step2 = rem2 / left;
+        out.push((step1, step2));
+        rem1 -= step1;
+        rem2 -= step2;
+    }
+    out
 }
 
 fn build_scroll_event(pt: (f64, f64), w1: i32, w2: i32) -> Result<CfRef, ActionEffect> {
@@ -129,20 +156,26 @@ pub(super) fn post_scroll_event(
     thread::sleep(Duration::from_millis(12));
 
     let (w1, w2) = scroll_pixel_delta(direction, amount, target.win_bounds.width, target.win_bounds.height);
-    let ev = match build_scroll_event(pt, w1, w2) {
-        Ok(ev) => ev,
-        Err(eff) => return eff,
-    };
-    if target.mode == DeliveryMode::Background {
-        stamp_background_routing(&ev, target.window_id, target.win_bounds, pt);
-    } else if let Err(eff) = ensure_foreground_mouse_target(target.pid, target.window_id, pt) {
-        return eff;
-    }
-    if let Err(eff) = check_fence() {
-        return eff;
-    }
-    if let Err(eff) = target.post_raw(&ev) {
-        return eff;
+    let chunks = scroll_pixel_chunks(w1, w2);
+    for (idx, (cw1, cw2)) in chunks.iter().copied().enumerate() {
+        let ev = match build_scroll_event(pt, cw1, cw2) {
+            Ok(ev) => ev,
+            Err(eff) => return eff,
+        };
+        if target.mode == DeliveryMode::Background {
+            stamp_background_routing(&ev, target.window_id, target.win_bounds, pt);
+        } else if let Err(eff) = ensure_foreground_mouse_target(target.pid, target.window_id, pt) {
+            return eff;
+        }
+        if let Err(eff) = check_fence() {
+            return eff;
+        }
+        if let Err(eff) = target.post_raw(&ev) {
+            return eff;
+        }
+        if idx + 1 < chunks.len() {
+            thread::sleep(SCROLL_TICK_SETTLE);
+        }
     }
     if let Ok(mut guard) = last_self_input.lock() {
         *guard = Some(Instant::now());
@@ -338,5 +371,20 @@ mod tests {
         fence.revoke();
         drop(pressed);
         assert_eq!(take_native_post_locations(), vec![endpoint]);
+    }
+
+    #[test]
+    fn scroll_pixel_chunks_splits_large_deltas_without_losing_magnitude() {
+        use super::scroll_pixel_chunks;
+
+        assert_eq!(scroll_pixel_chunks(0, -180), vec![(0, -180)]);
+        let right = scroll_pixel_chunks(0, -1770);
+        assert!(right.len() > 1 && right.len() <= 16);
+        assert_eq!(right.iter().map(|&(_, x)| x).sum::<i32>(), -1770);
+        assert!(right.iter().all(|&(y, x)| y == 0 && x < 0 && x.abs() <= 240));
+
+        let huge = scroll_pixel_chunks(0, -5000);
+        assert_eq!(huge.len(), 16);
+        assert_eq!(huge.iter().map(|&(_, x)| x).sum::<i32>(), -5000);
     }
 }

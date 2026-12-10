@@ -26,20 +26,28 @@ impl ComputerEngine {
             return refuse(req, 0, req_mode, RefusalCode::LeaseRevoked, "user pressed Escape", started, None);
         }
 
-        let (lease, snapshot, fg_holder) = match self.inner.leases.lock() {
-            Ok(guard) => match guard.validate_snapshot(
+        let (lease, snapshot, fg_holder, renewed_fg) = match self.inner.leases.lock() {
+            Ok(mut guard) => match guard.validate_snapshot(
                 &req.lease_id,
                 &req.snapshot_id,
                 req.generation,
                 req.permission_fingerprint.as_deref(),
             ) {
-                Ok((l, s)) => (l.clone(), s, guard.foreground_lease_id().map(ToString::to_string)),
+                Ok((l, s)) => {
+                    let lease = l.clone();
+                    let fg_holder = guard.foreground_lease_id().map(ToString::to_string);
+                    let renewed = guard.renew_foreground_on_activity(&lease.lease_id);
+                    (lease, s, fg_holder, renewed)
+                }
                 Err(v) => return refuse(req, 0, req_mode, v.code, v.reason, started, None),
             },
             Err(_) => {
                 return refuse(req, 0, req_mode, RefusalCode::LeaseRevoked, "lease lock poisoned", started, None);
             }
         };
+        if let Some((fg_id, expires_at)) = renewed_fg {
+            self.inner.arm_watchdog(fg_id, expires_at);
+        }
 
         let mode = req.delivery_mode.unwrap_or(lease.delivery_mode);
         if mode == DeliveryMode::Foreground && fg_holder.as_deref() != Some(lease.lease_id.as_str()) {

@@ -1065,10 +1065,22 @@ pub(super) fn rebind_stale_ax_element(
             }
             if !hits.is_empty() {
                 for hit in hits {
-                    if let Ok(Some(parent)) = copy_ax_parent_strict(hit.as_ptr(), deadline)
-                        && mark_cf_visited(&mut visited, &parent)
-                    {
-                        queue.push_back(parent);
+                    let mut anc = hit.clone();
+                    for _ in 0..4 {
+                        let Ok(Some(parent)) = copy_ax_parent_strict(anc.as_ptr(), deadline) else {
+                            break;
+                        };
+                        let parent_role = copy_ax_raw(parent.as_ptr(), "AXRole")
+                            .ok()
+                            .flatten()
+                            .and_then(|v| cf_string_to_rust(v.as_ptr()));
+                        if matches!(parent_role.as_deref(), Some("AXWebArea" | "AXWindow" | "AXApplication")) {
+                            break;
+                        }
+                        if mark_cf_visited(&mut visited, &parent) {
+                            queue.push_back(parent.clone());
+                        }
+                        anc = parent;
                     }
                     if mark_cf_visited(&mut visited, &hit) {
                         queue.push_back(hit);

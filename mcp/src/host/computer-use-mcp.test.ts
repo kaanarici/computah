@@ -2118,3 +2118,72 @@ test('bare windows auto-attach a calibrated screenshot on open() and read() whil
     await cu.close();
   }
 });
+
+test('code-mode prelude supports point-target type/press, scroll options object, and wait({ ms })', async () => {
+  const seenActions: Array<Record<string, unknown>> = [];
+  const driver = Layer.succeed(Driver, {
+    kind: 'memory',
+    apps: () => Effect.succeed([{ id: 'org.example.grid', name: 'Grid', signer: '', running: true }]),
+    windows: () =>
+      Effect.succeed([
+        { id: 10, title: 'Grid', bounds: { x: 0, y: 0, width: 800, height: 600 }, focused: true, minimized: false },
+      ]),
+    permissions: () => Effect.succeed({ accessibility: 'granted', screen: 'granted' }),
+    open: () => Effect.void,
+    read: () =>
+      Effect.succeed({
+        title: 'Grid',
+        windowId: 10,
+        bounds: { x: 0, y: 0, width: 800, height: 600 },
+        traversalComplete: true,
+        nodes: [{ id: '1', role: 'AXWindow', label: 'Grid', depth: 0, verbs: ['click'] }],
+      }),
+    screenshot: () =>
+      Effect.succeed({
+        data: 'iVBORw0KGgo=',
+        mimeType: 'image/jpeg',
+        width: 800,
+        height: 600,
+        tree: {
+          title: 'Grid',
+          windowId: 10,
+          bounds: { x: 0, y: 0, width: 800, height: 600 },
+          imageWidth: 800,
+          imageHeight: 600,
+          scaleX: 1,
+          scaleY: 1,
+          traversalComplete: true,
+          nodes: [{ id: '1', role: 'AXWindow', label: 'Grid', depth: 0, verbs: ['click'] }],
+        },
+      }),
+    act: (_app, step) => {
+      seenActions.push(step as unknown as Record<string, unknown>);
+      return Effect.succeed({ effect: 'unverifiable', summary: 'ok' });
+    },
+  });
+
+  const cu = await createComputah({ driver });
+  try {
+    const res = await cu.eval(`
+      const g = computer.getApp("Grid");
+      await g.screenshot();
+      await g.type({ x: 80, y: 118 }, "E2\\n", { mode: "keys" });
+      await g.press({ x: 60, y: 167 }, "Shift+ArrowRight");
+      await g.scroll({ x: 400, y: 300 }, { direction: "right", amount: 15 });
+      await g.wait({ ms: 50 });
+      return "ok";
+    `);
+    assert.equal(res.ok, true, res.text);
+    const verbs = seenActions.map((s) => s.verb);
+    assert.deepEqual(verbs, ['click', 'type', 'click', 'press', 'scroll']);
+    assert.deepEqual(seenActions[0]?.point, { x: 80, y: 118 });
+    assert.equal(seenActions[1]?.value, 'E2\n');
+    assert.equal(seenActions[1]?.mode, 'keys');
+    assert.deepEqual(seenActions[2]?.point, { x: 60, y: 167 });
+    assert.equal(seenActions[3]?.value, 'Shift+ArrowRight');
+    assert.equal(seenActions[4]?.value, 'right');
+    assert.equal(seenActions[4]?.amount, 15);
+  } finally {
+    await cu.close();
+  }
+});
