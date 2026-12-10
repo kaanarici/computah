@@ -8,6 +8,7 @@ import {
   Driver,
   DriverError,
   type AppInfo,
+  type AppWindow,
   type CallMeta,
   type OcrBox,
   type Step,
@@ -285,16 +286,9 @@ function otherVisibleWindowsNote(
     if (observedWindowId === undefined) return '';
     const res = yield* Effect.result(useDriver(rt, (d) => d.windows(app.id, meta), allowed));
     if (res._tag !== 'Success') return '';
+    for (const w of res.success) rememberWindowTitle(rt, app.id, w.id, w.title);
     const others = res.success
-      .filter(
-        (w) =>
-          !w.minimized &&
-          !w.offSpace &&
-          !sameWindowId(w.id, observedWindowId) &&
-          (w.title.trim().length > 0
-            ? w.bounds === undefined || (w.bounds.width >= 48 && w.bounds.height >= 48)
-            : w.bounds !== undefined && w.bounds.width >= 160 && w.bounds.height >= 80),
-      )
+      .filter((w) => isNoteworthyWindow(w) && !sameWindowId(w.id, observedWindowId))
       .slice(0, 4);
     if (others.length === 0) return '';
     const desc = others
@@ -628,6 +622,66 @@ function readPostcondition(
   });
 }
 
+function isNoteworthyWindow(w: AppWindow): boolean {
+  return (
+    !w.minimized &&
+    !w.offSpace &&
+    (w.title.trim().length > 0
+      ? w.bounds === undefined || (w.bounds.width >= 48 && w.bounds.height >= 48)
+      : w.bounds !== undefined && w.bounds.width >= 160 && w.bounds.height >= 80)
+  );
+}
+
+/** By macOS convention an ellipsis ("Save…") marks a control or menu item that opens a sheet or dialog. */
+export function mayOpenDialog(planned: Pick<Planned, 'what'>, summary: string): boolean {
+  return /…|\.\.\./.test(`${planned.what}\n${summary}`);
+}
+
+const OPENED_WINDOW_POLL_MS = [60, 120, 220] as const;
+
+/**
+ * Diff the app's window ids before/after one click or press. Renamed windows keep their id, so they never count;
+ * sheets and dialogs are their own CG windows, so they do. When the action may open a dialog, wait briefly for it
+ * to attach before giving up.
+ */
+function openedWindowsNote(
+  rt: EngineRuntime,
+  app: AppInfo,
+  before: readonly AppWindow[],
+  actedWindow: WindowId | undefined,
+  meta: CallMeta,
+  allowed: Effect.Effect<boolean>,
+  waitForDialog: boolean,
+) {
+  return Effect.gen(function* () {
+    const known = before.map((w) => w.id);
+    const isBare = rt.bareApps.has(normalizeAppId(app.id));
+    const delays = isBare || waitForDialog ? [0, ...OPENED_WINDOW_POLL_MS] : [0];
+    for (const delay of delays) {
+      if (delay > 0) yield* Effect.sleep(`${delay} millis`);
+      const res = yield* Effect.result(useDriver(rt, (d) => d.windows(app.id, meta), allowed));
+      if (res._tag !== 'Success') return '';
+      for (const w of res.success) rememberWindowTitle(rt, app.id, w.id, w.title);
+      const opened = res.success.filter(
+        (w) =>
+          isNoteworthyWindow(w) && !sameWindowId(w.id, actedWindow) && !known.some((id) => sameWindowId(id, w.id)),
+      );
+      if (opened.length === 0) continue;
+      const desc = opened
+        .slice(0, 3)
+        .map((w) => {
+          const title = w.title.trim();
+          if (title.length > 0) return `id=${w.id} “${rt.scrubber.scrub(plain(title, 80))}”`;
+          const dims = w.bounds ? ` ${Math.round(w.bounds.width)}×${Math.round(w.bounds.height)}` : '';
+          return `id=${w.id} (untitled sheet or dialog${dims})`;
+        })
+        .join(', ');
+      return `\nOpened window in ${app.name}: ${desc} (pass { windowId } to inspect or act on it).`;
+    }
+    return '';
+  });
+}
+
 function runSteps(
   rt: EngineRuntime,
   callId: string,
@@ -649,6 +703,12 @@ function runSteps(
     let attemptedWindow: WindowId | undefined;
     const outcomes: Json[] = [];
     let effect: string | undefined;
+    const onlyVerb = steps.length === 1 ? steps[0]!.step.verb : undefined;
+    let windowsBefore: readonly AppWindow[] | undefined;
+    if (readback === 'none' && !expect && (onlyVerb === 'click' || onlyVerb === 'press')) {
+      const before = yield* Effect.result(useDriver(rt, (d) => d.windows(app.id, meta), allowed));
+      if (before._tag === 'Success') windowsBefore = before.success;
+    }
 
     for (const s of steps) {
       attemptedWindow = s.read?.windowId;
@@ -761,12 +821,14 @@ function runSteps(
     }
 
     const singleNote = steps.length === 1 && !failure && !paused && lastSummary ? ` (${lastSummary})` : '';
+    const what = steps[0]!.what;
+    const whatInApp = what.endsWith(` in ${app.name}`) ? what : `${what} in ${app.name}`;
     const summary = scrub(
       paused ||
       (steps.length === 1
         ? failure
-          ? `Could not ${steps[0]!.what} in ${app.name}`
-          : `${steps[0]!.what[0]!.toUpperCase()}${steps[0]!.what.slice(1)} in ${app.name}${singleNote}`
+          ? `Could not ${whatInApp}`
+          : `${whatInApp[0]!.toUpperCase()}${whatInApp.slice(1)}${singleNote}`
         : `Did ${done} of ${steps.length} steps in ${app.name}${failure ? `; ${failure}` : ''}`),
     );
     if (revoked) {
@@ -806,7 +868,10 @@ function runSteps(
       };
     }
     if (readback === 'none' && !failure && !paused) {
-      return { text: `${summary}.`, details: { outcomes } };
+      const openedNote = windowsBefore
+        ? yield* openedWindowsNote(rt, app, windowsBefore, attemptedWindow, meta, allowed, mayOpenDialog(steps[0]!, lastSummary))
+        : '';
+      return { text: `${summary}.${openedNote}`, details: { outcomes } };
     }
     const afterMeta: CallMeta = {
       ...meta,

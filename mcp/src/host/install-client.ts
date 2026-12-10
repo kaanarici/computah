@@ -28,6 +28,9 @@ export type InstallOptions = {
   readonly scrubCards?: boolean;
   readonly entryPath?: string;
   readonly nodePath?: string;
+  readonly command?: string;
+  readonly commandPrefixArgs?: readonly string[];
+  readonly env?: Readonly<Record<string, string>>;
 };
 
 export type ApplyInstallOptions = InstallOptions & {
@@ -315,56 +318,99 @@ export function installScopeWarning(options: Pick<InstallOptions, 'allowedApps'>
   ].join('\n');
 }
 
+function resolveLaunchSpec(options: InstallOptions = {}): {
+  readonly command: string;
+  readonly args: string[];
+  readonly env?: Readonly<Record<string, string>>;
+} {
+  const command = options.command ?? resolvePortableNodePath(options.nodePath);
+  const baseArgs = options.commandPrefixArgs
+    ? [...options.commandPrefixArgs]
+    : [options.entryPath ?? defaultCliEntrypoint()];
+  const args = [...baseArgs, ...serverArgs('', options).slice(1)];
+  const envEntries = options.env ? Object.entries(options.env).filter(([, v]) => v.length > 0) : [];
+  const env = envEntries.length > 0 ? Object.fromEntries(envEntries) : undefined;
+  return { command, args, ...(env ? { env } : {}) };
+}
+
 export function renderInstallInstructions(client: InstallClient, options: InstallOptions = {}): string {
-  const entry = options.entryPath ?? defaultCliEntrypoint();
-  const args = serverArgs(entry, options);
-  const cmd = resolvePortableNodePath(options.nodePath);
+  const { command: cmd, args, env } = resolveLaunchSpec(options);
 
   if (client === 'claude') {
     const quoteArg = (a: string) => (/\s/.test(a) ? JSON.stringify(a) : a);
+    const envFlags = env
+      ? Object.entries(env)
+          .map(([k, v]) => `-e ${quoteArg(`${k}=${v}`)}`)
+          .join(' ')
+      : '';
+    const envPrefix = envFlags ? `${envFlags} ` : '';
     const quoted = args.map(quoteArg).join(' ');
+    const doctorBase = options.commandPrefixArgs
+      ? `${quoteArg(cmd)} ${options.commandPrefixArgs.map(quoteArg).join(' ')}`
+      : `${quoteArg(cmd)} ${quoteArg(options.entryPath ?? defaultCliEntrypoint())}`;
+    const doctorEnv = env
+      ? `${Object.entries(env)
+          .map(([k, v]) => `${k}=${quoteArg(v)}`)
+          .join(' ')} `
+      : '';
     return [
       `# Register ${MCP_SERVER_KEY} with Claude Code:`,
-      `claude mcp add ${MCP_SERVER_KEY} -- ${quoteArg(cmd)} ${quoted}`,
+      `claude mcp add ${envPrefix}${MCP_SERVER_KEY} -- ${quoteArg(cmd)} ${quoted}`,
       '',
       '# Then verify permissions and displays:',
-      `${quoteArg(cmd)} ${quoteArg(entry)} doctor`,
+      `${doctorEnv}${doctorBase} doctor`,
     ].join('\n');
   }
 
   if (client === 'claude-desktop') {
     return [
       `# Add to ${claudeDesktopConfigPath('~')} (inside "mcpServers"):`,
-      JSON.stringify({ [MCP_SERVER_KEY]: { command: cmd, args } }, null, 2),
+      JSON.stringify({ [MCP_SERVER_KEY]: { command: cmd, args, ...(env ? { env } : {}) } }, null, 2),
     ].join('\n');
   }
 
   if (client === 'codex') {
-    return [
+    const lines = [
       '# Add to ~/.codex/config.toml:',
       `[mcp_servers.${MCP_SERVER_KEY}]`,
       `command = ${JSON.stringify(cmd)}`,
       `args = ${JSON.stringify(args)}`,
-    ].join('\n');
+    ];
+    if (env) {
+      lines.push('', `[mcp_servers.${MCP_SERVER_KEY}.env]`);
+      for (const [k, v] of Object.entries(env)) lines.push(`${k} = ${JSON.stringify(v)}`);
+    }
+    return lines.join('\n');
   }
 
   if (client === 'cursor') {
     return [
       '# Add to ~/.cursor/mcp.json (inside "mcpServers"):',
-      JSON.stringify({ [MCP_SERVER_KEY]: { command: cmd, args } }, null, 2),
+      JSON.stringify({ [MCP_SERVER_KEY]: { command: cmd, args, ...(env ? { env } : {}) } }, null, 2),
     ].join('\n');
   }
 
   if (client === 'antigravity') {
     return [
       '# Add to ~/.gemini/antigravity/mcp_config.json (inside "mcpServers"):',
-      JSON.stringify({ [MCP_SERVER_KEY]: { command: cmd, args } }, null, 2),
+      JSON.stringify({ [MCP_SERVER_KEY]: { command: cmd, args, ...(env ? { env } : {}) } }, null, 2),
     ].join('\n');
   }
 
   return [
     '# Add to ~/.config/opencode/opencode.json (inside "mcp"):',
-    JSON.stringify({ [MCP_SERVER_KEY]: { type: 'local', command: [cmd, ...args], enabled: true } }, null, 2),
+    JSON.stringify(
+      {
+        [MCP_SERVER_KEY]: {
+          type: 'local',
+          command: [cmd, ...args],
+          ...(env ? { environment: env } : {}),
+          enabled: true,
+        },
+      },
+      null,
+      2,
+    ),
   ].join('\n');
 }
 
@@ -400,23 +446,34 @@ function removeJsonServer(configPath: string, sectionKey: 'mcpServers' | 'mcp'):
 
 export function applyInstallConfig(client: InstallClient, options: ApplyInstallOptions = {}): string {
   const home = options.homeDir ?? homedir();
-  const entry = options.entryPath ?? defaultCliEntrypoint();
-  const args = serverArgs(entry, options);
-  const cmd = resolvePortableNodePath(options.nodePath);
+  const { command: cmd, args, env } = resolveLaunchSpec(options);
 
   if (client === 'cursor') {
-    return upsertJsonServer(join(home, '.cursor', 'mcp.json'), 'mcpServers', { command: cmd, args });
+    return upsertJsonServer(join(home, '.cursor', 'mcp.json'), 'mcpServers', {
+      command: cmd,
+      args,
+      ...(env ? { env } : {}),
+    });
   }
   if (client === 'claude-desktop') {
-    return upsertJsonServer(claudeDesktopConfigPath(home), 'mcpServers', { command: cmd, args });
+    return upsertJsonServer(claudeDesktopConfigPath(home), 'mcpServers', {
+      command: cmd,
+      args,
+      ...(env ? { env } : {}),
+    });
   }
   if (client === 'antigravity') {
-    return upsertJsonServer(antigravityConfigPath(home), 'mcpServers', { command: cmd, args });
+    return upsertJsonServer(antigravityConfigPath(home), 'mcpServers', {
+      command: cmd,
+      args,
+      ...(env ? { env } : {}),
+    });
   }
   if (client === 'opencode') {
     return upsertJsonServer(join(home, '.config', 'opencode', 'opencode.json'), 'mcp', {
       type: 'local',
       command: [cmd, ...args],
+      ...(env ? { environment: env } : {}),
       enabled: true,
     });
   }
@@ -424,7 +481,12 @@ export function applyInstallConfig(client: InstallClient, options: ApplyInstallO
     const configPath = join(home, '.codex', 'config.toml');
     const current = existsSync(configPath) ? readFileSync(configPath, 'utf8') : '';
     const stripped = removeTomlTableTree(current, ['mcp_servers', MCP_SERVER_KEY]);
-    const block = `[mcp_servers.${MCP_SERVER_KEY}]\ncommand = ${JSON.stringify(cmd)}\nargs = ${JSON.stringify(args)}\n`;
+    const envBlock = env
+      ? `\n[mcp_servers.${MCP_SERVER_KEY}.env]\n${Object.entries(env)
+          .map(([k, v]) => `${k} = ${JSON.stringify(v)}`)
+          .join('\n')}\n`
+      : '';
+    const block = `[mcp_servers.${MCP_SERVER_KEY}]\ncommand = ${JSON.stringify(cmd)}\nargs = ${JSON.stringify(args)}\n${envBlock}`;
     const prefix = stripped.text.trimEnd();
     writeFileAtomicWithBackup(configPath, prefix ? `${prefix}\n\n${block}` : block);
     return `${stripped.changed ? 'Updated' : 'Appended'} [mcp_servers.${MCP_SERVER_KEY}] in ${configPath}`;

@@ -23,7 +23,7 @@ const BIN = process.env.COMPUTAH_BIN || resolve(ROOT, 'target/release/computah')
 const ROUNDS = Number(process.env.PARALLEL_ROUNDS || 5);
 
 if (process.platform !== 'darwin') {
-  console.log('parallel-stress.mjs currently targets macOS multi-monitor TextEdit + Calculator.');
+  console.log('parallel-stress.mjs currently targets macOS TextEdit + Calculator (multi-monitor, or non-overlapping on one display).');
   process.exit(0);
 }
 if (!existsSync(BIN)) {
@@ -89,21 +89,31 @@ try {
   const d1 = displayIds[1] ?? d0;
   const d2 = displayIds[2] ?? d1;
 
-  // Position all 3 windows on separate monitors (or offsets on 1 monitor) BEFORE starting witness.
+  // Position all 3 windows on separate monitors BEFORE starting witness. On a shared display the x offsets keep the
+  // windows from overlapping: background typing refuses an occluded window, which made single-display runs flaky.
+  const nextX = new Map();
+  const placeX = (displayId, width) => {
+    const x = nextX.get(displayId) ?? 60;
+    nextX.set(displayId, x + width + 80);
+    return x;
+  };
+  const xA = placeX(d0, 560);
+  const xB = placeX(d1, 560);
+  const xC = placeX(d2, 230);
   await agentA.eval(`
     const te = computer.getApp("com.apple.TextEdit");
     await te.readNodes({ windowId: ${teWindowIds[0]} });
-    await te.setFrame({ displayId: ${d0}, x: 60, y: 60, width: 560, height: 420 }, { windowId: ${teWindowIds[0]} });
+    await te.setFrame({ displayId: ${d0}, x: ${xA}, y: 60, width: 560, height: 420 }, { windowId: ${teWindowIds[0]} });
   `);
   await agentB.eval(`
     const te = computer.getApp("com.apple.TextEdit");
     await te.readNodes({ windowId: ${teWindowIds[1]} });
-    await te.setFrame({ displayId: ${d1}, x: 120, y: 80, width: 560, height: 420 }, { windowId: ${teWindowIds[1]} });
+    await te.setFrame({ displayId: ${d1}, x: ${xB}, y: 80, width: 560, height: 420 }, { windowId: ${teWindowIds[1]} });
   `);
   await agentC.eval(`
     const calc = computer.getApp("Calculator");
     await calc.readNodes();
-    await calc.setFrame({ displayId: ${d2}, x: 140, y: 100, width: 230, height: 408 });
+    await calc.setFrame({ displayId: ${d2}, x: ${xC}, y: 100, width: 230, height: 408 });
   `);
   // Let AppKit finish any cross-monitor backing-scale settle before starting the parallel loop.
   await new Promise((r) => setTimeout(r, 200));

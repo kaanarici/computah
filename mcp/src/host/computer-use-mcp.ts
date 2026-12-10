@@ -437,6 +437,14 @@ function createReplRunner(engine: ComputerEngine) {
         if (item.type === 'text') textParts.push(item.text);
         else if (item.type === 'image') collectedImages.push({ data: item.data, mimeType: item.mimeType });
       }
+      const MAX_REPL_IMAGES = 4;
+      const capReplImages = (imgs: ToolImage[]): ToolImage[] | undefined => {
+        if (imgs.length === 0) return undefined;
+        if (imgs.length <= MAX_REPL_IMAGES) return imgs;
+        const omitted = imgs.length - MAX_REPL_IMAGES;
+        textParts.push(`[${omitted} earlier screenshot${omitted === 1 ? '' : 's'} omitted; showing the last ${MAX_REPL_IMAGES}]`);
+        return imgs.slice(-MAX_REPL_IMAGES);
+      };
       if (!res.ok) {
         const errLine = res.error.name ? `${res.error.name}: ${res.error.message}` : res.error.message;
         // Recycle the WASM QuickJS instance after an OOM so linear memory is released back to the host.
@@ -446,10 +454,11 @@ function createReplRunner(engine: ComputerEngine) {
           old?.then((sb) => sb.close()).catch(() => undefined);
         }
         textParts.push(errLine);
+        const images = capReplImages(collectedImages);
         return {
           text: capReplText(textParts.join('\n')),
           isError: true,
-          ...(collectedImages.length > 0 ? { images: collectedImages } : {}),
+          ...(images ? { images } : {}),
         };
       }
 
@@ -468,10 +477,11 @@ function createReplRunner(engine: ComputerEngine) {
           const name = typeof envelope.name === 'string' && envelope.name ? envelope.name : undefined;
           const msg = typeof envelope.message === 'string' ? envelope.message : String(envelope.message ?? '');
           textParts.push(name ? `${name}: ${msg}` : msg);
+          const images = capReplImages(collectedImages);
           return {
             text: capReplText(textParts.join('\n')),
             isError: true,
-            ...(collectedImages.length > 0 ? { images: collectedImages } : {}),
+            ...(images ? { images } : {}),
           };
         }
         if (envelope.value !== undefined) {
@@ -485,10 +495,11 @@ function createReplRunner(engine: ComputerEngine) {
 
       if (hasReturnValue && returnValue !== undefined) textParts.push(formatReplValue(returnValue));
       else if (textParts.length === 0 && fallbackObserveText) textParts.push(fallbackObserveText);
+      const images = capReplImages(collectedImages);
       return {
         text: capReplText(textParts.join('\n') || 'ok'),
         isError: false,
-        ...(collectedImages.length > 0 ? { images: collectedImages } : {}),
+        ...(images ? { images } : {}),
       };
     };
     const guarded = async (): Promise<ToolResult> => {

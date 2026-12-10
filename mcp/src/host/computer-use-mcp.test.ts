@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, mkdirSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -15,7 +15,12 @@ import { Driver, DriverError, type AppInfo, type Shot, type Step, type Tree } fr
 import { HelperSupervisor, resolveInstalledHelperPathSync } from '../features/computer-use/supervisor.ts';
 import { findInstalledLinuxApp, findInstalledWindowsApp } from '../features/computer-use/installed.ts';
 import { createComputah } from '../index.ts';
-import { parseCliArgs } from './computer-use-mcp-cli.ts';
+import {
+  applyInstallWithLaunch,
+  MISSING_DRIVER_HINT,
+  parseCliArgs,
+  resolveInstallLaunch,
+} from './computer-use-mcp-cli.ts';
 import {
   COMPUTER_MCP_INSTRUCTIONS,
   createComputerMcpServer,
@@ -2762,5 +2767,54 @@ test('untitled bare dialogs get OCR, calibration survives generation bumps, and 
     ]);
   } finally {
     await cu.close();
+  }
+});
+
+test('install --apply from the npx cache writes `npx -y computah-driver@<ver>` and keeps COMPUTAH_BIN (Revyl B1)', () => {
+  const npxCli = '/Users/u/.npm/_npx/493395eba4349356/node_modules/computah-driver/dist/host/computer-use-mcp-cli.js';
+  assert.deepEqual(resolveInstallLaunch(npxCli, './computah', '0.1.0', '/work'), {
+    npxPackage: 'computah-driver@0.1.0',
+    helperBin: resolve('/work', 'computah'),
+  });
+  assert.deepEqual(resolveInstallLaunch('/repo/mcp/dist/host/computer-use-mcp-cli.js', undefined, '0.1.0'), {});
+  assert.match(MISSING_DRIVER_HINT, /github\.com\/kaanarici\/computah\/releases/);
+  assert.match(MISSING_DRIVER_HINT, /COMPUTAH_BIN/);
+
+  const home = mkdtempSync(join(tmpdir(), 'computah-install-launch-'));
+  const launch = { npxPackage: 'computah-driver@0.1.0', helperBin: '/opt/computah' };
+  const opts = { homeDir: home, entryPath: npxCli, nodePath: '/usr/bin/node', allowedApps: ['Notes'] };
+  try {
+    applyInstallWithLaunch('cursor', opts, launch);
+    const cursor = JSON.parse(readFileSync(join(home, '.cursor', 'mcp.json'), 'utf8')).mcpServers['computah-driver'];
+    assert.deepEqual(cursor, {
+      command: 'npx',
+      args: ['-y', 'computah-driver@0.1.0', '--app', 'Notes'],
+      env: { COMPUTAH_BIN: '/opt/computah' },
+    });
+
+    applyInstallWithLaunch('opencode', opts, launch);
+    const oc = JSON.parse(readFileSync(join(home, '.config', 'opencode', 'opencode.json'), 'utf8')).mcp['computah-driver'];
+    assert.deepEqual(oc.command, ['npx', '-y', 'computah-driver@0.1.0', '--app', 'Notes']);
+    assert.deepEqual(oc.environment, { COMPUTAH_BIN: '/opt/computah' });
+
+    mkdirSync(join(home, '.codex'), { recursive: true });
+    writeFileSync(join(home, '.codex', 'config.toml'), '[mcp_servers.other]\ncommand = "node"\n');
+    applyInstallWithLaunch('codex', opts, launch);
+    const codex = readFileSync(join(home, '.codex', 'config.toml'), 'utf8');
+    assert.match(codex, /command = "npx"\nargs = \["-y","computah-driver@0\.1\.0","--app","Notes"\]/);
+    assert.match(codex, /\[mcp_servers\.computah-driver\.env\]\nCOMPUTAH_BIN = "\/opt\/computah"/);
+    assert.doesNotMatch(codex, /_npx/);
+    applyInstallWithLaunch('codex', opts, launch);
+    assert.equal((readFileSync(join(home, '.codex', 'config.toml'), 'utf8').match(/COMPUTAH_BIN/g) ?? []).length, 1);
+    applyUninstallConfig('codex', { homeDir: home });
+    const removed = readFileSync(join(home, '.codex', 'config.toml'), 'utf8');
+    assert.doesNotMatch(removed, /computah-driver/);
+    assert.match(removed, /\[mcp_servers\.other\]/);
+
+    applyInstallWithLaunch('cursor', { ...opts, entryPath: '/repo/cli.js' }, { helperBin: '/opt/computah' });
+    const local = JSON.parse(readFileSync(join(home, '.cursor', 'mcp.json'), 'utf8')).mcpServers['computah-driver'];
+    assert.deepEqual(local, { command: '/usr/bin/node', args: ['/repo/cli.js', '--app', 'Notes'], env: { COMPUTAH_BIN: '/opt/computah' } });
+  } finally {
+    rmSync(home, { recursive: true, force: true });
   }
 });
