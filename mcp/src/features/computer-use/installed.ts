@@ -195,11 +195,11 @@ function normalizeAppWords(raw: string): string {
     .trim();
 }
 
-function expandDesktopAliases(id: string, execBase: string, name: string, wmClass: string): readonly string[] {
+function expandDesktopTokens(values: readonly string[]): readonly string[] {
   const out = new Set<string>();
-  const add = (value: string) => {
+  for (const value of values) {
     const trimmed = value.trim();
-    if (!trimmed) return;
+    if (!trimmed) continue;
     out.add(trimmed);
     const words = normalizeAppWords(trimmed);
     if (words) out.add(words);
@@ -209,11 +209,7 @@ function expandDesktopAliases(id: string, execBase: string, name: string, wmClas
       out.add(strippedSuffix);
       out.add(normalizeAppWords(strippedSuffix));
     }
-  };
-  add(id);
-  add(execBase);
-  add(name);
-  add(wmClass);
+  }
   return [...out];
 }
 
@@ -221,7 +217,15 @@ function expandDesktopAliases(id: string, execBase: string, name: string, wmClas
 export function parseDesktopEntry(
   desktopFileName: string,
   content: string,
-): { readonly id: string; readonly name: string; readonly aliases: readonly string[] } | undefined {
+):
+  | {
+      readonly id: string;
+      readonly name: string;
+      readonly aliases: readonly string[];
+      readonly primaryAliases: readonly string[];
+      readonly execBase: string;
+    }
+  | undefined {
   let inDesktopEntry = false;
   let typeVal = '';
   let hidden = false;
@@ -258,8 +262,9 @@ export function parseDesktopEntry(
   const execBase = firstToken ? basename(firstToken) : '';
   // Native Linux launcher resolves `<app_id>.desktop`, so the canonical ID is the `.desktop` stem.
   const id = stem || execBase;
-  const aliases = expandDesktopAliases(id, execBase, name, wmClass);
-  return { id, name, aliases };
+  const primaryAliases = expandDesktopTokens([id, name, wmClass]);
+  const aliases = expandDesktopTokens([id, execBase, name, wmClass]);
+  return { id, name, aliases, primaryAliases, execBase };
 }
 
 /**
@@ -290,32 +295,45 @@ export async function findInstalledLinuxApp(
       if (!entry.name.endsWith('.desktop')) continue;
       if (entry.isFile() || entry.isSymbolicLink()) {
         // Debian/Ubuntu packages (e.g. LibreOffice, Snap, Flatpak) install `.desktop` symlinks
-        // inside `/usr/share/applications`; verify the target resolves to a small regular file.
+        // inside `/usr/share/applications`; verify the target resolves to a bounded regular file.
         files.push(join(dir, entry.name));
       }
     }
   }
-  const matches: { readonly id: string; readonly name: string }[] = [];
+  const exactMatches: { readonly id: string; readonly name: string }[] = [];
+  const primaryMatches: { readonly id: string; readonly name: string }[] = [];
+  const execMatches: { readonly id: string; readonly name: string }[] = [];
   for (let i = 0; i < files.length && Date.now() < deadline; i += READS_AT_ONCE) {
     const batch = files.slice(i, i + READS_AT_ONCE);
     const parsed = await Promise.all(
       batch.map(async (filePath) => {
         const info = await stat(filePath).catch(() => undefined);
-        if (!info || !info.isFile() || info.size > 64 * 1024) return undefined;
+        // Localized suite entries (e.g. LibreOffice) can exceed 64 KiB; cap at 512 KiB.
+        if (!info || !info.isFile() || info.size > 512 * 1024) return undefined;
         const text = await readFile(filePath, 'utf8').catch(() => undefined);
         return text ? parseDesktopEntry(basename(filePath), text) : undefined;
       }),
     );
     for (const entry of parsed) {
       if (!entry) continue;
-      if (entry.aliases.some((alias) => normalizeAppId(alias) === wanted || normalizeAppWords(alias) === wantedWords)) {
-        matches.push({ id: entry.id, name: entry.name });
+      if (normalizeAppId(entry.id) === wanted || normalizeAppId(entry.name) === wanted) {
+        exactMatches.push({ id: entry.id, name: entry.name });
+      } else if (
+        entry.primaryAliases.some((alias) => normalizeAppId(alias) === wanted || normalizeAppWords(alias) === wantedWords)
+      ) {
+        primaryMatches.push({ id: entry.id, name: entry.name });
+      } else if (
+        entry.execBase &&
+        (normalizeAppId(entry.execBase) === wanted || normalizeAppWords(entry.execBase) === wantedWords)
+      ) {
+        execMatches.push({ id: entry.id, name: entry.name });
       }
     }
   }
-  const uniqueIds = new Set(matches.map((m) => normalizeAppId(m.id)));
+  const tier = exactMatches.length > 0 ? exactMatches : primaryMatches.length > 0 ? primaryMatches : execMatches;
+  const uniqueIds = new Set(tier.map((m) => normalizeAppId(m.id)));
   if (uniqueIds.size !== 1) return undefined;
-  const hit = matches[0]!;
+  const hit = tier[0]!;
   return { id: hit.id, name: hit.name, signer: 'unverified', running: false };
 }
 

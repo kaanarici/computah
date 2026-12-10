@@ -832,6 +832,22 @@ impl XConn {
         self.top_level(w).is_some_and(|top| self.focus_top_level() == Some(top))
     }
 
+    /// Currently active EWMH client window `(xid, pid)` via `_NET_ACTIVE_WINDOW` (falling back to
+    /// `focus_top_level`), returning `None` if no managed client with a verified PID is active.
+    pub(crate) fn active_client_window(&self) -> Option<(u64, u32)> {
+        if self.is_dead() {
+            return None;
+        }
+        let xid = self
+            .longs(self.root, self.atoms.active, XA_WINDOW)
+            .first()
+            .copied()
+            .filter(|&w| w != 0 && w != self.root)
+            .or_else(|| self.focus_top_level())?;
+        let pid = self.window_pid(xid)?;
+        Some((xid, pid))
+    }
+
     fn client_ids(&self) -> Vec<Window> {
         let listed = self.longs(self.root, self.atoms.client_list, XA_WINDOW);
         if !listed.is_empty() {

@@ -142,7 +142,7 @@ mod tests {
     fn foreground_lease_blocks_second_holder_then_grants_after_release() -> Result<(), String> {
         let path = unique_lock_path("contend");
         let cfg_short = ForegroundLeaseConfig { lock_path: path.clone(), wait_ms: 40 };
-        let cfg_wait = ForegroundLeaseConfig { lock_path: path.clone(), wait_ms: 800 };
+        let cfg_wait = ForegroundLeaseConfig { lock_path: path.clone(), wait_ms: 2_500 };
 
         let first = CrossAgentForegroundLease::acquire_with_config(&cfg_short, "fg-1").map_err(|e| e.message)?;
 

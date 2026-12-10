@@ -1026,6 +1026,31 @@ impl LinuxDriver {
         }
         outcome.effect
     }
+
+    fn restore_x11_focus_if_stolen(&self, prior_active: Option<(u64, u32)>, target_pid: u32, check_delayed: bool) {
+        let Some((prior_xid, prior_pid)) = prior_active else {
+            return;
+        };
+        if prior_pid == target_pid {
+            return;
+        }
+        let restore_once = || {
+            let _ = self.with_x(|c| {
+                if c.active_client_window().is_some_and(|(_, active_pid)| active_pid == target_pid)
+                    && c.window_pid(prior_xid) == Some(prior_pid)
+                    && c.geometry(prior_xid).is_some_and(|g| g.viewable)
+                {
+                    let _ = c.request_active(prior_xid);
+                    c.flush();
+                }
+            });
+        };
+        restore_once();
+        if check_delayed {
+            thread::sleep(Duration::from_millis(25));
+            restore_once();
+        }
+    }
 }
 
 impl SurfaceDriver for LinuxDriver {
@@ -1378,6 +1403,30 @@ impl SurfaceDriver for LinuxDriver {
         let unproven = |what: String| DriverError::refused(RefusalCode::SurfaceIdentityUnproven, what);
 
         if surface == ObserveSurface::Window {
+            let mut target = target;
+            if let Some(conn) = a11y.as_ref()
+                && target.surface.atspi.is_none()
+                && atspi::read_proc_exe(pid).is_some_and(|e| identity::is_chromium_or_electron_exe(&e))
+            {
+                // Cold Chromium/Electron processes register on AT-SPI2 asynchronously after
+                // `org.a11y.Status.IsEnabled`/`ScreenReaderEnabled` flips. Wait briefly for the
+                // top-level AT-SPI2 frame to attach before returning an empty X11-only tree.
+                let settle_end = Instant::now() + WEB_SETTLE_TIMEOUT;
+                while Instant::now() < settle_end {
+                    let wins = atspi::app_windows_with_apps(conn, Some(pid));
+                    if let Some((_, app_obj, win_obj)) = wins.into_iter().next() {
+                        target.surface.atspi_app = Some(app_obj);
+                        target.surface.atspi = Some(win_obj);
+                        self.record_window_surface(target.window_id, target.surface.clone());
+                        break;
+                    }
+                    let rem = settle_end.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    thread::sleep(rem.min(Duration::from_millis(100)));
+                }
+            }
             let (Some(conn), Some(root)) = (a11y.as_ref(), target.surface.atspi.as_ref()) else {
                 // X11-only client: honest empty tree; screenshot + coordinates remain available.
                 return Ok(AxTree {
@@ -1566,6 +1615,12 @@ impl SurfaceDriver for LinuxDriver {
     }
 
     fn perform_action(&self, ctx: &ActionContext<'_>) -> ActionEffect {
+        let pid = ctx.lease.app.pid;
+        let prior_active = (ctx.delivery_mode == DeliveryMode::Background)
+            .then(|| self.with_x(|c| c.active_client_window()).flatten())
+            .flatten()
+            .filter(|&(_, active_pid)| active_pid != pid);
+        let eff = (|| -> ActionEffect {
         self.attach_foreground_fence(ctx.fence);
         if let Err(eff) = ctx.fence.check() {
             return eff;
@@ -1781,6 +1836,12 @@ impl SurfaceDriver for LinuxDriver {
                 "no libei/RemoteDesktop virtual-input stream is attached to this Wayland session",
             ),
         }
+        })();
+        if ctx.delivery_mode == DeliveryMode::Background && prior_active.is_some() {
+            let check_delayed = matches!(ctx.kind, ActionKind::Click { .. } | ActionKind::SelectOption { .. });
+            self.restore_x11_focus_if_stolen(prior_active, pid, check_delayed);
+        }
+        eff
     }
 
     fn enter_foreground(&self, foreground_id: &str, _reason: &str) -> Result<(), DriverError> {

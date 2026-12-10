@@ -1434,6 +1434,10 @@ test('findInstalledLinuxApp (.desktop scan) and findInstalledWindowsApp (.exe/AU
     // Debian/Ubuntu packages install symlinked `.desktop` entries under `/usr/share/applications`.
     symlinkSync(join(dir, 'libreoffice-calc-target.desktop.src'), join(dir, 'libreoffice-calc.desktop'));
     writeFileSync(
+      join(dir, 'libreoffice-startcenter.desktop'),
+      '[Desktop Entry]\nType=Application\nName=LibreOffice\nExec=libreoffice %U\nStartupWMClass=libreoffice-startcenter\n',
+    );
+    writeFileSync(
       join(dir, 'chromium-browser.desktop'),
       '[Desktop Entry]\nType=Application\nName=Chromium Web Browser\nExec=/usr/bin/chromium-browser %U\nStartupWMClass=chromium-browser\n',
     );
@@ -1449,6 +1453,13 @@ test('findInstalledLinuxApp (.desktop scan) and findInstalledWindowsApp (.exe/AU
     assert.deepEqual(calc, { id: 'libreoffice-calc', name: 'LibreOffice Calc', signer: 'unverified', running: false });
     const calcByStem = await findInstalledLinuxApp('libreoffice-calc', [dir]);
     assert.equal(calcByStem?.id, 'libreoffice-calc');
+    const officeSuite = await findInstalledLinuxApp('LibreOffice', [dir]);
+    assert.deepEqual(officeSuite, {
+      id: 'libreoffice-startcenter',
+      name: 'LibreOffice',
+      signer: 'unverified',
+      running: false,
+    });
     const chromium = await findInstalledLinuxApp('Chromium', [dir]);
     assert.deepEqual(chromium, {
       id: 'chromium-browser',

@@ -1106,6 +1106,58 @@ fn find_atspi_option_child(
     ci_match
 }
 
+/// Try selecting a matching option directly via `org.a11y.atspi.Selection.SelectChild(index)` on
+/// `container` (or a child `menu`/`list` container such as GTK3 `GtkComboBox` -> `menu` -> `menu item`),
+/// which updates the combo box in background mode without opening a stuck popup menu or stealing focus.
+fn try_select_child_via_selection_iface(
+    conn: &Connection,
+    container: &Obj,
+    want: &str,
+    fence: &RevocationFence,
+) -> Result<Option<(Obj, String)>, ActionEffect> {
+    let mut containers = vec![container.clone()];
+    for child in atspi::children(conn, container).into_iter().take(8) {
+        let role = atspi::role_name(conn, &child);
+        if matches!(role.as_str(), "menu" | "list" | "list box" | "popup menu") {
+            containers.push(child);
+        }
+    }
+    for holder in containers {
+        let kids = atspi::children(conn, &holder);
+        if kids.is_empty() {
+            continue;
+        }
+        let mut exact: Option<(i32, Obj, String)> = None;
+        let mut ci: Option<(i32, Obj, String)> = None;
+        for (idx, kid) in kids.into_iter().take(128).enumerate() {
+            let Ok(idx_i32) = i32::try_from(idx) else {
+                break;
+            };
+            let Some(label) = atspi::name(conn, &kid) else {
+                continue;
+            };
+            let trimmed = label.trim();
+            if trimmed == want {
+                exact = Some((idx_i32, kid, trimmed.to_string()));
+                break;
+            }
+            if ci.is_none() && trimmed.eq_ignore_ascii_case(want) {
+                ci = Some((idx_i32, kid, trimmed.to_string()));
+            }
+        }
+        let Some((idx_i32, opt_obj, label)) = exact.or(ci) else {
+            continue;
+        };
+        live_guard(conn, &opt_obj, false)?;
+        fence.check()?;
+        let ok = call::<bool>(conn, &holder, "org.a11y.atspi.Selection", "SelectChild", &(idx_i32,)).unwrap_or(false);
+        if ok {
+            return Ok(Some((opt_obj, label)));
+        }
+    }
+    Ok(None)
+}
+
 /// Select an option on a Linux AT-SPI2 combo box / dropdown menu by label.
 pub(super) fn select_option(
     conn: &Connection,
@@ -1125,6 +1177,31 @@ pub(super) fn select_option(
     }
     if let Err(eff) = live_guard(conn, o, false) {
         return eff;
+    }
+    match try_select_child_via_selection_iface(conn, o, want, fence) {
+        Err(eff) => return eff,
+        Ok(Some((opt_obj, label))) => {
+            let deadline = Instant::now() + Duration::from_millis(120);
+            loop {
+                let parent_text = read_text(conn, o).or_else(|| atspi::name(conn, o));
+                let opt_selected = atspi::states(conn, &opt_obj).is_some_and(|st| st.has(state::SELECTED));
+                if opt_selected || parent_text.as_deref().is_some_and(|t| t.trim().eq_ignore_ascii_case(&label)) {
+                    return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                        element_id,
+                        observed_value: label,
+                        expected_value: Some(value.to_string()),
+                    });
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            return ActionEffect::unverifiable(
+                "AT-SPI2 Selection.SelectChild returned true without readback confirmation",
+            );
+        }
+        Ok(None) => {}
     }
     let mut visited = HashSet::new();
     let mut found = find_atspi_option_child(conn, o, want, 3, &mut visited);
