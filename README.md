@@ -4,6 +4,7 @@
 
 **A computer use driver for native desktop apps. Rust core, background-first, with a built-in safety floor. macOS first; Windows and Linux (X11) supported.**
 
+[![Status: Alpha](https://img.shields.io/badge/Status-Alpha-yellow.svg)](#quickstart)
 [![CI](https://github.com/kaanarici/computah/actions/workflows/ci.yml/badge.svg)](https://github.com/kaanarici/computah/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange.svg)](Cargo.toml)
@@ -15,6 +16,8 @@
 </div>
 
 ---
+
+> **Alpha software (`0.1.0`):** `computah` is an early alpha release (not `1.0`). APIs, wire schemas, and defaults may change, and macOS binaries are currently unsigned/un-notarized. macOS `arm64` is the primary tested platform; Windows and Linux (X11) are under active development.
 
 `computah` (MCP package & CLI: **`computah-driver`**) lets AI agents read accessibility trees, click, type, scroll, select text, arrange windows across monitors, and capture window screenshots even when other windows cover them. Most actions run in the background without moving your mouse or changing your active window. Some apps and controls still need focus: see [Background limits](#background-limits).
 
