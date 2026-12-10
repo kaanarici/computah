@@ -57,7 +57,9 @@ jobs:
       - name: Live macOS tests that need the TCC grant
         run: |
           # The background focus test needs an on-screen window that isn't frontmost; a fresh runner has none.
-          open -a TextEdit && sleep 2 && osascript -e 'tell application "TextEdit" to make new document' && open -a Finder && sleep 1
+          open -a TextEdit && sleep 2 && osascript -e 'tell application "TextEdit" to make new document' && sleep 1
+          open ~ && sleep 2  # a Finder window takes the front, leaving TextEdit's window behind it
+          lsappinfo info -only name $(lsappinfo front)
           cargo test --test macos_live -- --ignored --test-threads=1
       - name: Bug scenarios (scenarios/, real fixture apps)
         env:
@@ -173,7 +175,10 @@ jobs:
         with:
           fetch-depth: 0
       - name: Scenario ids are permanent and their oracles frozen
-        run: node scenarios/repro.mjs guard --base origin/${{ github.base_ref }}
+        # Run the base branch's guard so a PR cannot loosen the guard that judges it.
+        run: |
+          git show "origin/${{ github.base_ref }}:scenarios/repro.mjs" > scenarios/.base-repro.mjs 2>/dev/null || cp scenarios/repro.mjs scenarios/.base-repro.mjs
+          node scenarios/.base-repro.mjs guard --base "origin/${{ github.base_ref }}"
 
   windows:
     runs-on: windows-latest

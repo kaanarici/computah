@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GTK3 fixture for scenarios/. Usage: fixture.py <insert|list|modal>. Prints READY once shown."""
+"""GTK3 fixture for scenarios/. Usage: fixture.py <insert|list|modal|coords|recreate>. Prints READY once shown."""
 
 import os
 import sys
@@ -17,10 +17,11 @@ MODE = sys.argv[1] if len(sys.argv) > 1 else "list"
 PARENT = os.getppid()
 
 
-def window(title):
+def window(title, quit_on_close=True):
     w = Gtk.Window(title=title)
     w.set_default_size(420, 300)
-    w.connect("destroy", Gtk.main_quit)
+    if quit_on_close:
+        w.connect("destroy", Gtk.main_quit)
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
     w.add(box)
     return w, box
@@ -92,6 +93,55 @@ elif MODE == "modal":
     dialog.add_button("Close Dialog", Gtk.ResponseType.CLOSE)
     dialog.connect("response", lambda d, _r: d.destroy())
     dialog.show_all()
+elif MODE == "coords":
+    # Top half: a button (has an AT-SPI action). Bottom half: a canvas with no accessible action.
+    w, box = window("Fixture Coords")
+    box.set_homogeneous(True)
+    big = [0]
+    button = Gtk.Button(label="Big clicks: 0")
+
+    def on_big(b):
+        big[0] += 1
+        b.set_label(f"Big clicks: {big[0]}")
+
+    button.connect("clicked", on_big)
+    canvas_label = Gtk.Label(label="Canvas clicks: 0")
+    canvas = Gtk.EventBox()
+    canvas.add(canvas_label)
+    hits = [0]
+
+    def on_canvas(_w, _e):
+        hits[0] += 1
+        canvas_label.set_text(f"Canvas clicks: {hits[0]}")
+
+    canvas.connect("button-press-event", on_canvas)
+    box.pack_start(button, True, True, 0)
+    box.pack_start(canvas, True, True, 0)
+    w.show_all()
+elif MODE == "recreate":
+    # "Recreate Window" destroys the window and opens an identical one; the count survives.
+    clicks = [0]
+
+    def build():
+        w, box = window("Fixture Recreate", quit_on_close=False)
+        count = Gtk.Button(label=f"Count: {clicks[0]}")
+
+        def on_count(b):
+            clicks[0] += 1
+            b.set_label(f"Count: {clicks[0]}")
+
+        def on_recreate(_b):
+            w.destroy()
+            GLib.timeout_add(200, lambda: build() and False)
+
+        count.connect("clicked", on_count)
+        again = Gtk.Button(label="Recreate Window")
+        again.connect("clicked", on_recreate)
+        box.pack_start(count, False, False, 0)
+        box.pack_start(again, False, False, 0)
+        w.show_all()
+
+    build()
 else:
     sys.exit(f"unknown mode {MODE}")
 
