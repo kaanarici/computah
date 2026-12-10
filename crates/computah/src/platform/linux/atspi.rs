@@ -47,6 +47,8 @@ pub const HARD_MAX_PERSISTENT_IDS_PER_WINDOW: usize = MAX_PERSISTENT_IDS_PER_WIN
 pub mod state {
     pub const ACTIVE: u32 = 1;
     pub const CHECKED: u32 = 4;
+    pub const DEFUNCT: u32 = 6;
+    pub const EDITABLE: u32 = 7;
     pub const ENABLED: u32 = 8;
     pub const EXPANDABLE: u32 = 9;
     pub const EXPANDED: u32 = 10;
@@ -64,6 +66,27 @@ pub mod state {
     pub const MANAGES_DESCENDANTS: u32 = 31;
     pub const INDETERMINATE: u32 = 32;
     pub const CHECKABLE: u32 = 41;
+    pub const READ_ONLY: u32 = 43;
+}
+
+/// Decide whether setting `org.a11y.Status.ScreenReaderEnabled = true` is allowed for this session.
+///
+/// Always keeps `org.a11y.Status.IsEnabled = true` separately, and NEVER flips
+/// `ScreenReaderEnabled = true` on non-headless real desktop sessions (avoiding launching Orca on
+/// GNOME, `trycua/cua#7600`) unless explicitly opted in via `COMPUTAH_LINUX_SCREEN_READER=1`.
+#[must_use]
+pub fn should_enable_screen_reader_for_session(
+    is_headless_virtual: bool,
+    xdg_current_desktop: Option<&str>,
+    explicit_opt_in: bool,
+) -> bool {
+    if explicit_opt_in {
+        return true;
+    }
+    if !is_headless_virtual {
+        return false;
+    }
+    crate::platform::planner::should_enable_linux_screen_reader(xdg_current_desktop, false)
 }
 
 /// Decoded 64-bit AT-SPI2 state set.
@@ -124,6 +147,9 @@ impl Obj {
 #[derive(Clone, Debug)]
 pub(super) struct AtSpiRef {
     pub obj: Obj,
+    pub role: String,
+    pub label: String,
+    pub bounds: Option<Rect>,
     pub is_password: bool,
     pub supports_action: bool,
     pub supports_editable: bool,
@@ -359,6 +385,7 @@ impl DbusPool {
         Self::get_or_connect(&self.session, &self.session_connecting, 0, timeout, || {
             zbus::blocking::connection::Builder::session()
                 .map_err(|err| format!("failed to build session D-Bus connection: {err}"))?
+                .max_queued(16)
                 .method_timeout(SESSION_DBUS_TIMEOUT)
                 .build()
                 .map_err(|err| format!("failed to connect to session D-Bus: {err}"))
@@ -373,6 +400,7 @@ impl DbusPool {
         Self::get_or_connect(&self.system, &self.system_connecting, 0, timeout, || {
             zbus::blocking::connection::Builder::system()
                 .map_err(|err| format!("failed to build system D-Bus connection: {err}"))?
+                .max_queued(16)
                 .method_timeout(SESSION_DBUS_TIMEOUT)
                 .build()
                 .map_err(|err| format!("failed to connect to system D-Bus: {err}"))
@@ -507,6 +535,10 @@ impl DbusPool {
         let res = Self::get_or_connect(&self.a11y, &self.a11y_connecting, seq, ATSPI_DBUS_TIMEOUT, move || {
             zbus::blocking::connection::Builder::address(addr_owned.as_str())
                 .map_err(|err| format!("invalid AT-SPI2 bus address: {err}"))?
+                // Keep internal broadcast queue tiny and never register signal match rules so
+                // persistent AT-SPI connections never accumulate undrained signal backlogs
+                // (`trycua/cua#4894`).
+                .max_queued(16)
                 .method_timeout(ATSPI_DBUS_TIMEOUT)
                 .build()
                 .map_err(|err| format!("failed to connect to AT-SPI2 D-Bus: {err}"))
@@ -574,32 +606,199 @@ pub(super) fn children(conn: &Connection, o: &Obj) -> Vec<Obj> {
     children_bounded(conn, o).0
 }
 
+/// Compute bounded `(row, col)` coordinates to probe in a large `MANAGES_DESCENDANTS` table:
+/// prioritizes selected rows/columns first, then fills up to `max_cells` from the top-left viewport.
+#[must_use]
+pub fn select_table_probe_coords(
+    n_rows: i32,
+    n_cols: i32,
+    selected_rows: &[i32],
+    selected_cols: &[i32],
+    max_cells: usize,
+) -> Vec<(i32, i32)> {
+    if n_rows <= 0 || n_cols <= 0 || max_cells == 0 {
+        return Vec::new();
+    }
+    let mut coords = Vec::with_capacity(max_cells.min(64));
+    let mut seen: HashSet<(i32, i32)> = HashSet::new();
+    let push_coord = |coords: &mut Vec<(i32, i32)>, seen: &mut HashSet<(i32, i32)>, r: i32, c: i32| {
+        if coords.len() < max_cells && r >= 0 && r < n_rows && c >= 0 && c < n_cols && seen.insert((r, c)) {
+            coords.push((r, c));
+        }
+    };
+    let cols_for_selected: Vec<i32> = if !selected_cols.is_empty() {
+        selected_cols.iter().copied().filter(|&c| c >= 0 && c < n_cols).take(8).collect()
+    } else {
+        (0..n_cols.min(8)).collect()
+    };
+    for &r in selected_rows.iter().take(16) {
+        for &c in &cols_for_selected {
+            push_coord(&mut coords, &mut seen, r, c);
+        }
+    }
+    if coords.len() < max_cells {
+        let top_rows = n_rows.min(8);
+        let top_cols = n_cols.min(8);
+        for r in 0..top_rows {
+            for c in 0..top_cols {
+                push_coord(&mut coords, &mut seen, r, c);
+            }
+        }
+    }
+    coords
+}
+
+/// Compute an inset `rows x cols` grid of screen sample points inside `bounds` for probing visible
+/// cells in a `MANAGES_DESCENDANTS` viewport via `Component.GetAccessibleAtPoint`.
+#[must_use]
+pub fn viewport_sample_points(bounds: Rect, rows: usize, cols: usize) -> Vec<(i32, i32)> {
+    if rows == 0
+        || cols == 0
+        || !bounds.x.is_finite()
+        || !bounds.y.is_finite()
+        || !bounds.width.is_finite()
+        || !bounds.height.is_finite()
+        || bounds.width < 8.0
+        || bounds.height < 8.0
+    {
+        return Vec::new();
+    }
+    let mut pts = Vec::with_capacity(rows.saturating_mul(cols));
+    for r in 0..rows {
+        let fy = (r as f64 + 0.5) / (rows as f64);
+        let y = (bounds.y + bounds.height * fy).round() as i32;
+        for c in 0..cols {
+            let fx = (c as f64 + 0.5) / (cols as f64);
+            let x = (bounds.x + bounds.width * fx).round() as i32;
+            pts.push((x, y));
+        }
+    }
+    pts
+}
+
+fn record_managed_child(
+    out: &mut Vec<Obj>,
+    seen: &mut HashSet<(String, String)>,
+    self_key: &(String, String),
+    max: usize,
+    bus: String,
+    path: OwnedObjectPath,
+) {
+    let path_str = path.as_str();
+    if out.len() < max && !bus.is_empty() && !path_str.is_empty() && path_str != NULL_PATH {
+        let key = (bus, path_str.to_string());
+        if key != *self_key && seen.insert(key.clone()) {
+            out.push(Obj::new(key.0, key.1));
+        }
+    }
+}
+
 /// Safe bounded child fetch for `ATSPI_STATE_MANAGES_DESCENDANTS` virtual containers (e.g.
 /// LibreOffice Calc's 17-billion-cell spreadsheet or huge GTK treeviews): NEVER calls `GetChildren`
 /// (which forces the toolkit's GUI thread to materialize every virtual cell at once and hangs it).
 /// Small virtual containers (`<= 64` children) are read via `GetChildAtIndex`; larger virtual
-/// containers report `clipped = true` without hanging the app.
-pub(super) fn managed_children_bounded(conn: &Connection, o: &Obj) -> (Vec<Obj>, bool) {
-    const MAX_MANAGED_CHILDREN: i32 = 64;
+/// containers (`> 64` children) read selected and visible viewport cells via `Table`, `Selection`,
+/// and `Component.GetAccessibleAtPoint` (strictly bounded by `64` cells and `deadline`).
+pub(super) fn managed_children_bounded(
+    conn: &Connection,
+    o: &Obj,
+    ifaces: &[String],
+    deadline: Instant,
+) -> (Vec<Obj>, bool) {
+    const MAX_MANAGED_CHILDREN: usize = 64;
     let Some(count) = prop::<i32>(conn, o, ACCESSIBLE, "ChildCount") else {
         return (Vec::new(), false);
     };
     if count <= 0 {
         return (Vec::new(), false);
     }
-    if count > MAX_MANAGED_CHILDREN {
-        return (Vec::new(), true);
+    let self_key = (o.bus.clone(), o.path.clone());
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut out = Vec::new();
+
+    if count as usize <= MAX_MANAGED_CHILDREN {
+        for idx in 0..count {
+            if Instant::now() >= deadline {
+                return (out, true);
+            }
+            if let Some((bus, path)) = call::<(String, OwnedObjectPath)>(conn, o, ACCESSIBLE, "GetChildAtIndex", &(idx,)) {
+                record_managed_child(&mut out, &mut seen, &self_key, MAX_MANAGED_CHILDREN, bus, path);
+            }
+        }
+        return (out, false);
     }
-    let mut out = Vec::with_capacity(count as usize);
-    for idx in 0..count {
-        if let Some((bus, path)) = call::<(String, OwnedObjectPath)>(conn, o, ACCESSIBLE, "GetChildAtIndex", &(idx,)) {
-            let path_str = path.as_str();
-            if !bus.is_empty() && !path_str.is_empty() && path_str != NULL_PATH {
-                out.push(Obj::new(bus, path_str));
+
+    let has = |suffix: &str| ifaces.iter().any(|i| i.ends_with(suffix));
+
+    // 1. Table interface: selected rows/columns + bounded top-left cells via `Table.GetAccessibleAt`.
+    if has(".Table") && Instant::now() < deadline && out.len() < MAX_MANAGED_CHILDREN {
+        let n_rows = prop::<i32>(conn, o, "org.a11y.atspi.Table", "NRows").unwrap_or(0);
+        let n_cols = prop::<i32>(conn, o, "org.a11y.atspi.Table", "NColumns").unwrap_or(0);
+        let sel_rows = call::<Vec<i32>>(conn, o, "org.a11y.atspi.Table", "GetSelectedRows", &()).unwrap_or_default();
+        let sel_cols =
+            call::<Vec<i32>>(conn, o, "org.a11y.atspi.Table", "GetSelectedColumns", &()).unwrap_or_default();
+        for (row, col) in select_table_probe_coords(n_rows, n_cols, &sel_rows, &sel_cols, MAX_MANAGED_CHILDREN) {
+            if out.len() >= MAX_MANAGED_CHILDREN || Instant::now() >= deadline {
+                break;
+            }
+            if let Some((bus, path)) =
+                call::<(String, OwnedObjectPath)>(conn, o, "org.a11y.atspi.Table", "GetAccessibleAt", &(row, col))
+            {
+                record_managed_child(&mut out, &mut seen, &self_key, MAX_MANAGED_CHILDREN, bus, path);
             }
         }
     }
-    (out, false)
+
+    // 2. Selection interface: bounded selected children (`Selection.GetSelectedChild`).
+    if has(".Selection") && Instant::now() < deadline && out.len() < MAX_MANAGED_CHILDREN {
+        let n_sel = prop::<i32>(conn, o, "org.a11y.atspi.Selection", "NSelectedChildren").unwrap_or(0).clamp(0, 16);
+        for idx in 0..n_sel {
+            if out.len() >= MAX_MANAGED_CHILDREN || Instant::now() >= deadline {
+                break;
+            }
+            if let Some((bus, path)) =
+                call::<(String, OwnedObjectPath)>(conn, o, "org.a11y.atspi.Selection", "GetSelectedChild", &(idx,))
+            {
+                record_managed_child(&mut out, &mut seen, &self_key, MAX_MANAGED_CHILDREN, bus, path);
+            }
+        }
+    }
+
+    // 3. Component viewport probing: sample visible cells via `Component.GetAccessibleAtPoint`.
+    if has(".Component")
+        && Instant::now() < deadline
+        && out.len() < MAX_MANAGED_CHILDREN
+        && let Some(bounds) = extents(conn, o)
+    {
+        for (sx, sy) in viewport_sample_points(bounds, 8, 4) {
+            if out.len() >= MAX_MANAGED_CHILDREN || Instant::now() >= deadline {
+                break;
+            }
+            if let Some((bus, path)) = call::<(String, OwnedObjectPath)>(
+                conn,
+                o,
+                "org.a11y.atspi.Component",
+                "GetAccessibleAtPoint",
+                &(sx, sy, 0u32),
+            ) {
+                record_managed_child(&mut out, &mut seen, &self_key, MAX_MANAGED_CHILDREN, bus, path);
+            }
+        }
+    }
+
+    // 4. Bounded fallback when Table/Selection/Component yielded nothing (never calls GetChildren).
+    if out.is_empty() && Instant::now() < deadline {
+        for idx in 0..count.min(16) {
+            if Instant::now() >= deadline {
+                break;
+            }
+            if let Some((bus, path)) = call::<(String, OwnedObjectPath)>(conn, o, ACCESSIBLE, "GetChildAtIndex", &(idx,)) {
+                record_managed_child(&mut out, &mut seen, &self_key, MAX_MANAGED_CHILDREN, bus, path);
+            }
+        }
+    }
+
+    (out, true)
 }
 
 /// Returns up to `MAX_CHILDREN` children plus `clipped == true` if the remote list exceeded `MAX_CHILDREN`.
@@ -664,9 +863,14 @@ pub(super) fn action_names(conn: &Connection, o: &Obj) -> Vec<String> {
     acts.into_iter().take(16).map(|(n, _, _)| n).collect()
 }
 
+/// Read `org.a11y.atspi.Accessible.GetAttributes` (also triggers lazy Chromium/Electron renderer a11y).
+pub(super) fn attributes(conn: &Connection, o: &Obj) -> Option<HashMap<String, String>> {
+    call(conn, o, ACCESSIBLE, "GetAttributes", &())
+}
+
 /// X11 window ID hint some toolkits publish in `GetAttributes` (verified against X11 before use).
 pub(super) fn window_id_hint(conn: &Connection, o: &Obj) -> Option<u64> {
-    let attrs: HashMap<String, String> = call(conn, o, ACCESSIBLE, "GetAttributes", &())?;
+    let attrs = attributes(conn, o)?;
     ["x11-window-id", "window-id"].iter().find_map(|key| {
         let raw = attrs.get(*key)?.trim();
         raw.strip_prefix("0x")
@@ -676,15 +880,174 @@ pub(super) fn window_id_hint(conn: &Connection, o: &Obj) -> Option<u64> {
     })
 }
 
-/// Top-level AT-SPI2 windows of every application whose bus connection is owned by `pid` (or any).
-pub(super) fn app_windows(conn: &Connection, pid: Option<u32>) -> Vec<(u32, Obj)> {
+/// One AT-SPI2 application object candidate prior to PID-level merging.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AtSpiAppCandidate {
+    pub pid: u32,
+    pub name: Option<String>,
+    pub child_count: usize,
+}
+
+/// Merge multiple AT-SPI2 application objects sharing one PID (e.g. Qt or Chromium apps registering
+/// an empty placeholder application object before the populated one, `trycua/cua#2678`), preferring
+/// the populated object with children and a specific non-empty name while preserving PID order.
+#[must_use]
+pub fn merge_atspi_apps_by_pid(candidates: Vec<AtSpiAppCandidate>) -> Vec<AtSpiAppCandidate> {
+    let score = |c: &AtSpiAppCandidate| {
+        let clean = c.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let has_specific_name = clean.is_some_and(|n| !super::identity::is_generic_runtime(n));
+        (c.child_count > 0, c.child_count, has_specific_name, clean.is_some())
+    };
+    let mut order: Vec<u32> = Vec::new();
+    let mut best_by_pid: HashMap<u32, AtSpiAppCandidate> = HashMap::new();
+    for cand in candidates {
+        if cand.pid == 0 {
+            continue;
+        }
+        match best_by_pid.get_mut(&cand.pid) {
+            None => {
+                order.push(cand.pid);
+                best_by_pid.insert(cand.pid, cand);
+            }
+            Some(existing) => {
+                let total_children = existing.child_count.saturating_add(cand.child_count);
+                if score(&cand) > score(existing) {
+                    let mut chosen = cand;
+                    chosen.child_count = total_children;
+                    *existing = chosen;
+                } else {
+                    existing.child_count = total_children;
+                    if existing.name.as_deref().map(str::trim).is_none_or(str::is_empty)
+                        && cand.name.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+                    {
+                        existing.name = cand.name;
+                    }
+                }
+            }
+        }
+    }
+    order.into_iter().filter_map(|pid| best_by_pid.remove(&pid)).collect()
+}
+
+/// Trigger Chromium/Electron lazy renderer accessibility by sending `Accessible.GetAttributes` on
+/// the application and frame nodes (`trycua/cua#4768`).
+pub(super) fn wake_accessible_tree(conn: &Connection, app: Option<&Obj>, win: &Obj) {
+    if let Some(app_obj) = app {
+        let _ = attributes(conn, app_obj);
+    }
+    let _ = attributes(conn, win);
+}
+
+/// True when the AT-SPI2 app/window or process executable looks like Chromium, Electron, CEF,
+/// Gecko, or WebKit whose web document tree may populate lazily after `GetAttributes`.
+pub(super) fn is_lazy_web_engine(conn: &Connection, app: Option<&Obj>, win: &Obj, pid: u32) -> bool {
+    let contains_engine = |s: &str| {
+        let lower = s.to_ascii_lowercase();
+        ["chromium", "chrome", "electron", "cef", "gecko", "webkit"].iter().any(|k| lower.contains(k))
+    };
+    if let Some(app_obj) = app {
+        if prop::<String>(conn, app_obj, "org.a11y.atspi.Application", "ToolkitName")
+            .is_some_and(|t| contains_engine(&t))
+        {
+            return true;
+        }
+        if attributes(conn, app_obj).is_some_and(|m| m.values().any(|v| contains_engine(v))) {
+            return true;
+        }
+    }
+    if attributes(conn, win).is_some_and(|m| m.values().any(|v| contains_engine(v))) {
+        return true;
+    }
+    read_proc_exe(pid).is_some_and(|exe| super::identity::is_chromium_or_electron_exe(&exe))
+}
+
+/// True when a walked AT-SPI2 tree indicates a web frame or `document web` that has not yet
+/// populated its renderer accessibility children and merits a bounded settle poll.
+#[must_use]
+pub fn tree_needs_web_settle(nodes: &[AxNode], is_web_engine: bool) -> bool {
+    let has_empty_web_doc = nodes
+        .iter()
+        .any(|n| matches!(n.role.as_str(), "document web" | "document frame") && n.children.is_empty());
+    has_empty_web_doc || (is_web_engine && nodes.len() <= 2)
+}
+
+/// Collect the live AT-SPI2 `Obj` handles of any empty `document web` / `document frame` nodes.
+pub(super) fn empty_web_doc_objs(nodes: &[AxNode], refs: &HashMap<u32, AtSpiRef>) -> Vec<Obj> {
+    nodes
+        .iter()
+        .filter(|n| matches!(n.role.as_str(), "document web" | "document frame") && n.children.is_empty())
+        .filter_map(|n| refs.get(&n.id).map(|r| r.obj.clone()))
+        .collect()
+}
+
+/// Bounded settle poll (up to `max_wait`, typically 1500 ms) after waking a Chromium/Electron
+/// accessibility tree via `Accessible.GetAttributes`, returning `true` as soon as children appear.
+pub(super) fn settle_woken_web_tree(
+    conn: &Connection,
+    app: Option<&Obj>,
+    win: &Obj,
+    doc_objs: &[Obj],
+    initial_win_children: usize,
+    max_wait: Duration,
+) -> bool {
+    let deadline = Instant::now() + max_wait;
+    let mut attempt = 0u32;
+    while Instant::now() < deadline {
+        if attempt.is_multiple_of(3) {
+            wake_accessible_tree(conn, app, win);
+            for doc in doc_objs {
+                let _ = attributes(conn, doc);
+            }
+        }
+        attempt = attempt.saturating_add(1);
+        if !doc_objs.is_empty() {
+            for doc in doc_objs {
+                let count = prop::<i32>(conn, doc, ACCESSIBLE, "ChildCount").unwrap_or(0);
+                if count > 0 || !children_bounded(conn, doc).0.is_empty() {
+                    return true;
+                }
+            }
+        } else {
+            let kids = children_bounded(conn, win).0;
+            if kids.len() > initial_win_children {
+                return true;
+            }
+            for kid in &kids {
+                if prop::<i32>(conn, kid, ACCESSIBLE, "ChildCount").unwrap_or(0) > 0 {
+                    return true;
+                }
+            }
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        thread::sleep(rem.min(Duration::from_millis(100)));
+    }
+    false
+}
+
+/// Top-level AT-SPI2 windows across ALL application objects owned by `pid` (or any PID), preserving
+/// each window's parent application object and deduplicating shared `(bus, path)` window references.
+pub(super) fn app_windows_with_apps(conn: &Connection, pid: Option<u32>) -> Vec<(u32, Obj, Obj)> {
+    let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut out = Vec::new();
     for app in applications(conn) {
         let Some(owner) = bus_pid(conn, &app.bus).filter(|p| *p != 0) else { continue };
         if pid.is_some_and(|want| want != owner) {
             continue;
         }
-        out.extend(children(conn, &app).into_iter().map(|w| (owner, w)));
+        let mut kids = children(conn, &app);
+        if kids.is_empty() && pid.is_some() {
+            // Wake lazy app object (e.g. Chromium/Electron or secondary Qt app object) once.
+            let _ = attributes(conn, &app);
+            kids = children(conn, &app);
+        }
+        for w in kids {
+            if seen.insert((w.bus.clone(), w.path.clone())) {
+                out.push((owner, app.clone(), w));
+            }
+        }
     }
     out
 }
@@ -1189,8 +1552,13 @@ impl<'a> Walk<'a> {
         id_table: &'a mut WindowElementIdTable,
         skip_menubar_children: bool,
         include_geometry: bool,
+        use_cache: bool,
     ) -> Self {
-        let cache = if Instant::now() < deadline { fetch_cache_items(conn, root_bus) } else { AtSpiCache::default() };
+        let cache = if use_cache && Instant::now() < deadline {
+            fetch_cache_items(conn, root_bus)
+        } else {
+            AtSpiCache::default()
+        };
         Self {
             conn,
             deadline,
@@ -1446,6 +1814,7 @@ impl<'a> Walk<'a> {
 
             let id = self.id_table.id_for(&o.bus, &o.path, parent_id, &role, index_in_parent, &mut self.used_ids);
             let idx = self.nodes.len();
+            let is_editable_live = supports_editable && st.has(state::EDITABLE) && !st.has(state::READ_ONLY);
             self.nodes.push(AxNode {
                 id,
                 parent_id,
@@ -1454,7 +1823,7 @@ impl<'a> Walk<'a> {
                     enabled: st.has(state::ENABLED) || st.has(state::SENSITIVE),
                     focused: st.has(state::FOCUSED),
                     selected: st.has(state::SELECTED),
-                    settable: supports_editable && !is_password && !sensitive,
+                    settable: is_editable_live && !is_password && !sensitive,
                     checked: st.checked(&role),
                     secure: is_password,
                     sensitive,
@@ -1462,7 +1831,7 @@ impl<'a> Walk<'a> {
                     ..AxFlags::default()
                 },
                 role: role.clone(),
-                label,
+                label: label.clone(),
                 value,
                 value_total_chars,
                 bounds,
@@ -1470,7 +1839,18 @@ impl<'a> Walk<'a> {
                 secondary_actions,
                 children: Vec::new(),
             });
-            self.refs.insert(id, AtSpiRef { obj: o.clone(), is_password, supports_action, supports_editable });
+            self.refs.insert(
+                id,
+                AtSpiRef {
+                    obj: o.clone(),
+                    role: role.clone(),
+                    label,
+                    bounds,
+                    is_password,
+                    supports_action,
+                    supports_editable,
+                },
+            );
             out_ids.push(id);
             Some((id, idx))
         };
@@ -1483,7 +1863,11 @@ impl<'a> Walk<'a> {
         }
 
         let (kids, clipped) = if st.has(state::MANAGES_DESCENDANTS) {
-            if self.budget_exhausted() { (Vec::new(), false) } else { managed_children_bounded(conn, o) }
+            if self.budget_exhausted() {
+                (Vec::new(), false)
+            } else {
+                managed_children_bounded(conn, o, &ifaces, self.deadline)
+            }
         } else if let Some(c) = self
             .cache
             .nodes

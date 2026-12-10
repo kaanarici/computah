@@ -249,13 +249,9 @@ impl ComputerEngine {
             self.verify_lease_app_identity(&app)?;
             Some(app.pid)
         } else if let Some(app_id) = &req.app_id {
-            all_apps
-                .iter()
-                .find(|a| {
-                    blocked_app_info_reason(a).is_none()
-                        && (a.app_id.eq_ignore_ascii_case(app_id) || a.name.eq_ignore_ascii_case(app_id))
-                })
-                .map(|a| a.pid)
+            let allowed: Vec<AppInfo> =
+                all_apps.iter().filter(|a| blocked_app_info_reason(a).is_none()).cloned().collect();
+            resolve_app(&allowed, Some(app_id), None).ok().map(|a| a.pid)
         } else {
             None
         };

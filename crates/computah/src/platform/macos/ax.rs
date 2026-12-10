@@ -550,13 +550,18 @@ fn select_target_window(
                 return Ok((main_win, target_wid, None));
             }
             if apply_deadline_timeout(app_el, deadline) {
-                let candidate_windows = copy_ax_element_array_paged(app_el, "AXWindows", MAX_DISCOVERY_WINDOWS);
-                for win in &candidate_windows {
-                    if !apply_deadline_timeout(win.as_ptr(), deadline) {
+                for attr in ["AXWindows", "AXChildren"] {
+                    if !apply_deadline_timeout(app_el, deadline) {
                         break;
                     }
-                    if ax_window_id(win.as_ptr()) == Some(target_wid) {
-                        return Ok((win.clone(), target_wid, None));
+                    let candidate_windows = copy_ax_element_array_paged(app_el, attr, MAX_DISCOVERY_WINDOWS);
+                    for win in &candidate_windows {
+                        if !apply_deadline_timeout(win.as_ptr(), deadline) {
+                            break;
+                        }
+                        if ax_window_id(win.as_ptr()) == Some(target_wid) {
+                            return Ok((win.clone(), target_wid, None));
+                        }
                     }
                 }
             }
@@ -602,18 +607,24 @@ fn select_target_window(
         }
     }
     if apply_deadline_timeout(app_el, deadline) {
-        let windows = copy_ax_element_array_paged(app_el, "AXWindows", MAX_DISCOVERY_WINDOWS);
-        for candidate in windows {
-            if !apply_deadline_timeout(candidate.as_ptr(), deadline) {
+        for attr in ["AXWindows", "AXChildren"] {
+            if !apply_deadline_timeout(app_el, deadline) {
                 break;
             }
-            if is_sharing_indicator(candidate.as_ptr(), Some(deadline)) {
-                continue;
-            }
-            if let Some(wid) = ax_window_id(candidate.as_ptr())
-                && let Ok(Some(info)) = find_nonnegative_layer_window_by_id(pid, wid)
-            {
-                return Ok((candidate, wid, Some(info)));
+            let windows = copy_ax_element_array_paged(app_el, attr, MAX_DISCOVERY_WINDOWS);
+            for candidate in windows {
+                if !apply_deadline_timeout(candidate.as_ptr(), deadline) {
+                    break;
+                }
+                if is_sharing_indicator(candidate.as_ptr(), Some(deadline)) {
+                    continue;
+                }
+                if let Some(wid) = ax_window_id(candidate.as_ptr())
+                    && let Ok(Some(info)) = find_nonnegative_layer_window_by_id(pid, wid)
+                    && (attr == "AXWindows" || super::capture::is_supported_cg_window(&info))
+                {
+                    return Ok((candidate, wid, Some(info)));
+                }
             }
         }
     }
@@ -658,6 +669,10 @@ pub(super) fn classify_offscreen_windows(pid: u32, windows: &mut [WindowInfo]) {
             ax_minimized_by_id.insert(wid, is_min);
         }
     }
+    apply_offscreen_classification(windows, &ax_minimized_by_id);
+}
+
+fn apply_offscreen_classification(windows: &mut [WindowInfo], ax_minimized_by_id: &HashMap<u64, bool>) {
     for win in windows.iter_mut() {
         if win.on_screen || !win.selectable {
             continue;
@@ -671,7 +686,7 @@ pub(super) fn classify_offscreen_windows(pid: u32, windows: &mut [WindowInfo]) {
                 win.minimized = false;
                 win.off_space = false;
             }
-            None if win.layer == 0 => {
+            None if super::capture::is_standard_or_panel_layer(win.layer) => {
                 win.minimized = false;
                 win.off_space = true;
             }
@@ -1539,5 +1554,36 @@ mod tests {
             assert!(secure, "{role}/{subrole} must fail closed as secure");
         }
         Ok(())
+    }
+
+    #[test]
+    fn offscreen_classification_covers_layer_0_and_panel_layers_1_to_20() {
+        use std::collections::HashMap;
+
+        use super::apply_offscreen_classification;
+        use crate::protocol::{Rect, WindowInfo};
+
+        let make = |wid: u64, layer: i32| WindowInfo {
+            window_id: wid,
+            pid: 1000,
+            title: "Win".into(),
+            bounds: Rect { x: 0.0, y: 0.0, width: 300.0, height: 200.0 },
+            focused: false,
+            selectable: true,
+            minimized: true,
+            off_space: false,
+            on_screen: false,
+            layer,
+        };
+
+        let mut windows = vec![make(1, 0), make(2, 3), make(3, 8), make(4, 25), make(5, 3)];
+        let ax_min = HashMap::from([(5u64, true)]);
+        apply_offscreen_classification(&mut windows, &ax_min);
+
+        assert!(windows[0].off_space && !windows[0].minimized);
+        assert!(windows[1].off_space && !windows[1].minimized);
+        assert!(windows[2].off_space && !windows[2].minimized);
+        assert!(!windows[3].off_space);
+        assert!(windows[4].minimized && !windows[4].off_space);
     }
 }

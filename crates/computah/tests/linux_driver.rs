@@ -252,7 +252,11 @@ fn portable_linux_backend_classification_wayland_x11_xvfb_and_unavailable() {
     });
     assert_eq!(
         xvfb,
-        LinuxDisplayBackend::HeadlessVirtual { compositor: VirtualCompositor::Xvfb, display: ":99".into() }
+        LinuxDisplayBackend::HeadlessVirtual {
+            compositor: VirtualCompositor::Xvfb,
+            display: ":99".into(),
+            owned_virtual: false,
+        }
     );
 
     let x11 = classify_linux_backend(&LinuxEnvSnapshot {
@@ -376,7 +380,7 @@ fn png_encoder_round_trips_through_independent_decoder() -> TestResult {
 
 #[cfg(target_os = "linux")]
 mod linux_native {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
     use std::sync::atomic::AtomicBool;
@@ -384,31 +388,36 @@ mod linux_native {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use computah::platform::linux::LinuxDriver;
+    use computah::platform::linux::{
+        LinuxDriver, ObserveWindowCandidate, allow_headless_virtual_background_input, pick_observe_window_index,
+    };
     use computah::platform::linux::atspi::{
-        HARD_MAX_PERSISTENT_IDS_PER_WINDOW, ROLE_PASSWORD_TEXT, StateSet, WindowElementIdStore, WindowElementIdTable,
-        atspi_role_name, is_atspi_cache_disabled_env, is_checkable_role, probe_dbus_address_bounded, state,
-        surface_roles, traverse_graph_cycle_safe,
+        AtSpiAppCandidate, HARD_MAX_PERSISTENT_IDS_PER_WINDOW, ROLE_PASSWORD_TEXT, StateSet, WindowElementIdStore,
+        WindowElementIdTable, atspi_role_name, is_atspi_cache_disabled_env, is_checkable_role, merge_atspi_apps_by_pid,
+        probe_dbus_address_bounded, select_table_probe_coords, should_enable_screen_reader_for_session, state,
+        surface_roles, traverse_graph_cycle_safe, tree_needs_web_settle, viewport_sample_points,
     };
     use computah::platform::linux::capture::{PixelFormat, decode_zpixmap_rgb, downscale_rgb, encode_capture};
     use computah::platform::linux::identity::{
-        DesktopEntryContext, ScreenLockInputs, evaluate_screen_locked, is_disallowed_launcher_binary,
-        is_safe_linux_app_id, local_display_number, match_x11_window, parse_desktop_entry,
-        parse_desktop_entry_with_path, parse_desktop_exec, parse_desktop_exec_with_context,
-        resolve_and_verify_executable_in_dirs,
+        DesktopEntryContext, ScreenLockInputs, disambiguate_linux_apps, evaluate_screen_locked,
+        is_disallowed_launcher_binary, is_generic_runtime, is_safe_linux_app_id, local_display_number,
+        match_x11_window, parse_desktop_entry, parse_desktop_entry_with_path, parse_desktop_exec,
+        parse_desktop_exec_with_context, resolve_and_verify_executable_in_dirs,
     };
     use computah::platform::linux::input::{
-        char_keysym, chord_keysyms, effective_shift_for_caps_lock, is_restorable_clipboard_targets, key_keysym,
-        resolve_chord_modifiers, resolve_keysym_in_levels,
+        RebindCandidate, char_keysym, chord_keysyms, editable_state_allows_write, effective_shift_for_caps_lock,
+        is_restorable_clipboard_targets, key_keysym, pick_best_rebind_candidate, resolve_chord_modifiers,
+        resolve_keysym_in_levels, roles_compatible_for_rebind,
     };
+    use computah::platform::linux::virtual_display::clamp_virtual_display_size;
     use computah::platform::linux::window::frame_request;
     use computah::platform::planner::LinuxEnvSnapshot;
     use computah::policy::is_password_node;
     use computah::{
-        ActRequest, ActionEffect, ActionKind, ActionTarget, ComputerEngine, DeliveryMode, ElementSummary,
-        ElementTarget, EndForegroundRequest, ForegroundRequest, MouseButton, ObserveRequest, ObserveResponse,
-        ObserveSurface, ReadbackEvidence, Rect, RefusalCode, ScrollDirection, StartRequest, StartupEnv, SurfaceDriver,
-        WindowOperation, create_native_driver,
+        ActRequest, ActionEffect, ActionKind, ActionTarget, AppInfo, AxFlags, AxNode, ComputerEngine, DeliveryMode,
+        ElementSummary, ElementTarget, EndForegroundRequest, ForegroundRequest, MouseButton, ObserveRequest,
+        ObserveResponse, ObserveSurface, ReadbackEvidence, Rect, RefusalCode, ScrollDirection, StartRequest,
+        StartupEnv, SurfaceDriver, WindowOperation, create_native_driver,
     };
 
     use super::{TestResult, decode_data_url};
@@ -773,7 +782,10 @@ Gtk.main()
             caps.os_version
         );
         assert!(caps.occlusion_proof_capture, "XComposite must be detected");
-        assert!(caps.background_input_routing, "verified Xvfb + XTEST enables background input");
+        assert!(
+            !caps.background_input_routing,
+            "external/shared Xvfb must NOT advertise background XTest routing"
+        );
         assert!(caps.background_semantic_ax, "AT-SPI2 bus must be discovered");
 
         // 1. Window enumeration binds the AT-SPI2 window to the real X11 XID.
@@ -889,31 +901,47 @@ Gtk.main()
         assert!(eff.is_confirmed(), "set_expanded must confirm via the live EXPANDED state: {eff:?}");
         app.wait_for("expand", |l| l == "EXPANDED True")?;
 
-        // 6. XTest pointer input by screenshot coordinates (background is allowed on verified Xvfb).
+        // 6. External/shared Xvfb refuses background XTest pointer input honestly (`BackgroundUnavailable`),
+        //    while foreground mode allows verified XTest click, modifier click, scroll, and drag.
         let obs = s.observe(true)?;
         let button = element(&obs, "push button", "Press Me")?.clone();
         let bc = button.bounds.ok_or("button has no bounds")?.center();
-        let eff = s.act_on(&obs, DeliveryMode::Background, click(shot_point(&obs, bc), MouseButton::Left, vec![]));
+        let bg_xtest = s.act_on(&obs, DeliveryMode::Background, click(shot_point(&obs, bc), MouseButton::Left, vec![]));
+        assert_eq!(
+            bg_xtest.refusal_code(),
+            Some(RefusalCode::BackgroundUnavailable),
+            "external Xvfb must refuse background XTest pointer input: {bg_xtest:?}"
+        );
+
+        let fg_ptr = s
+            .engine
+            .foreground(&ForegroundRequest {
+                lease_id: s.lease_id.clone(),
+                reason: "pointer-ops".into(),
+                max_duration_ms: None,
+            })
+            .map_err(|e| format!("foreground: {e:?}"))?;
+        let eff = s.act_on(&obs, DeliveryMode::Foreground, click(shot_point(&obs, bc), MouseButton::Left, vec![]));
         assert!(matches!(eff, ActionEffect::Unverifiable { .. }), "{eff:?}");
         app.wait_for("XTest click", |l| l == "CLICKED")?;
 
         let area = element(&obs, "drawing area", "")?.bounds.ok_or("drawing area has no bounds")?;
         let left = (area.x + 60.0, area.y + area.height / 2.0);
         let eff =
-            s.act(DeliveryMode::Background, click(shot_point(&obs, left), MouseButton::Right, vec!["ctrl".into()]))?;
+            s.act(DeliveryMode::Foreground, click(shot_point(&obs, left), MouseButton::Right, vec!["ctrl".into()]))?;
         assert!(eff.refusal_code().is_none(), "{eff:?}");
         app.wait_for("ctrl+right click", |l| l == "BUTTON 3 ctrl=True")?;
         app.wait_for("release", |l| l == "RELEASE 3")?;
 
         let scroll =
             ActionKind::Scroll { target: shot_point(&obs, left), direction: ScrollDirection::Down, amount: 2.0 };
-        let eff = s.act(DeliveryMode::Background, scroll)?;
+        let eff = s.act(DeliveryMode::Foreground, scroll)?;
         assert!(eff.refusal_code().is_none(), "{eff:?}");
         app.wait_for("scroll", |l| l == "SCROLL down")?;
 
         let to = (area.x + 200.0, area.y + area.height - 30.0);
         let eff = s.act(
-            DeliveryMode::Background,
+            DeliveryMode::Foreground,
             ActionKind::Drag { from: shot_point(&obs, left), to: shot_point(&obs, to) },
         )?;
         assert!(eff.refusal_code().is_none(), "{eff:?}");
@@ -922,9 +950,20 @@ Gtk.main()
         app.wait_for("drag release", |l| l == "RELEASE 1")?;
 
         // 7. A point covered by another process's window is refused, never clicked through.
+        //    (`foreground()` above raised `app`, so map a fresh foreign occluder on top at (340, 330).)
+        drop(occluder);
+        let occluder = GtkChild::spawn("occluder2", &["occluder", "340", "330", "260", "120"])?;
+        let _occluder2_xid = occluder.ready_xid()?;
         let covered = (400.0, 380.0);
-        let eff = s.act(DeliveryMode::Background, click(shot_point(&obs, covered), MouseButton::Left, vec![]))?;
+        let eff = s.act(DeliveryMode::Foreground, click(shot_point(&obs, covered), MouseButton::Left, vec![]))?;
         assert_eq!(eff.refusal_code(), Some(RefusalCode::CoveredTarget), "{eff:?}");
+        s.engine
+            .end_foreground(&EndForegroundRequest {
+                lease_id: s.lease_id.clone(),
+                foreground_id: Some(fg_ptr.foreground_id),
+                reason: None,
+            })
+            .map_err(|e| format!("end_foreground: {e:?}"))?;
 
         // 8. Paste never touches the clipboard in background mode.
         let entry = element(&obs, "", "Name")?.clone();
@@ -978,14 +1017,29 @@ Gtk.main()
         assert_eq!(hidden.err().and_then(|e| e.refusal), Some(RefusalCode::BackgroundUnavailable));
         let eff = window_op(&s, WindowOperation::Show)?;
         assert!(confirmed_state(&eff, "shown"), "{eff:?}");
-        let eff = window_op(&s, WindowOperation::Raise)?;
+        let fg_raise = s
+            .engine
+            .foreground(&ForegroundRequest {
+                lease_id: s.lease_id.clone(),
+                reason: "raise-and-click".into(),
+                max_duration_ms: None,
+            })
+            .map_err(|e| format!("foreground: {e:?}"))?;
+        let eff = s.act(DeliveryMode::Foreground, ActionKind::WindowOp { operation: WindowOperation::Raise })?;
         assert!(confirmed_state(&eff, "raised"), "{eff:?}");
 
         // Raised above the occluder: the previously covered point is reachable, and a capture after the
         // remap (fresh backing pixmap) still contains no foreign pixels.
         let obs = s.observe(true)?;
-        let eff = s.act_on(&obs, DeliveryMode::Background, click(shot_point(&obs, covered), MouseButton::Left, vec![]));
+        let eff = s.act_on(&obs, DeliveryMode::Foreground, click(shot_point(&obs, covered), MouseButton::Left, vec![]));
         assert!(eff.refusal_code().is_none(), "{eff:?}");
+        s.engine
+            .end_foreground(&EndForegroundRequest {
+                lease_id: s.lease_id.clone(),
+                foreground_id: Some(fg_raise.foreground_id),
+                reason: None,
+            })
+            .map_err(|e| format!("end_foreground: {e:?}"))?;
         let img = obs.screenshot.ok_or("observe returned no screenshot")?;
         let (w, h, rgb, bytes) = decode_data_url(&img.data_url)?;
         let (red, blue) = (count(&rgb, is_red), count(&rgb, is_blue));
@@ -1504,7 +1558,7 @@ Gtk.main()
         let driver: Arc<dyn SurfaceDriver> = create_native_driver(&env);
         let caps = driver.capabilities();
         assert!(caps.os_version.contains("HeadlessVirtual"), "expected verified Xvfb: {caps:?}");
-        assert!(caps.background_input_routing && caps.occlusion_proof_capture);
+        assert!(!caps.background_input_routing && caps.occlusion_proof_capture);
         assert!(!driver.session_security().0, "live verified Xvfb should be unlocked");
 
         // Spawn GTK3 app on our private `:87` Xvfb to verify non-grabbing Escape!
@@ -1657,9 +1711,808 @@ x11.XCloseDisplay(dpy)
             recovered_caps.os_version.contains("HeadlessVirtual"),
             "reconnect must re-verify Xvfb via SO_PEERCRED: {recovered_caps:?}"
         );
-        assert!(recovered_caps.background_input_routing && recovered_caps.occlusion_proof_capture);
+        assert!(!recovered_caps.background_input_routing && recovered_caps.occlusion_proof_capture);
         assert!(driver.list_windows(None).is_ok(), "list_windows must succeed after Xvfb restart");
         assert!(!driver.session_security().0, "restored verified Xvfb should be unlocked again");
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------------------------------
+    // Drawing-board Linux redesign unit tests (no Xvfb/D-Bus required)
+    // -------------------------------------------------------------------------------------------------
+
+    #[test]
+    fn screen_reader_gate_blocks_non_headless_desktops_and_gnome() {
+        // Real non-headless desktop sessions must NEVER flip ScreenReaderEnabled unless opted in.
+        assert!(!should_enable_screen_reader_for_session(false, None, false));
+        assert!(!should_enable_screen_reader_for_session(false, Some("XFCE"), false));
+        assert!(!should_enable_screen_reader_for_session(false, Some("KDE"), false));
+        assert!(!should_enable_screen_reader_for_session(false, Some("ubuntu:GNOME"), false));
+        // Explicit opt-in always wins.
+        assert!(should_enable_screen_reader_for_session(false, Some("ubuntu:GNOME"), true));
+        // Headless virtual session avoids GNOME/Orca desktops, allows plain headless / XFCE / Openbox.
+        assert!(!should_enable_screen_reader_for_session(true, Some("GNOME"), false));
+        assert!(should_enable_screen_reader_for_session(true, Some("XFCE"), false));
+        assert!(should_enable_screen_reader_for_session(true, None, false));
+    }
+
+    #[test]
+    fn merge_atspi_apps_prefers_populated_object_per_pid() {
+        // Qt/Chromium often register an empty placeholder application object before the populated one.
+        let merged = merge_atspi_apps_by_pid(vec![
+            AtSpiAppCandidate { pid: 42, name: Some("".into()), child_count: 0 },
+            AtSpiAppCandidate { pid: 99, name: Some("Notes".into()), child_count: 1 },
+            AtSpiAppCandidate { pid: 42, name: Some("QtDesigner".into()), child_count: 3 },
+            AtSpiAppCandidate { pid: 42, name: Some("electron".into()), child_count: 0 },
+        ]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0], AtSpiAppCandidate { pid: 42, name: Some("QtDesigner".into()), child_count: 3 });
+        assert_eq!(merged[1], AtSpiAppCandidate { pid: 99, name: Some("Notes".into()), child_count: 1 });
+    }
+
+    #[test]
+    fn generic_runtime_apps_populate_name_from_primary_title_even_when_singleton() {
+        assert!(is_generic_runtime("electron"));
+        assert!(is_generic_runtime("python3"));
+        assert!(is_generic_runtime("java"));
+        assert!(!is_generic_runtime("firefox"));
+
+        let mut apps = vec![
+            AppInfo {
+                app_id: "electron".into(),
+                name: "electron".into(),
+                pid: 101,
+                bundle_path: Some("/usr/bin/electron".into()),
+                code_identity: None,
+                active: true,
+                hidden: false,
+            },
+            AppInfo {
+                app_id: "python3".into(),
+                name: "python3".into(),
+                pid: 201,
+                bundle_path: Some("/usr/bin/python3".into()),
+                code_identity: None,
+                active: false,
+                hidden: false,
+            },
+            AppInfo {
+                app_id: "python3".into(),
+                name: "python3".into(),
+                pid: 202,
+                bundle_path: Some("/usr/bin/python3".into()),
+                code_identity: None,
+                active: false,
+                hidden: false,
+            },
+            AppInfo {
+                app_id: "gedit".into(),
+                name: "Text Editor".into(),
+                pid: 301,
+                bundle_path: Some("/usr/bin/gedit".into()),
+                code_identity: None,
+                active: false,
+                hidden: false,
+            },
+        ];
+        let titles = HashMap::from([
+            (101u32, "Desktop Mail Client".to_string()),
+            (201u32, "Invoice Viewer".to_string()),
+            (202u32, "Chart Tool".to_string()),
+            (301u32, "draft.txt - Text Editor".to_string()),
+        ]);
+        disambiguate_linux_apps(&mut apps, &titles);
+
+        // Single generic runtime keeps clean app_id AND gets primary window title as name!
+        assert_eq!(apps[0].app_id, "electron");
+        assert_eq!(apps[0].name, "Desktop Mail Client");
+        // Multiple generic runtimes get `#pid` disambiguation AND primary window titles!
+        assert_eq!(apps[1].app_id, "python3#201");
+        assert_eq!(apps[1].name, "Invoice Viewer");
+        assert_eq!(apps[2].app_id, "python3#202");
+        assert_eq!(apps[2].name, "Chart Tool");
+        // Native non-generic singleton keeps its own app name untouched.
+        assert_eq!(apps[3].app_id, "gedit");
+        assert_eq!(apps[3].name, "Text Editor");
+    }
+
+    #[test]
+    fn tree_needs_web_settle_detects_empty_document_web_and_root_only_web_frame() {
+        let mk = |id: u32, role: &str, children: Vec<u32>| AxNode {
+            id,
+            parent_id: None,
+            depth: 0,
+            flags: AxFlags::default(),
+            role: role.into(),
+            label: String::new(),
+            value: None,
+            value_total_chars: None,
+            bounds: None,
+            shortcut: None,
+            secondary_actions: Vec::new(),
+            children,
+        };
+        let empty_doc = vec![mk(1, "frame", vec![2]), mk(2, "document web", vec![])];
+        assert!(tree_needs_web_settle(&empty_doc, false));
+        let populated_doc = vec![mk(1, "frame", vec![2]), mk(2, "document web", vec![3]), mk(3, "push button", vec![])];
+        assert!(!tree_needs_web_settle(&populated_doc, true));
+        let root_only = vec![mk(1, "frame", vec![])];
+        assert!(tree_needs_web_settle(&root_only, true));
+        assert!(!tree_needs_web_settle(&root_only, false));
+    }
+
+    #[test]
+    fn observe_window_picker_surfaces_unfocused_modal_and_transient_dialogs() {
+        let parent = ObserveWindowCandidate {
+            window_id: 0x100,
+            compositor_window_id: Some(0x100),
+            has_atspi: true,
+            has_title: true,
+            bounds: Rect { x: 0.0, y: 0.0, width: 1000.0, height: 700.0 },
+            focused: true,
+            minimized: false,
+            viewable: true,
+            transient_for: None,
+            is_modal: false,
+        };
+        let unfocused_modal = ObserveWindowCandidate {
+            window_id: 0x200,
+            compositor_window_id: Some(0x200),
+            has_atspi: true,
+            has_title: true,
+            bounds: Rect { x: 200.0, y: 200.0, width: 320.0, height: 180.0 },
+            focused: false,
+            minimized: false,
+            viewable: true,
+            transient_for: Some(0x100),
+            is_modal: true,
+        };
+        let candidates = [parent, unfocused_modal];
+        // Default observe (`None`) surfaces the smaller unfocused modal dialog over the parent.
+        assert_eq!(pick_observe_window_index(&candidates, None, false), Some(1));
+        // Lease-bound parent without explicit `window_id` ALSO surfaces its transient modal dialog.
+        assert_eq!(pick_observe_window_index(&candidates, Some(0x100), false), Some(1));
+        // Explicit `window_id` strictly honors the caller's chosen window.
+        assert_eq!(pick_observe_window_index(&candidates, Some(0x100), true), Some(0));
+    }
+
+    #[test]
+    fn editable_state_write_gate_and_stale_rebind_candidate_selection() {
+        let mk_state = |bits: &[u32]| {
+            let mut words = [0u32; 2];
+            for &b in bits {
+                words[(b / 32) as usize] |= 1 << (b % 32);
+            }
+            StateSet::from_words(&words)
+        };
+        assert_eq!((state::DEFUNCT, state::EDITABLE, state::READ_ONLY), (6, 7, 43));
+        assert!(editable_state_allows_write(mk_state(&[state::ENABLED, state::EDITABLE])));
+        assert!(!editable_state_allows_write(mk_state(&[state::ENABLED])));
+        assert!(!editable_state_allows_write(mk_state(&[state::ENABLED, state::EDITABLE, state::READ_ONLY])));
+
+        assert!(roles_compatible_for_rebind("push button", "PUSH BUTTON"));
+        assert!(roles_compatible_for_rebind("entry", "text"));
+        assert!(!roles_compatible_for_rebind("push button", "check box"));
+
+        let exp = Rect { x: 100.0, y: 200.0, width: 80.0, height: 30.0 };
+        let cands = vec![
+            RebindCandidate {
+                role: "push button".into(),
+                label: "Save".into(),
+                bounds: Some(Rect { x: 400.0, y: 200.0, width: 80.0, height: 30.0 }),
+            },
+            RebindCandidate {
+                role: "push button".into(),
+                label: "Save".into(),
+                bounds: Some(Rect { x: 112.0, y: 205.0, width: 80.0, height: 30.0 }),
+            },
+        ];
+        assert_eq!(pick_best_rebind_candidate("push button", "Save", Some(exp), &cands), Some(1));
+
+        // Ambiguous ties at identical proximity must fail closed.
+        let tied = vec![
+            RebindCandidate { role: "push button".into(), label: "Save".into(), bounds: Some(exp) },
+            RebindCandidate { role: "push button".into(), label: "Save".into(), bounds: Some(exp) },
+        ];
+        assert_eq!(pick_best_rebind_candidate("push button", "Save", Some(exp), &tied), None);
+    }
+
+    #[test]
+    fn managed_table_probe_coords_and_viewport_sample_points_stay_bounded() {
+        let coords = select_table_probe_coords(10_000, 1_000, &[500, 501], &[2], 64);
+        assert!(coords.len() <= 64);
+        assert_eq!(coords[0], (500, 2));
+        assert_eq!(coords[1], (501, 2));
+        assert!(coords.contains(&(0, 0)));
+
+        let pts = viewport_sample_points(Rect { x: 100.0, y: 50.0, width: 400.0, height: 200.0 }, 8, 4);
+        assert_eq!(pts.len(), 32);
+        assert!(pts.iter().all(|&(x, y)| (100..=500).contains(&x) && (50..=250).contains(&y)));
+        assert!(viewport_sample_points(Rect { x: 0.0, y: 0.0, width: 4.0, height: 4.0 }, 8, 4).is_empty());
+    }
+
+    #[test]
+    fn virtual_display_size_clamping_and_owned_background_gate() {
+        assert_eq!(clamp_virtual_display_size(200, 100), (640, 480));
+        assert_eq!(clamp_virtual_display_size(9999, 9999), (3840, 2160));
+        assert_eq!(clamp_virtual_display_size(1280, 720), (1280, 720));
+        assert!(allow_headless_virtual_background_input(true));
+        assert!(!allow_headless_virtual_background_input(false));
+        let driver = LinuxDriver::new(&StartupEnv::default());
+        assert!(!driver.is_owned_virtual_display());
+    }
+
+    #[test]
+    #[ignore = "needs Xvfb installed on Linux"]
+    fn live_linux_virtual_display_lifecycle_zero_zombies() -> TestResult {
+        let driver = LinuxDriver::new(&StartupEnv::default());
+        assert!(!driver.is_owned_virtual_display());
+
+        let disp = driver.create_virtual_display(1280, 720, false, Some("Proof")).map_err(|e| e.message)?;
+        assert_eq!((disp.bounds.width, disp.bounds.height), (1280.0, 720.0));
+        let (x_display, dbus_addr) =
+            driver.virtual_display_env(disp.display_id).ok_or("missing virtual display env")?;
+        println!("created Linux virtual display id={} DISPLAY={x_display} DBUS={dbus_addr:?}", disp.display_id);
+        assert!(driver.is_owned_virtual_display_name(&x_display));
+        assert!(
+            driver.list_displays().map_err(|e| e.message)?.iter().any(|d| d.display_id == disp.display_id),
+            "list_displays must include active virtual display"
+        );
+
+        // A driver targeting the computah-owned display sees `is_owned_virtual_display() == true`.
+        let owned_env = StartupEnv {
+            linux: LinuxEnvSnapshot { display: Some(x_display.clone()), ..LinuxEnvSnapshot::default() },
+            ..StartupEnv::default()
+        };
+        let owned_driver = LinuxDriver::new(&owned_env);
+        assert!(owned_driver.is_owned_virtual_display(), "owned display must be recognized as owned");
+        assert!(owned_driver.capabilities().background_input_routing);
+        drop(owned_driver);
+
+        // Teardown removes display cleanly and leaves zero zombie child processes.
+        let removed = driver.remove_virtual_display(disp.display_id).map_err(|e| e.message)?;
+        assert!(removed, "remove_virtual_display must return true");
+        assert!(!driver.is_owned_virtual_display_name(&x_display));
+        assert!(!driver.remove_virtual_display(disp.display_id).map_err(|e| e.message)?);
+
+        // Verify zero zombie (`Z`) children of this test process.
+        let my_pid = std::process::id();
+        let zombies: Vec<String> = std::fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let stat = std::fs::read_to_string(e.path().join("stat")).ok()?;
+                let rparen = stat.rfind(')')?;
+                let fields: Vec<&str> = stat[rparen + 2..].split_whitespace().collect();
+                let state_ch = *fields.first()?;
+                let ppid: u32 = fields.get(1)?.parse().ok()?;
+                (ppid == my_pid && state_ch == "Z").then_some(stat)
+            })
+            .collect();
+        assert!(zombies.is_empty(), "found zombie child processes after remove_virtual_display: {zombies:?}");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "needs DISPLAY on Xvfb (+Composite +XTEST), session D-Bus with AT-SPI2, and python3-gi GTK 3"]
+    fn live_xvfb_readonly_editable_and_stale_rebind_and_virtual_table() -> TestResult {
+        let script = r#"
+import gi, sys
+gi.require_version('Gtk', '3.0')
+from gi.repository import Gtk, GLib
+out = lambda *a: print(*a, flush=True)
+
+win = Gtk.Window(title='Redesign Proof Fixture')
+win.set_default_size(640, 520)
+win.move(30, 30)
+vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+
+ro = Gtk.Entry()
+ro.set_text('immutable-value')
+ro.set_editable(False)
+ro.get_accessible().set_name('ReadOnlyField')
+
+rw = Gtk.Entry()
+rw.set_text('before')
+rw.get_accessible().set_name('EditableField')
+
+btn_holder = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+btn_clicks = [0]
+def make_btn():
+    b = Gtk.Button(label='Dynamic Action')
+    b.connect('clicked', lambda _: (btn_clicks.__setitem__(0, btn_clicks[0] + 1), out('DYNAMIC_CLICKED', btn_clicks[0])))
+    return b
+cur_btn = [make_btn()]
+btn_holder.pack_start(cur_btn[0], False, False, 0)
+
+def replace_btn(_):
+    btn_holder.remove(cur_btn[0])
+    cur_btn[0].destroy()
+    cur_btn[0] = make_btn()
+    btn_holder.pack_start(cur_btn[0], False, False, 0)
+    btn_holder.show_all()
+    out('REPLACED')
+
+swap_btn = Gtk.Button(label='Rebuild Dynamic Button')
+swap_btn.connect('clicked', replace_btn)
+
+store = Gtk.ListStore(str, str)
+for i in range(150):
+    store.append([f'Row-{i:03d}', f'Val-{i:03d}'])
+tv = Gtk.TreeView(model=store)
+for idx, title in enumerate(['Key', 'Value']):
+    col = Gtk.TreeViewColumn(title, Gtk.CellRendererText(), text=idx)
+    tv.append_column(col)
+sw = Gtk.ScrolledWindow()
+sw.set_size_request(600, 260)
+sw.add(tv)
+
+for w in (ro, rw, btn_holder, swap_btn, sw):
+    vbox.pack_start(w, False, False, 0)
+win.add(vbox)
+win.show_all()
+GLib.timeout_add(400, lambda: (out('READY', win.get_window().get_xid()), False)[1])
+Gtk.main()
+"#;
+        let mut proc = Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .env("PYTHONIOENCODING", "utf-8")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("spawn fixture: {e}"))?;
+        let stdout = proc.stdout.take().ok_or("no stdout")?;
+        let (tx, lines) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let app = GtkChild { proc, lines, tag: "fixture" };
+        let app_xid = app.ready_xid()?;
+        let pid = app.pid();
+
+        let driver: Arc<dyn SurfaceDriver> = create_native_driver(&StartupEnv::capture());
+        let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver));
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while driver.list_windows(Some(pid)).map_err(|e| e.message)?.iter().all(|w| w.window_id != app_xid) {
+            if Instant::now() >= deadline {
+                return Err("fixture window never appeared".to_string());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let start = engine
+            .start(&StartRequest {
+                session_id: "linux-redesign-proof".into(),
+                app_id: None,
+                pid: Some(pid),
+                window_id: Some(app_xid),
+                permission_fingerprint: "fp".into(),
+                delivery_mode: DeliveryMode::Background,
+                reset_user_stop: false,
+                launch_if_closed: false,
+            })
+            .map_err(|e| format!("start: {e:?}"))?;
+        let s = Session { engine, lease_id: start.lease_id };
+
+        let obs = loop {
+            let obs = s.observe(false)?;
+            if obs.elements.iter().any(|e| e.label == "Dynamic Action") {
+                break obs;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("fixture tree incomplete:\n{}", obs.tree_markdown));
+            }
+            thread::sleep(Duration::from_millis(150));
+        };
+
+        // 1. Read-only EditableText must NEVER report Confirmed (and must not mutate).
+        let ro_el = element(&obs, "", "ReadOnlyField")?.clone();
+        let ro_eff = s.act_on(
+            &obs,
+            DeliveryMode::Background,
+            ActionKind::SetValue { target: target(&ro_el), value: "hacked".into() },
+        );
+        assert!(!ro_eff.is_confirmed(), "read-only EditableText must NEVER confirm: {ro_eff:?}");
+
+        // 2. Normal editable Entry confirms via read-back.
+        let rw_el = element(&obs, "", "EditableField")?.clone();
+        let rw_eff = s.act_on(
+            &obs,
+            DeliveryMode::Background,
+            ActionKind::SetValue { target: target(&rw_el), value: "updated-ok".into() },
+        );
+        assert!(rw_eff.is_confirmed(), "editable Entry must confirm via read-back: {rw_eff:?}");
+
+        // 3. Stale-element rebind: destroy + recreate Dynamic Action button, then click OLD snapshot ref!
+        let dyn_el = element(&obs, "push button", "Dynamic Action")?.clone();
+        let swap_el = element(&obs, "push button", "Rebuild Dynamic Button")?.clone();
+        let swap_eff = s.act_on(
+            &obs,
+            DeliveryMode::Background,
+            click(ActionTarget::Element(target(&swap_el)), MouseButton::Left, vec![]),
+        );
+        assert!(swap_eff.refusal_code().is_none(), "swap click failed: {swap_eff:?}");
+        app.wait_for("button replaced", |l| l == "REPLACED")?;
+        thread::sleep(Duration::from_millis(120));
+
+        // Click using OLD `obs` snapshot where `dyn_el`'s AT-SPI object path is now dead/defunct!
+        let rebind_eff = s.act_on(
+            &obs,
+            DeliveryMode::Background,
+            click(ActionTarget::Element(target(&dyn_el)), MouseButton::Left, vec![]),
+        );
+        assert!(rebind_eff.refusal_code().is_none(), "stale-element rebind must recover: {rebind_eff:?}");
+        app.wait_for("rebound dynamic button click", |l| l == "DYNAMIC_CLICKED 1")?;
+
+        // 4. Large virtual table (150 rows = 300 cells > 64, MANAGES_DESCENDANTS) returns visible cells!
+        let table_cells: Vec<&ElementSummary> = obs
+            .elements
+            .iter()
+            .filter(|e| e.role == "table cell" || e.label.starts_with("Row-") || e.label.starts_with("Val-"))
+            .collect();
+        println!("virtual table cells surfaced: {}", table_cells.len());
+        assert!(!table_cells.is_empty(), "MANAGES_DESCENDANTS table (>64 children) must surface visible cells");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "needs DISPLAY on Xvfb with openbox, session D-Bus with AT-SPI2, and python3-gi GTK 3"]
+    fn live_xvfb_unfocused_modal_dialog_surfacing_and_point_hits() -> TestResult {
+        let script = r#"
+import gi
+gi.require_version('Gtk', '3.0')
+from gi.repository import Gtk, GLib
+out = lambda *a: print(*a, flush=True)
+
+parent = Gtk.Window(title='Parent App Window')
+parent.set_default_size(640, 480)
+parent.move(40, 40)
+parent.add(Gtk.Label(label='Parent Body'))
+parent.show_all()
+
+def open_modal():
+    dlg = Gtk.Dialog(title='Confirm Action', transient_for=parent, modal=True)
+    dlg.set_focus_on_map(False)
+    dlg.set_accept_focus(False)
+    dlg.set_default_size(300, 160)
+    dlg.move(160, 160)
+    box = dlg.get_content_area()
+    btn = Gtk.Button(label='Approve Modal')
+    btn.connect('clicked', lambda _: out('MODAL_CLICKED'))
+    box.pack_start(btn, True, True, 8)
+    dlg.show_all()
+    GLib.timeout_add(300, lambda: (out('READY', parent.get_window().get_xid(), dlg.get_window().get_xid()), False)[1])
+    return False
+
+GLib.timeout_add(300, open_modal)
+Gtk.main()
+"#;
+        let mut proc = Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .env("PYTHONIOENCODING", "utf-8")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("spawn modal fixture: {e}"))?;
+        let stdout = proc.stdout.take().ok_or("no stdout")?;
+        let (tx, lines) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let app = GtkChild { proc, lines, tag: "modal" };
+        let ready = app.wait_for("READY", |l| l.starts_with("READY "))?;
+        let parts: Vec<&str> = ready.split_whitespace().collect();
+        let parent_xid: u64 = parts.get(1).and_then(|s| s.parse().ok()).ok_or("missing parent xid")?;
+        let dialog_xid: u64 = parts.get(2).and_then(|s| s.parse().ok()).ok_or("missing dialog xid")?;
+        let pid = app.pid();
+
+        let driver: Arc<dyn SurfaceDriver> = create_native_driver(&StartupEnv::capture());
+        let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver));
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while driver.list_windows(Some(pid)).map_err(|e| e.message)?.len() < 2 {
+            if Instant::now() >= deadline {
+                return Err("parent + modal dialog windows never appeared".to_string());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+
+        // Start lease bound to parent window (no explicit window override on observe).
+        let start = engine
+            .start(&StartRequest {
+                session_id: "linux-modal-proof".into(),
+                app_id: None,
+                pid: Some(pid),
+                window_id: Some(parent_xid),
+                permission_fingerprint: "fp".into(),
+                delivery_mode: DeliveryMode::Foreground,
+                reset_user_stop: false,
+                launch_if_closed: false,
+            })
+            .map_err(|e| format!("start: {e:?}"))?;
+        let s = Session { engine, lease_id: start.lease_id };
+
+        // 1. Default `observe` (with `explicit_window = false`) MUST surface the unfocused modal dialog!
+        let obs = loop {
+            let obs = s.observe(true)?;
+            if obs.elements.iter().any(|e| e.label == "Approve Modal") {
+                break obs;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("observe did not surface unfocused modal dialog:\n{}", obs.tree_markdown));
+            }
+            thread::sleep(Duration::from_millis(150));
+        };
+        assert_eq!(obs.window_id, dialog_xid, "observe must surface the modal dialog window");
+
+        // 2. Also verify `point_hits` accepts clicking the modal dialog even from a parent-bound snapshot!
+        let modal_btn = element(&obs, "push button", "Approve Modal")?.clone();
+        let mc = modal_btn.bounds.ok_or("modal button missing bounds")?.center();
+        let parent_obs = s
+            .engine
+            .observe(&ObserveRequest {
+                lease_id: s.lease_id.clone(),
+                window_id: Some(parent_xid),
+                include_screenshot: true,
+                disable_diffing: true,
+                ..ObserveRequest::default()
+            })
+            .map_err(|e| format!("parent observe: {e:?}"))?;
+        let fg = s
+            .engine
+            .foreground(&ForegroundRequest {
+                lease_id: s.lease_id.clone(),
+                reason: "modal-click".into(),
+                max_duration_ms: None,
+            })
+            .map_err(|e| format!("foreground: {e:?}"))?;
+        let eff = s.act_on(&parent_obs, DeliveryMode::Foreground, click(shot_point(&parent_obs, mc), MouseButton::Left, vec![]));
+        assert_ne!(
+            eff.refusal_code(),
+            Some(RefusalCode::CoveredTarget),
+            "clicking same-PID transient modal dialog must NOT be rejected as CoveredTarget: {eff:?}"
+        );
+        app.wait_for("modal button click", |l| l == "MODAL_CLICKED")?;
+        s.engine
+            .end_foreground(&EndForegroundRequest {
+                lease_id: s.lease_id.clone(),
+                foreground_id: Some(fg.foreground_id),
+                reason: None,
+            })
+            .map_err(|e| format!("end_foreground: {e:?}"))?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "needs DISPLAY on Xvfb with xfwm4 --compositor=off, session D-Bus with AT-SPI2, and python3-gi GTK 3"]
+    fn live_xvfb_tooltip_capture_under_uncomposited_xfwm4() -> TestResult {
+        let script = r#"
+import gi
+gi.require_version('Gtk', '3.0')
+from gi.repository import Gtk, Gdk, GLib
+out = lambda *a: print(*a, flush=True)
+
+win = Gtk.Window(title='Tooltip Uncomposited Proof')
+win.set_default_size(520, 360)
+win.move(40, 40)
+
+css = Gtk.CssProvider()
+css.load_from_data(b"""
+window { background-color: #101010; }
+tooltip, tooltip * { background-color: #00ff00; color: #00ff00; }
+""")
+Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+da = Gtk.DrawingArea()
+da.set_size_request(520, 360)
+da.connect('draw', lambda w, cr: (cr.set_source_rgb(0.06, 0.06, 0.06), cr.paint(), False)[2])
+da.set_has_tooltip(True)
+
+drawn = [False]
+def on_query_tooltip(widget, x, y, keyboard_mode, tooltip):
+    box = Gtk.DrawingArea()
+    box.set_size_request(180, 60)
+    def on_draw(w, cr):
+        cr.set_source_rgb(0.0, 1.0, 0.0)
+        cr.paint()
+        if not drawn[0]:
+            drawn[0] = True
+            GLib.idle_add(lambda: (out('TOOLTIP_DRAWN'), False)[1])
+        return False
+    box.connect('draw', on_draw)
+    box.show()
+    tooltip.set_custom(box)
+    return True
+
+da.connect('query-tooltip', on_query_tooltip)
+win.add(da)
+win.show_all()
+GLib.timeout_add(400, lambda: (out('READY', win.get_window().get_xid()), False)[1])
+Gtk.main()
+"#;
+        let mut proc = Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .env("PYTHONIOENCODING", "utf-8")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("spawn tooltip fixture: {e}"))?;
+        let stdout = proc.stdout.take().ok_or("no stdout")?;
+        let (tx, lines) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let app = GtkChild { proc, lines, tag: "tooltip" };
+        let app_xid = app.ready_xid()?;
+        let pid = app.pid();
+
+        let driver: Arc<dyn SurfaceDriver> = create_native_driver(&StartupEnv::capture());
+        let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver));
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while driver.list_windows(Some(pid)).map_err(|e| e.message)?.iter().all(|w| w.window_id != app_xid) {
+            if Instant::now() >= deadline {
+                return Err("tooltip window never appeared".to_string());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+
+        let start = engine
+            .start(&StartRequest {
+                session_id: "linux-tooltip-proof".into(),
+                app_id: None,
+                pid: Some(pid),
+                window_id: Some(app_xid),
+                permission_fingerprint: "fp".into(),
+                delivery_mode: DeliveryMode::Foreground,
+                reset_user_stop: false,
+                launch_if_closed: false,
+            })
+            .map_err(|e| format!("start: {e:?}"))?;
+        let s = Session { engine, lease_id: start.lease_id };
+        let fg = s
+            .engine
+            .foreground(&ForegroundRequest {
+                lease_id: s.lease_id.clone(),
+                reason: "tooltip-hover".into(),
+                max_duration_ms: None,
+            })
+            .map_err(|e| format!("foreground: {e:?}"))?;
+
+        let obs = s.observe(true)?;
+        let hover_pt = (obs.bounds.x + obs.bounds.width * 0.4, obs.bounds.y + obs.bounds.height * 0.4);
+        let _hover = s.act_on(&obs, DeliveryMode::Foreground, ActionKind::Hover { target: shot_point(&obs, hover_pt) });
+        app.wait_for("tooltip drawn", |l| l == "TOOLTIP_DRAWN")?;
+        thread::sleep(Duration::from_millis(120));
+
+        let img = driver.capture_window(pid, app_xid, 1440).map_err(|e| format!("capture: {e:?}"))?;
+        let (w, h, rgb, _) = decode_data_url(&img.data_url)?;
+        let green_px = count(&rgb, |r, g, b| g > 200 && r < 40 && b < 40);
+        println!("tooltip capture under xfwm4 --compositor=off: {w}x{h} green_tooltip_px={green_px}");
+        s.engine
+            .end_foreground(&EndForegroundRequest {
+                lease_id: s.lease_id.clone(),
+                foreground_id: Some(fg.foreground_id),
+                reason: None,
+            })
+            .map_err(|e| format!("end_foreground: {e:?}"))?;
+        assert!(
+            green_px >= 2_000,
+            "captured window pixels must include the composited GTK3 tooltip under xfwm4 --compositor=off (green_px={green_px})"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "needs DISPLAY on Xvfb with openbox, session D-Bus with AT-SPI2, and google-chrome/chromium"]
+    fn live_xvfb_chromium_lazy_atspi_wake_without_force_flag() -> TestResult {
+        let chrome_bin = ["/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).is_file())
+            .ok_or("no google-chrome/chromium binary installed")?;
+        let profile_dir = std::env::temp_dir().join(format!("computah-chrome-proof-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&profile_dir));
+        std::fs::create_dir_all(&profile_dir).map_err(|e| format!("mkdir profile: {e}"))?;
+        let html = "data:text/html,<!doctype html><html><head><title>Plain Browser Fixture</title></head><body><h1>Fixture Heading</h1><button id='b'>Run Demo</button><input aria-label='Demo Input' value='hello'/><a href='https://example.com'>More Info</a></body></html>";
+
+        // Intentionally launched WITHOUT `--force-renderer-accessibility` and WITHOUT ACCESSIBILITY_ENABLED!
+        let child = Command::new(chrome_bin)
+            .args([
+                "--no-sandbox",
+                "--disable-gpu",
+                "--disable-dev-shm-usage",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-default-apps",
+                "--window-size=900,640",
+                &format!("--user-data-dir={}", profile_dir.display()),
+                html,
+            ])
+            .env_remove("ACCESSIBILITY_ENABLED")
+            .env_remove("FORCE_RENDERER_ACCESSIBILITY")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("spawn {chrome_bin}: {e}"))?;
+
+        struct ChromeGuard(std::process::Child, std::path::PathBuf);
+        impl Drop for ChromeGuard {
+            fn drop(&mut self) {
+                drop(self.0.kill());
+                drop(self.0.wait());
+                drop(std::fs::remove_dir_all(&self.1));
+            }
+        }
+        let pid = child.id();
+        let _guard = ChromeGuard(child, profile_dir);
+
+        let driver: Arc<dyn SurfaceDriver> = create_native_driver(&StartupEnv::capture());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let win = loop {
+            let wins = driver.list_windows(Some(pid)).map_err(|e| e.message)?;
+            if let Some(w) = wins.into_iter().find(|w| w.on_screen && w.bounds.width >= 200.0) {
+                break w;
+            }
+            if Instant::now() >= deadline {
+                return Err("Chromium window never appeared".to_string());
+            }
+            thread::sleep(Duration::from_millis(200));
+        };
+        println!("Chromium window ready: pid={pid} xid={:#x} title={:?}", win.window_id, win.title);
+
+        let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver));
+        let start = engine
+            .start(&StartRequest {
+                session_id: "linux-chromium-wake-proof".into(),
+                app_id: None,
+                pid: Some(pid),
+                window_id: Some(win.window_id),
+                permission_fingerprint: "fp".into(),
+                delivery_mode: DeliveryMode::Background,
+                reset_user_stop: false,
+                launch_if_closed: false,
+            })
+            .map_err(|e| format!("start: {e:?}"))?;
+        let s = Session { engine, lease_id: start.lease_id };
+
+        // Observe directly (relying on our driver's Accessible.GetAttributes wake + settle loop).
+        let obs_deadline = Instant::now() + Duration::from_secs(12);
+        let obs = loop {
+            let obs = s.observe(false)?;
+            let has_btn = obs.elements.iter().any(|e| e.label.contains("Run Demo"));
+            let has_link = obs.elements.iter().any(|e| e.label.contains("More Info"));
+            if has_btn && has_link {
+                break obs;
+            }
+            if Instant::now() >= obs_deadline {
+                return Err(format!(
+                    "Chromium launched WITHOUT --force-renderer-accessibility never populated DOM nodes (nodes={}):\n{}",
+                    obs.total_nodes, obs.tree_markdown
+                ));
+            }
+            thread::sleep(Duration::from_millis(300));
+        };
+        println!(
+            "Chromium lazy AT-SPI2 wake succeeded! total_nodes={} elements={}",
+            obs.total_nodes,
+            obs.elements.len()
+        );
+        assert!(obs.elements.iter().any(|e| e.label.contains("Run Demo")));
+        assert!(obs.elements.iter().any(|e| e.label.contains("More Info")));
+        assert!(obs.elements.iter().any(|e| e.label.contains("Demo Input")));
         Ok(())
     }
 }

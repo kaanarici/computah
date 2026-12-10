@@ -79,6 +79,7 @@ impl StartupEnv {
                 enable_screen_reader,
                 is_xvfb: false,
                 is_weston_headless: false,
+                owned_virtual: false,
                 has_xcomposite: false,
                 has_libei: false,
                 has_remote_desktop_portal: false,

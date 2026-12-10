@@ -173,6 +173,62 @@ fn dispatch_ax_scroll_pages(amount: f64, mut perform: impl FnMut() -> i32) -> Re
     Ok(true)
 }
 
+/// Verify `el` is still live and policy-clean; if it was invalidated (`StaleElement` / `-25202`)
+/// by a dynamic DOM/Electron/GTK/AppKit re-render, safely rebind once via `rebind_stale_ax_element`.
+fn resolve_live_or_rebind(
+    pid: u32,
+    window_id: u64,
+    win_bounds: Rect,
+    el: &CfRef,
+    explicit_pt: Option<(f64, f64)>,
+    summary: Option<&ElementSummary>,
+    mode: DeliveryMode,
+) -> Result<(CfRef, String), ActionEffect> {
+    set_ax_timeout_secs(el.as_ptr(), 0.25);
+    match check_live_element(el.as_ptr(), mode) {
+        Ok(role) => Ok((el.clone(), role)),
+        Err(eff) if eff.refusal_code() == Some(RefusalCode::StaleElement) => {
+            let Some(summary) = summary else {
+                return Err(eff);
+            };
+            let expected_bounds = summary.bounds;
+            let pt = explicit_pt.or_else(|| expected_bounds.and_then(|r| win_bounds.contained_point(r.center())));
+            match rebind_stale_ax_element(pid, window_id, pt, expected_bounds, &summary.role, &summary.label, mode)? {
+                Some((fresh, role)) => {
+                    set_ax_timeout_secs(fresh.as_ptr(), 0.25);
+                    Ok((fresh, role))
+                }
+                None => Err(eff),
+            }
+        }
+        Err(eff) => Err(eff),
+    }
+}
+
+/// Attempt one safe rebind when an already-verified handle went stale (`StaleElement` / `-25202`)
+/// mid-dispatch (between pre-check and the AX call). Returns `Ok(Some((fresh, role)))` on rebind,
+/// `Ok(None)` if rebinding could not safely prove identity, or `Err(sec)` on any security refusal.
+fn try_mid_dispatch_rebind(
+    pid: u32,
+    window_id: u64,
+    win_bounds: Rect,
+    explicit_pt: Option<(f64, f64)>,
+    summary: Option<&ElementSummary>,
+    mode: DeliveryMode,
+) -> Result<Option<(CfRef, String)>, ActionEffect> {
+    let Some(summary) = summary else {
+        return Ok(None);
+    };
+    let expected_bounds = summary.bounds;
+    let pt = explicit_pt.or_else(|| expected_bounds.and_then(|r| win_bounds.contained_point(r.center())));
+    let rebound =
+        rebind_stale_ax_element(pid, window_id, pt, expected_bounds, &summary.role, &summary.label, mode)?;
+    if let Some((ref fresh, _)) = rebound {
+        set_ax_timeout_secs(fresh.as_ptr(), 0.25);
+    }
+    Ok(rebound)
+}
+
 /// Dispatch an action using background semantic AX / `CGEventPostToPid` or explicit foreground HID.
 pub(super) fn dispatch_action(
     ctx: &ActionContext<'_>,
@@ -191,42 +247,33 @@ pub(super) fn dispatch_action(
 
     // Reset any tiny leftover timeout from the observe walk (as low as 1 ms) to a clean 0.25 s read
     // timeout before dispatch-time live security checks, and capture the verified live primary role.
-    // If a dynamic web/Electron list invalidated the retained handle (`StaleElement` / `-25202`),
-    // safely rebind once via verified live hit-test at the snapshot center before failing closed.
-    let mut rebound_primary: Option<CfRef> = None;
+    // If a dynamic web/Electron/GTK/AppKit UI invalidated either handle (`StaleElement` / `-25202`),
+    // safely rebind once (verifying PID, window, security policy, role, label, bounds) before failing closed.
+    let mut primary_owned: Option<CfRef> = None;
     let live_primary_role = if let Some(el) = ax_element {
-        set_ax_timeout_secs(el.as_ptr(), 0.25);
-        match check_live_element(el.as_ptr(), mode) {
-            Ok(role) => Some(role),
-            Err(eff) if eff.refusal_code() == Some(RefusalCode::StaleElement) => {
-                if let (Some(pt), Some(summary)) = (ctx.resolved_point, ctx.resolved_element)
-                    && let Some((fresh, role)) = rebind_stale_ax_element(
-                        pid,
-                        window_id,
-                        pt,
-                        &summary.role,
-                        &summary.label,
-                        mode,
-                    )
-                {
-                    rebound_primary = Some(fresh);
-                    Some(role)
-                } else {
-                    return eff;
-                }
+        match resolve_live_or_rebind(pid, window_id, win_bounds, el, ctx.resolved_point, ctx.resolved_element, mode) {
+            Ok((live_el, role)) => {
+                primary_owned = Some(live_el);
+                Some(role)
             }
             Err(eff) => return eff,
         }
     } else {
         None
     };
-    let ax_element = rebound_primary.as_ref().or(ax_element);
+    let mut secondary_owned: Option<CfRef> = None;
     if let Some(el) = secondary_ax_element {
-        set_ax_timeout_secs(el.as_ptr(), 0.25);
-        if let Err(eff) = check_live_element(el.as_ptr(), mode) {
-            return eff;
+        match resolve_live_or_rebind(pid, window_id, win_bounds, el, ctx.secondary_point, ctx.secondary_element, mode) {
+            Ok((live_el, _)) => secondary_owned = Some(live_el),
+            Err(eff) => return eff,
         }
     }
+    let ax_element = primary_owned.as_ref().or(ax_element);
+    let secondary_ax_element = secondary_owned.as_ref().or(secondary_ax_element);
+
+    let rebind_primary_once = || {
+        try_mid_dispatch_rebind(pid, window_id, win_bounds, ctx.resolved_point, ctx.resolved_element, mode)
+    };
 
     let point = |p, el| resolve_point_or_live_bounds(p, el, win_bounds);
 
@@ -238,7 +285,18 @@ pub(super) fn dispatch_action(
                     format!("element [{}] handle is no longer retained", target.element_id),
                 );
             };
-            let ax_effect = perform_ax_set_value(el.as_ptr(), target.element_id, value, mode);
+            let mut active_el = el.clone();
+            let mut ax_effect = perform_ax_set_value(active_el.as_ptr(), target.element_id, value, mode);
+            if ax_effect.refusal_code() == Some(RefusalCode::StaleElement) {
+                match rebind_primary_once() {
+                    Ok(Some((fresh, _))) => {
+                        active_el = fresh;
+                        ax_effect = perform_ax_set_value(active_el.as_ptr(), target.element_id, value, mode);
+                    }
+                    Ok(None) => {}
+                    Err(sec_eff) => return sec_eff,
+                }
+            }
             if matches!(ax_effect, ActionEffect::SuspectedNoop { .. })
                 && let Some(summary) = ctx.resolved_element
             {
@@ -246,10 +304,10 @@ pub(super) fn dispatch_action(
                     pid,
                     window_id,
                     win_bounds,
-                    el,
+                    &active_el,
                     summary,
                     value,
-                    point(ctx.resolved_point, ax_element),
+                    point(ctx.resolved_point, Some(&active_el)),
                     mode,
                     last_self_input,
                     make_key,
@@ -265,7 +323,17 @@ pub(super) fn dispatch_action(
                     format!("element [{}] handle is no longer retained", target.element_id),
                 );
             };
-            perform_select_option(el.as_ptr(), target.element_id, value, mode, pid, window_id)
+            let eff = perform_select_option(el.as_ptr(), target.element_id, value, mode, pid, window_id);
+            if eff.refusal_code() == Some(RefusalCode::StaleElement) {
+                match rebind_primary_once() {
+                    Ok(Some((fresh, _))) => {
+                        return perform_select_option(fresh.as_ptr(), target.element_id, value, mode, pid, window_id);
+                    }
+                    Ok(None) => {}
+                    Err(sec_eff) => return sec_eff,
+                }
+            }
+            eff
         }
         ActionKind::SecondaryAction { target, action_name } => {
             let Some(el) = ax_element else {
@@ -285,7 +353,17 @@ pub(super) fn dispatch_action(
                 Ok(scope) => scope,
                 Err(eff) => return eff,
             };
-            perform_ax_action_with_readback(el.as_ptr(), target.element_id, action_name)
+            let eff = perform_ax_action_with_readback(el.as_ptr(), target.element_id, action_name);
+            if eff.refusal_code() == Some(RefusalCode::StaleElement) {
+                match rebind_primary_once() {
+                    Ok(Some((fresh, _))) => {
+                        return perform_ax_action_with_readback(fresh.as_ptr(), target.element_id, action_name);
+                    }
+                    Ok(None) => {}
+                    Err(sec_eff) => return sec_eff,
+                }
+            }
+            eff
         }
         ActionKind::SetChecked { target, checked } => {
             let Some(el) = ax_element else {
@@ -294,10 +372,21 @@ pub(super) fn dispatch_action(
                     format!("element [{}] handle is no longer retained", target.element_id),
                 );
             };
-            let eff = perform_set_checked(el.as_ptr(), target.element_id, *checked);
+            let mut active_el = el.clone();
+            let mut eff = perform_set_checked(active_el.as_ptr(), target.element_id, *checked);
+            if eff.refusal_code() == Some(RefusalCode::StaleElement) {
+                match rebind_primary_once() {
+                    Ok(Some((fresh, _))) => {
+                        active_el = fresh;
+                        eff = perform_set_checked(active_el.as_ptr(), target.element_id, *checked);
+                    }
+                    Ok(None) => {}
+                    Err(sec_eff) => return sec_eff,
+                }
+            }
             if matches!(eff, ActionEffect::SuspectedNoop { .. })
-                && let (Some(pt), Some(summary)) = (point(ctx.resolved_point, ax_element), ctx.resolved_element)
-                && matches!(read_checked_state(el.as_ptr()), Some(CheckedState::Checked | CheckedState::Unchecked))
+                && let (Some(pt), Some(summary)) = (point(ctx.resolved_point, Some(&active_el)), ctx.resolved_element)
+                && matches!(read_checked_state(active_el.as_ptr()), Some(CheckedState::Checked | CheckedState::Unchecked))
             {
                 let target_mouse = MouseTarget { pid, window_id, win_bounds, mode };
                 return perform_pointer_click(
@@ -308,7 +397,7 @@ pub(super) fn dispatch_action(
                     0,
                     last_self_input,
                     make_key,
-                    Some((el, summary)),
+                    Some((&active_el, summary)),
                 );
             }
             eff
@@ -320,7 +409,17 @@ pub(super) fn dispatch_action(
                     format!("element [{}] handle is no longer retained", target.element_id),
                 );
             };
-            perform_set_expanded(el.as_ptr(), target.element_id, *expanded)
+            let eff = perform_set_expanded(el.as_ptr(), target.element_id, *expanded);
+            if eff.refusal_code() == Some(RefusalCode::StaleElement) {
+                match rebind_primary_once() {
+                    Ok(Some((fresh, _))) => {
+                        return perform_set_expanded(fresh.as_ptr(), target.element_id, *expanded);
+                    }
+                    Ok(None) => {}
+                    Err(sec_eff) => return sec_eff,
+                }
+            }
+            eff
         }
         ActionKind::SelectText { target, text, prefix, suffix, mode: selection_mode } => {
             let Some(el) = ax_element else {
@@ -329,7 +428,7 @@ pub(super) fn dispatch_action(
                     format!("element [{}] handle is no longer retained", target.element_id),
                 );
             };
-            perform_select_text(
+            let eff = perform_select_text(
                 el.as_ptr(),
                 target.element_id,
                 text,
@@ -337,20 +436,57 @@ pub(super) fn dispatch_action(
                 suffix.as_deref(),
                 *selection_mode,
                 mode,
-            )
+            );
+            if eff.refusal_code() == Some(RefusalCode::StaleElement) {
+                match rebind_primary_once() {
+                    Ok(Some((fresh, _))) => {
+                        return perform_select_text(
+                            fresh.as_ptr(),
+                            target.element_id,
+                            text,
+                            prefix.as_deref(),
+                            suffix.as_deref(),
+                            *selection_mode,
+                            mode,
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(sec_eff) => return sec_eff,
+                }
+            }
+            eff
         }
         ActionKind::Click { button, click_count, modifiers, .. } => {
+            let mut active_el = ax_element.cloned();
             if *button == MouseButton::Left
                 && *click_count == 1
                 && modifiers.is_empty()
-                && let (Some(el), Some(summary)) = (ax_element, ctx.resolved_element)
+                && let (Some(el), Some(summary)) = (active_el.as_ref(), ctx.resolved_element)
             {
                 if mode == DeliveryMode::Background {
                     let user_pid = frontmost_application_pid().filter(|&u| u != pid && u != std::process::id());
                     let clicked_in_modal = summary.role == "AXButton" && is_element_in_modal(el.as_ptr());
-                    if let Some(effect) =
-                        try_semantic_click(el.as_ptr(), summary.element_id, &summary.role, pid, win_bounds)
-                    {
+                    let mut semantic_res =
+                        try_semantic_click(el.as_ptr(), summary.element_id, &summary.role, pid, win_bounds);
+                    if semantic_res.as_ref().and_then(ActionEffect::refusal_code) == Some(RefusalCode::StaleElement) {
+                        match rebind_primary_once() {
+                            Ok(Some((fresh, _))) => {
+                                active_el = Some(fresh);
+                                if let Some(ref fresh_el) = active_el {
+                                    semantic_res = try_semantic_click(
+                                        fresh_el.as_ptr(),
+                                        summary.element_id,
+                                        &summary.role,
+                                        pid,
+                                        win_bounds,
+                                    );
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(sec_eff) => return sec_eff,
+                        }
+                    }
+                    if let Some(effect) = semantic_res {
                         if let Some(u_pid) = user_pid {
                             restore_user_z_order_if_jumped(u_pid, pid, window_id);
                             if clicked_in_modal && check_fence().is_ok() {
@@ -368,17 +504,17 @@ pub(super) fn dispatch_action(
                             && (summary.role.contains("Radio")
                                 || summary.role.contains("CheckBox")
                                 || matches!(summary.role.as_str(), "AXTab" | "AXTabButton"))
-                            && point(ctx.resolved_point, ax_element).is_some();
+                            && point(ctx.resolved_point, active_el.as_ref()).is_some();
                         if !toggle_or_tab_noop {
                             return effect;
                         }
-                    } else {
+                    } else if let Some(ref cur_el) = active_el {
                         // For non-pressable grid/list items (e.g. virtual spreadsheet cells inside
                         // an AXTable), prefer standard `AXSelectedChildren = [el]` on the direct
                         // container when settable so background selection works even in toolkits
                         // whose pointer handlers read global cursor position.
                         match try_select_via_parent_selected_children(
-                            el.as_ptr(),
+                            cur_el.as_ptr(),
                             Some(&["AXTable", "AXOutline", "AXList"]),
                             1,
                         ) {
@@ -394,7 +530,10 @@ pub(super) fn dispatch_action(
                         }
                     }
                 }
-                if mode == DeliveryMode::Foreground && crate::policy::is_menu_role(&summary.role) {
+                if mode == DeliveryMode::Foreground
+                    && crate::policy::is_menu_role(&summary.role)
+                    && let Some(ref cur_el) = active_el
+                {
                     let Some(live_role) = live_primary_role.as_deref() else {
                         return ActionEffect::refused(
                             RefusalCode::StaleElement,
@@ -411,13 +550,14 @@ pub(super) fn dispatch_action(
                         );
                     }
                     if frontmost_application_pid() == Some(pid)
-                        && let Some(effect) = perform_foreground_menu_press(el.as_ptr(), summary.element_id, live_role)
+                        && let Some(effect) =
+                            perform_foreground_menu_press(cur_el.as_ptr(), summary.element_id, live_role)
                     {
                         return effect;
                     }
                 }
             }
-            let Some(pt) = point(ctx.resolved_point, ax_element) else {
+            let Some(pt) = point(ctx.resolved_point, active_el.as_ref()) else {
                 return ActionEffect::refused(
                     RefusalCode::InvalidCoordinate,
                     "target element has no in-window screen bounds for pointer click",
@@ -433,7 +573,7 @@ pub(super) fn dispatch_action(
                 flags,
                 last_self_input,
                 make_key,
-                ax_element.zip(ctx.resolved_element),
+                active_el.as_ref().zip(ctx.resolved_element),
             )
         }
         ActionKind::Hover { .. } => {
@@ -539,32 +679,95 @@ pub(super) fn dispatch_action(
             post_scroll_event(&target, pt, *direction, *amount, last_self_input, ax_element.zip(ctx.resolved_element))
         }
         // Always the verified keyboard path: never a read-modify-write of `AXValue`.
-        ActionKind::TypeText { text, newline_mode, .. } => post_unicode_text(
-            pid,
-            window_id,
-            win_bounds,
-            text,
-            *newline_mode,
-            mode,
-            last_self_input,
-            make_key,
-            ax_element.zip(ctx.resolved_element),
-        ),
-        ActionKind::Paste { text, .. } => perform_lazy_paste(
-            pid,
-            window_id,
-            win_bounds,
-            text,
-            mode,
-            last_self_input,
-            make_key,
-            ax_element.zip(ctx.resolved_element),
-        ),
+        ActionKind::TypeText { text, newline_mode, .. } => {
+            let eff = post_unicode_text(
+                pid,
+                window_id,
+                win_bounds,
+                text,
+                *newline_mode,
+                mode,
+                last_self_input,
+                make_key,
+                ax_element.zip(ctx.resolved_element),
+            );
+            if eff.refusal_code() == Some(RefusalCode::StaleElement) && ax_element.is_some() {
+                match rebind_primary_once() {
+                    Ok(Some((fresh, _))) => {
+                        return post_unicode_text(
+                            pid,
+                            window_id,
+                            win_bounds,
+                            text,
+                            *newline_mode,
+                            mode,
+                            last_self_input,
+                            make_key,
+                            Some(&fresh).zip(ctx.resolved_element),
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(sec_eff) => return sec_eff,
+                }
+            }
+            eff
+        }
+        ActionKind::Paste { text, .. } => {
+            let eff = perform_lazy_paste(
+                pid,
+                window_id,
+                win_bounds,
+                text,
+                mode,
+                last_self_input,
+                make_key,
+                ax_element.zip(ctx.resolved_element),
+            );
+            if eff.refusal_code() == Some(RefusalCode::StaleElement) && ax_element.is_some() {
+                match rebind_primary_once() {
+                    Ok(Some((fresh, _))) => {
+                        return perform_lazy_paste(
+                            pid,
+                            window_id,
+                            win_bounds,
+                            text,
+                            mode,
+                            last_self_input,
+                            make_key,
+                            Some(&fresh).zip(ctx.resolved_element),
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(sec_eff) => return sec_eff,
+                }
+            }
+            eff
+        }
         ActionKind::PressKey { chord, .. } => {
             let Ok(normalized) = normalize_key_chord(chord) else {
                 return ActionEffect::refused(RefusalCode::BlockedKeyChord, format!("invalid key chord \"{chord}\""));
             };
-            post_key_chord(pid, window_id, win_bounds, &normalized, mode, last_self_input, make_key, ax_element)
+            let eff =
+                post_key_chord(pid, window_id, win_bounds, &normalized, mode, last_self_input, make_key, ax_element);
+            if eff.refusal_code() == Some(RefusalCode::StaleElement) && ax_element.is_some() {
+                match rebind_primary_once() {
+                    Ok(Some((fresh, _))) => {
+                        return post_key_chord(
+                            pid,
+                            window_id,
+                            win_bounds,
+                            &normalized,
+                            mode,
+                            last_self_input,
+                            make_key,
+                            Some(&fresh),
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(sec_eff) => return sec_eff,
+                }
+            }
+            eff
         }
         ActionKind::Drag { .. } => {
             let (Some(from), Some(to)) =

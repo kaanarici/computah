@@ -15,14 +15,14 @@ use super::ax::{
     check_live_element, copy_ax_bool_or_int, copy_ax_element, copy_ax_f64, copy_ax_string, is_attr_settable,
     read_checked_state, read_element_bounds, set_ax_timeout_secs,
 };
-use super::ax_filters::{CheckedState, ax_element_pid, copy_ax_element_array_paged, copy_ax_parent};
+use super::ax_filters::{CheckedState, ax_element_pid, ax_element_pid_checked, copy_ax_element_array_paged, copy_ax_parent};
 use super::cf_helpers::{ax_create_range, ax_value_range, cf_array_from_refs, cf_string};
 use super::fence::check_fence;
 use super::ffi::{
     AXUIElementCopyAttributeValue, AXUIElementCopyElementAtPosition, AXUIElementCreateApplication,
     AXUIElementPerformAction, AXUIElementRef, AXUIElementSetAttributeValue, AXUIElementSetMessagingTimeout, CFEqual,
     CFRange, CfRef, K_AX_ERROR_ACTION_UNSUPPORTED, K_AX_ERROR_ATTRIBUTE_UNSUPPORTED, K_AX_ERROR_CANNOT_COMPLETE,
-    K_AX_ERROR_NOT_IMPLEMENTED, K_AX_ERROR_SUCCESS, kCFBooleanFalse, kCFBooleanTrue,
+    K_AX_ERROR_INVALID_UI_ELEMENT, K_AX_ERROR_NOT_IMPLEMENTED, K_AX_ERROR_SUCCESS, kCFBooleanFalse, kCFBooleanTrue,
 };
 use super::input::background_scope;
 
@@ -464,6 +464,12 @@ pub(super) fn try_semantic_click(
         rc = unsafe { AXUIElementPerformAction(el, pick_act.as_ptr()) };
         set_ax_timeout_secs(el, DISPATCH_READ_TIMEOUT_SECS);
     }
+    if rc == K_AX_ERROR_INVALID_UI_ELEMENT {
+        return Some(ActionEffect::refused(
+            RefusalCode::StaleElement,
+            format!("element [{element_id}] became invalid before AXPress (kAXErrorInvalidUIElement / AXError {rc})"),
+        ));
+    }
     if action_definitely_unrun(rc) {
         return None;
     }
@@ -569,6 +575,12 @@ pub(super) fn perform_ax_set_value(
     // SAFETY: `el`, `attr`, and `cf_val` are valid live CF objects.
     let rc = unsafe { AXUIElementSetAttributeValue(el, attr.as_ptr(), cf_val.as_ptr()) };
     set_ax_timeout_secs(el, DISPATCH_READ_TIMEOUT_SECS);
+    if rc == K_AX_ERROR_INVALID_UI_ELEMENT {
+        return ActionEffect::refused(
+            RefusalCode::StaleElement,
+            format!("element [{element_id}] became invalid during AXSetValue (kAXErrorInvalidUIElement / AXError {rc})"),
+        );
+    }
     if rc != K_AX_ERROR_SUCCESS && rc != K_AX_ERROR_CANNOT_COMPLETE {
         return ActionEffect::refused(
             RefusalCode::BackgroundUnavailable,
@@ -631,6 +643,14 @@ pub(super) fn perform_ax_action_with_readback(el: AXUIElementRef, element_id: u3
     // SAFETY: `el` and `cf_act` are live CF objects.
     let rc = unsafe { AXUIElementPerformAction(el, cf_act.as_ptr()) };
     set_ax_timeout_secs(el, DISPATCH_READ_TIMEOUT_SECS);
+    if rc == K_AX_ERROR_INVALID_UI_ELEMENT {
+        return ActionEffect::refused(
+            RefusalCode::StaleElement,
+            format!(
+                "element [{element_id}] became invalid during AXPerformAction({action_name}) (kAXErrorInvalidUIElement / AXError {rc})"
+            ),
+        );
+    }
     if rc != K_AX_ERROR_SUCCESS && rc != K_AX_ERROR_CANNOT_COMPLETE {
         return ActionEffect::refused(
             RefusalCode::BackgroundUnavailable,
@@ -668,6 +688,14 @@ pub(super) fn perform_set_checked(el: AXUIElementRef, element_id: u32, desired: 
             );
         }
         None => {
+            if ax_element_pid_checked(el) == Err(K_AX_ERROR_INVALID_UI_ELEMENT) {
+                return ActionEffect::refused(
+                    RefusalCode::StaleElement,
+                    format!(
+                        "element [{element_id}] became invalid before set_checked read (kAXErrorInvalidUIElement / AXError {K_AX_ERROR_INVALID_UI_ELEMENT})"
+                    ),
+                );
+            }
             return ActionEffect::refused(
                 RefusalCode::BackgroundUnavailable,
                 format!("element [{element_id}] exposes no live binary AXValue checked state"),
@@ -691,6 +719,14 @@ pub(super) fn perform_set_checked(el: AXUIElementRef, element_id: u32, desired: 
     // SAFETY: `el` and `act` are valid live CF objects.
     let rc = unsafe { AXUIElementPerformAction(el, act.as_ptr()) };
     set_ax_timeout_secs(el, DISPATCH_READ_TIMEOUT_SECS);
+    if rc == K_AX_ERROR_INVALID_UI_ELEMENT {
+        return ActionEffect::refused(
+            RefusalCode::StaleElement,
+            format!(
+                "element [{element_id}] became invalid during set_checked AXPress (kAXErrorInvalidUIElement / AXError {rc})"
+            ),
+        );
+    }
     if rc != K_AX_ERROR_SUCCESS && rc != K_AX_ERROR_CANNOT_COMPLETE {
         return ActionEffect::refused(
             RefusalCode::BackgroundUnavailable,
@@ -714,6 +750,14 @@ pub(super) fn perform_set_checked(el: AXUIElementRef, element_id: u32, desired: 
 pub(super) fn perform_set_expanded(el: AXUIElementRef, element_id: u32, desired: bool) -> ActionEffect {
     let expected = if desired { "expanded" } else { "collapsed" };
     let Some(before) = copy_ax_bool_or_int(el, "AXExpanded") else {
+        if ax_element_pid_checked(el) == Err(K_AX_ERROR_INVALID_UI_ELEMENT) {
+            return ActionEffect::refused(
+                RefusalCode::StaleElement,
+                format!(
+                    "element [{element_id}] became invalid before set_expanded read (kAXErrorInvalidUIElement / AXError {K_AX_ERROR_INVALID_UI_ELEMENT})"
+                ),
+            );
+        }
         return ActionEffect::refused(
             RefusalCode::BackgroundUnavailable,
             format!("element [{element_id}] exposes no live AXExpanded state"),
@@ -759,6 +803,14 @@ pub(super) fn perform_set_expanded(el: AXUIElementRef, element_id: u32, desired:
         // SAFETY: `el` and `act` are valid live CF objects.
         let rc = unsafe { AXUIElementPerformAction(el, act.as_ptr()) };
         set_ax_timeout_secs(el, DISPATCH_READ_TIMEOUT_SECS);
+        if rc == K_AX_ERROR_INVALID_UI_ELEMENT {
+            return ActionEffect::refused(
+                RefusalCode::StaleElement,
+                format!(
+                    "element [{element_id}] became invalid during set_expanded AXPress (kAXErrorInvalidUIElement / AXError {rc})"
+                ),
+            );
+        }
         if rc == K_AX_ERROR_CANNOT_COMPLETE {
             ambiguous = true;
         } else if rc != K_AX_ERROR_SUCCESS {
@@ -1014,6 +1066,16 @@ pub(super) fn perform_select_option(
             break;
         }
     }
+    if press_rc == K_AX_ERROR_INVALID_UI_ELEMENT {
+        cancel_open_popup(menu_el.as_ref(), el);
+        return ActionEffect::refused(
+            RefusalCode::StaleElement,
+            format!(
+                "option \"{}\" became invalid before selection (kAXErrorInvalidUIElement / AXError {press_rc})",
+                plain_label(chosen_label, 48)
+            ),
+        );
+    }
     if press_rc != K_AX_ERROR_SUCCESS && press_rc != K_AX_ERROR_CANNOT_COMPLETE {
         cancel_open_popup(menu_el.as_ref(), el);
         return ActionEffect::refused(
@@ -1119,6 +1181,14 @@ pub(super) fn perform_select_text(
         return eff;
     }
     let Some(value) = copy_ax_string(el, "AXValue") else {
+        if ax_element_pid_checked(el) == Err(K_AX_ERROR_INVALID_UI_ELEMENT) {
+            return ActionEffect::refused(
+                RefusalCode::StaleElement,
+                format!(
+                    "element [{element_id}] became invalid before select_text read (kAXErrorInvalidUIElement / AXError {K_AX_ERROR_INVALID_UI_ELEMENT})"
+                ),
+            );
+        }
         return ActionEffect::refused(
             RefusalCode::InvalidAction,
             format!("element [{element_id}] exposes no readable AXValue for select_text"),
@@ -1148,6 +1218,14 @@ pub(super) fn perform_select_text(
     // SAFETY: `el`, `attr`, and `range_val` are live owned/borrowed CF objects.
     let rc = unsafe { AXUIElementSetAttributeValue(el, attr.as_ptr(), range_val.as_ptr()) };
     set_ax_timeout_secs(el, DISPATCH_READ_TIMEOUT_SECS);
+    if rc == K_AX_ERROR_INVALID_UI_ELEMENT {
+        return ActionEffect::refused(
+            RefusalCode::StaleElement,
+            format!(
+                "element [{element_id}] became invalid during AXSelectedTextRange (kAXErrorInvalidUIElement / AXError {rc})"
+            ),
+        );
+    }
     if action_definitely_unrun(rc) {
         return ActionEffect::refused(
             RefusalCode::InvalidAction,

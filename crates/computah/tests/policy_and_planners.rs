@@ -171,7 +171,11 @@ fn linux_planner_enforces_surface_identity_unproven_and_routes_atspi_xvfb_waylan
     });
     assert_eq!(
         xvfb_backend,
-        LinuxDisplayBackend::HeadlessVirtual { compositor: VirtualCompositor::Xvfb, display: ":99".to_string() }
+        LinuxDisplayBackend::HeadlessVirtual {
+            compositor: VirtualCompositor::Xvfb,
+            display: ":99".to_string(),
+            owned_virtual: false,
+        }
     );
     let unproven = LinuxSurfaceIdentity::Unproven { reason: "no compositor window id".to_string() };
     assert!(matches!(
@@ -179,6 +183,24 @@ fn linux_planner_enforces_surface_identity_unproven_and_routes_atspi_xvfb_waylan
         LinuxDispatchPlan::Refuse { code: RefusalCode::SurfaceIdentityUnproven, .. }
     ));
     assert_eq!(plan_linux_capture(&xvfb_backend, &unproven, false), Err(RefusalCode::SurfaceIdentityUnproven));
+
+    // External/shared Xvfb must refuse background synthetic pointer input; owned virtual Xvfb allows it.
+    let verified_no_atspi =
+        LinuxSurfaceIdentity::Verified { pid: 1234, window_id: 77, atspi_bus_name: None, atspi_object_path: None };
+    assert!(matches!(
+        plan_linux_action(&xvfb_backend, &verified_no_atspi, DeliveryMode::Background, &click, false, false, false),
+        LinuxDispatchPlan::Refuse { code: RefusalCode::BackgroundUnavailable, .. }
+    ));
+    let owned_xvfb = classify_linux_backend(&LinuxEnvSnapshot {
+        display: Some(":100".to_string()),
+        is_xvfb: true,
+        owned_virtual: true,
+        ..LinuxEnvSnapshot::default()
+    });
+    assert!(matches!(
+        plan_linux_action(&owned_xvfb, &verified_no_atspi, DeliveryMode::Background, &click, false, false, false),
+        LinuxDispatchPlan::HeadlessVirtualInput { compositor: VirtualCompositor::Xvfb, .. }
+    ));
 
     // 2. Verified AT-SPI2 node routes natively over D-Bus without focus steal.
     let verified = LinuxSurfaceIdentity::Verified {

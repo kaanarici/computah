@@ -235,22 +235,15 @@ pub(super) fn grab_x11_pixels(
             "X server lacks XComposite; direct window reads are only trusted on a verified Xvfb display",
         ));
     };
-    // Composite same-PID viewable override-redirect popups (tooltips, menus, popovers) back-to-front
-    // onto the window image so agents can read hover tooltips and dropdown menus without exposing
-    // pixels from any other application.
+    // Composite same-PID viewable overlays (override-redirect tooltips/menus/popovers and managed
+    // WM_TRANSIENT_FOR/modal dialogs) back-to-front onto the window image so agents can read hover
+    // tooltips, dropdown menus, and modal dialogs without exposing pixels from any other app.
     for (ov_xid, ov_bounds) in conn.same_pid_overlays(xid, pid, before.bounds) {
         let (ow, oh) = (ov_bounds.width as u32, ov_bounds.height as u32);
         if ow == 0 || oh == 0 {
             continue;
         }
-        let ov_rgb = if conn.has_composite()
-            && let Some(pixmap) = conn.window_pixmap(ov_xid)
-        {
-            conn.read_rgb(pixmap.pixmap, 0, 0, ow, oh, ov_xid)
-        } else {
-            conn.read_rgb(ov_xid, 0, 0, ow, oh, ov_xid)
-        };
-        if let Ok(ov_pixels) = ov_rgb {
+        if let Ok(ov_pixels) = grab_overlay_rgb(conn, ov_xid, ow, oh) {
             blit_rgb_overlay(
                 &mut rgb,
                 (w as usize, h as usize),
@@ -266,6 +259,24 @@ pub(super) fn grab_x11_pixels(
         return Err(moved());
     }
     Ok(GrabbedX11Pixels { rgb, width: w, height: h, bounds: after.bounds, backend })
+}
+
+/// Grab RGB8 pixels of a same-PID overlay window, temporarily calling `XCompositeRedirectWindow`
+/// (`RedirectAutomatic`) before `NameWindowPixmap` when running without a compositor (e.g.
+/// `xfwm4 --compositor=off`) so tooltips/popovers composite cleanly instead of returning `BadMatch`.
+fn grab_overlay_rgb(conn: &XConn, ov_xid: u64, ow: u32, oh: u32) -> Result<Vec<u8>, String> {
+    let border = conn.geometry(ov_xid).map_or(0, |g| g.border.max(0));
+    if conn.has_composite() {
+        if let Some(pixmap) = conn.window_pixmap(ov_xid) {
+            return conn.read_rgb(pixmap.pixmap, border, border, ow, oh, ov_xid);
+        }
+        if let Some(_temp_redirect) = conn.redirect_overlay_temp(ov_xid)
+            && let Some(pixmap) = conn.window_pixmap(ov_xid)
+        {
+            return conn.read_rgb(pixmap.pixmap, border, border, ow, oh, ov_xid);
+        }
+    }
+    conn.read_rgb(ov_xid, 0, 0, ow, oh, ov_xid)
 }
 
 /// Fail closed unless the window is topmost, unoccluded, and fully inside the root window.

@@ -500,6 +500,10 @@ pub struct LinuxEnvSnapshot {
     pub enable_screen_reader: bool,
     pub is_xvfb: bool,
     pub is_weston_headless: bool,
+    /// True only when this virtual display was created and is exclusively owned by `computah`
+    /// (`createDisplay()`). External/shared Xvfb displays stay `false` so `DeliveryMode::Background`
+    /// never steals focus or moves the pointer on a shared desktop.
+    pub owned_virtual: bool,
     pub has_xcomposite: bool,
     pub has_libei: bool,
     pub has_remote_desktop_portal: bool,
@@ -530,6 +534,7 @@ pub enum LinuxDisplayBackend {
     HeadlessVirtual {
         compositor: VirtualCompositor,
         display: String,
+        owned_virtual: bool,
     },
     Wayland {
         wayland_display: String,
@@ -550,11 +555,19 @@ pub enum LinuxDisplayBackend {
 pub fn classify_linux_backend(env: &LinuxEnvSnapshot) -> LinuxDisplayBackend {
     if env.is_weston_headless {
         let disp = env.wayland_display.clone().unwrap_or_else(|| "wayland-headless".to_string());
-        return LinuxDisplayBackend::HeadlessVirtual { compositor: VirtualCompositor::WestonHeadless, display: disp };
+        return LinuxDisplayBackend::HeadlessVirtual {
+            compositor: VirtualCompositor::WestonHeadless,
+            display: disp,
+            owned_virtual: env.owned_virtual,
+        };
     }
     if env.is_xvfb {
         let disp = env.display.clone().unwrap_or_else(|| ":99".to_string());
-        return LinuxDisplayBackend::HeadlessVirtual { compositor: VirtualCompositor::Xvfb, display: disp };
+        return LinuxDisplayBackend::HeadlessVirtual {
+            compositor: VirtualCompositor::Xvfb,
+            display: disp,
+            owned_virtual: env.owned_virtual,
+        };
     }
     let session = env.xdg_session_type.as_deref().unwrap_or("").to_ascii_lowercase();
     if let Some(wd) = &env.wayland_display
@@ -695,13 +708,23 @@ pub fn plan_linux_action(
 
     // 2. Display-backend routing.
     match backend {
-        LinuxDisplayBackend::HeadlessVirtual { compositor, display } => LinuxDispatchPlan::HeadlessVirtualInput {
-            compositor: *compositor,
-            display: display.clone(),
-            button,
-            click_count,
-            modifiers,
-        },
+        LinuxDisplayBackend::HeadlessVirtual { compositor, display, owned_virtual } => {
+            if mode == DeliveryMode::Background && !*owned_virtual {
+                LinuxDispatchPlan::Refuse {
+                    code: RefusalCode::BackgroundUnavailable,
+                    reason: "external/shared Xvfb requires foreground mode or a computah-owned createDisplay()"
+                        .to_string(),
+                }
+            } else {
+                LinuxDispatchPlan::HeadlessVirtualInput {
+                    compositor: *compositor,
+                    display: display.clone(),
+                    button,
+                    click_count,
+                    modifiers,
+                }
+            }
+        }
         LinuxDisplayBackend::Wayland { has_libei, has_remote_desktop_portal, .. } => {
             if *has_libei && *has_remote_desktop_portal {
                 LinuxDispatchPlan::WaylandLibeiPortal { window_id, button, click_count, modifiers }
@@ -756,7 +779,7 @@ pub fn plan_linux_capture(
     };
 
     match backend {
-        LinuxDisplayBackend::HeadlessVirtual { compositor, display } => {
+        LinuxDisplayBackend::HeadlessVirtual { compositor, display, .. } => {
             Ok(LinuxCaptureMethod::HeadlessFramebuffer { compositor: *compositor, display: display.clone() })
         }
         LinuxDisplayBackend::Wayland { has_screencast_portal, .. } => {

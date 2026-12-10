@@ -246,6 +246,96 @@ impl Drop for MacOsDriver {
     }
 }
 
+/// Bare runtime/interpreter names that host unrelated desktop apps on macOS (`Electron`, `Python`,
+/// `Java`, etc.) and should be disambiguated by representative window title even for 1 instance.
+fn is_generic_runtime_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "electron"
+            | "python"
+            | "python2"
+            | "python3"
+            | "java"
+            | "javaw"
+            | "node"
+            | "nodejs"
+            | "ruby"
+            | "perl"
+            | "wish"
+            | "mono"
+            | "dotnet"
+    ) || lower.starts_with("python3.")
+        || lower.starts_with("python2.")
+}
+
+fn is_generic_runtime_bundle_id(bundle_id: &str) -> bool {
+    matches!(
+        bundle_id.trim().to_ascii_lowercase().as_str(),
+        "com.github.electron" | "org.python.python" | "net.java.openjdk.java" | "com.oracle.java"
+    )
+}
+
+fn is_generic_runtime_app(app: &AppInfo) -> bool {
+    if app.bundle_path.is_some() {
+        is_generic_runtime_name(&app.name) || is_generic_runtime_bundle_id(&app.app_id)
+    } else {
+        is_generic_runtime_name(&app.name) || is_generic_runtime_name(&app.app_id)
+    }
+}
+
+fn representative_window_title(windows: &[WindowInfo], pid: u32) -> Option<String> {
+    windows
+        .iter()
+        .filter(|w| w.pid == pid && !w.title.trim().is_empty())
+        .max_by(|a, b| {
+            a.on_screen
+                .cmp(&b.on_screen)
+                .then((a.layer == 0).cmp(&(b.layer == 0)))
+                .then(a.focused.cmp(&b.focused))
+                .then(a.selectable.cmp(&b.selectable))
+                .then_with(|| {
+                    let area_a = a.bounds.width * a.bounds.height;
+                    let area_b = b.bounds.width * b.bounds.height;
+                    area_a.total_cmp(&area_b)
+                })
+        })
+        .map(|w| crate::policy::plain_label(&w.title, 80))
+        .filter(|t| !t.is_empty())
+}
+
+/// Disambiguate generic runtime processes (`Electron`, `Python`, `Java`, etc.) using their
+/// representative window title even when only 1 instance is running, and append `#<pid>` to
+/// colliding `app_id`s across multi-instance processes without altering normal `.app` bundles.
+fn disambiguate_macos_apps(apps: &mut [AppInfo], title_by_pid: &HashMap<u32, String>) {
+    let mut id_counts: HashMap<String, usize> = HashMap::new();
+    let mut name_counts: HashMap<String, usize> = HashMap::new();
+    for app in apps.iter() {
+        *id_counts.entry(app.app_id.to_ascii_lowercase()).or_insert(0) += 1;
+        *name_counts.entry(app.name.to_ascii_lowercase()).or_insert(0) += 1;
+    }
+    for app in apps.iter_mut() {
+        let generic = is_generic_runtime_app(app);
+        let colliding_id = id_counts.get(&app.app_id.to_ascii_lowercase()).copied().unwrap_or(0) > 1;
+        let colliding_name = name_counts.get(&app.name.to_ascii_lowercase()).copied().unwrap_or(0) > 1;
+        if generic {
+            if let Some(title) = title_by_pid.get(&app.pid)
+                && !is_generic_runtime_name(title)
+            {
+                app.name = title.clone();
+            }
+        } else if colliding_id
+            && colliding_name
+            && let Some(title) = title_by_pid.get(&app.pid)
+        {
+            app.name = format!("{} — {title}", app.name);
+        }
+        if colliding_id {
+            app.app_id = format!("{}#{}", app.app_id, app.pid);
+        }
+    }
+}
+
 impl SurfaceDriver for MacOsDriver {
     fn platform_name(&self) -> &'static str {
         "macos"
@@ -309,6 +399,13 @@ impl SurfaceDriver for MacOsDriver {
             }
         }
 
+        let mut title_by_pid: HashMap<u32, String> = HashMap::with_capacity(by_pid.len());
+        for &pid in by_pid.keys() {
+            if let Some(title) = representative_window_title(&windows, pid) {
+                title_by_pid.insert(pid, title);
+            }
+        }
+
         let mut apps = Vec::with_capacity(by_pid.len());
         for (pid, (active, hidden)) in by_pid {
             let exec_path = process_path(pid);
@@ -333,6 +430,7 @@ impl SurfaceDriver for MacOsDriver {
 
             apps.push(AppInfo { app_id, name, pid, bundle_path, code_identity, active, hidden });
         }
+        disambiguate_macos_apps(&mut apps, &title_by_pid);
         apps.sort_by(|a, b| a.name.cmp(&b.name).then(a.pid.cmp(&b.pid)));
         Ok(apps)
     }
@@ -825,5 +923,104 @@ mod tests {
         );
         assert!(state.record_chromium_ax_or_need_revert(pid, true, "AXEnhancedUserInterface"));
         Ok(())
+    }
+
+    #[test]
+    fn generic_runtime_disambiguation_handles_single_and_multi_instance_without_altering_app_bundles() {
+        use std::collections::HashMap;
+
+        use super::{disambiguate_macos_apps, representative_window_title};
+        use crate::policy::blocked_app_info_reason;
+        use crate::protocol::{AppInfo, Rect, WindowInfo};
+
+        let make_app = |pid: u32, app_id: &str, name: &str, bundle_path: Option<&str>| AppInfo {
+            app_id: app_id.into(),
+            name: name.into(),
+            pid,
+            bundle_path: bundle_path.map(str::to_string),
+            code_identity: None,
+            active: false,
+            hidden: false,
+        };
+
+        let mut apps = vec![
+            // Single Python.app instance
+            make_app(101, "org.python.python", "Python", Some("/opt/homebrew/Python.app")),
+            // Single bare Java process
+            make_app(102, "java", "java", None),
+            // Two Electron.app instances sharing com.github.Electron
+            make_app(201, "com.github.Electron", "Electron", Some("/tmp/Electron.app")),
+            make_app(202, "com.github.Electron", "Electron", Some("/tmp/Electron.app")),
+            // Single untitled Python process keeps base name
+            make_app(103, "python3.14", "python3.14", None),
+            // Normal .app bundles must NEVER be rewritten by window titles
+            make_app(301, "com.microsoft.VSCode", "Visual Studio Code", Some("/Applications/Visual Studio Code.app")),
+            make_app(302, "com.apple.Notes", "Notes", Some("/System/Applications/Notes.app")),
+            make_app(303, "com.apple.keychainaccess", "Keychain Access", Some("/System/Applications/Utilities/Keychain Access.app")),
+        ];
+
+        let titles = HashMap::from([
+            (101, "Local Python Fixture".to_string()),
+            (102, "Diagram Studio".to_string()),
+            (201, "Mail Workspace".to_string()),
+            (202, "Chat Workspace".to_string()),
+            (301, "README.md — repo".to_string()),
+            (302, "Shopping List".to_string()),
+            (303, "login".to_string()),
+        ]);
+
+        disambiguate_macos_apps(&mut apps, &titles);
+        let by_pid: HashMap<u32, &AppInfo> = apps.iter().map(|a| (a.pid, a)).collect();
+
+        // Single-instance generic runtimes take their window title while preserving app_id.
+        assert_eq!(by_pid[&101].name, "Local Python Fixture");
+        assert_eq!(by_pid[&101].app_id, "org.python.python");
+        assert_eq!(by_pid[&102].name, "Diagram Studio");
+        assert_eq!(by_pid[&102].app_id, "java");
+        assert_eq!(by_pid[&103].name, "python3.14");
+
+        // Multi-instance generic runtimes get distinct `#<pid>` app_ids and distinct window-title names.
+        assert_eq!(by_pid[&201].name, "Mail Workspace");
+        assert_eq!(by_pid[&201].app_id, "com.github.Electron#201");
+        assert_eq!(by_pid[&202].name, "Chat Workspace");
+        assert_eq!(by_pid[&202].app_id, "com.github.Electron#202");
+
+        // Normal `.app` bundles keep their exact bundle name & bundle ID.
+        assert_eq!(by_pid[&301].name, "Visual Studio Code");
+        assert_eq!(by_pid[&301].app_id, "com.microsoft.VSCode");
+        assert_eq!(by_pid[&302].name, "Notes");
+        assert_eq!(by_pid[&302].app_id, "com.apple.Notes");
+
+        // Blocked apps remain blocked.
+        assert!(blocked_app_info_reason(by_pid[&303]).is_some());
+
+        // Representative window title selection prefers on-screen standard windows, then floating panels.
+        let wins = vec![
+            WindowInfo {
+                window_id: 1,
+                pid: 400,
+                title: "Offscreen Doc".into(),
+                bounds: Rect { x: 0.0, y: 0.0, width: 900.0, height: 700.0 },
+                focused: false,
+                selectable: true,
+                minimized: true,
+                off_space: false,
+                on_screen: false,
+                layer: 0,
+            },
+            WindowInfo {
+                window_id: 2,
+                pid: 400,
+                title: "Floating Inspector".into(),
+                bounds: Rect { x: 50.0, y: 50.0, width: 260.0, height: 140.0 },
+                focused: false,
+                selectable: true,
+                minimized: false,
+                off_space: false,
+                on_screen: true,
+                layer: 3,
+            },
+        ];
+        assert_eq!(representative_window_title(&wins, 400).as_deref(), Some("Floating Inspector"));
     }
 }

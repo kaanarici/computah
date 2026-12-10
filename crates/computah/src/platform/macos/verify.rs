@@ -31,7 +31,8 @@ use super::fence::check_fence;
 use super::ffi::{
     AXUIElementCopyElementAtPosition, AXUIElementCreateApplication, AXUIElementCreateSystemWide, AXUIElementGetPid,
     AXUIElementPerformAction, AXUIElementSetAttributeValue, AXUIElementSetMessagingTimeout, CFEqual, CGPoint, CGSize,
-    CfRef, GetProcessForPID, K_AX_ERROR_SUCCESS, ProcessSerialNumber, kCFBooleanFalse, kCFBooleanTrue,
+    CfRef, GetProcessForPID, K_AX_ERROR_INVALID_UI_ELEMENT, K_AX_ERROR_SUCCESS, ProcessSerialNumber, kCFBooleanFalse,
+    kCFBooleanTrue,
 };
 use super::input::post_single_focus_click;
 use super::objc_rt::{AutoreleasePool, ensure_appkit_loaded, objc_class, objc_msgSend, objc_sel};
@@ -776,8 +777,12 @@ fn focus_element(el: &CfRef) -> Result<(), ActionEffect> {
     if let Some(attr) = cf_string("AXFocused") {
         check_fence()?;
         // SAFETY: Focuses `el` inside its own app without activating the app system-wide.
-        unsafe {
-            let _ = AXUIElementSetAttributeValue(el.as_ptr(), attr.as_ptr(), kCFBooleanTrue);
+        let rc = unsafe { AXUIElementSetAttributeValue(el.as_ptr(), attr.as_ptr(), kCFBooleanTrue) };
+        if rc == K_AX_ERROR_INVALID_UI_ELEMENT {
+            return Err(ActionEffect::refused(
+                RefusalCode::StaleElement,
+                "target element became invalid before AXFocused assignment (kAXErrorInvalidUIElement / AXError -25202)",
+            ));
         }
     }
     Ok(())

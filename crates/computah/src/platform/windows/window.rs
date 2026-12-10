@@ -1,26 +1,37 @@
 use std::ffi::c_void;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Once;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, FindWindowExW, GA_ROOT, GUITHREADINFO, GW_OWNER, GetAncestor, GetClassNameW,
-    GetForegroundWindow, GetGUIThreadInfo, GetWindow, GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow,
-    IsIconic, IsWindowVisible, SW_HIDE, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, WindowFromPoint,
+    BringWindowToTop, EnumWindows, FindWindowExW, GA_ROOT, GUITHREADINFO, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
+    GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, SW_HIDE, SW_RESTORE, SW_SHOWMINNOACTIVE,
+    SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow,
+    ShowWindowAsync, WindowFromPoint,
 };
-use windows::core::{BOOL, w};
+use windows::core::{BOOL, HRESULT, w};
 
 use crate::driver::{ActionContext, DriverError};
 use crate::lease::WINDOW_MOVED_TOLERANCE_PT;
-use crate::protocol::{DeliveryMode, Rect, WindowOperation};
+use crate::protocol::{DeliveryMode, Rect, WindowInfo, WindowOperation};
 use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode};
+
+use super::logic::{self, WindowCandidate};
 
 #[link(name = "user32")]
 unsafe extern "system" {
     fn SetProcessDpiAwarenessContext(context: *mut c_void) -> BOOL;
     fn SetThreadDpiAwarenessContext(context: *mut c_void) -> *mut c_void;
+    fn GetWindowDisplayAffinity(hwnd: HWND, affinity: *mut u32) -> BOOL;
+}
+
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmGetWindowAttribute(hwnd: HWND, attribute: u32, value: *mut u32, size: u32) -> HRESULT;
 }
 
 // UIA bounds, virtual screen coordinates and capture must all use physical pixels.
@@ -60,13 +71,135 @@ pub(super) fn owned_by(hwnd: HWND, pid: u32) -> bool {
     thread != 0 && pid != 0 && owner == pid
 }
 
+/// Read the Win32 class name of `hwnd` into a UTF-8 `String` (empty on failure).
+pub(super) fn class_name(hwnd: HWND) -> String {
+    let mut cls = [0u16; 128];
+    // SAFETY: Read-only Win32 class query into stack buffer.
+    let len = unsafe { GetClassNameW(hwnd, &mut cls) } as usize;
+    if len == 0 { String::new() } else { String::from_utf16_lossy(&cls[..len]) }
+}
+
+/// Read `(GWL_STYLE, GWL_EXSTYLE)` for `hwnd`.
+pub(super) fn window_styles(hwnd: HWND) -> (u32, u32) {
+    // SAFETY: Read-only style queries on a Win32 HWND.
+    unsafe { (GetWindowLongW(hwnd, GWL_STYLE) as u32, GetWindowLongW(hwnd, GWL_EXSTYLE) as u32) }
+}
+
+/// True when DWM reports `hwnd` as cloaked (hidden UWP/virtual-desktop window).
+pub(super) fn is_cloaked(hwnd: HWND) -> bool {
+    const DWMWA_CLOAKED: u32 = 14;
+    let mut cloaked = 0u32;
+    // SAFETY: DWMWA_CLOAKED writes one DWORD to the writable stack buffer.
+    let result = unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked, size_of::<u32>() as u32) };
+    result.is_ok() && cloaked != 0
+}
+
+/// True when `hwnd` has capture-exclusion / content-protection affinity (`WDA_MONITOR` or
+/// `WDA_EXCLUDEFROMCAPTURE`) or the query fails (fail closed).
+pub(super) fn display_affinity_protected(hwnd: HWND) -> bool {
+    let mut affinity = 0u32;
+    // SAFETY: Read-only display affinity query writing one DWORD into stack storage.
+    let ok = unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) };
+    !ok.as_bool() || affinity != 0
+}
+
 /// True for Chromium / Edge / Electron top-level windows (`Chrome_WidgetWin_*`) whose renderer
 /// UIA document tree initializes lazily on the first UIA client probe.
 pub(super) fn is_chromium_window(hwnd: HWND) -> bool {
-    let mut cls = [0u16; 64];
-    // SAFETY: Read-only Win32 class query into stack buffer.
-    let len = unsafe { GetClassNameW(hwnd, &mut cls) } as usize;
-    len > 0 && String::from_utf16_lossy(&cls[..len]).starts_with("Chrome_WidgetWin_")
+    class_name(hwnd).starts_with("Chrome_WidgetWin_")
+}
+
+/// Locate a same-PID `Chrome_RenderWidgetHostHWND` child inside a Chromium/Electron/CEF/WebView2
+/// top-level window so accessibility wake probes can reach the renderer directly.
+pub(super) fn find_chromium_render_child(hwnd: HWND, pid: u32) -> Option<HWND> {
+    // SAFETY: Read-only direct child window lookup on the verified HWND.
+    let child = unsafe { FindWindowExW(Some(hwnd), None, w!("Chrome_RenderWidgetHostHWND"), None) }.ok()?;
+    if child.0.is_null() {
+        return None;
+    }
+    let core_pid = uwp_core_window_pid(hwnd);
+    // SAFETY: Read-only root-ancestor check on the discovered child HWND.
+    if owned_by_frame_or_core(child, pid, core_pid) && unsafe { GetAncestor(child, GA_ROOT) == hwnd } {
+        Some(child)
+    } else {
+        None
+    }
+}
+
+/// True when `hwnd` is a Chromium/Electron window or hosts a same-PID Chromium renderer child.
+pub(super) fn is_chromium_or_webview_window(hwnd: HWND, pid: u32) -> bool {
+    is_chromium_window(hwnd) || find_chromium_render_child(hwnd, pid).is_some()
+}
+
+/// True when `hwnd` has a same-PID `GW_OWNER` window that is currently disabled (canonical Win32
+/// modal dialog state).
+pub(super) fn owner_is_disabled(hwnd: HWND, pid: u32) -> bool {
+    // SAFETY: Read-only owner and enabled-state queries on the verified HWND.
+    unsafe {
+        let Ok(owner) = GetWindow(hwnd, GW_OWNER) else { return false };
+        !owner.0.is_null() && owned_by(owner, pid) && !IsWindowEnabled(owner).as_bool()
+    }
+}
+
+/// Build a classified `WindowCandidate` for default observation / foreground selection.
+pub(super) fn window_candidate(win: &WindowInfo, pid: u32, z_index: usize) -> Option<WindowCandidate> {
+    let hwnd = verified_hwnd(win.window_id, pid).ok()?;
+    let cls = class_name(hwnd);
+    let (style, ex_style) = window_styles(hwnd);
+    // SAFETY: Read-only enabled-state query on the verified HWND.
+    let enabled = unsafe { IsWindowEnabled(hwnd).as_bool() };
+    let owner_disabled = win.layer != 0 && owner_is_disabled(hwnd, pid);
+    let (is_dialog_like, is_noise_strip) = logic::classify_window_style(logic::WindowStyleInfo {
+        layer: win.layer,
+        title: &win.title,
+        class_name: &cls,
+        style,
+        ex_style,
+        bounds: win.bounds,
+        focused: win.focused,
+        owner_disabled,
+    });
+    Some(WindowCandidate {
+        window_id: win.window_id,
+        layer: win.layer,
+        selectable: win.selectable,
+        focused: win.focused,
+        enabled,
+        owner_disabled,
+        is_dialog_like,
+        is_noise_strip,
+        z_index,
+    })
+}
+
+/// Enumerate visible top-level `ComboLBox` dropdown windows belonging to `pid` (or `hwnd`'s UWP
+/// core PID) so `SelectOption` can find classic Win32 / wxPython combobox list items.
+pub(super) fn find_same_pid_combo_lbox(hwnd: HWND, pid: u32) -> Vec<HWND> {
+    struct Ctx {
+        pid: u32,
+        core_pid: Option<u32>,
+        out: Vec<HWND>,
+    }
+    extern "system" fn enum_proc(candidate: HWND, lparam: LPARAM) -> BOOL {
+        catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: `lparam` points to stack-owned `Ctx` alive for the duration of `EnumWindows`.
+            let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
+            // SAFETY: Read-only visibility and ownership queries on the enumerated HWND.
+            if unsafe { IsWindowVisible(candidate).as_bool() }
+                && !is_cloaked(candidate)
+                && owned_by_frame_or_core(candidate, ctx.pid, ctx.core_pid)
+                && class_name(candidate).eq_ignore_ascii_case("ComboLBox")
+            {
+                ctx.out.push(candidate);
+            }
+            BOOL(1)
+        }))
+        .unwrap_or(BOOL(0))
+    }
+    let mut ctx = Ctx { pid, core_pid: uwp_core_window_pid(hwnd), out: Vec::new() };
+    // SAFETY: Synchronous `EnumWindows` invoking `enum_proc` with stack-pinned `&mut ctx`.
+    let _ok = unsafe { EnumWindows(Some(enum_proc), LPARAM((&raw mut ctx) as isize)) };
+    ctx.out
 }
 
 /// For UWP / WinUI apps hosted inside `ApplicationFrameHost.exe` (`ApplicationFrameWindow`),
@@ -98,7 +231,7 @@ pub(super) fn pid_matches(observed_pid: u32, frame_pid: u32, core_pid: Option<u3
     observed_pid != 0 && (observed_pid == frame_pid || core_pid == Some(observed_pid))
 }
 
-fn owned_by_frame_or_core(hwnd: HWND, frame_pid: u32, core_pid: Option<u32>) -> bool {
+pub(super) fn owned_by_frame_or_core(hwnd: HWND, frame_pid: u32, core_pid: Option<u32>) -> bool {
     owned_by(hwnd, frame_pid) || core_pid.is_some_and(|cp| owned_by(hwnd, cp))
 }
 

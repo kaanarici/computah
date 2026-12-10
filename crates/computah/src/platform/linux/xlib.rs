@@ -414,6 +414,7 @@ x_api!(XCompositeApi from "libXcomposite.so.1" {
     query_extension = "XCompositeQueryExtension": fn(*mut XDisplay, *mut c_int, *mut c_int) -> c_int;
     query_version = "XCompositeQueryVersion": fn(*mut XDisplay, *mut c_int, *mut c_int) -> c_int;
     redirect_window = "XCompositeRedirectWindow": fn(*mut XDisplay, Window, c_int);
+    unredirect_window = "XCompositeUnredirectWindow": fn(*mut XDisplay, Window, c_int);
     name_window_pixmap = "XCompositeNameWindowPixmap": fn(*mut XDisplay, Window) -> XId;
 });
 

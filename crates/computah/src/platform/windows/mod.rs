@@ -7,6 +7,7 @@ mod clipboard;
 mod contract;
 mod desktop;
 mod input;
+mod logic;
 mod runtime_id;
 mod surface;
 mod uia;
@@ -15,7 +16,6 @@ mod window;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread::{self, JoinHandle};
@@ -381,11 +381,6 @@ unsafe extern "system" {
     fn RtlGetVersion(version: *mut OsVersion) -> i32;
 }
 
-#[link(name = "dwmapi")]
-unsafe extern "system" {
-    fn DwmGetWindowAttribute(hwnd: HWND, attribute: u32, value: *mut u32, size: u32) -> HRESULT;
-}
-
 #[link(name = "shcore")]
 unsafe extern "system" {
     fn GetDpiForMonitor(hmonitor: HMONITOR, dpi_type: u32, dpi_x: *mut u32, dpi_y: *mut u32) -> HRESULT;
@@ -402,14 +397,6 @@ fn os_version() -> Option<OsVersion> {
     };
     // SAFETY: The stack output uses the OSVERSIONINFOW C layout and declares its size.
     (unsafe { RtlGetVersion(&mut version) } == 0).then_some(version)
-}
-
-fn is_cloaked(hwnd: HWND) -> bool {
-    const DWMWA_CLOAKED: u32 = 14;
-    let mut cloaked = 0;
-    // SAFETY: DWMWA_CLOAKED writes one DWORD to the writable buffer.
-    let result = unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked, size_of::<u32>() as u32) };
-    result.is_ok() && cloaked != 0
 }
 
 fn query_process_identity(pid: u32) -> Option<(String, u64)> {
@@ -480,54 +467,7 @@ impl SurfaceDriver for WindowsDriver {
 
     fn list_apps(&self) -> Result<Vec<AppInfo>, DriverError> {
         let windows = self.list_windows(None)?;
-        let mut by_key: HashMap<(u32, Option<String>), AppInfo> = HashMap::new();
-        for win in windows {
-            let identity = query_process_identity(win.pid);
-            let exe_stem = identity
-                .as_ref()
-                .and_then(|(path, _)| Path::new(path).file_stem())
-                .and_then(|n| n.to_str())
-                .map(ToString::to_string);
-            // UWP / WinUI apps share a single `ApplicationFrameHost.exe` process; expose each
-            // titled window under its own display name while keeping the host PID/identity intact.
-            let uwp_title = exe_stem
-                .as_deref()
-                .filter(|s| s.eq_ignore_ascii_case("ApplicationFrameHost"))
-                .and_then(|_| (!win.title.is_empty()).then(|| win.title.clone()));
-            let key = (win.pid, uwp_title.clone());
-            let entry = by_key.entry(key).or_insert_with(|| {
-                let code_identity = identity.as_ref().map(|(path, creation)| format!("{path}@{creation}"));
-                let exe_path = identity.map(|(path, _)| path);
-                let exe_file = exe_path
-                    .as_deref()
-                    .and_then(|p| Path::new(p).file_name())
-                    .and_then(|n| n.to_str())
-                    .map(ToString::to_string);
-                let app_id = if let Some(ref title) = uwp_title {
-                    format!("uwp:{}", title.to_ascii_lowercase().replace(' ', "-"))
-                } else {
-                    exe_file.unwrap_or_else(|| format!("pid-{}", win.pid))
-                };
-                let name = uwp_title
-                    .or_else(|| exe_stem.filter(|s| !s.is_empty()))
-                    .or_else(|| (!win.title.is_empty()).then(|| win.title.clone()))
-                    .unwrap_or_else(|| format!("process-{}", win.pid));
-                AppInfo {
-                    app_id,
-                    name,
-                    pid: win.pid,
-                    bundle_path: exe_path,
-                    code_identity,
-                    active: win.focused,
-                    hidden: win.minimized,
-                }
-            });
-            entry.active |= win.focused;
-            entry.hidden &= win.minimized;
-        }
-        let mut apps: Vec<AppInfo> = by_key.into_values().collect();
-        apps.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(apps)
+        Ok(logic::build_windows_apps(&windows, query_process_identity))
     }
 
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, DriverError> {
@@ -604,7 +544,7 @@ impl SurfaceDriver for WindowsDriver {
             let ctx = unsafe { &mut *(lparam.0 as *mut EnumCtx) };
             // SAFETY: Pure Win32 window queries on enumerated HWND.
             unsafe {
-                if !IsWindowVisible(hwnd).as_bool() || is_cloaked(hwnd) {
+                if !IsWindowVisible(hwnd).as_bool() || window::is_cloaked(hwnd) {
                     return BOOL(1);
                 }
                 let mut pid: u32 = 0;
@@ -625,6 +565,9 @@ impl SurfaceDriver for WindowsDriver {
                 let minimized = IsIconic(hwnd).as_bool();
                 let raw_hwnd = hwnd.0 as isize;
                 let owned = GetWindow(hwnd, GW_OWNER).is_ok();
+                if logic::is_tiny_ghost_window(owned, &title, bounds) {
+                    return BOOL(1);
+                }
                 ctx.out.push(WindowInfo {
                     window_id: hwnd.0 as usize as u64,
                     pid,
@@ -671,11 +614,7 @@ impl SurfaceDriver for WindowsDriver {
         if std::time::Instant::now() >= deadline {
             return Err(DriverError::new(format!("launch deadline already elapsed before starting {bundle_id}")));
         }
-        let cmdline = if bundle_id.contains('!') {
-            format!("explorer.exe shell:AppsFolder\\{bundle_id}")
-        } else {
-            bundle_id.to_string()
-        };
+        let cmdline = logic::windows_launch_command(bundle_id);
         let mut wide: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
         let si = STARTUPINFOW {
             cb: u32::try_from(std::mem::size_of::<STARTUPINFOW>()).unwrap_or(0),
@@ -815,11 +754,33 @@ impl SurfaceDriver for WindowsDriver {
         }
         if ctx.delivery_mode == DeliveryMode::Background {
             match ctx.kind {
-                ActionKind::Paste { .. } | ActionKind::TypeText { .. } => {
+                ActionKind::Paste { .. } => {
                     return Err(DriverError::refused(
                         RefusalCode::UnsupportedPlatform,
-                        "Windows text entry is foreground-only",
+                        "Windows paste is foreground-only",
                     ));
+                }
+                ActionKind::TypeText { .. } => {
+                    let cached = ctx.resolved_element.and_then(|summary| {
+                        self.element_metas.lock().ok().and_then(|metas| {
+                            metas
+                                .get(&ctx.snapshot.snapshot_id)
+                                .and_then(|snap| snap.elements.get(&summary.element_id))
+                                .cloned()
+                        })
+                    });
+                    let has_target = ctx.resolved_element.is_some();
+                    let is_password = ctx.resolved_element.is_some_and(|e| e.secure)
+                        || cached.as_ref().is_some_and(|c| c.is_password);
+                    let supports_value = cached.as_ref().is_some_and(|c| c.supports_value);
+                    if let Err(code) = logic::background_type_text_eligibility(has_target, is_password, supports_value)
+                    {
+                        let msg = match code {
+                            RefusalCode::PasswordField => "refusing background type_text on a password control",
+                            _ => "target exposes no writable UIA ValuePattern for background type_text; request foreground mode",
+                        };
+                        return Err(DriverError::refused(code, msg));
+                    }
                 }
                 ActionKind::PressKey { .. }
                 | ActionKind::Drag { .. }
@@ -911,12 +872,11 @@ impl SurfaceDriver for WindowsDriver {
         let target_hwnd = match window_id {
             Some(wid) => window::verified_hwnd(wid, pid).ok(),
             None => self.list_windows(Some(pid)).ok().and_then(|windows| {
-                let best = windows
-                    .iter()
-                    .filter(|w| w.layer == 0)
-                    .max_by_key(|w| (w.selectable, w.focused))
-                    .or_else(|| windows.first())?;
-                window::verified_hwnd(best.window_id, pid).ok()
+                let candidates: Vec<_> =
+                    windows.iter().enumerate().filter_map(|(z, w)| window::window_candidate(w, pid, z)).collect();
+                let best_wid = logic::select_default_window(&candidates, ObserveSurface::Window)
+                    .or_else(|| windows.first().map(|w| w.window_id))?;
+                window::verified_hwnd(best_wid, pid).ok()
             }),
         };
         let Some(hwnd) = target_hwnd else {
@@ -1056,7 +1016,7 @@ impl WindowsDriver {
         let uia = &uia;
 
         let dispatch = |op: UiaOp<'_>, element_id: u32| -> Result<ActionEffect, ActionEffect> {
-            let element = uia::resolve_target(uia, hwnd, pid, primary.as_ref())?;
+            let element = uia::resolve_target(uia, hwnd, pid, primary.as_ref(), ctx.delivery_mode)?;
             let root = uia::WindowRoot::new(uia, hwnd, pid)?;
             Ok(uia::dispatch(&root, &element, element_id, op, ctx.delivery_mode, ctx.fence))
         };
@@ -1079,13 +1039,35 @@ impl WindowsDriver {
                 );
             }
             ActionKind::SetValue { target, value } => return dispatch(UiaOp::SetValue(value), target.element_id),
+            ActionKind::TypeText { text, .. } if ctx.delivery_mode == DeliveryMode::Background => {
+                let is_password = ctx.resolved_element.is_some_and(|e| e.secure)
+                    || primary.as_ref().is_some_and(|p| p.is_password);
+                let supports_value = primary.as_ref().is_some_and(|p| p.supports_value);
+                if let Err(code) = logic::background_type_text_eligibility(
+                    ctx.resolved_element.is_some(),
+                    is_password,
+                    supports_value,
+                ) {
+                    return Err(ActionEffect::refused(
+                        code,
+                        "target exposes no writable non-password UIA ValuePattern for background type_text",
+                    ));
+                }
+                let Some(target) = ctx.resolved_element else {
+                    return Err(ActionEffect::refused(
+                        RefusalCode::BackgroundUnavailable,
+                        "background type_text requires a pinned target control",
+                    ));
+                };
+                return dispatch(UiaOp::BackgroundTypeValue(text), target.element_id);
+            }
             ActionKind::SelectOption { target, value } => {
-                if primary.as_ref().is_some_and(|p| p.supports_value) {
-                    return dispatch(UiaOp::SetValue(value), target.element_id);
+                if primary.as_ref().is_some_and(|p| p.supports_value || p.supports_expand || p.is_combo_box()) {
+                    return dispatch(UiaOp::SelectOption(value), target.element_id);
                 }
                 return Err(ActionEffect::refused(
                     RefusalCode::BackgroundUnavailable,
-                    "target exposes no UIA ValuePattern for select_option; click to open options and pick directly",
+                    "target exposes neither UIA ExpandCollapsePattern nor writable ValuePattern for select_option",
                 ));
             }
             ActionKind::SecondaryAction { target, action_name } => match action_name.as_str() {
@@ -1137,7 +1119,7 @@ impl WindowsDriver {
             planned = plan(&meta);
         }
         let resolve = |cached: Option<&CachedWinElement>| {
-            cached.map(|el| uia::resolve_target(uia, hwnd, pid, Some(el))).transpose()
+            cached.map(|el| uia::resolve_target(uia, hwnd, pid, Some(el), ctx.delivery_mode)).transpose()
         };
         match planned {
             WindowsDispatchPlan::Refuse { code, reason } => Err(ActionEffect::refused(code, reason)),

@@ -76,6 +76,8 @@ pub(crate) struct ClientWindow {
     pub geometry: Geometry,
     pub minimized: bool,
     pub focused: bool,
+    pub transient_for: Option<u64>,
+    pub modal: bool,
 }
 
 /// A window we composite-redirected ourselves: backing-pixmap size and whether repaint has been proven.
@@ -95,6 +97,7 @@ struct Atoms {
     wm_state: Atom,
     net_state: Atom,
     net_hidden: Atom,
+    net_modal: Atom,
     active: Atom,
     wm_check: Atom,
     frame_extents: Atom,
@@ -170,6 +173,29 @@ impl Drop for PixmapGuard<'_> {
     }
 }
 
+/// Owns a temporary `XCompositeRedirectWindow(..., Automatic)` for an ephemeral overlay window
+/// (tooltip/popover/dialog on uncomposited WMs) and unredirects it safely on drop.
+pub(crate) struct TempOverlayRedirectGuard<'a> {
+    conn: &'a XConn,
+    window: Window,
+    should_unredirect: bool,
+}
+
+impl Drop for TempOverlayRedirectGuard<'_> {
+    fn drop(&mut self) {
+        if self.should_unredirect
+            && !self.conn.is_dead()
+            && let Some(comp) = self.conn.libs.composite.as_ref().filter(|_| self.conn.composite)
+        {
+            let _ = self.conn.trapped(|| {
+                // SAFETY: `window` was temporarily redirected by this guard on this live Display;
+                // BadWindow/BadAccess if the popup already unmapped is trapped cleanly.
+                unsafe { (comp.unredirect_window)(self.conn.d(), self.window, COMPOSITE_REDIRECT_AUTOMATIC) };
+            });
+        }
+    }
+}
+
 /// Owns an `XImage` and destroys it through its own `destroy_image` hook on drop.
 struct ImageGuard(NonNull<XImage>);
 
@@ -234,6 +260,7 @@ impl XConn {
             wm_state: conn.intern("WM_STATE"),
             net_state: conn.intern("_NET_WM_STATE"),
             net_hidden: conn.intern("_NET_WM_STATE_HIDDEN"),
+            net_modal: conn.intern("_NET_WM_STATE_MODAL"),
             active: conn.intern("_NET_ACTIVE_WINDOW"),
             wm_check: conn.intern("_NET_SUPPORTING_WM_CHECK"),
             frame_extents: conn.intern("_NET_FRAME_EXTENTS"),
@@ -708,6 +735,39 @@ impl XConn {
         self.longs(w, XA_WM_TRANSIENT_FOR, XA_WINDOW).first().copied().filter(|t| *t != 0)
     }
 
+    pub(crate) fn is_modal(&self, w: u64) -> bool {
+        self.longs(w, self.atoms.net_state, XA_ATOM).contains(&self.atoms.net_modal)
+    }
+
+    /// True when `client_xid` is a same-PID managed modal or `WM_TRANSIENT_FOR` dialog associated
+    /// with `base_w` (following transient chains up to 4 hops, including ICCCM group-transient
+    /// modal dialogs whose `WM_TRANSIENT_FOR` points to the root window).
+    fn is_same_pid_transient_dialog(&self, client_xid: u64, base_w: u64, base_top: u64, pid: u32) -> bool {
+        if client_xid == base_w || self.window_pid(client_xid) != Some(pid) {
+            return false;
+        }
+        if self.is_modal(client_xid) {
+            return true;
+        }
+        let mut cur = client_xid;
+        for _ in 0..4 {
+            let Some(owner) = self.transient_for(cur) else {
+                return false;
+            };
+            if owner == base_w || owner == base_top {
+                return true;
+            }
+            if owner == self.root {
+                return self.is_modal(client_xid);
+            }
+            if owner == cur || self.window_pid(owner) != Some(pid) {
+                return false;
+            }
+            cur = owner;
+        }
+        false
+    }
+
     pub(crate) fn minimized(&self, w: u64) -> bool {
         self.longs(w, self.atoms.wm_state, self.atoms.wm_state).first() == Some(&ICONIC_STATE)
             || self.longs(w, self.atoms.net_state, XA_ATOM).contains(&self.atoms.net_hidden)
@@ -808,6 +868,8 @@ impl XConn {
                     geometry,
                     minimized: self.minimized(xid),
                     focused: focus_top.is_some() && self.top_level(xid) == focus_top,
+                    transient_for: self.transient_for(xid),
+                    modal: self.is_modal(xid),
                 })
             })
             .collect();
@@ -842,8 +904,9 @@ impl XConn {
         )
     }
 
-    /// Viewable InputOutput `override_redirect` popups (tooltips, dropdowns, context menus) owned
-    /// by `pid`, stacked above `w`'s top-level in back-to-front painter's order, intersecting `rect`.
+    /// Viewable InputOutput overlays owned by `pid` stacked above `w`'s top-level in back-to-front
+    /// painter's order that intersect `rect`: includes both `override_redirect` popups (tooltips,
+    /// dropdowns, context menus) and same-PID managed `WM_TRANSIENT_FOR` / modal dialogs.
     pub(crate) fn same_pid_overlays(&self, w: u64, pid: u32, rect: Rect) -> Vec<(u64, Rect)> {
         let Some(top) = self.top_level(w) else {
             return Vec::new();
@@ -854,25 +917,41 @@ impl XConn {
         let Some(idx) = stack.iter().position(|c| *c == top) else {
             return Vec::new();
         };
+        let mut managed_by_top: HashMap<Window, Window> = HashMap::new();
+        for client_xid in self.client_ids() {
+            if self.is_same_pid_transient_dialog(client_xid, w, top, pid)
+                && let Some(client_top) = self.top_level(client_xid)
+            {
+                managed_by_top.insert(client_top, client_xid);
+            }
+        }
         stack
             .get(idx + 1..)
             .unwrap_or_default()
             .iter()
             .filter_map(|&c| {
                 let a = self.attributes(c)?;
-                if a.map_state != IS_VIEWABLE || a.class != INPUT_OUTPUT || a.override_redirect == 0 {
+                if a.map_state != IS_VIEWABLE || a.class != INPUT_OUTPUT {
                     return None;
                 }
-                if a.width <= 0 || a.height <= 0 || self.window_pid(c) != Some(pid) {
+                if a.override_redirect != 0 {
+                    if a.width <= 0 || a.height <= 0 || self.window_pid(c) != Some(pid) {
+                        return None;
+                    }
+                    let bounds = Rect {
+                        x: f64::from(a.x),
+                        y: f64::from(a.y),
+                        width: f64::from(a.width),
+                        height: f64::from(a.height),
+                    };
+                    return bounds.intersects(&rect).then_some((c, bounds));
+                }
+                let &client_xid = managed_by_top.get(&c)?;
+                let geo = self.geometry(client_xid)?;
+                if !geo.viewable || geo.input_only || geo.bounds.width <= 0.0 || geo.bounds.height <= 0.0 {
                     return None;
                 }
-                let bounds = Rect {
-                    x: f64::from(a.x),
-                    y: f64::from(a.y),
-                    width: f64::from(a.width),
-                    height: f64::from(a.height),
-                };
-                bounds.intersects(&rect).then_some((c, bounds))
+                geo.bounds.intersects(&rect).then_some((client_xid, geo.bounds))
             })
             .collect()
     }
@@ -889,8 +968,9 @@ impl XConn {
             .all(|a| a.map_state != IS_VIEWABLE || a.class != INPUT_OUTPUT || a.override_redirect != 0)
     }
 
-    /// Hit-test: the root child receiving pointer input at `(x, y)` is `w`'s top-level, or an
-    /// override-redirect popup (menu, tooltip) owned by the same `pid`.
+    /// Hit-test: the root child receiving pointer input at `(x, y)` is `w`'s top-level, a same-PID
+    /// `override_redirect` popup (menu, tooltip), or a same-PID managed `WM_TRANSIENT_FOR`/modal
+    /// dialog stacked above `w`.
     pub(crate) fn point_hits(&self, w: u64, pid: u32, x: i32, y: i32) -> bool {
         if self.is_dead() {
             return false;
@@ -903,8 +983,20 @@ impl XConn {
         if self.io_failed() || ok == 0 || child == 0 {
             return false;
         }
-        self.top_level(w) == Some(child)
-            || (self.attributes(child).is_some_and(|a| a.override_redirect != 0) && self.window_pid(child) == Some(pid))
+        let Some(top) = self.top_level(w) else {
+            return false;
+        };
+        if top == child {
+            return true;
+        }
+        if self.attributes(child).is_some_and(|a| a.override_redirect != 0) && self.window_pid(child) == Some(pid) {
+            return true;
+        }
+        self.client_ids().into_iter().any(|client_xid| {
+            self.top_level(client_xid) == Some(child)
+                && self.is_same_pid_transient_dialog(client_xid, w, top, pid)
+                && self.geometry(client_xid).is_some_and(|g| g.viewable && !g.input_only)
+        })
     }
 
     fn client_message(&self, w: Window, message_type: Atom, data: [c_long; 5]) -> bool {
@@ -1787,6 +1879,22 @@ impl XConn {
         });
         self.refresh_redirects();
         self.wait_for_damage(w, damage, Some(Duration::ZERO), attrs.width, attrs.height, timeout)
+    }
+
+    /// Temporarily redirect an overlay window (`XCompositeRedirectWindow(..., RedirectAutomatic)`)
+    /// so `window_pixmap` succeeds even on uncomposited WMs (e.g. `xfwm4 --compositor=off`).
+    /// Unredirects cleanly on drop when this connection did not already track a redirect for `w`.
+    pub(crate) fn redirect_overlay_temp(&self, w: u64) -> Option<TempOverlayRedirectGuard<'_>> {
+        if self.is_dead() {
+            return None;
+        }
+        let comp = self.libs.composite.as_ref().filter(|_| self.composite)?;
+        let should_unredirect = !self.redirected.contains_key(&w);
+        let ok = self.trapped(|| {
+            // SAFETY: live Display; BadWindow/BadAccess are trapped.
+            unsafe { (comp.redirect_window)(self.d(), w, COMPOSITE_REDIRECT_AUTOMATIC) };
+        });
+        ok.then_some(TempOverlayRedirectGuard { conn: self, window: w, should_unredirect })
     }
 
     /// Name the composite backing pixmap of `w` (fails with BadMatch when `w` is not redirected).

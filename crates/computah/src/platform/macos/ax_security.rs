@@ -4,6 +4,7 @@
 
 #![allow(unsafe_code, reason = "isolated macOS Accessibility security hit-test and CFTypeID FFI")]
 
+use std::collections::{HashMap, VecDeque};
 use std::ptr;
 use std::sync::OnceLock;
 use std::thread;
@@ -14,26 +15,33 @@ use crate::policy::{
     blocked_menu_item_reason_in_mode, is_apple_menu_label, is_menu_role, is_password_node, is_sensitive_field_label,
     is_text_input_role,
 };
-use crate::protocol::DeliveryMode;
+use crate::protocol::{DeliveryMode, Rect};
 use crate::receipt::{ActionEffect, RefusalCode};
 
-use super::ax::{attached_sheet_window_ids, element_window_id};
+use super::ax::{attached_sheet_window_ids, element_window_id, find_ax_window};
 use super::ax_filters::{
     apply_deadline_timeout, ax_element_pid_checked, batch_i64_checked, batch_optional_label_checked,
-    batch_string_checked, batch_subrole_checked, copy_ax_raw, is_attr_settable,
+    batch_string_checked, batch_subrole_checked, copy_ax_element_array_paged, copy_ax_raw, is_attr_settable,
+    read_element_bounds,
 };
-use super::capture::query_above_window_records;
-use super::cf_helpers::{ax_window_id, cf_array_from_refs, cf_string, cf_string_to_rust};
+use super::capture::{find_nonnegative_layer_window_by_id, query_above_window_records};
+use super::cf_helpers::{
+    ax_window_id, cf_array_from_refs, cf_string, cf_string_to_rust, query_session_security,
+};
 use super::fence::check_fence;
 use super::ffi::{
     AXUIElementCopyAttributeValue, AXUIElementCopyElementAtPosition, AXUIElementCopyMultipleAttributeValues,
-    AXUIElementCreateApplication, AXUIElementGetTypeID, AXUIElementRef, AXUIElementSetMessagingTimeout, CFGetTypeID,
-    CFTypeRef, CfRef, K_AX_ERROR_CANNOT_COMPLETE, K_AX_ERROR_INVALID_UI_ELEMENT, K_AX_ERROR_NO_VALUE,
-    K_AX_ERROR_SUCCESS,
+    AXUIElementCreateApplication, AXUIElementGetTypeID, AXUIElementRef, AXUIElementSetMessagingTimeout, CFArrayGetCount,
+    CFArrayGetTypeID, CFArrayGetValueAtIndex, CFEqual, CFGetTypeID, CFHash, CFTypeRef, CfRef,
+    K_AX_ERROR_ATTRIBUTE_UNSUPPORTED, K_AX_ERROR_CANNOT_COMPLETE, K_AX_ERROR_INVALID_UI_ELEMENT,
+    K_AX_ERROR_NOT_IMPLEMENTED, K_AX_ERROR_NO_VALUE, K_AX_ERROR_SUCCESS,
 };
 
 const HIT_PARENT_TIMEOUT_SECS: f32 = 0.35;
 const MAX_HIT_PARENT_HOPS: usize = 24;
+const MAX_REBIND_PARENT_HOPS: usize = 12;
+const MAX_REBIND_WINDOW_NODES: usize = 600;
+const MAX_FALLBACK_SCAN_NODES: usize = 256;
 
 fn build_static_attr_array(names: &[&str]) -> Option<CfRef> {
     let mut owned = Vec::with_capacity(names.len());
@@ -213,15 +221,28 @@ impl PointProbeError {
     }
 }
 
+fn should_retry_point_probe(err: &PointProbeError) -> bool {
+    match err {
+        PointProbeError::Ax(_, K_AX_ERROR_CANNOT_COMPLETE) => true,
+        // If `AXUIElementCopyElementAtPosition` succeeded (`stage != "hit-test"`) and the dynamic
+        // DOM/Electron/GTK node was replaced mid-probe (`-25202`), redo the entire probe once from
+        // scratch under the single recovery budget. An invalid `app_el` at `"hit-test"` still
+        // fails closed immediately without retry.
+        PointProbeError::Ax(stage, K_AX_ERROR_INVALID_UI_ELEMENT) => *stage != "hit-test",
+        _ => false,
+    }
+}
+
 fn verify_point_with_recovery(
     mut probe: impl FnMut(Instant) -> Result<PointProbe, PointProbeError>,
     before_retry: impl FnOnce() -> Result<(), ActionEffect>,
 ) -> Result<(), ActionEffect> {
     let start = Instant::now();
     match probe(start + POINT_PROBE_BUDGET) {
-        Err(PointProbeError::Ax(_, K_AX_ERROR_CANNOT_COMPLETE)) if Instant::now() < start + POINT_RECOVERY_BUDGET => {
-            // A busy app can interrupt a read before any input is sent. Redo the entire probe
-            // under one hard budget so a refreshed hit is never combined with old ancestors.
+        Err(ref err) if should_retry_point_probe(err) && Instant::now() < start + POINT_RECOVERY_BUDGET => {
+            // A busy or dynamically re-rendering app can interrupt a read before any input is sent.
+            // Redo the entire probe under one hard budget so a refreshed hit is never combined with
+            // old ancestors.
             before_retry()?;
             match probe(start + POINT_RECOVERY_BUDGET) {
                 Ok(PointProbe::Verified) => Ok(()),
@@ -236,8 +257,164 @@ fn verify_point_with_recovery(
     }
 }
 
+/// Strict checked `AXChildren` read for exhaustive fallback security scans:
+/// - `NoValue` / `AttributeUnsupported` / `NotImplemented` => leaf node (`Ok(Vec::new())`)
+/// - Any transport/invalid-element error (`-25204`, `-25202`, etc.) => `Err(code)` (fail-closed)
+fn copy_ax_children_strict(el: AXUIElementRef, deadline: Instant) -> Result<Vec<CfRef>, i32> {
+    let timeout = call_timeout(deadline).ok_or(K_AX_ERROR_CANNOT_COMPLETE)?;
+    // SAFETY: `el` is a live AXUIElementRef.
+    unsafe {
+        let _ = AXUIElementSetMessagingTimeout(el, timeout);
+    }
+    let cf_attr = cf_string("AXChildren").ok_or(K_AX_ERROR_CANNOT_COMPLETE)?;
+    let mut out: CFTypeRef = ptr::null();
+    // SAFETY: `el` and `cf_attr` are valid live CF objects.
+    let rc = unsafe { AXUIElementCopyAttributeValue(el, cf_attr.as_ptr(), &mut out) };
+    match rc {
+        K_AX_ERROR_NO_VALUE | K_AX_ERROR_ATTRIBUTE_UNSUPPORTED | K_AX_ERROR_NOT_IMPLEMENTED => Ok(Vec::new()),
+        K_AX_ERROR_SUCCESS => {
+            let arr = CfRef::from_owned(out).ok_or(K_AX_ERROR_CANNOT_COMPLETE)?;
+            // SAFETY: `arr` is an owned CF object; verify CFArray type and retain child AXUIElementRefs.
+            unsafe {
+                if CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID() {
+                    return Err(K_AX_ERROR_CANNOT_COMPLETE);
+                }
+                let count = CFArrayGetCount(arr.as_ptr());
+                let mut children = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+                for i in 0..count {
+                    let raw = CFArrayGetValueAtIndex(arr.as_ptr(), i);
+                    if raw.is_null() || CFGetTypeID(raw) != AXUIElementGetTypeID() {
+                        continue;
+                    }
+                    if let Some(child) = CfRef::retain_borrowed(raw) {
+                        children.push(child);
+                    }
+                }
+                Ok(children)
+            }
+        }
+        err => Err(err),
+    }
+}
+
+fn mark_cf_visited(visited: &mut HashMap<usize, Vec<CfRef>>, el: &CfRef) -> bool {
+    // SAFETY: `el` is a live AXUIElementRef supporting `CFHash` and `CFEqual`.
+    let hash = unsafe { CFHash(el.as_ptr()) };
+    let bucket = visited.entry(hash).or_default();
+    for existing in bucket.iter() {
+        // SAFETY: Both `existing` and `el` are live CF objects.
+        if unsafe { CFEqual(existing.as_ptr(), el.as_ptr()) != 0 } {
+            return false;
+        }
+    }
+    bucket.push(el.clone());
+    true
+}
+
+/// Fail-closed fallback when `AXUIElementCopyElementAtPosition` persistently returns
+/// `kAXErrorCannotComplete (-25204)` on a custom-drawn canvas, scrollbar track, or GTK3 region
+/// inside an otherwise live, responsive AX window.
+///
+/// Security proof (never relaxes password/secure-field or foreign-window guarantees):
+/// 1. Lease fence must be live and OS `screen_locked` / `secure_input_active` must both be false.
+/// 2. `expected_window_id` must exist in `CGWindowList` owned by `pid` and contain `pt`.
+/// 3. No same-PID window/sheet stacked above `expected_window_id` may cover `pt` (foreign windows
+///    are independently blocked by `ensure_foreground_mouse_target` in foreground mode and by
+///    kernel-pinned `CGEventPostToPid` in background mode).
+/// 4. The live `AXWindow` for `(pid, expected_window_id)` must pass PID, window-ID, and live
+///    security checks, and its ENTIRE AX subtree must be exhaustively scanned (<= 256 nodes,
+///    <= 250 ms, 0 AX errors). Any password/sensitive/blocked node whose bounds contain `pt` OR
+///    whose bounds are unreadable refuses immediately; any truncation or AX error fails closed.
+fn verify_point_via_exhaustive_window_scan(
+    pid: u32,
+    expected_window_id: u64,
+    pt: (f64, f64),
+    mode: DeliveryMode,
+    original_err: ActionEffect,
+) -> Result<(), ActionEffect> {
+    check_fence()?;
+    let (screen_locked, secure_input) = query_session_security();
+    if screen_locked {
+        return Err(ActionEffect::refused(
+            RefusalCode::ScreenLocked,
+            "screen is locked; pointer target refused fail-closed",
+        ));
+    }
+    if secure_input {
+        return Err(ActionEffect::refused(
+            RefusalCode::SecureInput,
+            "OS Secure Event Input is active; pointer target refused fail-closed",
+        ));
+    }
+    let Ok(Some(cg_win)) = find_nonnegative_layer_window_by_id(pid, expected_window_id) else {
+        return Err(original_err);
+    };
+    if !cg_win.bounds.contains(pt.0, pt.1) {
+        return Err(original_err);
+    }
+    // Any same-PID overlay/sheet covering `pt` cannot be verified without hit-testing: fail closed.
+    if let Ok(wid_u32) = u32::try_from(expected_window_id) {
+        let above = query_above_window_records(wid_u32);
+        let sheets = attached_sheet_window_ids(pid, expected_window_id);
+        let covered_by_same_pid_overlay = above.iter().any(|rec| {
+            rec.owner_pid == pid
+                && u64::from(rec.window_id) != expected_window_id
+                && rec.bounds.contains(pt.0, pt.1)
+                && (rec.layer > 0 || sheets.contains(&u64::from(rec.window_id)))
+        });
+        if covered_by_same_pid_overlay {
+            return Err(original_err);
+        }
+    }
+    let Some(win_el) = find_ax_window(pid, expected_window_id) else {
+        return Err(original_err);
+    };
+    if ax_element_pid_checked(win_el.as_ptr()).ok() != Some(pid)
+        || ax_window_id(win_el.as_ptr()) != Some(expected_window_id)
+    {
+        return Err(original_err);
+    }
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let mut visited: HashMap<usize, Vec<CfRef>> = HashMap::new();
+    let mut queue = VecDeque::new();
+    mark_cf_visited(&mut visited, &win_el);
+    queue.push_back(win_el);
+    let mut scanned = 0usize;
+
+    while let Some(cur) = queue.pop_front() {
+        check_fence()?;
+        if scanned >= MAX_FALLBACK_SCAN_NODES || !apply_deadline_timeout(cur.as_ptr(), deadline) {
+            return Err(original_err);
+        }
+        scanned += 1;
+        if ax_element_pid_checked(cur.as_ptr()).ok() != Some(pid) {
+            return Err(original_err);
+        }
+        match check_live_element_probe(cur.as_ptr(), mode) {
+            Ok(_) => {}
+            Err(PointProbeError::Refusal(sec_eff)) => {
+                // Fail closed if this password/sensitive/blocked node covers `pt` OR has unreadable bounds.
+                let covers_pt = read_element_bounds(cur.as_ptr()).is_none_or(|b| b.contains(pt.0, pt.1));
+                if covers_pt {
+                    return Err(sec_eff);
+                }
+            }
+            Err(PointProbeError::Ax(..)) => return Err(original_err),
+        }
+        let Ok(children) = copy_ax_children_strict(cur.as_ptr(), deadline) else {
+            return Err(original_err);
+        };
+        for child in children {
+            if mark_cf_visited(&mut visited, &child) {
+                queue.push_back(child);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Hit-test a pointer coordinate against `pid`'s live AX tree and verify the hit element, its
-/// window identity (for non-menu hits), and up to 8 `AXParent` hops (checking password roles and
+/// window identity (for non-menu hits), and up to 24 `AXParent` hops (checking password roles and
 /// menu-item policy on ancestors without falsely blocking whole windows for sensitive page titles).
 pub(super) fn check_live_point_target(
     pid: u32,
@@ -245,10 +422,23 @@ pub(super) fn check_live_point_target(
     pt: (f64, f64),
     mode: DeliveryMode,
 ) -> Result<(), ActionEffect> {
-    verify_point_with_recovery(
-        |deadline| check_live_point_target_once(pid, expected_window_id, pt, mode, deadline),
+    let mut terminal_hit_cannot_complete = false;
+    let res = verify_point_with_recovery(
+        |deadline| {
+            let outcome = check_live_point_target_once(pid, expected_window_id, pt, mode, deadline);
+            terminal_hit_cannot_complete =
+                matches!(outcome, Err(PointProbeError::Ax("hit-test", K_AX_ERROR_CANNOT_COMPLETE)));
+            outcome
+        },
         check_fence,
-    )
+    );
+    match res {
+        Ok(()) => Ok(()),
+        Err(eff) if terminal_hit_cannot_complete => {
+            verify_point_via_exhaustive_window_scan(pid, expected_window_id, pt, mode, eff)
+        }
+        Err(eff) => Err(eff),
+    }
 }
 
 fn check_live_point_target_once(
@@ -508,7 +698,7 @@ fn live_label_matches_expected(el: AXUIElementRef, expected_label: &str) -> bool
     }
     let want_lower = want.to_ascii_lowercase();
     let want_prefix: String = want_lower.chars().take(24).collect();
-    for attr in ["AXTitle", "AXDescription", "AXHelp", "AXValue"] {
+    for attr in ["AXTitle", "AXDescription", "AXHelp", "AXPlaceholderValue", "AXValue"] {
         if let Ok(Some(raw)) = copy_ax_raw(el, attr)
             && let Some(val) = cf_string_to_rust(raw.as_ptr())
         {
@@ -526,37 +716,233 @@ fn live_label_matches_expected(el: AXUIElementRef, expected_label: &str) -> bool
     false
 }
 
+fn live_label_matches_exact(el: AXUIElementRef, expected_label: &str) -> bool {
+    let want = expected_label.trim();
+    if want.is_empty() {
+        return false;
+    }
+    let want_lower = want.to_ascii_lowercase();
+    for attr in ["AXTitle", "AXDescription", "AXHelp", "AXPlaceholderValue", "AXValue"] {
+        if let Ok(Some(raw)) = copy_ax_raw(el, attr)
+            && let Some(val) = cf_string_to_rust(raw.as_ptr())
+            && val.trim().to_ascii_lowercase() == want_lower
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Verify that a rebound candidate's live screen geometry is consistent with the snapshot's known
+/// `expected_bounds` or `pt` so rebinding never jumps to an unrelated sibling or outer container.
+#[must_use]
+fn rebind_bounds_match(expected_bounds: Option<Rect>, pt: Option<(f64, f64)>, live_bounds: Option<Rect>) -> bool {
+    match (expected_bounds, pt, live_bounds) {
+        (Some(exp), _, Some(live)) => {
+            if exp.intersects(&live) {
+                return true;
+            }
+            let (ec_x, ec_y) = exp.center();
+            let (lc_x, lc_y) = live.center();
+            let dist = (ec_x - lc_x).hypot(ec_y - lc_y);
+            let max_shift = (exp.width.max(exp.height) * 1.5).clamp(48.0, 160.0);
+            dist <= max_shift
+        }
+        (None, Some((px, py)), Some(live)) => {
+            let pad = 24.0;
+            px >= live.x - pad
+                && px <= live.x + live.width + pad
+                && py >= live.y - pad
+                && py <= live.y + live.height + pad
+        }
+        (None, None, _) => true,
+        (_, _, None) => false,
+    }
+}
+
+/// Verify all remaining `AXParent` ancestors up to `AXWindow`/`AXApplication` belong to `pid` and
+/// are not password/secure fields or blocked menu items. Propagates any hard security refusal.
+fn verify_rebind_ancestors(
+    el: &CfRef,
+    pid: u32,
+    mode: DeliveryMode,
+    deadline: Instant,
+) -> Result<bool, ActionEffect> {
+    let mut cur = el.clone();
+    for _ in 0..MAX_HIT_PARENT_HOPS {
+        match copy_ax_parent_strict(cur.as_ptr(), deadline) {
+            Ok(None) => return Ok(true),
+            Ok(Some(parent)) => {
+                if ax_element_pid_checked(parent.as_ptr()).ok() != Some(pid) {
+                    return Ok(false);
+                }
+                match check_live_ancestor_element_probe(parent.as_ptr(), mode) {
+                    Ok(role) => {
+                        if matches!(role.as_str(), "AXWindow" | "AXApplication") {
+                            return Ok(true);
+                        }
+                        cur = parent;
+                    }
+                    Err(PointProbeError::Refusal(sec_eff)) => return Err(sec_eff),
+                    Err(PointProbeError::Ax(..)) => return Ok(false),
+                }
+            }
+            Err(_) => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
 /// Safely rebind an invalidated (`kAXErrorInvalidUIElement` / `-25202`) element handle in dynamic
-/// web/Electron lists by hit-testing the snapshot's verified in-window center and verifying PID,
-/// window ownership, live security policy, role, and label before returning the fresh `CfRef`.
+/// web/Electron/GTK/AppKit UIs.
+///
+/// 1. When a verified in-window coordinate or snapshot bounds are available, hit-test `pt` and walk
+///    up to 12 ancestors checking PID, `expected_window_id`, live element & ancestor security
+///    policy (immediately propagating `PasswordField`/`SensitiveField`/`BlockedKeyChord`), role,
+///    label, and bounds proximity.
+/// 2. If hit-test did not resolve (e.g., default `whole=false` observe without cached bounds, or a
+///    slightly shifted dynamic list row) and `expected_label` is non-empty, perform a bounded
+///    same-window BFS of `find_ax_window(pid, expected_window_id)` and accept ONLY a unique match
+///    that passes identical PID, window, security, role, label, and bounds checks (failing closed
+///    if 0 or >= 2 candidates match or if traversal did not complete when no coordinates exist).
 pub(super) fn rebind_stale_ax_element(
     pid: u32,
     expected_window_id: u64,
-    pt: (f64, f64),
+    pt: Option<(f64, f64)>,
+    expected_bounds: Option<Rect>,
     expected_role: &str,
     expected_label: &str,
     mode: DeliveryMode,
-) -> Option<(CfRef, String)> {
-    let pid_i32 = i32::try_from(pid).ok()?;
+) -> Result<Option<(CfRef, String)>, ActionEffect> {
+    check_fence()?;
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        return Ok(None);
+    };
     let deadline = Instant::now() + Duration::from_millis(300);
-    // SAFETY: Creates an owned AX application handle for `pid`.
-    let app_el = CfRef::from_owned(unsafe { AXUIElementCreateApplication(pid_i32) })?;
-    let hit = timed_point_hit(&app_el, pt, deadline).ok().flatten()?;
-    let mut cur = hit;
-    for _ in 0..5 {
-        if ax_element_pid_checked(cur.as_ptr()).ok() != Some(pid) {
-            return None;
+    let effective_pt = pt.or_else(|| expected_bounds.map(|r| r.center()));
+
+    // Tier 1: Live hit-test at verified snapshot coordinate / bounds center.
+    if let Some(hit_pt) = effective_pt {
+        // SAFETY: Creates an owned AX application handle for `pid`.
+        let app_el_opt = CfRef::from_owned(unsafe { AXUIElementCreateApplication(pid_i32) });
+        if let Some(app_el) = app_el_opt {
+        let hit = match timed_point_hit(&app_el, hit_pt, deadline) {
+            Ok(found) => found,
+            Err(K_AX_ERROR_CANNOT_COMPLETE) if Instant::now() < deadline => {
+                thread::sleep(LIVE_ELEMENT_RETRY_SETTLE);
+                check_fence()?;
+                timed_point_hit(&app_el, hit_pt, deadline).ok().flatten()
+            }
+            Err(_) => None,
+        };
+        if let Some(hit_el) = hit {
+            let mut cur = hit_el.clone();
+            for hop in 0..MAX_REBIND_PARENT_HOPS {
+                check_fence()?;
+                if ax_element_pid_checked(cur.as_ptr()).ok() != Some(pid) {
+                    break;
+                }
+                let live_role = match check_live_element_probe(cur.as_ptr(), mode) {
+                    Ok(role) => role,
+                    // Never mask a security refusal (e.g. a text field swapped for a password field).
+                    Err(PointProbeError::Refusal(sec_eff)) => return Err(sec_eff),
+                    Err(PointProbeError::Ax(..)) => break,
+                };
+                if element_window_id(cur.as_ptr()) == Some(expected_window_id)
+                    && roles_match_ax(&live_role, expected_role)
+                    && (live_label_matches_expected(cur.as_ptr(), expected_label)
+                        || (hop > 0 && live_label_matches_expected(hit_el.as_ptr(), expected_label)))
+                    && rebind_bounds_match(expected_bounds, effective_pt, read_element_bounds(cur.as_ptr()))
+                    && verify_rebind_ancestors(&cur, pid, mode, deadline)?
+                {
+                    return Ok(Some((cur, live_role)));
+                }
+                match copy_ax_parent_strict(cur.as_ptr(), deadline) {
+                    Ok(Some(parent)) => cur = parent,
+                    _ => break,
+                }
+            }
         }
-        if element_window_id(cur.as_ptr()) == Some(expected_window_id)
-            && let Ok(live_role) = check_live_element_probe(cur.as_ptr(), mode)
-            && roles_match_ax(&live_role, expected_role)
-            && live_label_matches_expected(cur.as_ptr(), expected_label)
-        {
-            return Some((cur, live_role));
         }
-        cur = copy_ax_parent_strict(cur.as_ptr(), deadline).ok().flatten()?;
     }
-    None
+
+    // Tier 2: Bounded same-window BFS when a non-empty label can uniquely identify the replacement
+    // node (covers fast `whole=false` observes with no cached bounds and slightly shifted rows).
+    if expected_label.trim().is_empty() || Instant::now() >= deadline {
+        return Ok(None);
+    }
+    let Some(win_el) = find_ax_window(pid, expected_window_id) else {
+        return Ok(None);
+    };
+    if ax_element_pid_checked(win_el.as_ptr()).ok() != Some(pid)
+        || ax_window_id(win_el.as_ptr()) != Some(expected_window_id)
+    {
+        return Ok(None);
+    }
+
+    let mut visited: HashMap<usize, Vec<CfRef>> = HashMap::new();
+    let mut queue = VecDeque::new();
+    mark_cf_visited(&mut visited, &win_el);
+    queue.push_back(win_el);
+    let mut visited_count = 0usize;
+    let mut complete = true;
+    let mut exact_matches: Vec<(CfRef, String)> = Vec::new();
+    let mut fuzzy_matches: Vec<(CfRef, String)> = Vec::new();
+
+    while let Some(cur) = queue.pop_front() {
+        check_fence()?;
+        if visited_count >= MAX_REBIND_WINDOW_NODES || !apply_deadline_timeout(cur.as_ptr(), deadline) {
+            complete = false;
+            break;
+        }
+        visited_count += 1;
+        if ax_element_pid_checked(cur.as_ptr()).ok() != Some(pid) {
+            continue;
+        }
+        if let Some(role) = copy_ax_raw(cur.as_ptr(), "AXRole").ok().flatten().and_then(|v| cf_string_to_rust(v.as_ptr()))
+            && roles_match_ax(&role, expected_role)
+        {
+            let is_exact = live_label_matches_exact(cur.as_ptr(), expected_label);
+            let is_fuzzy = !is_exact && effective_pt.is_some() && live_label_matches_expected(cur.as_ptr(), expected_label);
+            if is_exact || is_fuzzy {
+                let live_role = match check_live_element_probe(cur.as_ptr(), mode) {
+                    Ok(r) => r,
+                    Err(PointProbeError::Refusal(sec_eff)) => return Err(sec_eff),
+                    Err(PointProbeError::Ax(..)) => continue,
+                };
+                if element_window_id(cur.as_ptr()) == Some(expected_window_id)
+                    && rebind_bounds_match(expected_bounds, effective_pt, read_element_bounds(cur.as_ptr()))
+                    && verify_rebind_ancestors(&cur, pid, mode, deadline)?
+                {
+                    if is_exact {
+                        exact_matches.push((cur.clone(), live_role));
+                        if exact_matches.len() > 1 {
+                            return Ok(None);
+                        }
+                    } else {
+                        fuzzy_matches.push((cur.clone(), live_role));
+                    }
+                }
+            }
+        }
+        for child in copy_ax_element_array_paged(cur.as_ptr(), "AXChildren", 64) {
+            if mark_cf_visited(&mut visited, &child) {
+                queue.push_back(child);
+            }
+        }
+    }
+
+    if !complete && effective_pt.is_none() {
+        // Without coordinates, require full-window uniqueness proof before rebinding.
+        return Ok(None);
+    }
+    if exact_matches.len() == 1 {
+        return Ok(exact_matches.pop());
+    }
+    if exact_matches.is_empty() && effective_pt.is_some() && fuzzy_matches.len() == 1 {
+        return Ok(fuzzy_matches.pop());
+    }
+    Ok(None)
 }
 
 fn map_special_virtual_key(vk: i64) -> Option<&'static str> {
@@ -833,5 +1219,75 @@ mod tests {
         // Globally blocked Empty Trash (shift+cmd+backspace, vk=0x33, mods=1) beats clipboard-only shift+cmd+v
         let trash = select_menu_shortcut("AXMenuItem", Some("v"), Some(1), Some(0x33), None);
         assert_eq!(trash.as_deref(), Some("Shift_L+Super_L+backspace"));
+    }
+
+    #[test]
+    fn mid_probe_invalid_ui_element_retries_once_and_never_weakens_security() {
+        // Dynamic node destroyed after hit-test succeeded (`attribute batch` / `ancestor walk`):
+        // restarts the entire probe once from scratch under the recovery budget.
+        for stage in ["attribute batch", "ancestor walk", "PID verification"] {
+            let mut calls = 0;
+            let res = verify_point_with_recovery(
+                |_| {
+                    calls += 1;
+                    if calls == 1 {
+                        Err(PointProbeError::Ax(stage, K_AX_ERROR_INVALID_UI_ELEMENT))
+                    } else {
+                        Ok(PointProbe::Verified)
+                    }
+                },
+                || Ok(()),
+            );
+            assert!(res.is_ok(), "stage {stage} should recover on single retry");
+            assert_eq!(calls, 2);
+        }
+
+        // If the replacement node is a password field, the retry propagates `PasswordField` fail-closed.
+        let mut pw_calls = 0;
+        let pw_res = verify_point_with_recovery(
+            |_| {
+                pw_calls += 1;
+                if pw_calls == 1 {
+                    Err(PointProbeError::Ax("attribute batch", K_AX_ERROR_INVALID_UI_ELEMENT))
+                } else {
+                    Err(ActionEffect::refused(RefusalCode::PasswordField, "secure field").into())
+                }
+            },
+            || Ok(()),
+        );
+        assert_eq!(pw_calls, 2);
+        assert_eq!(pw_res.err().and_then(|e| e.refusal_code()), Some(RefusalCode::PasswordField));
+
+        // Persistent mid-probe `-25202` stops after one retry and fails closed as `StaleElement`.
+        let mut persist_calls = 0;
+        let persist_res = verify_point_with_recovery(
+            |_| {
+                persist_calls += 1;
+                Err(PointProbeError::Ax("ancestor walk", K_AX_ERROR_INVALID_UI_ELEMENT))
+            },
+            || Ok(()),
+        );
+        assert_eq!(persist_calls, 2);
+        assert_eq!(persist_res.err().and_then(|e| e.refusal_code()), Some(RefusalCode::StaleElement));
+    }
+
+    #[test]
+    fn rebind_bounds_match_checks_overlap_shift_tolerance_and_rejects_distant_nodes() {
+        let exp = Rect { x: 100.0, y: 200.0, width: 120.0, height: 30.0 };
+        // Exact same / overlapping bounds pass.
+        assert!(rebind_bounds_match(Some(exp), Some((160.0, 215.0)), Some(exp)));
+        // Slightly shifted dynamic list row passes (40 pt shift <= max_shift 160).
+        let shifted = Rect { x: 100.0, y: 240.0, width: 120.0, height: 30.0 };
+        assert!(rebind_bounds_match(Some(exp), Some((160.0, 215.0)), Some(shifted)));
+        // Distant unrelated button (400 pt away) is rejected.
+        let distant = Rect { x: 520.0, y: 600.0, width: 120.0, height: 30.0 };
+        assert!(!rebind_bounds_match(Some(exp), Some((160.0, 215.0)), Some(distant)));
+        // Point-only rebind requires live bounds covering or immediately adjacent to point.
+        assert!(rebind_bounds_match(None, Some((150.0, 210.0)), Some(exp)));
+        assert!(!rebind_bounds_match(None, Some((150.0, 210.0)), Some(distant)));
+        // Missing live bounds fails closed when expected geometry is known.
+        assert!(!rebind_bounds_match(Some(exp), Some((160.0, 215.0)), None));
+        // Point-less rebind (fast `whole=false` observe) defers to unique window-wide match.
+        assert!(rebind_bounds_match(None, None, Some(distant)));
     }
 }

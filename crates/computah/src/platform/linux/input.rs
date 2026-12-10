@@ -1,7 +1,7 @@
 //! Action dispatch: AT-SPI2 semantic actions with live state read-back, and XTest pointer/keyboard
 //! injection whose pressed buttons, modifiers, and temporary keymap entries are always released by RAII.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::c_ulong;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -10,13 +10,14 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use zbus::blocking::Connection;
+use zbus::zvariant::OwnedObjectPath;
 
-use super::atspi::{self, Obj, StateSet, call, state};
+use super::atspi::{self, AtSpiRef, Obj, StateSet, call, state};
 use super::x11::{SelectionEvent, XConn, new_wake_pipe, signal_wake_pipe};
 use crate::driver::RevocationFence;
 use crate::platform::planner::{drag_duration_secs, smootherstep};
 use crate::policy::{is_password_node, is_sensitive_field_label, normalize_key_chord, plain_label};
-use crate::protocol::{ActionKind, MouseButton, ScrollDirection, TextSelectionMode};
+use crate::protocol::{ActionKind, MouseButton, Rect, ScrollDirection, TextSelectionMode};
 use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode};
 
 const XK_SHIFT_L: u64 = 0xffe1;
@@ -36,6 +37,13 @@ const MAX_CLIPBOARD_TARGETS_BYTES: usize = 256 * 1024;
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
 const SYNTHETIC_ESCAPE_WINDOW_MS: u64 = 250;
 const ACTION_IFACE: &str = "org.a11y.atspi.Action";
+const TEXT_READBACK_DEADLINE: Duration = Duration::from_millis(120);
+const TEXT_READBACK_POLL: Duration = Duration::from_millis(30);
+const REBIND_DEADLINE: Duration = Duration::from_millis(350);
+const REBIND_MAX_NODES: usize = 600;
+const REBIND_MAX_DEPTH: usize = 24;
+const REBIND_MAX_DISTANCE_LABELED_PX: f64 = 120.0;
+const REBIND_MAX_DISTANCE_UNLABELED_PX: f64 = 24.0;
 
 /// Coordinates self-originated synthetic `PressKey("escape")` injection with the non-grabbing
 /// Escape abort monitor so synthetic Escape never self-aborts while physical/other-client Escape
@@ -281,9 +289,106 @@ pub fn char_keysym(c: char) -> u64 {
 // AT-SPI2 semantic dispatch
 // ---------------------------------------------------------------------------------------------
 
+/// True when an AT-SPI2 node's live state set permits editable text writes (`STATE_EDITABLE`
+/// present and `STATE_READ_ONLY` absent). Gecko, GTK3, and Qt expose `EditableText` on read-only
+/// or static nodes that silently return `true` while mutating nothing.
+#[must_use]
+pub fn editable_state_allows_write(st: StateSet) -> bool {
+    st.has(state::EDITABLE) && !st.has(state::READ_ONLY)
+}
+
+/// True when a live AT-SPI2 role is compatible with an expected cached role during stale-element rebind.
+#[must_use]
+pub fn roles_compatible_for_rebind(expected: &str, live: &str) -> bool {
+    let a = expected.trim().to_ascii_lowercase();
+    let b = live.trim().to_ascii_lowercase();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    a == b || matches!((a.as_str(), b.as_str()), ("entry", "text") | ("text", "entry"))
+}
+
+/// Euclidean distance in logical pixels between two valid positive-area rectangles' centers.
+#[must_use]
+pub fn rebind_bounds_distance(expected: Rect, candidate: Rect) -> Option<f64> {
+    if expected.width <= 0.0
+        || expected.height <= 0.0
+        || candidate.width <= 0.0
+        || candidate.height <= 0.0
+    {
+        return None;
+    }
+    let (ex, ey) = expected.center();
+    let (cx, cy) = candidate.center();
+    if !ex.is_finite() || !ey.is_finite() || !cx.is_finite() || !cy.is_finite() {
+        return None;
+    }
+    Some((ex - cx).hypot(ey - cy))
+}
+
+/// Pure candidate metadata used to select a unique safe stale-element rebind match.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RebindCandidate {
+    pub role: String,
+    pub label: String,
+    pub bounds: Option<Rect>,
+}
+
+/// Select the unique best candidate matching `(expected_role, expected_label, expected_bounds)`.
+/// Fails closed (`None`) on role mismatch, excessive distance, or ambiguous ties.
+#[must_use]
+pub fn pick_best_rebind_candidate(
+    expected_role: &str,
+    expected_label: &str,
+    expected_bounds: Option<Rect>,
+    candidates: &[RebindCandidate],
+) -> Option<usize> {
+    let want_label = expected_label.trim();
+    let mut scored: Vec<(usize, f64)> = Vec::new();
+    for (idx, cand) in candidates.iter().enumerate() {
+        if !roles_compatible_for_rebind(expected_role, &cand.role) {
+            continue;
+        }
+        let dist = if !want_label.is_empty() {
+            if !cand.label.trim().eq_ignore_ascii_case(want_label) {
+                continue;
+            }
+            match (expected_bounds, cand.bounds) {
+                (Some(eb), Some(cb)) => {
+                    let Some(d) = rebind_bounds_distance(eb, cb) else { continue };
+                    if d > REBIND_MAX_DISTANCE_LABELED_PX {
+                        continue;
+                    }
+                    d
+                }
+                _ => 0.0,
+            }
+        } else {
+            let (Some(eb), Some(cb)) = (expected_bounds, cand.bounds) else {
+                continue;
+            };
+            let Some(d) = rebind_bounds_distance(eb, cb) else { continue };
+            if d > REBIND_MAX_DISTANCE_UNLABELED_PX {
+                continue;
+            }
+            d
+        };
+        scored.push((idx, dist));
+    }
+    if scored.is_empty() {
+        return None;
+    }
+    scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    if scored.len() >= 2 && (scored[1].1 - scored[0].1).abs() < 1.0 {
+        // Ambiguous tie at identical proximity: fail closed rather than acting on the wrong control.
+        return None;
+    }
+    Some(scored[0].0)
+}
+
 /// Dispatch-time re-check of the live node: requires a LIVE numeric `GetRole` response (failing
-/// closed if `GetRole` fails or returns `ROLE_PASSWORD_TEXT` / any password role), requires
-/// `ENABLED|SENSITIVE`, and refuses sensitive labels on editable targets.
+/// closed if `GetRole` fails or returns `ROLE_PASSWORD_TEXT` / any password role), rejects
+/// `DEFUNCT`/`STALE` nodes, requires `ENABLED|SENSITIVE`, and refuses sensitive labels on editable targets.
 fn live_guard(conn: &Connection, o: &Obj, editable: bool) -> Result<(String, StateSet), ActionEffect> {
     let (role_id, role) = atspi::live_role(conn, o)
         .ok_or_else(|| refused(RefusalCode::StaleElement, "target AT-SPI2 node failed live GetRole verification"))?;
@@ -292,6 +397,13 @@ fn live_guard(conn: &Connection, o: &Obj, editable: bool) -> Result<(String, Sta
     }
     let st = atspi::states(conn, o)
         .ok_or_else(|| refused(RefusalCode::StaleElement, "target AT-SPI2 node no longer answers GetState"))?;
+    if st.has(state::DEFUNCT)
+        || st.has(state::STALE)
+        || st.0 == 0
+        || (!st.has(state::VISIBLE) && !st.has(state::SHOWING) && atspi::parent(conn, o).is_none())
+    {
+        return Err(refused(RefusalCode::StaleElement, "target AT-SPI2 node is defunct, detached, or stale"));
+    }
     if !(st.has(state::ENABLED) || st.has(state::SENSITIVE)) {
         return Err(refused(RefusalCode::InvalidAction, "target AT-SPI2 node is disabled"));
     }
@@ -299,6 +411,178 @@ fn live_guard(conn: &Connection, o: &Obj, editable: bool) -> Result<(String, Sta
         return Err(refused(RefusalCode::SensitiveField, "editable target is labelled as a payment/OTP/secret field"));
     }
     Ok((role, st))
+}
+
+fn build_live_atspi_ref(
+    conn: &Connection,
+    o: &Obj,
+    role: String,
+    label: String,
+    bounds: Option<Rect>,
+) -> AtSpiRef {
+    let ifaces = atspi::interfaces(conn, o);
+    let has = |suffix: &str| ifaces.iter().any(|i| i.ends_with(suffix));
+    AtSpiRef {
+        obj: o.clone(),
+        role,
+        label,
+        bounds,
+        is_password: false,
+        supports_action: has(".Action"),
+        supports_editable: has(".EditableText"),
+    }
+}
+
+/// Safely rebind a stale cached AT-SPI2 element path within its verified window by
+/// `(role, name, bounds proximity)`, verifying PID ownership and live non-password/non-secret
+/// invariants before returning a fresh `AtSpiRef`.
+#[allow(clippy::too_many_arguments, reason = "internal verified stale-element rebind parameters")]
+pub(super) fn rebind_stale_atspi_element(
+    conn: &Connection,
+    win: &Obj,
+    expected_pid: u32,
+    stale: &AtSpiRef,
+    expected_role: &str,
+    expected_label: &str,
+    expected_bounds: Option<Rect>,
+    editable: bool,
+) -> Option<AtSpiRef> {
+    if stale.is_password
+        || is_password_node(expected_role, false)
+        || (editable && is_sensitive_field_label(expected_label))
+    {
+        return None;
+    }
+    if atspi::bus_pid(conn, &win.bus) != Some(expected_pid) {
+        return None;
+    }
+    let deadline = Instant::now() + REBIND_DEADLINE;
+    let want_label = expected_label.trim();
+
+    let inspect_live = |cand: &Obj| -> Option<(String, String, Option<Rect>)> {
+        if cand.bus != win.bus {
+            return None;
+        }
+        let (live_role, st) = live_guard(conn, cand, editable).ok()?;
+        if editable && !editable_state_allows_write(st) {
+            return None;
+        }
+        if !roles_compatible_for_rebind(expected_role, &live_role) {
+            return None;
+        }
+        let live_label = atspi::name(conn, cand).map(|s| plain_label(&s, 120)).unwrap_or_default();
+        if !want_label.is_empty() && !live_label.trim().eq_ignore_ascii_case(want_label) {
+            return None;
+        }
+        let live_bounds = atspi::extents(conn, cand);
+        Some((live_role, live_label, live_bounds))
+    };
+
+    // Fast path: point hit-test descent from `win` at the cached element's center.
+    if let Some(exp_b) = expected_bounds {
+        let (cx, cy) = exp_b.center();
+        if cx.is_finite() && cy.is_finite() {
+            let (ix, iy) = (cx.round() as i32, cy.round() as i32);
+            let mut cur = win.clone();
+            let mut seen_path = HashSet::new();
+            for _ in 0..16 {
+                if Instant::now() >= deadline || !seen_path.insert((cur.bus.clone(), cur.path.clone())) {
+                    break;
+                }
+                if let Some((live_role, live_label, live_bounds)) = inspect_live(&cur) {
+                    let cand_meta = RebindCandidate {
+                        role: live_role.clone(),
+                        label: live_label.clone(),
+                        bounds: live_bounds,
+                    };
+                    if pick_best_rebind_candidate(expected_role, expected_label, expected_bounds, &[cand_meta]).is_some()
+                    {
+                        return Some(build_live_atspi_ref(conn, &cur, live_role, live_label, live_bounds));
+                    }
+                }
+                let Some((bus, path)) = call::<(String, OwnedObjectPath)>(
+                    conn,
+                    &cur,
+                    "org.a11y.atspi.Component",
+                    "GetAccessibleAtPoint",
+                    &(ix, iy, 0u32),
+                ) else {
+                    break;
+                };
+                let p = path.as_str();
+                if bus.is_empty() || p.is_empty() || p == "/org/a11y/atspi/null" || bus != win.bus {
+                    break;
+                }
+                cur = Obj::new(bus, p);
+            }
+        }
+    }
+
+    // Bounded BFS fallback within `win` to handle shifted layout positions in dynamic DOM/React trees.
+    let mut queue = VecDeque::from([(win.clone(), 0usize)]);
+    let mut visited: HashSet<(String, String)> = HashSet::new();
+    let mut budget = REBIND_MAX_NODES;
+    let mut matches: Vec<(Obj, RebindCandidate)> = Vec::new();
+    let want_menu = expected_role.to_ascii_lowercase().contains("menu");
+
+    while let Some((node, depth)) = queue.pop_front() {
+        if budget == 0 || Instant::now() >= deadline {
+            break;
+        }
+        if !visited.insert((node.bus.clone(), node.path.clone())) {
+            continue;
+        }
+        budget -= 1;
+
+        if let Some((live_role, live_label, live_bounds)) = inspect_live(&node) {
+            matches.push((node.clone(), RebindCandidate { role: live_role, label: live_label, bounds: live_bounds }));
+        }
+
+        if depth >= REBIND_MAX_DEPTH || Instant::now() >= deadline {
+            continue;
+        }
+        let role = atspi::try_role_name(conn, &node).unwrap_or_default();
+        if !want_menu && role == "menu bar" {
+            continue;
+        }
+        let st = atspi::states(conn, &node).unwrap_or_default();
+        if st.has(state::MANAGES_DESCENDANTS) {
+            continue;
+        }
+        for child in atspi::children(conn, &node) {
+            if child.bus == win.bus && !visited.contains(&(child.bus.clone(), child.path.clone())) {
+                queue.push_back((child, depth + 1));
+            }
+        }
+    }
+
+    let metas: Vec<RebindCandidate> = matches.iter().map(|(_, m)| m.clone()).collect();
+    let best_idx = pick_best_rebind_candidate(expected_role, expected_label, expected_bounds, &metas)?;
+    let (obj, meta) = &matches[best_idx];
+    Some(build_live_atspi_ref(conn, obj, meta.role.clone(), meta.label.clone(), meta.bounds))
+}
+
+/// Verify `cached` is still live or safely rebind it within `win` ONLY when `live_guard` fails
+/// with `StaleElement`. Never bypasses `PasswordField`, `SensitiveField`, or `InvalidAction`.
+#[allow(clippy::too_many_arguments, reason = "verified live-check + stale-element rebind entry point")]
+pub(super) fn resolve_live_or_rebind(
+    conn: &Connection,
+    win: &Obj,
+    pid: u32,
+    cached: &AtSpiRef,
+    expected_role: &str,
+    expected_label: &str,
+    expected_bounds: Option<Rect>,
+    editable: bool,
+) -> Result<AtSpiRef, ActionEffect> {
+    match live_guard(conn, &cached.obj, editable) {
+        Ok(_) => Ok(cached.clone()),
+        Err(eff) if eff.refusal_code() == Some(RefusalCode::StaleElement) => {
+            rebind_stale_atspi_element(conn, win, pid, cached, expected_role, expected_label, expected_bounds, editable)
+                .ok_or(eff)
+        }
+        Err(eff) => Err(eff),
+    }
 }
 
 fn action_index(conn: &Connection, o: &Obj, wanted: &[&str]) -> Option<i32> {
@@ -368,7 +652,9 @@ pub(super) fn invoke_action(
     }
 }
 
-/// Whole-field `EditableText.SetTextContents` with `Text.GetText` read-back.
+/// Whole-field `EditableText.SetTextContents` gated on `STATE_EDITABLE && !STATE_READ_ONLY`
+/// with mandatory `Text.GetText` read-back verification (returning `suspected_noop`, never
+/// `confirmed`, if the text did not actually change).
 pub(super) fn set_text(
     conn: &Connection,
     o: &Obj,
@@ -376,24 +662,55 @@ pub(super) fn set_text(
     text: &str,
     fence: &RevocationFence,
 ) -> ActionEffect {
-    if let Err(eff) = live_guard(conn, o, true) {
-        return eff;
+    let (_, st) = match live_guard(conn, o, true) {
+        Ok(ok) => ok,
+        Err(eff) => return eff,
+    };
+    if !editable_state_allows_write(st) {
+        return refused(
+            RefusalCode::InvalidAction,
+            "target AT-SPI2 node is read-only or lacks STATE_EDITABLE; refusing SetTextContents",
+        );
     }
     if let Err(eff) = fence.check() {
         return eff;
     }
+    let before = read_text(conn, o);
     match call::<bool>(conn, o, "org.a11y.atspi.EditableText", "SetTextContents", &(text,)) {
-        Some(true) => match read_text(conn, o) {
-            Some(observed) if observed == text => ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
-                element_id,
-                observed_value: observed,
-                expected_value: Some(text.to_string()),
-            }),
-            Some(observed) => {
-                ActionEffect::suspected_noop(format!("AT-SPI2 SetTextContents read-back returned \"{observed}\""))
+        Some(true) => {
+            let deadline = Instant::now() + TEXT_READBACK_DEADLINE;
+            let mut last_observed = None;
+            loop {
+                let observed = read_text(conn, o);
+                if let Some(obs) = observed {
+                    if obs == text {
+                        return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                            element_id,
+                            observed_value: obs,
+                            expected_value: Some(text.to_string()),
+                        });
+                    }
+                    last_observed = Some(obs);
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                thread::sleep(TEXT_READBACK_POLL);
             }
-            None => ActionEffect::unverifiable("AT-SPI2 SetTextContents succeeded; read-back unavailable"),
-        },
+            match last_observed {
+                Some(observed) if before.as_deref() == Some(observed.as_str()) => ActionEffect::suspected_noop(format!(
+                    "AT-SPI2 SetTextContents returned true but text remained unchanged ({:?})",
+                    plain_label(&observed, 80)
+                )),
+                Some(observed) => ActionEffect::suspected_noop(format!(
+                    "AT-SPI2 SetTextContents read-back returned {:?}",
+                    plain_label(&observed, 80)
+                )),
+                None => ActionEffect::suspected_noop(
+                    "AT-SPI2 SetTextContents returned true but Text.GetText read-back was unavailable",
+                ),
+            }
+        }
         Some(false) => ActionEffect::suspected_noop("AT-SPI2 SetTextContents returned false"),
         None => refused(RefusalCode::BackgroundUnavailable, "AT-SPI2 SetTextContents failed"),
     }
@@ -404,7 +721,12 @@ pub(super) fn read_text(conn: &Connection, o: &Obj) -> Option<String> {
     if role_id == atspi::ROLE_PASSWORD_TEXT || is_password_node(&role, false) {
         return None;
     }
-    call(conn, o, "org.a11y.atspi.Text", "GetText", &(0i32, -1i32))
+    let char_count = atspi::prop::<i32>(conn, o, "org.a11y.atspi.Text", "CharacterCount");
+    match char_count {
+        Some(c) if c <= 0 => Some(String::new()),
+        Some(c) => call(conn, o, "org.a11y.atspi.Text", "GetText", &(0i32, c.min(65_536))),
+        None => call(conn, o, "org.a11y.atspi.Text", "GetText", &(0i32, -1i32)),
+    }
 }
 
 /// Prefer semantic AT-SPI2 `EditableText.InsertText` for targeted text entry (zero keymap mutation,
@@ -419,8 +741,15 @@ pub(super) fn try_insert_text(
     text: &str,
     fence: &RevocationFence,
 ) -> Option<ActionEffect> {
-    if let Err(eff) = live_guard(conn, o, true) {
-        return Some(eff);
+    let (_, st) = match live_guard(conn, o, true) {
+        Ok(ok) => ok,
+        Err(eff) => return Some(eff),
+    };
+    if !editable_state_allows_write(st) {
+        return Some(refused(
+            RefusalCode::InvalidAction,
+            "target AT-SPI2 node is read-only or lacks STATE_EDITABLE; refusing InsertText",
+        ));
     }
     if let Err(eff) = fence.check() {
         return Some(eff);
@@ -472,6 +801,9 @@ pub(super) fn try_insert_text(
                 observed_value: observed,
                 expected_value: None,
             }))
+        }
+        Some(observed) if before.as_deref() == Some(observed.as_str()) => {
+            Some(ActionEffect::suspected_noop("AT-SPI2 InsertText returned true but GetText did not change"))
         }
         _ => Some(ActionEffect::unverifiable("AT-SPI2 InsertText succeeded; read-back inconclusive")),
     }

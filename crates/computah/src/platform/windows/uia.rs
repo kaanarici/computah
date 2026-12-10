@@ -13,15 +13,21 @@ use windows::core::{BSTR, Interface};
 use crate::driver::{DriverError, RevocationFence};
 use crate::platform::planner::WINDOWS_UIA_CACHE_SPEC;
 use crate::policy::{blocked_menu_item_reason_in_mode, is_sensitive_field_label, plain_label};
-use crate::protocol::{DeliveryMode, ScrollDirection, TextSelectionMode};
+use crate::protocol::{DeliveryMode, Rect, ScrollDirection, TextSelectionMode};
 use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode};
 use crate::tree::{AxFlags, AxNode};
 
 use super::contract::{
     BinaryState, CycleGuard, WindowElementIdTable, is_disconnected_hresult, refused_windows_chord, set_binary_state,
 };
+use super::logic::{
+    RebindCandidate, RebindTarget, evaluate_value_pattern_readback, normalize_uia_name, option_label_matches,
+    select_rebind_candidate,
+};
 use super::runtime_id;
-use super::window::{owned_by, owns_popup, pid_matches, rect_from_raw, uwp_core_window_pid};
+use super::window::{
+    find_same_pid_combo_lbox, owned_by, owns_popup, pid_matches, rect_from_raw, uwp_core_window_pid,
+};
 
 struct Apartment {
     should_uninit: bool,
@@ -216,10 +222,19 @@ pub(super) struct CachedWinElement {
     pub(super) supports_toggle: bool,
     pub(super) supports_scroll: bool,
     pub(super) supports_select: bool,
+    pub(super) supports_expand: bool,
     runtime_id: Vec<i32>,
     control_type: UIA_CONTROLTYPE_ID,
     automation_id: String,
+    name: String,
+    bounds: Option<Rect>,
     path: Vec<i32>,
+}
+
+impl CachedWinElement {
+    pub(super) fn is_combo_box(&self) -> bool {
+        self.control_type == UIA_ComboBoxControlTypeId
+    }
 }
 
 const ANCESTOR_LIMIT: usize = 256;
@@ -374,24 +389,77 @@ fn verify_resolved_element(
 }
 
 const FALLBACK_MAX_QUEUED_NODES: usize = 2_048;
+const REBIND_MAX_CANDIDATES: usize = 256;
 
-fn find_by_runtime_id_bounded_walk(
+fn verify_rebound_element(
+    uia: &IUIAutomation,
+    el: &IUIAutomationElement,
+    hwnd: HWND,
+    pid: u32,
+    cached: &CachedWinElement,
+    mode: DeliveryMode,
+) -> bool {
+    if cached.is_password || !belongs_to_window(uia, el, hwnd, pid) || safe_control(el, mode).is_err() {
+        return false;
+    }
+    // SAFETY: Verifies live control type, automation ID, and normalized name against the pinned
+    // snapshot before accepting a stale-element rebind.
+    unsafe {
+        if el.CurrentControlType().ok() != Some(cached.control_type) {
+            return false;
+        }
+        let want_auto = cached.automation_id.trim();
+        if !want_auto.is_empty()
+            && let Ok(live_auto) = el.CurrentAutomationId()
+        {
+            let live_auto = live_auto.to_string();
+            let live_trimmed = live_auto.trim();
+            if !live_trimmed.is_empty() && live_trimmed != want_auto {
+                return false;
+            }
+        }
+        let want_name = normalize_uia_name(&cached.name);
+        if !want_name.is_empty() {
+            let Ok(live_name) = el.CurrentName() else { return false };
+            if normalize_uia_name(&live_name.to_string()) != want_name {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn find_by_runtime_id_or_rebind_bounded_walk(
     uia: &IUIAutomation,
     hwnd: HWND,
     pid: u32,
     cached: &CachedWinElement,
+    mode: DeliveryMode,
     deadline: Instant,
 ) -> Option<IUIAutomationElement> {
     if Instant::now() >= deadline {
         return None;
     }
-    // SAFETY: Minimal read-only cache request fetching only runtime ID and PID for bounded lookup.
+    // SAFETY: Minimal read-only cache request fetching runtime ID, PID, and semantic rebind
+    // properties for bounded lookup within the pinned HWND.
     let (cache, root) = unsafe {
         let request = uia.CreateCacheRequest().ok()?;
         request.SetTreeFilter(&uia.ControlViewCondition().ok()?).ok()?;
         request.SetTreeScope(TreeScope(TreeScope_Element.0 | TreeScope_Children.0)).ok()?;
-        request.AddProperty(UIA_RuntimeIdPropertyId).ok()?;
-        request.AddProperty(UIA_ProcessIdPropertyId).ok()?;
+        for prop in [
+            UIA_RuntimeIdPropertyId,
+            UIA_ProcessIdPropertyId,
+            UIA_ControlTypePropertyId,
+            UIA_NamePropertyId,
+            UIA_AutomationIdPropertyId,
+            UIA_BoundingRectanglePropertyId,
+            UIA_IsPasswordPropertyId,
+            UIA_IsOffscreenPropertyId,
+            UIA_ValueIsReadOnlyPropertyId,
+        ] {
+            request.AddProperty(prop).ok()?;
+        }
+        request.AddPattern(UIA_ValuePatternId).ok()?;
         let root = uia.ElementFromHandleBuildCache(hwnd, &request).ok()?;
         (request, root)
     };
@@ -399,6 +467,9 @@ fn find_by_runtime_id_bounded_walk(
     let mut visited = CycleGuard::default();
     let mut remaining = WINDOWS_UIA_CACHE_SPEC.max_nodes;
     let mut level: Vec<(IUIAutomationElement, usize, bool)> = vec![(root, 0, true)];
+    let mut rebind_els: Vec<IUIAutomationElement> = Vec::new();
+    let mut rebind_metas: Vec<RebindCandidate> = Vec::new();
+
     while !level.is_empty() {
         let mut next_level = Vec::new();
         for (el, depth, has_children_cached) in level {
@@ -406,22 +477,65 @@ fn find_by_runtime_id_bounded_walk(
                 return None;
             }
             remaining -= 1;
-            // SAFETY: ProcessId was included in the minimal cache request.
-            if !unsafe { el.CachedProcessId() }
-                .ok()
-                .and_then(|id| u32::try_from(id).ok())
-                .is_some_and(|p| pid_matches(p, pid, core_pid))
-            {
+            // SAFETY: All properties below were requested in the bounded cache request.
+            let (matches_pid, rid, candidate) = unsafe {
+                let matches_pid = el
+                    .CachedProcessId()
+                    .ok()
+                    .and_then(|id| u32::try_from(id).ok())
+                    .is_some_and(|p| pid_matches(p, pid, core_pid));
+                if !matches_pid {
+                    (false, None, None)
+                } else {
+                    let rid = runtime_id::cached(&el);
+                    let candidate = if !cached.is_password
+                        && rebind_els.len() < REBIND_MAX_CANDIDATES
+                        && el.CachedControlType().ok() == Some(cached.control_type)
+                    {
+                        let is_password = !el.CachedIsPassword().is_ok_and(|p| !p.as_bool());
+                        let is_offscreen = !el.CachedIsOffscreen().is_ok_and(|o| !o.as_bool());
+                        let name = el.CachedName().ok().map(|s| s.to_string()).unwrap_or_default();
+                        let automation_id = el.CachedAutomationId().ok().map(|s| s.to_string()).unwrap_or_default();
+                        let bounds = (!is_offscreen)
+                            .then(|| el.CachedBoundingRectangle().ok().map(rect_from_raw))
+                            .flatten()
+                            .filter(|r| r.width > 0.0 && r.height > 0.0);
+                        let is_writable_value = el
+                            .GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                            .ok()
+                            .and_then(|p| p.CachedIsReadOnly().ok())
+                            .is_some_and(|ro| !ro.as_bool());
+                        Some(RebindCandidate {
+                            control_type: cached.control_type.0,
+                            name,
+                            automation_id,
+                            bounds,
+                            is_password,
+                            is_offscreen,
+                            is_input_role: input_role(cached.control_type),
+                            is_writable_value,
+                        })
+                    } else {
+                        None
+                    };
+                    (true, rid, candidate)
+                }
+            };
+            if !matches_pid {
                 continue;
             }
-            let rid = runtime_id::cached(&el);
             if !visited.enter(rid.as_deref()) {
                 continue;
             }
-            if rid.as_deref() == Some(cached.runtime_id.as_slice())
+            if !cached.runtime_id.is_empty()
+                && rid.as_deref() == Some(cached.runtime_id.as_slice())
                 && verify_resolved_element(uia, &el, hwnd, pid, cached)
             {
                 return Some(el);
+            }
+            if let Some(meta) = candidate {
+                rebind_els.push(el.clone());
+                rebind_metas.push(meta);
             }
             if depth >= WINDOWS_UIA_CACHE_SPEC.max_depth {
                 continue;
@@ -441,7 +555,20 @@ fn find_by_runtime_id_bounded_walk(
         }
         level = next_level;
     }
-    None
+
+    if cached.is_password || rebind_metas.is_empty() || Instant::now() >= deadline {
+        return None;
+    }
+    let target = RebindTarget {
+        control_type: cached.control_type.0,
+        name: cached.name.clone(),
+        automation_id: cached.automation_id.clone(),
+        bounds: cached.bounds,
+        is_password: cached.is_password,
+    };
+    let winner = select_rebind_candidate(&target, &rebind_metas)?;
+    let el = rebind_els.swap_remove(winner);
+    verify_rebound_element(uia, &el, hwnd, pid, cached, mode).then_some(el)
 }
 
 pub(super) fn resolve_target(
@@ -449,6 +576,7 @@ pub(super) fn resolve_target(
     hwnd: HWND,
     pid: u32,
     cached: Option<&CachedWinElement>,
+    mode: DeliveryMode,
 ) -> Result<IUIAutomationElement, ActionEffect> {
     let stale = || ActionEffect::refused(RefusalCode::StaleElement, "UIA target changed since observe");
     let cached = cached.ok_or_else(stale)?;
@@ -480,13 +608,12 @@ pub(super) fn resolve_target(
         return Ok(el);
     }
 
-    // Fallback: a sibling was inserted/removed dynamically; relocate by pinned UIA runtime_id
-    // under a single strict wall-clock deadline and node/queue cap (never unbounded TreeScope_Subtree).
-    if !cached.runtime_id.is_empty() {
-        let deadline = Instant::now() + FALLBACK_RESOLVE_TIMEOUT;
-        if let Some(el) = find_by_runtime_id_bounded_walk(uia, hwnd, pid, cached, deadline) {
-            return Ok(el);
-        }
+    // Fallback: relocate within the pinned HWND by exact `runtime_id` first, or safely rebind once
+    // by `(control_type, normalized_name, bounds_proximity)` if a dynamic DOM re-render mutated
+    // the `RuntimeId`, under a strict wall-clock deadline and full live security checks.
+    let deadline = Instant::now() + FALLBACK_RESOLVE_TIMEOUT;
+    if let Some(el) = find_by_runtime_id_or_rebind_bounded_walk(uia, hwnd, pid, cached, mode, deadline) {
+        return Ok(el);
     }
     Err(stale())
 }
@@ -519,6 +646,8 @@ pub(super) enum UiaOp<'a> {
     Check(bool),
     Expand(bool),
     SetValue(&'a str),
+    BackgroundTypeValue(&'a str),
+    SelectOption(&'a str),
     SelectText {
         text: &'a str,
         prefix: Option<&'a str>,
@@ -538,6 +667,325 @@ fn readback(element_id: u32, value: &str) -> ActionEffect {
         observed_value: value.to_string(),
         expected_value: Some(value.to_string()),
     })
+}
+
+fn fenced_mutate(
+    root: &WindowRoot<'_>,
+    el: &IUIAutomationElement,
+    mode: DeliveryMode,
+    fence: &RevocationFence,
+    name: &str,
+    call: impl FnOnce() -> windows::core::Result<()>,
+) -> Result<(), ActionEffect> {
+    root.check(el, None, mode)?;
+    super::desktop::require_unlocked().map_err(super::as_effect)?;
+    fence.check()?;
+    call().map_err(|error| {
+        if is_disconnected_error(&error) {
+            invalidate_uia();
+        }
+        ActionEffect::unverifiable(format!("UIA {name} returned {error}; effect not proven"))
+    })
+}
+
+fn set_value_with_readback(
+    root: &WindowRoot<'_>,
+    el: &IUIAutomationElement,
+    element_id: u32,
+    value: &str,
+    mode: DeliveryMode,
+    fence: &RevocationFence,
+) -> Result<ActionEffect, ActionEffect> {
+    // SAFETY: Reads live ValuePattern writability and invokes SetValue with fenced read-back.
+    unsafe {
+        let pattern: IUIAutomationValuePattern = el
+            .GetCurrentPatternAs(UIA_ValuePatternId)
+            .map_err(|_| refuse("live UIA target does not support ValuePattern"))?;
+        if !pattern.CurrentIsReadOnly().is_ok_and(|v| !v.as_bool()) {
+            return Err(refuse("UIA value is read-only or writability could not be verified"));
+        }
+        let text = BSTR::from(value);
+        let write_err = fenced_mutate(root, el, mode, fence, "SetValue", || pattern.SetValue(&text)).err();
+        if root.check(el, None, mode).is_err() {
+            return Ok(ActionEffect::unverifiable("live UIA security state changed after SetValue"));
+        }
+        let observed = pattern.CurrentValue().ok().map(|actual| actual.to_string());
+        Ok(evaluate_value_pattern_readback(element_id, value, observed.as_deref(), write_err))
+    }
+}
+
+fn combo_selection_matches(el: &IUIAutomationElement, wanted: &str) -> Option<bool> {
+    // SAFETY: Read-only UIA queries checking current SelectionPattern / ValuePattern on the combo.
+    unsafe {
+        if let Ok(sel_pat) = el.GetCurrentPatternAs::<IUIAutomationSelectionPattern>(UIA_SelectionPatternId)
+            && let Ok(arr) = sel_pat.GetCurrentSelection()
+            && let Ok(len) = arr.Length()
+            && len > 0
+        {
+            for i in 0..len {
+                if let Ok(item) = arr.GetElement(i)
+                    && let Ok(name) = item.CurrentName()
+                    && option_label_matches(&name.to_string(), wanted)
+                {
+                    return Some(true);
+                }
+            }
+            return Some(false);
+        }
+        if let Ok(val_pat) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            && let Ok(actual) = val_pat.CurrentValue()
+        {
+            return Some(option_label_matches(&actual.to_string(), wanted));
+        }
+        None
+    }
+}
+
+fn find_option_in_subtree(
+    uia: &IUIAutomation,
+    subtree_root: &IUIAutomationElement,
+    pid: u32,
+    core_pid: Option<u32>,
+    wanted: &str,
+    deadline: Instant,
+) -> (Option<IUIAutomationElement>, bool) {
+    // SAFETY: Bounded read-only BFS walk over immediate combo / ComboLBox descendants.
+    let Ok(cache) = (unsafe {
+        let req = uia.CreateCacheRequest();
+        req.and_then(|req| {
+            req.SetTreeFilter(&uia.ControlViewCondition()?)?;
+            req.SetTreeScope(TreeScope(TreeScope_Element.0 | TreeScope_Children.0))?;
+            req.AddProperty(UIA_RuntimeIdPropertyId)?;
+            req.AddProperty(UIA_ProcessIdPropertyId)?;
+            req.AddProperty(UIA_ControlTypePropertyId)?;
+            req.AddProperty(UIA_NamePropertyId)?;
+            req.AddPattern(UIA_SelectionItemPatternId)?;
+            req.AddPattern(UIA_InvokePatternId)?;
+            Ok(req)
+        })
+    }) else {
+        return (None, false);
+    };
+    let mut visited = CycleGuard::default();
+    let mut remaining = 256usize;
+    let mut saw_any_option = false;
+    let mut level: Vec<(IUIAutomationElement, usize)> = vec![(subtree_root.clone(), 0)];
+    while !level.is_empty() {
+        let mut next = Vec::new();
+        for (node, depth) in level {
+            if remaining == 0 || Instant::now() >= deadline {
+                return (None, saw_any_option);
+            }
+            remaining -= 1;
+            let Ok(Some((children, count))) = cached_children(&node, &cache, false) else {
+                continue;
+            };
+            for i in 0..count {
+                if remaining == 0 || Instant::now() >= deadline {
+                    return (None, saw_any_option);
+                }
+                // SAFETY: `i` is within `0..count` of the cached child array.
+                let Ok(child) = (unsafe { children.GetElement(i) }) else { continue };
+                // SAFETY: Properties/patterns were requested in `cache`.
+                let (same_pid, rid, is_item_candidate, name) = unsafe {
+                    let same_pid = child
+                        .CachedProcessId()
+                        .ok()
+                        .and_then(|id| u32::try_from(id).ok())
+                        .is_some_and(|p| pid_matches(p, pid, core_pid));
+                    let rid = runtime_id::cached(&child);
+                    let ct = child.CachedControlType().unwrap_or_default();
+                    let has_sel = child
+                        .GetCachedPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+                        .is_ok();
+                    let has_inv = child.GetCachedPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).is_ok();
+                    let is_option_role = ct == UIA_ListItemControlTypeId
+                        || ct == UIA_MenuItemControlTypeId
+                        || ct == UIA_TreeItemControlTypeId;
+                    let is_item_candidate = has_sel || (has_inv && is_option_role);
+                    let name = child.CachedName().ok().map(|b| b.to_string()).unwrap_or_default();
+                    (same_pid, rid, is_item_candidate, name)
+                };
+                if !same_pid || !visited.enter(rid.as_deref()) {
+                    continue;
+                }
+                if is_item_candidate {
+                    saw_any_option = true;
+                    if option_label_matches(&name, wanted) {
+                        return (Some(child), true);
+                    }
+                }
+                if depth < 4 {
+                    next.push((child, depth + 1));
+                }
+            }
+        }
+        level = next;
+    }
+    (None, saw_any_option)
+}
+
+struct CollapseOnDrop<'a> {
+    pattern: &'a IUIAutomationExpandCollapsePattern,
+    active: bool,
+}
+
+impl Drop for CollapseOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            // SAFETY: Best-effort cleanup collapsing the combo box we expanded.
+            unsafe {
+                if self
+                    .pattern
+                    .CurrentExpandCollapseState()
+                    .ok()
+                    .and_then(expand_state)
+                    == Some(true)
+                {
+                    drop(self.pattern.Collapse());
+                }
+            }
+        }
+    }
+}
+
+fn select_option_dispatch(
+    root: &WindowRoot<'_>,
+    el: &IUIAutomationElement,
+    element_id: u32,
+    wanted: &str,
+    mode: DeliveryMode,
+    fence: &RevocationFence,
+) -> Result<ActionEffect, ActionEffect> {
+    if wanted.trim().is_empty() {
+        return Err(ActionEffect::refused(RefusalCode::InvalidAction, "select_option requires a non-empty option"));
+    }
+    if combo_selection_matches(el, wanted) == Some(true) {
+        return Ok(readback(element_id, wanted));
+    }
+
+    // SAFETY: Queries live ExpandCollapsePattern and same-PID list items on the verified combo.
+    let expand_pattern = unsafe { el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) }.ok();
+    let Some(expand) = expand_pattern else {
+        return set_value_with_readback(root, el, element_id, wanted, mode, fence);
+    };
+
+    let search_all = |deadline: Instant| -> (Option<IUIAutomationElement>, bool) {
+        let (found, saw_in_el) = find_option_in_subtree(root.uia, el, root.pid, root.core_pid, wanted, deadline);
+        if found.is_some() {
+            return (found, true);
+        }
+        let mut saw_any = saw_in_el;
+        for lbox in find_same_pid_combo_lbox(root.hwnd, root.pid) {
+            // SAFETY: Read-only UIA lookup on a verified same-PID ComboLBox HWND.
+            if let Ok(lbox_el) = unsafe { root.uia.ElementFromHandle(lbox) } {
+                let (found_lbox, saw_lbox) =
+                    find_option_in_subtree(root.uia, &lbox_el, root.pid, root.core_pid, wanted, deadline);
+                saw_any |= saw_lbox;
+                if found_lbox.is_some() {
+                    return (found_lbox, true);
+                }
+            }
+        }
+        (None, saw_any)
+    };
+
+    let search_deadline = Instant::now() + Duration::from_millis(400);
+    let (mut found_item, mut saw_options) = search_all(search_deadline);
+    let mut collapse_guard = CollapseOnDrop { pattern: &expand, active: false };
+
+    if found_item.is_none() {
+        // SAFETY: Read-only state check before expanding the combo box.
+        let already_expanded = unsafe { expand.CurrentExpandCollapseState().ok().and_then(expand_state) } == Some(true);
+        if !already_expanded {
+            fenced_mutate(root, el, mode, fence, "Expand", || {
+                // SAFETY: Expands the verified same-PID combo box.
+                unsafe { expand.Expand() }
+            })?;
+            collapse_guard.active = true;
+        }
+        let poll_deadline = Instant::now() + Duration::from_millis(180);
+        loop {
+            fence.check()?;
+            let (item, saw) = search_all(Instant::now() + Duration::from_millis(250));
+            saw_options |= saw;
+            if item.is_some() {
+                found_item = item;
+                break;
+            }
+            if Instant::now() >= poll_deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    if let Some(item) = found_item {
+        // Verify live security and PID invariants on the option element before selecting it.
+        // SAFETY: Read-only PID check on the candidate option element.
+        let item_pid_ok = unsafe { item.CurrentProcessId() }
+            .ok()
+            .and_then(|id| u32::try_from(id).ok())
+            .is_some_and(|p| pid_matches(p, root.pid, root.core_pid));
+        if !item_pid_ok {
+            return Err(ActionEffect::refused(
+                RefusalCode::CoveredTarget,
+                "combo box option element belongs to a different process",
+            ));
+        }
+        safe_control(&item, mode)?;
+
+        // SAFETY: Queries SelectionItemPattern / InvokePattern on the verified same-PID option.
+        if let Ok(sel) = unsafe { item.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) }
+        {
+            fenced_mutate(root, el, mode, fence, "SelectOption", || {
+                // SAFETY: Selects the verified option element.
+                unsafe { sel.Select() }
+            })?;
+            drop(collapse_guard);
+            // SAFETY: Read-back verification of selection state.
+            let is_selected = unsafe { sel.CurrentIsSelected() }.ok().map(|b| b.as_bool());
+            let combo_matches = combo_selection_matches(el, wanted);
+            return Ok(if is_selected == Some(true) || combo_matches == Some(true) {
+                readback(element_id, wanted)
+            } else if is_selected == Some(false) || combo_matches == Some(false) {
+                ActionEffect::suspected_noop("combo box option did not become selected")
+            } else {
+                ActionEffect::unverifiable("combo box option selected without read-back confirmation")
+            });
+        }
+        // SAFETY: Queries InvokePattern on the verified same-PID option.
+        if let Ok(inv) = unsafe { item.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) } {
+            fenced_mutate(root, el, mode, fence, "InvokeOption", || {
+                // SAFETY: Invokes the verified option element.
+                unsafe { inv.Invoke() }
+            })?;
+            drop(collapse_guard);
+            return Ok(match combo_selection_matches(el, wanted) {
+                Some(true) => readback(element_id, wanted),
+                Some(false) => ActionEffect::suspected_noop("combo box value did not change to requested option"),
+                None => ActionEffect::unverifiable("combo box option invoked without read-back confirmation"),
+            });
+        }
+    }
+
+    drop(collapse_guard);
+    // If editable combobox exposes writable ValuePattern, fall back to ValuePattern::SetValue.
+    // SAFETY: Read-only writability check on ValuePattern.
+    let writable_value = unsafe { el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+        .ok()
+        .and_then(|p| unsafe { p.CurrentIsReadOnly().ok() })
+        .is_some_and(|ro| !ro.as_bool());
+    if writable_value {
+        return set_value_with_readback(root, el, element_id, wanted, mode, fence);
+    }
+    if saw_options {
+        return Err(ActionEffect::refused(
+            RefusalCode::InvalidAction,
+            format!("option {:?} was not found in combo box", plain_label(wanted, 80)),
+        ));
+    }
+    Err(refuse("combo box exposed no selectable UIA options and no writable ValuePattern"))
 }
 
 pub(super) fn dispatch(
@@ -622,34 +1070,14 @@ pub(super) fn dispatch(
                         Ok(pattern.CurrentExpandCollapseState().ok().and_then(expand_state))
                     }))
                 }
-                UiaOp::SetValue(value) => {
-                    let pattern: IUIAutomationValuePattern = el
-                        .GetCurrentPatternAs(UIA_ValuePatternId)
-                        .map_err(|_| refuse("live UIA target does not support ValuePattern"))?;
-                    if !pattern.CurrentIsReadOnly().is_ok_and(|v| !v.as_bool()) {
-                        return Err(refuse("UIA value is read-only or writability could not be verified"));
+                UiaOp::SetValue(value) => set_value_with_readback(root, el, element_id, value, mode, fence),
+                UiaOp::BackgroundTypeValue(text) => {
+                    if text.is_empty() {
+                        return Ok(ActionEffect::suspected_noop("empty text payload"));
                     }
-                    let text = BSTR::from(value);
-                    if let Err(err) = mutate("SetValue", &|| pattern.SetValue(&text)) {
-                        // Some WinUI/Electron/Chromium providers apply the value and still return
-                        // an error HRESULT (e.g. E_FAIL). Read back before reporting unverifiable
-                        // so callers never duplicate text on retry.
-                        if root.check(el, None, mode).is_ok()
-                            && pattern.CurrentValue().is_ok_and(|actual| actual == text)
-                        {
-                            return Ok(readback(element_id, value));
-                        }
-                        return Err(err);
-                    }
-                    if root.check(el, None, mode).is_err() {
-                        return Ok(ActionEffect::unverifiable("live UIA security state changed after SetValue"));
-                    }
-                    Ok(match pattern.CurrentValue() {
-                        Ok(actual) if actual == text => readback(element_id, value),
-                        Ok(_) => ActionEffect::suspected_noop("UIA value did not match expected text"),
-                        Err(_) => ActionEffect::unverifiable("UIA value read-back unavailable"),
-                    })
+                    set_value_with_readback(root, el, element_id, text, mode, fence)
                 }
+                UiaOp::SelectOption(value) => select_option_dispatch(root, el, element_id, value, mode, fence),
                 UiaOp::SelectText { text, prefix, suffix, mode: sel_mode } => {
                     if text.is_empty() {
                         return Err(ActionEffect::refused(RefusalCode::InvalidAction, "select_text requires non-empty text"));
@@ -949,6 +1377,7 @@ impl<'a> TreeWalk<'a> {
                     .map(|(name, _)| name.to_string())
                     .collect();
                 if let Some((runtime_id, automation_id)) = pinned {
+                    let full_name = name.as_deref().map_or_else(String::new, |s| plain_label(s, 256));
                     self.metas.insert(
                         id,
                         CachedWinElement {
@@ -958,9 +1387,12 @@ impl<'a> TreeWalk<'a> {
                             supports_toggle: toggle.is_some(),
                             supports_scroll: scroll,
                             supports_select: select.is_some(),
+                            supports_expand: expand.is_some(),
                             runtime_id,
                             control_type,
                             automation_id: automation_id.to_string(),
+                            name: full_name,
+                            bounds,
                             path: path.clone(),
                         },
                     );

@@ -259,10 +259,36 @@ pub(super) fn list_displays() -> Result<Vec<DisplayInfo>, DriverError> {
     Ok(out)
 }
 
-/// List live macOS standard (layer 0) windows via `CGWindowListCopyWindowInfo`.
+/// Maximum macOS `CGWindowLayer` treated as a first-class user window or floating/modal panel
+/// (`NSFloatingWindowLevel = 3`, `NSModalPanelWindowLevel = 8`, `NSUtilityWindowLevel = 19`,
+/// up to `20`, strictly excluding menubar/status/popup layers `>= 24` and negative desktop layers).
+pub(super) const MAX_PANEL_WINDOW_LAYER: i32 = 20;
+const MIN_PANEL_WINDOW_SIDE_PT: f64 = 48.0;
+
+#[must_use]
+pub(super) fn is_standard_or_panel_layer(layer: i32) -> bool {
+    (0..=MAX_PANEL_WINDOW_LAYER).contains(&layer)
+}
+
+#[must_use]
+pub(super) fn is_supported_cg_window(win: &WindowInfo) -> bool {
+    if win.layer == 0 {
+        return true;
+    }
+    (1..=MAX_PANEL_WINDOW_LAYER).contains(&win.layer)
+        && win.on_screen
+        && win.selectable
+        && win.bounds.width >= MIN_PANEL_WINDOW_SIDE_PT
+        && win.bounds.height >= MIN_PANEL_WINDOW_SIDE_PT
+}
+
+fn is_system_backdrop_pid(pid: u32) -> bool {
+    process_path(pid).as_deref().and_then(classify_system_backdrop_path).is_some()
+}
+
 /// List live macOS standard windows (`layer == 0`) plus onscreen floating/modal panels
-/// (`1..=20`, e.g. `NSFloatingWindowLevel` / `NSModalPanelWindowLevel`, >= 48x48 pt) via
-/// `CGWindowListCopyWindowInfo`.
+/// (`1..=20`, e.g. `NSFloatingWindowLevel` / `NSModalPanelWindowLevel`, >= 48x48 pt, excluding
+/// system backdrops/Dock, menubar strips, and transparent overlays) via `CGWindowListCopyWindowInfo`.
 pub(super) fn list_windows(filter_pid: Option<u32>) -> Result<Vec<WindowInfo>, DriverError> {
     let options = K_CG_WINDOW_LIST_OPTION_ALL | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS;
     // SAFETY: CGWindowListCopyWindowInfo returns an owned (+1) CFArrayRef of dictionaries.
@@ -270,6 +296,7 @@ pub(super) fn list_windows(filter_pid: Option<u32>) -> Result<Vec<WindowInfo>, D
         .ok_or_else(|| DriverError::new("CGWindowListCopyWindowInfo returned null"))?;
 
     let mut out = Vec::new();
+    let mut backdrop_pid_cache: HashMap<u32, bool> = HashMap::new();
     // SAFETY: `arr` is an owned CFArrayRef of CFDictionaryRef window records.
     unsafe {
         if CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID() {
@@ -278,9 +305,16 @@ pub(super) fn list_windows(filter_pid: Option<u32>) -> Result<Vec<WindowInfo>, D
         let count = CFArrayGetCount(arr.as_ptr());
         for i in 0..count {
             let dict = CFArrayGetValueAtIndex(arr.as_ptr(), i);
-            if let Some(win) = parse_window_dict(dict, filter_pid, |layer| (0..=20).contains(&layer))
-                && (win.layer == 0 || (win.on_screen && win.bounds.width >= 48.0 && win.bounds.height >= 48.0))
+            if let Some(win) = parse_window_dict(dict, filter_pid, is_standard_or_panel_layer)
+                && is_supported_cg_window(&win)
             {
+                if win.layer > 0 {
+                    let is_backdrop =
+                        *backdrop_pid_cache.entry(win.pid).or_insert_with(|| is_system_backdrop_pid(win.pid));
+                    if is_backdrop {
+                        continue;
+                    }
+                }
                 out.push(win);
             }
         }
@@ -340,8 +374,11 @@ fn lookup_window_by_id(
     Ok(None)
 }
 
+/// Find a same-PID standard (`layer == 0`) or onscreen floating/modal panel (`layer 1..=20`,
+/// `>= 48x48 pt`, excluding system backdrops/Dock) window by `CGWindowID`.
 pub(super) fn find_window_by_id(pid: u32, window_id: u64) -> Result<Option<WindowInfo>, DriverError> {
-    lookup_window_by_id(pid, window_id, |layer| layer == 0)
+    Ok(lookup_window_by_id(pid, window_id, is_standard_or_panel_layer)?
+        .filter(|win| is_supported_cg_window(win) && (win.layer == 0 || !is_system_backdrop_pid(win.pid))))
 }
 
 /// Find a same-PID window including nonzero-layer popup/menu windows (`NSCarbonMenuWindow`).
@@ -1050,5 +1087,47 @@ mod tests {
         assert!(is_selectable_cg_window("DemoApp", false, 1.0, Rect { x: 0.0, y: 0.0, width: 64.0, height: 64.0 }));
         // Real visible window
         assert!(is_selectable_cg_window("DemoApp", true, 1.0, Rect { x: 120.0, y: 60.0, width: 1440.0, height: 900.0 }));
+    }
+
+    #[test]
+    fn panel_layer_and_supported_window_rules_allow_onscreen_panels_and_exclude_overlays() {
+        use super::{is_standard_or_panel_layer, is_supported_cg_window};
+        use crate::protocol::WindowInfo;
+
+        assert!(!is_standard_or_panel_layer(-1));
+        for layer in [0, 1, 3, 8, 19, 20] {
+            assert!(is_standard_or_panel_layer(layer), "layer {layer} should be supported");
+        }
+        for layer in [21, 24, 25, 101] {
+            assert!(!is_standard_or_panel_layer(layer), "layer {layer} must be excluded");
+        }
+
+        let make = |layer: i32, on_screen: bool, selectable: bool, w: f64, h: f64| WindowInfo {
+            window_id: 42,
+            pid: 1000,
+            title: "Panel".into(),
+            bounds: Rect { x: 80.0, y: 80.0, width: w, height: h },
+            focused: false,
+            selectable,
+            minimized: !on_screen,
+            off_space: false,
+            on_screen,
+            layer,
+        };
+
+        // Standard layer-0 windows (on-screen and off-screen) remain supported.
+        assert!(is_supported_cg_window(&make(0, true, true, 800.0, 600.0)));
+        assert!(is_supported_cg_window(&make(0, false, true, 800.0, 600.0)));
+        // On-screen floating/modal panels >= 48x48 pt are supported.
+        assert!(is_supported_cg_window(&make(3, true, true, 260.0, 140.0)));
+        assert!(is_supported_cg_window(&make(8, true, true, 320.0, 200.0)));
+        assert!(is_supported_cg_window(&make(20, true, true, 48.0, 48.0)));
+        // Off-screen panels, tiny <48x48 overlays, menubar strips, transparent/non-selectable, and layer > 20 stay excluded.
+        assert!(!is_supported_cg_window(&make(3, false, true, 260.0, 140.0)));
+        assert!(!is_supported_cg_window(&make(3, true, true, 47.0, 140.0)));
+        assert!(!is_supported_cg_window(&make(3, true, true, 1440.0, 38.0)));
+        assert!(!is_supported_cg_window(&make(3, true, false, 260.0, 140.0)));
+        assert!(!is_supported_cg_window(&make(24, true, true, 260.0, 140.0)));
+        assert!(!is_supported_cg_window(&make(101, true, true, 260.0, 140.0)));
     }
 }

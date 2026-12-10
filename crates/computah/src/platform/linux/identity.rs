@@ -2,6 +2,7 @@
 //! display socket's peer credentials, `/proc`-backed application records, bounded lock-screen checks,
 //! Wayland portal probing, and safe freedesktop `.desktop` launch resolution.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -104,7 +105,8 @@ fn peer_pid(socket: &str) -> Option<u32> {
 }
 
 /// Bare runtime/interpreter executables that host multiple unrelated desktop apps (Python, Electron, Java, etc.).
-fn is_generic_runtime(name: &str) -> bool {
+#[must_use]
+pub fn is_generic_runtime(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     matches!(
         lower.as_str(),
@@ -128,6 +130,68 @@ fn is_generic_runtime(name: &str) -> bool {
     ) || lower.starts_with("python3.")
         || lower.starts_with("python2.")
         || lower.starts_with("wrapper-")
+}
+
+/// True when `/proc/<pid>/exe` points to a Chromium/Electron/browser runtime (by executable name
+/// or adjacent Chromium/Electron resource pack files such as `icudtl.dat` / `resources.pak`).
+#[must_use]
+pub fn is_chromium_or_electron_exe(exe_path: &str) -> bool {
+    let path = Path::new(exe_path);
+    let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    if [
+        "chromium",
+        "chrome",
+        "electron",
+        "brave",
+        "msedge",
+        "vivaldi",
+        "opera",
+        "firefox",
+        "webkit",
+        "cef",
+    ]
+    .iter()
+    .any(|needle| base.contains(needle))
+    {
+        return true;
+    }
+    path.parent().is_some_and(|dir| {
+        dir.join("icudtl.dat").exists()
+            || dir.join("resources.pak").exists()
+            || dir.join("chrome_100_percent.pak").exists()
+    })
+}
+
+/// Disambiguate colliding Linux `app_id`s with `#pid` and ensure generic runtimes (`electron`,
+/// `python`, `python3`, `java`, etc.) ALWAYS populate `app.name` from their primary window title
+/// even when only a single instance (`id_counts == 1`) is running.
+pub fn disambiguate_linux_apps(apps: &mut [AppInfo], primary_titles: &HashMap<u32, String>) {
+    let mut id_counts: HashMap<String, usize> = HashMap::new();
+    for a in apps.iter() {
+        *id_counts.entry(a.app_id.to_ascii_lowercase()).or_insert(0) += 1;
+    }
+    for a in apps.iter_mut() {
+        let count = id_counts.get(&a.app_id.to_ascii_lowercase()).copied().unwrap_or(0);
+        let exe_name = a
+            .bundle_path
+            .as_deref()
+            .and_then(|p| Path::new(p).file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let generic = is_generic_runtime(&a.app_id)
+            || is_generic_runtime(&a.name)
+            || (is_generic_runtime(exe_name) && a.name.eq_ignore_ascii_case(exe_name));
+        if count > 1 {
+            a.app_id = format!("{}#{}", a.app_id, a.pid);
+            if let Some(title) = primary_titles.get(&a.pid).filter(|t| !t.trim().is_empty()) {
+                a.name = plain_label(title, 80);
+            }
+        } else if generic
+            && let Some(title) = primary_titles.get(&a.pid).filter(|t| !t.trim().is_empty())
+        {
+            a.name = plain_label(title, 80);
+        }
+    }
 }
 
 /// Resolves Linux `AppInfo` from `/proc/<pid>/exe`, `/proc/<pid>/comm`, AT-SPI2 app name, and X11 `WM_CLASS`.

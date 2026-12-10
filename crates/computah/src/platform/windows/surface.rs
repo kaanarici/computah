@@ -1,9 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_STYLE, GetWindowLongW, IsIconic, IsWindowVisible, WS_CAPTION, WS_POPUP,
+    GWL_STYLE, GetWindowLongW, IsIconic, IsWindowVisible, OBJID_CLIENT, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+    SendMessageTimeoutW, WM_GETOBJECT, WS_CAPTION, WS_POPUP,
 };
 use windows::core::Interface;
 
@@ -15,6 +18,10 @@ use crate::receipt::RefusalCode;
 use crate::tree::AxTree;
 
 use super::contract::{CycleGuard, WindowElementIdTable};
+use super::logic::{
+    CHROMIUM_WARMUP_BACKOFF_MS, CHROMIUM_WARMUP_BUDGET_MS, chromium_needs_warmup, has_populated_document,
+    select_default_window,
+};
 use super::runtime_id;
 use super::uia::{
     CachedWinElement, TreeWalk, WindowRoot, belongs_to_window, cached_children,
@@ -167,6 +174,64 @@ impl Search<'_> {
     }
 }
 
+/// Trigger Chromium / Edge / Electron / WebView2 lazy renderer UIA initialization via bounded
+/// `WM_GETOBJECT(OBJID_CLIENT)`, `LegacyIAccessiblePattern`, and a `ControlType == Document` probe.
+fn wake_chromium_accessibility(uia: &IUIAutomation, hwnd: HWND, pid: u32, root: &IUIAutomationElement) {
+    const WAKE_TIMEOUT_MS: u32 = 200;
+    let probe_hwnd = |target: HWND| {
+        if !window::owned_by(target, pid) {
+            return;
+        }
+        let mut response: usize = 0;
+        // SAFETY: Bounded read-only accessibility wake probe on the verified same-PID HWND.
+        let _ok = unsafe {
+            SendMessageTimeoutW(
+                target,
+                WM_GETOBJECT,
+                WPARAM(0),
+                LPARAM(OBJID_CLIENT.0 as isize),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                WAKE_TIMEOUT_MS,
+                Some(&mut response),
+            )
+        };
+    };
+    probe_hwnd(hwnd);
+    let render_child = window::find_chromium_render_child(hwnd, pid);
+    if let Some(child) = render_child {
+        probe_hwnd(child);
+    }
+
+    // SAFETY: Read-only UIA queries on the verified same-PID window root / renderer child to wake
+    // Chromium's AXPlatformNodeWin provider.
+    unsafe {
+        if let Ok(legacy) = root.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
+        {
+            let _role = legacy.CurrentRole();
+        }
+        if let Some(child) = render_child
+            && let Ok(child_el) = uia.ElementFromHandle(child)
+        {
+            let _name = child_el.CurrentName();
+            if let Ok(legacy) =
+                child_el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
+            {
+                let _role = legacy.CurrentRole();
+            }
+        }
+        if let Ok(doc_cond) = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_DocumentControlTypeId.0))
+            && let Ok(doc_el) = root.FindFirst(TreeScope_Subtree, &doc_cond)
+        {
+            let _name = doc_el.CurrentName();
+            if let Ok(legacy) =
+                doc_el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
+            {
+                let _role = legacy.CurrentRole();
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments, reason = "explicit ID-table callbacks keep lock scope narrow during UIA walk")]
 pub(super) fn observe(
     pid: u32,
@@ -181,11 +246,13 @@ pub(super) fn observe(
     super::desktop::require_unlocked()?;
     let base = match requested {
         Some(id) => windows.iter().find(|w| w.window_id == id),
-        None => windows
-            .iter()
-            .filter(|w| w.selectable && w.layer == 0)
-            .max_by_key(|w| w.focused)
-            .or_else(|| windows.iter().find(|w| w.selectable)),
+        None => {
+            let candidates: Vec<_> =
+                windows.iter().enumerate().filter_map(|(z, w)| window::window_candidate(w, pid, z)).collect();
+            select_default_window(&candidates, surface)
+                .and_then(|wid| windows.iter().find(|w| w.window_id == wid))
+                .or_else(|| windows.iter().find(|w| w.selectable))
+        }
     }
     .ok_or_else(|| unproven("no visible, same-PID HWND for the requested surface"))?;
     let base_hwnd = verified_hwnd(base.window_id, pid)?;
@@ -291,25 +358,30 @@ pub(super) fn observe(
         put_id_table(table_key, id_table);
         return Err(unproven("UIA root could not be pinned to the selected window"));
     };
-    // Chromium / Edge / Electron lazily build their renderer UIA Document tree on the first UIA probe.
-    // On the first walk of a Chromium window, if only browser chrome came back (no populated document
-    // node yet), wait briefly and re-read so the caller gets the web DOM on the very first observe;
-    // never burn warm-up sleeps on subsequent walks of an already-probed window.
-    let chromium_needs_dom = is_first_walk
-        && surface == ObserveSurface::Window
-        && root_children_cached
-        && window::is_chromium_window(hwnd)
-        && !nodes.iter().any(|n| n.role == "document" && !n.children.is_empty());
-    if chromium_needs_dom {
-        for pause_ms in [150_u64, 250_u64] {
-            std::thread::sleep(Duration::from_millis(pause_ms));
+    // Chromium / Edge / Electron / WebView2 lazily build their renderer UIA Document tree on the
+    // first accessibility client probe. When a Chromium window exposes only chrome/titlebar nodes
+    // without a populated web `document`, trigger an explicit UIA + WM_GETOBJECT(OBJID_CLIENT) wake
+    // and poll within a strict wall-clock budget so multi-Electron desktops expose full web trees.
+    let is_chromium = window::is_chromium_or_webview_window(hwnd, pid);
+    if chromium_needs_warmup(is_first_walk, surface, root_children_cached, is_chromium, &nodes) {
+        let warmup_deadline = Instant::now() + Duration::from_millis(CHROMIUM_WARMUP_BUDGET_MS);
+        wake_chromium_accessibility(&uia, hwnd, pid, &el);
+        for (attempt, &pause_ms) in CHROMIUM_WARMUP_BACKOFF_MS.iter().enumerate() {
+            let remaining = warmup_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || super::desktop::screen_locked() || !window::owned_by(hwnd, pid) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(pause_ms).min(remaining));
+            if super::desktop::screen_locked() || !window::owned_by(hwnd, pid) {
+                break;
+            }
             let retry_deadline = Instant::now() + Duration::from_secs(2);
             if let Ok(fresh_root) = element_from_handle_build_cache_resilient(&mut uia, &mut cache, hwnd)
                 && belongs_to_window(&uia, &fresh_root, hwnd, pid)
                 && let Some((n2, m2, u2, c2)) =
                     run_walk(&fresh_root, &cache, &mut id_table, &mut Vec::new(), true, retry_deadline)
             {
-                let has_dom = n2.iter().any(|n| n.role == "document" && !n.children.is_empty());
+                let has_dom = has_populated_document(&n2);
                 if has_dom || n2.len() > nodes.len() {
                     nodes = n2;
                     metas = m2;
@@ -318,6 +390,10 @@ pub(super) fn observe(
                 }
                 if has_dom {
                     break;
+                }
+                // Re-poke once mid-warmup in case the renderer child HWND appeared after launch.
+                if attempt == 1 && Instant::now() < warmup_deadline {
+                    wake_chromium_accessibility(&uia, hwnd, pid, &fresh_root);
                 }
             }
         }

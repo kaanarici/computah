@@ -100,12 +100,26 @@ function listAppsNow(rt: EngineRuntime) {
   );
 }
 
-function matchRunningApp(all: readonly AppInfo[], wanted: string): AppInfo | 'ambiguous' | undefined {
+function stripPidSuffix(id: string): string {
+  const hash = id.lastIndexOf('#');
+  if (hash > 0 && /^\d+$/.test(id.slice(hash + 1))) {
+    return id.slice(0, hash);
+  }
+  return id;
+}
+
+function matchRunningApp(
+  all: readonly AppInfo[],
+  wanted: string,
+): AppInfo | { readonly ambiguous: readonly AppInfo[] } | undefined {
   const byId = all.find((a) => normalizeAppId(a.id) === wanted);
   if (byId) return byId;
   const byName = all.filter((a) => normalizeAppId(a.name) === wanted);
   if (byName.length === 1) return byName[0]!;
-  return byName.length > 1 ? 'ambiguous' : undefined;
+  if (byName.length > 1) return { ambiguous: byName };
+  const byBase = all.filter((a) => normalizeAppId(stripPidSuffix(a.id)) === wanted);
+  if (byBase.length === 1) return byBase[0]!;
+  return byBase.length > 1 ? { ambiguous: byBase } : undefined;
 }
 
 function resolveApp(rt: EngineRuntime, name: string | undefined, installed = false) {
@@ -113,23 +127,24 @@ function resolveApp(rt: EngineRuntime, name: string | undefined, installed = fal
     const wanted = normalizeAppId(name ?? '');
     if (!installed && wanted && rt.appsCache && rt.now() - rt.appsCache.at < APPS_CACHE_TTL_MS) {
       const cached = matchRunningApp(rt.appsCache.apps, wanted);
-      if (cached && cached !== 'ambiguous') return cached;
+      if (cached && !('ambiguous' in cached)) return cached;
     }
     const all = yield* listAppsNow(rt).pipe(
       Effect.mapError((e): Refusal => ({ code: 'failed', params: { message: e.message } })),
     );
-    const byId = all.find((a) => normalizeAppId(a.id) === wanted);
-    if (byId) return byId;
-    const byName = all.filter((a) => normalizeAppId(a.name) === wanted);
-    if (byName.length === 1) return byName[0]!;
-    if (installed && byName.length === 0 && wanted) {
+    const matched = matchRunningApp(all, wanted);
+    if (matched && !('ambiguous' in matched)) return matched;
+    if (installed && !matched && wanted) {
       const closed = yield* Effect.promise(() => rt.findInstalled(name!).catch(() => undefined));
       if (closed) {
         rt.appMetaById.set(closed.id, closed);
         return closed;
       }
     }
-    const choices = byName.length > 1 ? `Several apps are called that: ${byName.map((a) => a.id).join(', ')}.` : '';
+    const choices =
+      matched && 'ambiguous' in matched
+        ? `Several apps are called that: ${matched.ambiguous.map((a) => `${a.name} (${a.id})`).join(', ')}.`
+        : '';
     return yield* fail('unknown-app', { app: plain(name ?? '', 60), apps: choices });
   });
 }

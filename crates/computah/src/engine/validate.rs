@@ -222,6 +222,13 @@ fn check_element_security(el: &ElementSummary, mode: DeliveryMode) -> Result<(),
     Ok(())
 }
 
+pub(super) fn strip_pid_suffix(app_id: &str) -> &str {
+    match app_id.rsplit_once('#') {
+        Some((base, pid)) if !base.is_empty() && !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) => base,
+        _ => app_id,
+    }
+}
+
 pub(super) fn resolve_app(apps: &[AppInfo], app_id: Option<&str>, pid: Option<u32>) -> Result<AppInfo, DriverError> {
     if let Some(pid) = pid
         && let Some(found) = apps.iter().find(|a| a.pid == pid)
@@ -232,8 +239,14 @@ pub(super) fn resolve_app(apps: &[AppInfo], app_id: Option<&str>, pid: Option<u3
         if let Some(found) = apps.iter().find(|a| a.app_id.eq_ignore_ascii_case(query)) {
             return Ok(found.clone());
         }
-        if let Some(found) = apps.iter().find(|a| a.name.eq_ignore_ascii_case(query)) {
-            return Ok(found.clone());
+        let by_name: Vec<&AppInfo> = apps.iter().filter(|a| a.name.eq_ignore_ascii_case(query)).collect();
+        if by_name.len() == 1 {
+            return Ok(by_name[0].clone());
+        }
+        let by_base: Vec<&AppInfo> =
+            apps.iter().filter(|a| strip_pid_suffix(&a.app_id).eq_ignore_ascii_case(query)).collect();
+        if by_base.len() == 1 {
+            return Ok(by_base[0].clone());
         }
     }
     Err(DriverError::new(format!("target application not found (app_id={app_id:?}, pid={pid:?})")))
