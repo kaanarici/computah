@@ -19,7 +19,8 @@ use crate::protocol::{ActionKind, DeliveryMode, MouseButton, NewlineMode, Rect, 
 use crate::receipt::{ActionEffect, RefusalCode};
 
 use super::contract::{absolute_axis, chord_to_vk, cursor_within_tolerance, refused_windows_chord};
-use super::uia::{WindowRoot, belongs_to_window};
+use super::logic::point_to_screen_pixel;
+use super::uia::{self, WindowRoot, belongs_to_window};
 use super::window;
 
 type Delivery<T = ()> = Result<T, ActionEffect>;
@@ -104,6 +105,7 @@ fn send_native(inputs: &[INPUT]) -> usize {
 
 struct Session<'a, 'b> {
     hwnd: HWND,
+    target_hwnd: HWND,
     ctx: &'a ActionContext<'b>,
     held: Vec<Held>,
     delivered: u32,
@@ -115,7 +117,8 @@ impl Session<'_, '_> {
         if super::desktop::screen_locked() {
             return Err(ActionEffect::refused(RefusalCode::ScreenLocked, "Windows input desktop changed"));
         }
-        if !window::owned_by(self.hwnd, self.ctx.lease.app.pid) {
+        let pid = self.ctx.lease.app.pid;
+        if !window::owned_by(self.hwnd, pid) {
             return Err(ActionEffect::refused(RefusalCode::SurfaceIdentityUnproven, "HWND owner changed"));
         }
         if window::bounds(self.hwnd)
@@ -123,17 +126,20 @@ impl Session<'_, '_> {
         {
             return Err(ActionEffect::refused(RefusalCode::WindowMoved, "target HWND moved after observe"));
         }
+        if self.target_hwnd != self.hwnd && !window::owns_popup(self.hwnd, self.target_hwnd, pid) {
+            return Err(ActionEffect::refused(RefusalCode::SurfaceIdentityUnproven, "owned dialog HWND changed"));
+        }
         // SAFETY: Uses verified HWND in read-only Win32 queries.
-        if unsafe { IsIconic(self.hwnd).as_bool() || !IsWindowVisible(self.hwnd).as_bool() } {
+        if unsafe { IsIconic(self.target_hwnd).as_bool() || !IsWindowVisible(self.target_hwnd).as_bool() } {
             return Err(covered());
         }
-        // SAFETY: `self.hwnd` is verified; if disabled by an owned modal dialog, name the modal's windowId.
-        if !unsafe { IsWindowEnabled(self.hwnd).as_bool() } {
+        // SAFETY: `self.target_hwnd` is verified; if disabled by an owned modal dialog, name the modal's windowId.
+        if !unsafe { IsWindowEnabled(self.target_hwnd).as_bool() } {
             // SAFETY: `GetLastActivePopup` is a read-only HWND query on the verified window.
-            let popup = unsafe { GetLastActivePopup(self.hwnd) };
+            let popup = unsafe { GetLastActivePopup(self.target_hwnd) };
             if !popup.0.is_null()
-                && popup != self.hwnd
-                && window::owned_by(popup, self.ctx.lease.app.pid)
+                && popup != self.target_hwnd
+                && window::owned_by(popup, pid)
                 // SAFETY: `popup` belongs to the leased PID.
                 && unsafe { IsWindowVisible(popup).as_bool() }
             {
@@ -154,7 +160,7 @@ impl Session<'_, '_> {
 
     fn activate(&self) -> Delivery {
         self.check_window()?;
-        if !window::activate_hwnd(self.hwnd, self.ctx.lease.app.pid, || self.ctx.fence.check().is_ok()) {
+        if !window::activate_hwnd(self.target_hwnd, self.ctx.lease.app.pid, || self.ctx.fence.check().is_ok()) {
             return Err(covered());
         }
         Ok(())
@@ -162,7 +168,7 @@ impl Session<'_, '_> {
 
     fn check_foreground(&self) -> Delivery {
         self.check_window()?;
-        if !window::is_foreground_for(self.hwnd, self.ctx.lease.app.pid) {
+        if !window::is_foreground_for(self.target_hwnd, self.ctx.lease.app.pid) {
             return Err(covered());
         }
         self.ctx.fence.check()
@@ -208,7 +214,7 @@ impl Session<'_, '_> {
     }
 
     fn move_to(&self, point: POINT) -> Delivery {
-        if !window::hit_is_in_window_or_owned_popup(self.hwnd, self.ctx.lease.app.pid, point) {
+        if !window::hit_is_in_window_or_owned_popup(self.target_hwnd, self.ctx.lease.app.pid, point) {
             return Err(covered());
         }
         // SAFETY: Queries virtual-desktop metrics in the thread's physical-pixel context.
@@ -242,16 +248,9 @@ impl Drop for Session<'_, '_> {
 }
 
 pub(super) fn screen_point(point: Option<(f64, f64)>, bounds: Rect) -> Delivery<POINT> {
-    let (x, y) = point.ok_or_else(invalid_point)?;
-    let (x, y) = (x.round(), y.round());
-    if bounds.contained_point((x, y)).is_none()
-        || x >= bounds.x + bounds.width
-        || y >= bounds.y + bounds.height
-        || ![x, y].into_iter().all(|n| (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&n))
-    {
-        return Err(invalid_point());
-    }
-    Ok(POINT { x: x as i32, y: y as i32 })
+    let pt = point.ok_or_else(invalid_point)?;
+    let (x, y) = point_to_screen_pixel(pt, bounds).ok_or_else(invalid_point)?;
+    Ok(POINT { x, y })
 }
 
 fn check_cursor(ctx: &ActionContext<'_>, point: POINT) -> Delivery<POINT> {
@@ -291,7 +290,7 @@ fn pointer_control(
     }
     // SAFETY: Read-only UIA hit-test, followed by the complete raw ancestor check.
     let hit = unsafe { uia.ElementFromPoint(point) }.map_err(|_| covered())?;
-    root.check(&hit, expected, ctx.delivery_mode)
+    root.check_pointer_hit(&hit, expected, point, ctx.delivery_mode)
 }
 
 fn keyboard_control(
@@ -388,15 +387,58 @@ pub(super) fn foreground(
     secondary: Option<&IUIAutomationElement>,
     activated: impl Fn(),
 ) -> ActionEffect {
-    let mut session = Session { hwnd, ctx, held: Vec::with_capacity(8), delivered: 0 };
+    let pid = ctx.lease.app.pid;
+    let core_pid = window::uwp_core_window_pid(hwnd);
+    // If `primary` lives inside an enabled owned modal dialog/popup of `hwnd`, target and activate
+    // that owned HWND cleanly even when the parent `hwnd` is disabled behind it.
+    let target_hwnd = primary
+        .and_then(|el| uia::element_root_hwnd(uia, el, pid, core_pid))
+        .filter(|&el_hwnd| {
+            el_hwnd != hwnd
+                && window::owns_popup(hwnd, el_hwnd, pid)
+                // SAFETY: Read-only Win32 queries on the verified owned popup HWND.
+                && unsafe {
+                    IsWindowVisible(el_hwnd).as_bool()
+                        && !IsIconic(el_hwnd).as_bool()
+                        && IsWindowEnabled(el_hwnd).as_bool()
+                }
+        })
+        .unwrap_or(hwnd);
+    let effective_bounds = if target_hwnd != hwnd {
+        window::bounds(target_hwnd).unwrap_or(ctx.snapshot.window_bounds)
+    } else {
+        ctx.snapshot.window_bounds
+    };
+    let mut session = Session { hwnd, target_hwnd, ctx, held: Vec::with_capacity(8), delivered: 0 };
     let result = (|| -> Delivery<ActionEffect> {
         require_idle(&[])?;
-        let root = WindowRoot::new(uia, hwnd, ctx.lease.app.pid)?;
+        let root = WindowRoot::new(uia, hwnd, pid)?;
         for el in [primary, secondary].into_iter().flatten() {
             root.check(el, None, ctx.delivery_mode)?;
         }
-        let point = || screen_point(ctx.resolved_point, ctx.snapshot.window_bounds);
-        let check_pointer = |point, expected| pointer_control(uia, &root, hwnd, ctx, point, expected);
+        let resolve_point = |cached_pt: Option<(f64, f64)>, el: Option<&IUIAutomationElement>| -> Delivery<POINT> {
+            if let Some(el) = el {
+                if let Some(pt) = uia::resolve_live_element_point(
+                    &root,
+                    el,
+                    effective_bounds,
+                    ctx.delivery_mode,
+                    ctx.fence,
+                )? {
+                    return Ok(pt);
+                }
+                // SAFETY: Read-only bounding rect query to avoid clicking stale coordinates when live bounds are off-window.
+                let has_live_bounds = unsafe { el.CurrentBoundingRectangle() }
+                    .ok()
+                    .map(window::rect_from_raw)
+                    .is_some_and(|r| r.width > 0.0 && r.height > 0.0);
+                if has_live_bounds {
+                    return Err(invalid_point());
+                }
+            }
+            screen_point(cached_pt, effective_bounds)
+        };
+        let check_pointer = |point, expected| pointer_control(uia, &root, target_hwnd, ctx, point, expected);
         let verify_focus = |expected: Option<&IUIAutomationElement>| keyboard_control(uia, &root, ctx, expected);
         let activate = |session: &Session<'_, '_>| {
             session.activate()?;
@@ -407,9 +449,21 @@ pub(super) fn foreground(
             activate(session)?;
             if let Some(el) = primary {
                 root.check(el, None, ctx.delivery_mode)?;
+                if uia::live_element_point(el, effective_bounds, true).is_none() {
+                    let _ = uia::try_scroll_into_view(&root, el, ctx.delivery_mode, ctx.fence)?;
+                }
                 session.check_foreground()?;
                 // SAFETY: Mutates focus only for a checked element in the authorized foreground HWND.
                 unsafe { el.SetFocus() }.map_err(|_| covered())?;
+                let deadline = Instant::now() + Duration::from_millis(80);
+                loop {
+                    session.check_foreground()?;
+                    match verify_focus(primary) {
+                        Ok(focus) => return Ok(focus),
+                        Err(err) if Instant::now() >= deadline => return Err(err),
+                        Err(_) => thread::sleep(Duration::from_millis(8)),
+                    }
+                }
             }
             verify_focus(primary)
         };
@@ -424,7 +478,24 @@ pub(super) fn foreground(
                 }
                 let mut keys = chord_to_vk(&chord).map_err(invalid_action)?;
                 keys.pop();
-                let point = point()?;
+                let point = match resolve_point(ctx.resolved_point, primary) {
+                    Ok(pt) => pt,
+                    Err(err)
+                        if err.refusal_code() == Some(RefusalCode::InvalidCoordinate)
+                            && *button == MouseButton::Left
+                            && *click_count == 1
+                            && modifiers.is_empty() =>
+                    {
+                        if let Some(el) = primary
+                            && let Some(op) = uia::semantic_click_op_for_live_element(el)
+                        {
+                            let el_id = ctx.resolved_element.map_or(0, |e| e.element_id);
+                            return Ok(uia::dispatch(&root, el, el_id, op, ctx.delivery_mode, ctx.fence));
+                        }
+                        return Err(err);
+                    }
+                    Err(err) => return Err(err),
+                };
                 activate(&session)?;
                 check_pointer(point, primary)?;
                 session.move_to(point)?;
@@ -440,7 +511,7 @@ pub(super) fn foreground(
                 }
             }
             ActionKind::Hover { .. } => {
-                let point = point()?;
+                let point = resolve_point(ctx.resolved_point, primary)?;
                 activate(&session)?;
                 check_pointer(point, primary)?;
                 session.move_to(point)?;
@@ -449,8 +520,8 @@ pub(super) fn foreground(
                 check_pointer(actual, primary)?;
             }
             ActionKind::Drag { .. } => {
-                let start = point()?;
-                let end = screen_point(ctx.secondary_point, ctx.snapshot.window_bounds)?;
+                let start = resolve_point(ctx.resolved_point, primary)?;
+                let end = resolve_point(ctx.secondary_point, secondary)?;
                 activate(&session)?;
                 check_pointer(start, primary)?;
                 check_pointer(end, secondary)?;
@@ -489,7 +560,7 @@ pub(super) fn foreground(
                     ScrollDirection::Left => (MOUSEEVENTF_HWHEEL, -1),
                     ScrollDirection::Right => (MOUSEEVENTF_HWHEEL, 1),
                 };
-                let point = point()?;
+                let point = resolve_point(ctx.resolved_point, primary)?;
                 activate(&session)?;
                 check_pointer(point, primary)?;
                 session.move_to(point)?;
@@ -597,13 +668,21 @@ pub(super) fn background_click(
     expected: Option<&IUIAutomationElement>,
 ) -> ActionEffect {
     let result = (|| -> Delivery {
-        let point = screen_point(ctx.resolved_point, ctx.snapshot.window_bounds)?;
+        let root = WindowRoot::new(uia, hwnd, ctx.lease.app.pid)?;
+        let point = if let Some(el) = expected {
+            match uia::resolve_live_element_point(&root, el, ctx.snapshot.window_bounds, ctx.delivery_mode, ctx.fence)?
+            {
+                Some(pt) => pt,
+                None => screen_point(ctx.resolved_point, ctx.snapshot.window_bounds)?,
+            }
+        } else {
+            screen_point(ctx.resolved_point, ctx.snapshot.window_bounds)?
+        };
         if window::bounds(hwnd).is_none_or(|b| b.moved_beyond(&ctx.snapshot.window_bounds, WINDOW_MOVED_TOLERANCE_PT))
             || !legacy_click_target(hwnd, ctx, uia, point)
         {
             return Err(covered());
         }
-        let root = WindowRoot::new(uia, hwnd, ctx.lease.app.pid)?;
         pointer_control(uia, &root, hwnd, ctx, point, expected)?;
         let mut client = point;
         let mut rect = RECT::default();

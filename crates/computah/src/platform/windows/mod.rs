@@ -692,7 +692,7 @@ impl SurfaceDriver for WindowsDriver {
         &self,
         pid: u32,
         window_id: Option<u64>,
-        _explicit_window: bool,
+        explicit_window: bool,
         surface: ObserveSurface,
         whole: bool,
         _max_chars: usize,
@@ -704,6 +704,7 @@ impl SurfaceDriver for WindowsDriver {
         let (tree, metas) = surface::observe(
             pid,
             window_id,
+            explicit_window,
             surface,
             whole,
             self.list_windows(Some(pid))?,
@@ -1149,12 +1150,29 @@ impl WindowsDriver {
             && matches!(ctx.kind, ActionKind::Click {
                 button: MouseButton::Left, click_count: 1, modifiers, ..
             } if modifiers.is_empty())
-            && let Ok(point) = input::screen_point(ctx.resolved_point, ctx.snapshot.window_bounds)
-            && input::legacy_click_target(hwnd, ctx, uia, point)
         {
-            meta.is_occluded = false;
-            meta.is_uwp_or_winui3 = false;
-            planned = plan(&meta);
+            let legacy_point = match input::screen_point(ctx.resolved_point, ctx.snapshot.window_bounds) {
+                Ok(pt) => Some(pt),
+                Err(_) => primary.as_ref().and_then(|cached| {
+                    let el = uia::resolve_target(uia, hwnd, pid, Some(cached), ctx.delivery_mode).ok()?;
+                    let root = uia::WindowRoot::new(uia, hwnd, pid).ok()?;
+                    uia::resolve_live_element_point(&root, &el, ctx.snapshot.window_bounds, ctx.delivery_mode, ctx.fence)
+                        .ok()
+                        .flatten()
+                }),
+            };
+            if let Some(point) = legacy_point
+                && input::legacy_click_target(hwnd, ctx, uia, point)
+            {
+                meta.is_occluded = false;
+                meta.is_uwp_or_winui3 = false;
+                planned = plan_windows_action(
+                    &meta,
+                    ctx.delivery_mode,
+                    ctx.kind,
+                    Some((f64::from(point.x), f64::from(point.y))),
+                );
+            }
         }
         let resolve = |cached: Option<&CachedWinElement>| {
             cached.map(|el| uia::resolve_target(uia, hwnd, pid, Some(el), ctx.delivery_mode)).transpose()

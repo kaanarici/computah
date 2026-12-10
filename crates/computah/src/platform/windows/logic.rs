@@ -553,6 +553,58 @@ pub(crate) fn select_default_window(candidates: &[WindowCandidate], surface: Obs
     candidates.iter().find(|c| c.selectable).map(|c| c.window_id)
 }
 
+/// Choose the target window for `observe_surface_tree`:
+/// - When `explicit_window` is true and `requested == Some(id)`, strictly require `id` to be
+///   present (returning `None` -> fail-closed `SurfaceIdentityUnproven` if it closed/vanished).
+/// - When `!explicit_window`:
+///   - If `requested == Some(id)` is still present and selectable, keep it unless it is disabled
+///     while an active owned dialog is open (for non-menubar surfaces), in which case surface the
+///     dialog via `select_default_window`.
+///   - If `requested == Some(id)` is no longer present or selectable (e.g., an owned modal dialog
+///     just dismissed), fall back cleanly to `select_default_window(candidates, surface)`.
+pub(crate) fn select_observe_window(
+    candidates: &[WindowCandidate],
+    requested: Option<u64>,
+    explicit_window: bool,
+    surface: ObserveSurface,
+) -> Option<u64> {
+    if explicit_window && let Some(id) = requested {
+        return candidates.iter().find(|c| c.window_id == id).map(|c| c.window_id);
+    }
+    if let Some(id) = requested
+        && let Some(cand) = candidates.iter().find(|c| c.window_id == id && c.selectable)
+    {
+        let blocked_by_modal = surface != ObserveSurface::Menubar
+            && !cand.enabled
+            && candidates.iter().any(|c| {
+                c.window_id != id
+                    && c.selectable
+                    && !c.is_noise_strip
+                    && c.layer != 0
+                    && c.is_dialog_like
+                    && c.enabled
+            });
+        if !blocked_by_modal {
+            return Some(cand.window_id);
+        }
+    }
+    select_default_window(candidates, surface)
+}
+
+/// True when a UIA element's root native HWND matches the verified target window HWND, OR (when
+/// `allow_owned_popup` is true) belongs to a verified same-PID owned popup/modal dialog of that
+/// window (`GW_OWNER` chain).
+pub(crate) fn hwnd_matches_target(
+    element_root_hwnd: u64,
+    target_hwnd: u64,
+    is_owned_popup: bool,
+    allow_owned_popup: bool,
+) -> bool {
+    element_root_hwnd != 0
+        && target_hwnd != 0
+        && (element_root_hwnd == target_hwnd || (allow_owned_popup && is_owned_popup))
+}
+
 // ---------------------------------------------------------------------------
 // 4. Stale UIA element semantic rebind (fail-closed)
 // ---------------------------------------------------------------------------
@@ -819,4 +871,173 @@ pub(crate) fn splice_char_range(
     out.push_str(replacement);
     out.push_str(&full[end_byte..]);
     Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// 6. Viewport intersection, pointer-hit verification & background type_text
+// ---------------------------------------------------------------------------
+
+/// Compute the positive-area screen-space intersection of two rectangles.
+pub(crate) fn rect_intersection(a: Rect, b: Rect) -> Option<Rect> {
+    if a.width <= 0.0 || a.height <= 0.0 || b.width <= 0.0 || b.height <= 0.0 {
+        return None;
+    }
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.width).min(b.x + b.width);
+    let y1 = (a.y + a.height).min(b.y + b.height);
+    let w = x1 - x0;
+    let h = y1 - y0;
+    (w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()).then_some(Rect { x: x0, y: y0, width: w, height: h })
+}
+
+/// Convert a floating-point screen coordinate inside `bounds` into an exact physical pixel `(x, y)`
+/// strictly inside `[bounds.x, bounds.x + bounds.width) x [bounds.y, bounds.y + bounds.height)`.
+/// Handles sub-pixel rounding at the right/bottom interior edge without rejecting valid interior points.
+pub(crate) fn point_to_screen_pixel(point: (f64, f64), bounds: Rect) -> Option<(i32, i32)> {
+    let (raw_x, raw_y) = bounds.contained_point(point)?;
+    let max_x_excl = bounds.x + bounds.width;
+    let max_y_excl = bounds.y + bounds.height;
+    if raw_x >= max_x_excl || raw_y >= max_y_excl || bounds.width < 1.0 || bounds.height < 1.0 {
+        return None;
+    }
+    let min_x = bounds.x.ceil();
+    let min_y = bounds.y.ceil();
+    let max_x = max_x_excl.floor() - 1.0;
+    let max_y = max_y_excl.floor() - 1.0;
+    if min_x > max_x || min_y > max_y {
+        return None;
+    }
+    let px = raw_x.round().clamp(min_x, max_x);
+    let py = raw_y.round().clamp(min_y, max_y);
+    if ![px, py].into_iter().all(|n| (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&n)) {
+        return None;
+    }
+    Some((px as i32, py as i32))
+}
+
+/// Pick an integer screen pixel inside the visible portion of `element_bounds` clipped to
+/// `window_bounds`, returning `None` when the element lies completely outside `window_bounds`.
+pub(crate) fn visible_point_in_window(element_bounds: Rect, window_bounds: Rect) -> Option<(i32, i32)> {
+    let visible = rect_intersection(element_bounds, window_bounds)?;
+    point_to_screen_pixel(visible.center(), visible).and_then(|(x, y)| {
+        point_to_screen_pixel((f64::from(x), f64::from(y)), window_bounds)
+    })
+}
+
+/// True when `point` lies inside `rect` expanded by `tolerance_px` on each edge.
+pub(crate) fn point_in_rect_with_tolerance(point: (f64, f64), rect: Rect, tolerance_px: f64) -> bool {
+    rect.width > 0.0
+        && rect.height > 0.0
+        && point.0.is_finite()
+        && point.1.is_finite()
+        && point.0 >= rect.x - tolerance_px
+        && point.0 <= rect.x + rect.width + tolerance_px
+        && point.1 >= rect.y - tolerance_px
+        && point.1 <= rect.y + rect.height + tolerance_px
+}
+
+/// True when a UIA `ControlType` ID is a non-leaf layout container that `ElementFromPoint` may
+/// return instead of a child interactive control when providers do not implement deep fragment hit-testing.
+pub(crate) fn is_uia_container_control_type(control_type: i32) -> bool {
+    matches!(
+        control_type,
+        50008 // List
+            | 50018 // Tab
+            | 50021 // ToolBar
+            | 50023 // Tree
+            | 50025 // Custom
+            | 50026 // Group
+            | 50028 // DataGrid
+            | 50030 // Document
+            | 50032 // Window
+            | 50033 // Pane
+            | 50034 // Header
+            | 50036 // Table
+    )
+}
+
+/// Decide whether a pointer hit on `hit` may satisfy an expected target `expected` when `hit` is a
+/// verified container ancestor of `expected` (never a sibling or covering popup/dialog).
+pub(crate) fn can_accept_container_ancestor_hit(
+    hit_is_ancestor_of_expected: bool,
+    hit_control_type: i32,
+    expected_is_enabled: bool,
+    expected_is_offscreen: bool,
+    expected_bounds: Option<Rect>,
+    point: (f64, f64),
+) -> bool {
+    hit_is_ancestor_of_expected
+        && is_uia_container_control_type(hit_control_type)
+        && expected_is_enabled
+        && !expected_is_offscreen
+        && expected_bounds.is_some_and(|b| point_in_rect_with_tolerance(point, b, 1.0))
+}
+
+/// True when a plain single left click on a live, enabled, non-password UIA element can be
+/// dispatched purely semantically via UIA patterns without requiring an in-window pointer point.
+#[allow(clippy::too_many_arguments, reason = "explicit capability flags mirrored from live UIA patterns")]
+pub(crate) fn can_dispatch_semantic_click(
+    is_plain_left_single_click: bool,
+    is_enabled: bool,
+    is_password: bool,
+    supports_toggle: bool,
+    supports_invoke: bool,
+    supports_select: bool,
+    supports_legacy_action: bool,
+    supports_expand: bool,
+    is_combo_box: bool,
+) -> bool {
+    is_plain_left_single_click
+        && is_enabled
+        && !is_password
+        && (supports_toggle
+            || supports_invoke
+            || supports_select
+            || supports_legacy_action
+            || (supports_expand && !is_combo_box))
+}
+
+/// Reconcile a UIA `TextPattern` selection splice against `ValuePattern` text (handling RichEdit's
+/// synthetic trailing `\r` and `DocumentRange` vs `ValuePattern` length differences cleanly).
+pub(crate) fn splice_text_pattern_selection(
+    doc_text: Option<&str>,
+    value_text: Option<&str>,
+    start_chars: usize,
+    sel_chars: usize,
+    replacement: &str,
+) -> Option<String> {
+    match (doc_text, value_text) {
+        (Some(doc), Some(val)) => {
+            if doc.strip_suffix('\r') == Some(val) {
+                let max_chars = val.chars().count();
+                let start = start_chars.min(max_chars);
+                let end = start_chars.saturating_add(sel_chars).min(max_chars);
+                return splice_char_range(val, start, end, replacement);
+            }
+            splice_char_range(doc, start_chars, start_chars.saturating_add(sel_chars), replacement)
+        }
+        (Some(doc), None) => splice_char_range(doc, start_chars, start_chars.saturating_add(sel_chars), replacement),
+        (None, Some(val)) => splice_char_range(val, start_chars, start_chars.saturating_add(sel_chars), replacement),
+        (None, None) => None,
+    }
+}
+
+/// Determine the next field value for Windows background `type_text`:
+/// - Uses the surgical `TextPattern` selection splice when present.
+/// - Allows writing into a provably empty field (`Some("")`).
+/// - Fails closed (`None`) on non-empty fields with no active selection so whole-field replacement
+///   remains strictly reserved for explicit `set_value`.
+pub(crate) fn background_type_text_next_value(
+    spliced: Option<String>,
+    current_value: Option<&str>,
+    text: &str,
+) -> Option<String> {
+    if spliced.is_some() {
+        return spliced;
+    }
+    if current_value == Some("") {
+        return Some(text.to_string());
+    }
+    None
 }

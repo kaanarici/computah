@@ -19,11 +19,14 @@ mod logic;
 use logic::{
     CHROMIUM_WARMUP_BACKOFF_MS, CHROMIUM_WARMUP_BUDGET_MS, GENERIC_WINDOWS_RUNTIMES, REBIND_MAX_CENTER_DISTANCE_PX,
     RebindCandidate, RebindTarget, UNPAINTED_BGRA, WIN_WS_CAPTION, WIN_WS_DLGFRAME, WIN_WS_EX_NOACTIVATE,
-    WIN_WS_EX_TOOLWINDOW, WIN_WS_POPUP, WindowCandidate, WindowStyleInfo, build_windows_apps,
-    chromium_needs_warmup, classify_window_style, composite_bgra_overlay, evaluate_value_pattern_readback,
-    has_populated_document, is_generic_windows_runtime, is_overlay_popup_candidate, is_tiny_ghost_window,
-    normalize_uia_name, option_label_matches, resolve_windows_app_query, select_default_window,
-    select_rebind_candidate, splice_char_range, strip_pid_suffix, windows_exe_file_and_stem, windows_launch_command,
+    WIN_WS_EX_TOOLWINDOW, WIN_WS_POPUP, WindowCandidate, WindowStyleInfo, background_type_text_next_value,
+    build_windows_apps, can_accept_container_ancestor_hit, can_dispatch_semantic_click, chromium_needs_warmup,
+    classify_window_style, composite_bgra_overlay, evaluate_value_pattern_readback, has_populated_document,
+    hwnd_matches_target, is_generic_windows_runtime, is_overlay_popup_candidate, is_tiny_ghost_window,
+    is_uia_container_control_type, normalize_uia_name, option_label_matches, point_in_rect_with_tolerance,
+    point_to_screen_pixel, rect_intersection, resolve_windows_app_query, select_default_window,
+    select_observe_window, select_rebind_candidate, splice_char_range, splice_text_pattern_selection,
+    strip_pid_suffix, visible_point_in_window, windows_exe_file_and_stem, windows_launch_command,
 };
 
 fn win(window_id: u64, pid: u32, title: &str, layer: i32, focused: bool, bounds: Rect) -> WindowInfo {
@@ -750,4 +753,200 @@ fn splice_char_range_handles_unicode_selection_and_rejects_out_of_bounds() {
     assert_eq!(splice_char_range("hello", 0, 5, "world").as_deref(), Some("world"));
     assert_eq!(splice_char_range("hello", 4, 2, "x"), None);
     assert_eq!(splice_char_range("hello", 0, 6, "x"), None);
+}
+
+// ============================================================================
+// 6. Modal dismissal fallback, owned-modal HWND matching, viewport & type_text
+// ============================================================================
+
+#[test]
+fn observe_window_falls_back_after_modal_dismissal_and_stays_strict_when_explicit() {
+    let main_win = candidate_from_style(
+        100,
+        WindowStyleInfo {
+            layer: 0,
+            title: "Main App",
+            class_name: "AppMain",
+            style: WIN_WS_CAPTION,
+            ex_style: 0,
+            bounds: rect(0.0, 0.0, 1280.0, 800.0),
+            focused: true,
+            owner_disabled: false,
+        },
+        true,
+        0,
+    );
+    let second_main = candidate_from_style(
+        101,
+        WindowStyleInfo {
+            layer: 0,
+            title: "Secondary Window",
+            class_name: "AppMain",
+            style: WIN_WS_CAPTION,
+            ex_style: 0,
+            bounds: rect(80.0, 80.0, 1024.0, 720.0),
+            focused: false,
+            owner_disabled: false,
+        },
+        true,
+        1,
+    );
+    let modal_win = candidate_from_style(
+        200,
+        WindowStyleInfo {
+            layer: 1,
+            title: "Confirm",
+            class_name: "#32770",
+            style: WIN_WS_CAPTION | WIN_WS_DLGFRAME,
+            ex_style: 0,
+            bounds: rect(300.0, 250.0, 400.0, 220.0),
+            focused: true,
+            owner_disabled: true,
+        },
+        true,
+        0,
+    );
+    let disabled_main = WindowCandidate { enabled: false, focused: false, z_index: 1, ..main_win.clone() };
+
+    // 1. After modal (200) closes, unpinned observe (`explicit_window = false`) falls back to main (100).
+    let after_dismiss = vec![main_win.clone()];
+    assert_eq!(select_observe_window(&after_dismiss, Some(200), false, ObserveSurface::Window), Some(100));
+    assert_eq!(select_observe_window(&after_dismiss, Some(200), false, ObserveSurface::Menubar), Some(100));
+
+    // 2. Explicit pin (`explicit_window = true`) to the closed modal MUST fail closed (`None`).
+    assert_eq!(select_observe_window(&after_dismiss, Some(200), true, ObserveSurface::Window), None);
+    assert_eq!(select_observe_window(&after_dismiss, Some(100), true, ObserveSurface::Window), Some(100));
+
+    // 3. When main (100) is disabled by an active owned modal (200), unpinned observe surfaces modal (200),
+    //    while explicit observe of main (100) stays pinned to 100 and Menubar stays on layer-0 main (100).
+    let with_modal = vec![modal_win, disabled_main];
+    assert_eq!(select_observe_window(&with_modal, Some(100), false, ObserveSurface::Window), Some(200));
+    assert_eq!(select_observe_window(&with_modal, Some(100), true, ObserveSurface::Window), Some(100));
+    assert_eq!(select_observe_window(&with_modal, Some(100), false, ObserveSurface::Menubar), Some(100));
+
+    // 4. Unpinned observe keeps the previously leased enabled window (101) instead of jumping to sibling (100).
+    let two_mains = vec![main_win, second_main];
+    assert_eq!(select_observe_window(&two_mains, Some(101), false, ObserveSurface::Window), Some(101));
+}
+
+#[test]
+fn owned_modal_dialog_hwnd_verification_accepts_owned_popup_and_rejects_foreign_or_sibling() {
+    // Exact HWND always matches when non-zero.
+    assert!(hwnd_matches_target(100, 100, false, false));
+    assert!(hwnd_matches_target(100, 100, false, true));
+    // Verified owned modal dialog matches when owned popups are permitted (resolve/verify path).
+    assert!(hwnd_matches_target(200, 100, true, true));
+    // Strict mode (surface root matching / legacy PostMessageW) refuses distinct owned popup HWNDs.
+    assert!(!hwnd_matches_target(200, 100, true, false));
+    // Unowned sibling or foreign-PID window NEVER matches even when owned popups are permitted.
+    assert!(!hwnd_matches_target(300, 100, false, true));
+    // Null HWNDs always fail closed.
+    assert!(!hwnd_matches_target(0, 100, true, true));
+    assert!(!hwnd_matches_target(100, 0, true, true));
+}
+
+#[test]
+fn viewport_clipping_and_screen_pixel_conversion_handle_partially_scrolled_and_offscreen_elements() {
+    let win_bounds = rect(100.0, 100.0, 400.0, 300.0); // valid pixels: x in [100, 499], y in [100, 399]
+
+    // Fully onscreen button -> exact center pixel.
+    assert_eq!(visible_point_in_window(rect(150.0, 200.0, 80.0, 30.0), win_bounds), Some((190, 215)));
+
+    // Partially scrolled off bottom edge: raw center is y=400 (outside!), but visible slice is y in [385, 400).
+    let partial_bottom = rect(150.0, 385.0, 80.0, 30.0);
+    assert_eq!(rect_intersection(partial_bottom, win_bounds), Some(rect(150.0, 385.0, 80.0, 15.0)));
+    assert_eq!(visible_point_in_window(partial_bottom, win_bounds), Some((190, 393)));
+
+    // Completely scrolled below the fold -> None (triggers ScrollIntoView).
+    assert_eq!(visible_point_in_window(rect(150.0, 420.0, 80.0, 30.0), win_bounds), None);
+
+    // Interior sub-pixel near exclusive right/bottom edge clamps cleanly inside, while exact outer edge is rejected.
+    assert_eq!(point_to_screen_pixel((499.6, 399.7), win_bounds), Some((499, 399)));
+    assert_eq!(point_to_screen_pixel((500.0, 200.0), win_bounds), None);
+    assert_eq!(point_to_screen_pixel((200.0, 400.0), win_bounds), None);
+    assert_eq!(point_to_screen_pixel((99.9, 200.0), win_bounds), None);
+
+    // Negative multi-monitor coordinates work identically.
+    let left_mon = rect(-1920.0, -100.0, 1000.0, 800.0);
+    assert_eq!(visible_point_in_window(rect(-1500.0, 680.0, 120.0, 60.0), left_mon), Some((-1440, 690)));
+    assert_eq!(visible_point_in_window(rect(-1500.0, 720.0, 120.0, 60.0), left_mon), None);
+}
+
+#[test]
+fn container_ancestor_pointer_hit_and_semantic_click_enforce_security_and_occlusion_invariants() {
+    const BUTTON: i32 = 50000;
+    const EDIT: i32 = 50004;
+    const MENU_ITEM: i32 = 50011;
+    const GROUP: i32 = 50026;
+    const DOCUMENT: i32 = 50030;
+    const WINDOW: i32 = 50032;
+    const PANE: i32 = 50033;
+
+    let btn_rect = rect(200.0, 200.0, 100.0, 32.0);
+    assert!(is_uia_container_control_type(PANE));
+    assert!(is_uia_container_control_type(DOCUMENT));
+    assert!(is_uia_container_control_type(GROUP));
+    assert!(is_uia_container_control_type(WINDOW));
+    assert!(!is_uia_container_control_type(BUTTON));
+    assert!(!is_uia_container_control_type(EDIT));
+    assert!(!is_uia_container_control_type(MENU_ITEM));
+
+    assert!(point_in_rect_with_tolerance((250.0, 216.0), btn_rect, 1.0));
+    assert!(point_in_rect_with_tolerance((199.0, 200.0), btn_rect, 1.0));
+    assert!(!point_in_rect_with_tolerance((198.0, 200.0), btn_rect, 1.0));
+
+    // Container ancestor of live, enabled, onscreen button at an in-bounds point -> accepted.
+    assert!(can_accept_container_ancestor_hit(true, PANE, true, false, Some(btn_rect), (250.0, 216.0)));
+    assert!(can_accept_container_ancestor_hit(true, DOCUMENT, true, false, Some(btn_rect), (250.0, 216.0)));
+    // Covering sibling or modal dialog (not an ancestor!) -> rejected.
+    assert!(!can_accept_container_ancestor_hit(false, PANE, true, false, Some(btn_rect), (250.0, 216.0)));
+    // Non-container hit (e.g. another button or menu item) -> rejected.
+    assert!(!can_accept_container_ancestor_hit(true, BUTTON, true, false, Some(btn_rect), (250.0, 216.0)));
+    // Offscreen, disabled, or out-of-bounds expected element -> rejected.
+    assert!(!can_accept_container_ancestor_hit(true, PANE, false, false, Some(btn_rect), (250.0, 216.0)));
+    assert!(!can_accept_container_ancestor_hit(true, PANE, true, true, Some(btn_rect), (250.0, 216.0)));
+    assert!(!can_accept_container_ancestor_hit(true, PANE, true, false, Some(btn_rect), (350.0, 216.0)));
+
+    // Semantic click fallback allows enabled, non-password plain single left clicks with semantic patterns.
+    assert!(can_dispatch_semantic_click(true, true, false, false, true, false, false, false, false));
+    assert!(can_dispatch_semantic_click(true, true, false, true, false, false, false, false, false));
+    assert!(can_dispatch_semantic_click(true, true, false, false, false, true, false, false, false));
+    assert!(can_dispatch_semantic_click(true, true, false, false, false, false, true, false, false));
+    assert!(can_dispatch_semantic_click(true, true, false, false, false, false, false, true, false));
+    // Refuses combo-box expand-only, password fields, disabled controls, modified/multi clicks, and patternless controls.
+    assert!(!can_dispatch_semantic_click(true, true, false, false, false, false, false, true, true));
+    assert!(!can_dispatch_semantic_click(true, true, true, false, true, false, false, false, false));
+    assert!(!can_dispatch_semantic_click(true, false, false, false, true, false, false, false, false));
+    assert!(!can_dispatch_semantic_click(false, true, false, false, true, false, false, false, false));
+    assert!(!can_dispatch_semantic_click(true, true, false, false, false, false, false, false, false));
+}
+
+#[test]
+fn background_type_text_splices_text_pattern_selection_and_preserves_non_empty_refusal() {
+    // RichEdit trailing `\r` in DocumentRange vs ValuePattern without `\r` splices cleanly without corrupting value.
+    assert_eq!(
+        splice_text_pattern_selection(Some("hello\r"), Some("hello"), 5, 0, "!").as_deref(),
+        Some("hello!")
+    );
+    // CRLF in DocumentRange vs LF in ValuePattern splices using DocumentRange's exact offsets.
+    assert_eq!(
+        splice_text_pattern_selection(Some("line1\r\nline2"), Some("line1\nline2"), 7, 5, "updated").as_deref(),
+        Some("line1\r\nupdated")
+    );
+    // Fallback to ValuePattern when DocumentRange text is unavailable.
+    assert_eq!(
+        splice_text_pattern_selection(None, Some("alpha beta"), 6, 4, "gamma").as_deref(),
+        Some("alpha gamma")
+    );
+
+    // Background type_text accepts surgical selection splice on non-empty field and direct write on empty field.
+    assert_eq!(
+        background_type_text_next_value(Some("alpha gamma".into()), Some("alpha beta"), "gamma").as_deref(),
+        Some("alpha gamma")
+    );
+    assert_eq!(background_type_text_next_value(None, Some(""), "fresh").as_deref(), Some("fresh"));
+    // Non-empty field without prior select_text MUST fail closed (`None`) so set_value stays explicit.
+    assert_eq!(background_type_text_next_value(None, Some("existing"), "new"), None);
+    // Unknown field value without active selection also fails closed.
+    assert_eq!(background_type_text_next_value(None, None, "new"), None);
 }

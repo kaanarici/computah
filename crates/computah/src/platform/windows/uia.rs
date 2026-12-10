@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, S_FALSE, S_OK};
+use windows::Win32::Foundation::{HWND, POINT, S_FALSE, S_OK};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
@@ -22,8 +22,10 @@ use super::contract::{
     BinaryState, CycleGuard, WindowElementIdTable, is_disconnected_hresult, refused_windows_chord, set_binary_state,
 };
 use super::logic::{
-    RebindCandidate, RebindTarget, evaluate_value_pattern_readback, normalize_uia_name, option_label_matches,
-    select_rebind_candidate, splice_char_range,
+    RebindCandidate, RebindTarget, background_type_text_next_value, can_accept_container_ancestor_hit,
+    can_dispatch_semantic_click, evaluate_value_pattern_readback, hwnd_matches_target, normalize_uia_name,
+    option_label_matches, point_in_rect_with_tolerance, point_to_screen_pixel, select_rebind_candidate,
+    splice_text_pattern_selection, visible_point_in_window,
 };
 use super::runtime_id;
 use super::window::{
@@ -246,9 +248,15 @@ impl CachedWinElement {
 const ANCESTOR_LIMIT: usize = 256;
 const FALLBACK_RESOLVE_TIMEOUT: Duration = Duration::from_millis(500);
 
-pub(super) fn belongs_to_window(uia: &IUIAutomation, el: &IUIAutomationElement, hwnd: HWND, pid: u32) -> bool {
+fn belongs_to_window_inner(
+    uia: &IUIAutomation,
+    el: &IUIAutomationElement,
+    hwnd: HWND,
+    pid: u32,
+    allow_owned_popup: bool,
+) -> bool {
     let core_pid = uwp_core_window_pid(hwnd);
-    // SAFETY: Reads only current UIA/Win32 metadata. Refuses foreign PID or native child ancestry.
+    // SAFETY: Reads only current UIA/Win32 metadata. Refuses foreign PID or unowned native child ancestry.
     unsafe {
         let Ok(walker) = uia.RawViewWalker() else { return false };
         let mut cur = el.clone();
@@ -258,10 +266,83 @@ pub(super) fn belongs_to_window(uia: &IUIAutomation, el: &IUIAutomationElement, 
             }
             let Ok(native) = cur.CurrentNativeWindowHandle() else { return false };
             if !native.0.is_null() {
-                return (owned_by(native, pid) || core_pid.is_some_and(|cp| owned_by(native, cp)))
-                    && GetAncestor(native, GA_ROOT) == hwnd;
+                if !(owned_by(native, pid) || core_pid.is_some_and(|cp| owned_by(native, cp))) {
+                    return false;
+                }
+                let root_hwnd = GetAncestor(native, GA_ROOT);
+                let is_owned = allow_owned_popup && owns_popup(hwnd, root_hwnd, pid);
+                return hwnd_matches_target(
+                    root_hwnd.0 as usize as u64,
+                    hwnd.0 as usize as u64,
+                    is_owned,
+                    allow_owned_popup,
+                );
             }
             let Ok(parent) = walker.GetParentElement(&cur) else { return false };
+            cur = parent;
+        }
+        false
+    }
+}
+
+pub(super) fn belongs_to_window(uia: &IUIAutomation, el: &IUIAutomationElement, hwnd: HWND, pid: u32) -> bool {
+    belongs_to_window_inner(uia, el, hwnd, pid, false)
+}
+
+pub(super) fn belongs_to_window_or_owned_popup(
+    uia: &IUIAutomation,
+    el: &IUIAutomationElement,
+    hwnd: HWND,
+    pid: u32,
+) -> bool {
+    belongs_to_window_inner(uia, el, hwnd, pid, true)
+}
+
+/// Resolve the top-level native root HWND (`GA_ROOT`) owning `el` for a verified `pid` / UWP `core_pid`.
+pub(super) fn element_root_hwnd(
+    uia: &IUIAutomation,
+    el: &IUIAutomationElement,
+    pid: u32,
+    core_pid: Option<u32>,
+) -> Option<HWND> {
+    // SAFETY: Read-only raw ancestor walk verifying process ownership before returning `GA_ROOT`.
+    unsafe {
+        let walker = uia.RawViewWalker().ok()?;
+        let mut cur = el.clone();
+        for _ in 0..=ANCESTOR_LIMIT {
+            if !cur.CurrentProcessId().ok().is_some_and(|v| pid_matches(v as u32, pid, core_pid)) {
+                return None;
+            }
+            let native = cur.CurrentNativeWindowHandle().ok()?;
+            if !native.0.is_null() {
+                if !(owned_by(native, pid) || core_pid.is_some_and(|cp| owned_by(native, cp))) {
+                    return None;
+                }
+                let root = GetAncestor(native, GA_ROOT);
+                return (!root.0.is_null()).then_some(root);
+            }
+            cur = walker.GetParentElement(&cur).ok()?;
+        }
+        None
+    }
+}
+
+fn is_ancestor_of(
+    uia: &IUIAutomation,
+    walker: &IUIAutomationTreeWalker,
+    candidate_ancestor: &IUIAutomationElement,
+    descendant: &IUIAutomationElement,
+) -> bool {
+    // SAFETY: Bounded read-only UIA raw ancestor walk comparing COM element identities.
+    unsafe {
+        let mut cur = descendant.clone();
+        for _ in 0..=ANCESTOR_LIMIT {
+            let Ok(parent) = walker.GetParentElement(&cur) else {
+                return false;
+            };
+            if uia.CompareElements(candidate_ancestor, &parent).is_ok_and(|b| b.as_bool()) {
+                return true;
+            }
             cur = parent;
         }
         false
@@ -321,12 +402,14 @@ impl<'a> WindowRoot<'a> {
                 if !matched && let Some(expected) = expected {
                     matched = self.uia.CompareElements(expected, &current).map_err(|_| outside())?.as_bool();
                 }
-                if self.uia.CompareElements(&self.root, &current).map_err(|_| outside())?.as_bool() {
+                if self.uia.CompareElements(&self.root, &current).map_err(|_| outside())?.as_bool()
+                    || current.CurrentNativeWindowHandle().ok() == Some(self.hwnd)
+                {
                     return if matched { Ok(()) } else { Err(outside()) };
                 }
-                if mode == DeliveryMode::Foreground
-                    && let Ok(native) = current.CurrentNativeWindowHandle()
+                if let Ok(native) = current.CurrentNativeWindowHandle()
                     && !native.0.is_null()
+                    && GetAncestor(native, GA_ROOT) == native
                     && owns_popup(self.hwnd, native, self.pid)
                 {
                     return if matched { Ok(()) } else { Err(outside()) };
@@ -335,6 +418,53 @@ impl<'a> WindowRoot<'a> {
             }
         }
         Err(outside())
+    }
+
+    /// Verify a pointer hit-test element `hit` at `point` against optional `expected` target:
+    /// accepts either `hit` being `expected` / a descendant of `expected` (normal case), OR `hit`
+    /// being a verified container ancestor of a live, enabled, onscreen `expected` element whose
+    /// live bounding rectangle contains `point` (handling providers whose `ElementFromPoint` stops
+    /// at a `Pane`/`Document`/`Window` container without weakening occlusion security).
+    pub(super) fn check_pointer_hit(
+        &self,
+        hit: &IUIAutomationElement,
+        expected: Option<&IUIAutomationElement>,
+        point: POINT,
+        mode: DeliveryMode,
+    ) -> Result<(), ActionEffect> {
+        let Err(err) = self.check(hit, expected, mode) else {
+            return Ok(());
+        };
+        let Some(exp) = expected else {
+            return Err(err);
+        };
+        if err.refusal_code() != Some(RefusalCode::CoveredTarget) {
+            return Err(err);
+        }
+        // Both `exp` and `hit` must independently pass full PID/window/security checks.
+        self.check(exp, None, mode)?;
+        self.check(hit, None, mode)?;
+        // SAFETY: Read-only UIA queries checking container-ancestor hit invariants.
+        let allowed = unsafe {
+            let hit_is_ancestor = is_ancestor_of(self.uia, &self.walker, hit, exp);
+            let hit_ct = hit.CurrentControlType().map(|ct| ct.0).unwrap_or_default();
+            let exp_enabled = exp.CurrentIsEnabled().is_ok_and(|b| b.as_bool());
+            let exp_offscreen = !exp.CurrentIsOffscreen().is_ok_and(|b| !b.as_bool());
+            let exp_bounds = exp
+                .CurrentBoundingRectangle()
+                .ok()
+                .map(rect_from_raw)
+                .filter(|r| r.width > 0.0 && r.height > 0.0);
+            can_accept_container_ancestor_hit(
+                hit_is_ancestor,
+                hit_ct,
+                exp_enabled,
+                exp_offscreen,
+                exp_bounds,
+                (f64::from(point.x), f64::from(point.y)),
+            )
+        };
+        if allowed { Ok(()) } else { Err(err) }
     }
 }
 
@@ -391,7 +521,7 @@ fn verify_resolved_element(
     };
     props_match
         && runtime_id::live(el).as_deref() == Some(cached.runtime_id.as_slice())
-        && belongs_to_window(uia, el, hwnd, pid)
+        && belongs_to_window_or_owned_popup(uia, el, hwnd, pid)
 }
 
 const FALLBACK_MAX_QUEUED_NODES: usize = 2_048;
@@ -405,7 +535,7 @@ fn verify_rebound_element(
     cached: &CachedWinElement,
     mode: DeliveryMode,
 ) -> bool {
-    if cached.is_password || !belongs_to_window(uia, el, hwnd, pid) || safe_control(el, mode).is_err() {
+    if cached.is_password || !belongs_to_window_or_owned_popup(uia, el, hwnd, pid) || safe_control(el, mode).is_err() {
         return false;
     }
     // SAFETY: Verifies live control type, automation ID, and normalized name against the pinned
@@ -758,6 +888,144 @@ fn set_value_with_readback(
     }
 }
 
+/// Best-effort, fenced `IUIAutomationScrollItemPattern::ScrollIntoView()` for scrolled/off-viewport
+/// live UIA elements. Returns `Ok(true)` if `ScrollIntoView` succeeded, `Ok(false)` if unavailable
+/// or rejected by the provider, and `Err(effect)` on security/revocation refusal.
+pub(super) fn try_scroll_into_view(
+    root: &WindowRoot<'_>,
+    el: &IUIAutomationElement,
+    mode: DeliveryMode,
+    fence: &RevocationFence,
+) -> Result<bool, ActionEffect> {
+    root.check(el, None, mode)?;
+    super::desktop::require_unlocked().map_err(super::as_effect)?;
+    fence.check()?;
+    // SAFETY: Queries optional ScrollItemPattern and calls ScrollIntoView on the verified element.
+    unsafe {
+        let Ok(pattern) = el.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId) else {
+            return Ok(false);
+        };
+        match pattern.ScrollIntoView() {
+            Ok(()) => Ok(true),
+            Err(err) => {
+                if is_disconnected_error(&err) {
+                    invalidate_uia();
+                }
+                Ok(false)
+            }
+        }
+    }
+}
+
+/// Read an in-window physical screen pixel for `el` from its live `GetClickablePoint` or
+/// `CurrentBoundingRectangle` clipped to `target_bounds`.
+pub(super) fn live_element_point(
+    el: &IUIAutomationElement,
+    target_bounds: Rect,
+    require_onscreen: bool,
+) -> Option<POINT> {
+    // SAFETY: Read-only live geometry queries on the verified UIA element.
+    unsafe {
+        if require_onscreen && el.CurrentIsOffscreen().is_ok_and(|b| b.as_bool()) {
+            return None;
+        }
+        let live_rect = el
+            .CurrentBoundingRectangle()
+            .ok()
+            .map(rect_from_raw)
+            .filter(|r| r.width > 0.0 && r.height > 0.0);
+        let mut clickable = POINT::default();
+        if el.GetClickablePoint(&mut clickable).is_ok_and(|ok| ok.as_bool()) {
+            let pt = (f64::from(clickable.x), f64::from(clickable.y));
+            if let Some((px, py)) = point_to_screen_pixel(pt, target_bounds)
+                && live_rect.is_none_or(|r| point_in_rect_with_tolerance((f64::from(px), f64::from(py)), r, 1.0))
+            {
+                return Some(POINT { x: px, y: py });
+            }
+        }
+        live_rect
+            .and_then(|r| visible_point_in_window(r, target_bounds))
+            .map(|(x, y)| POINT { x, y })
+    }
+}
+
+/// Resolve an in-window screen pixel for a live UIA element, attempting bounded
+/// `ScrollItemPattern::ScrollIntoView()` when the element is currently offscreen or outside
+/// `target_bounds`.
+pub(super) fn resolve_live_element_point(
+    root: &WindowRoot<'_>,
+    el: &IUIAutomationElement,
+    target_bounds: Rect,
+    mode: DeliveryMode,
+    fence: &RevocationFence,
+) -> Result<Option<POINT>, ActionEffect> {
+    if let Some(pt) = live_element_point(el, target_bounds, true) {
+        return Ok(Some(pt));
+    }
+    if try_scroll_into_view(root, el, mode, fence)? {
+        let deadline = Instant::now() + Duration::from_millis(120);
+        loop {
+            fence.check()?;
+            if let Some(pt) = live_element_point(el, target_bounds, true) {
+                return Ok(Some(pt));
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    Ok(live_element_point(el, target_bounds, false))
+}
+
+/// Pick a semantic UIA click operation for a live, enabled, non-password element when a plain
+/// single left click can execute purely semantically without requiring an onscreen pointer point.
+pub(super) fn semantic_click_op_for_live_element(el: &IUIAutomationElement) -> Option<UiaOp<'static>> {
+    // SAFETY: Read-only live UIA property/pattern queries on the verified element.
+    unsafe {
+        let is_password = !el.CurrentIsPassword().is_ok_and(|p| !p.as_bool());
+        let is_enabled = el.CurrentIsEnabled().is_ok_and(|e| e.as_bool());
+        let is_combo_box = el.CurrentControlType().ok() == Some(UIA_ComboBoxControlTypeId);
+        let supports_toggle = el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).is_ok();
+        let supports_invoke = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).is_ok();
+        let supports_select =
+            el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).is_ok();
+        let supports_legacy_action = el
+            .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
+            .ok()
+            .and_then(|p| p.CurrentDefaultAction().ok())
+            .is_some_and(|a| !a.to_string().trim().is_empty());
+        let supports_expand =
+            el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId).is_ok();
+        if !can_dispatch_semantic_click(
+            true,
+            is_enabled,
+            is_password,
+            supports_toggle,
+            supports_invoke,
+            supports_select,
+            supports_legacy_action,
+            supports_expand,
+            is_combo_box,
+        ) {
+            return None;
+        }
+        if supports_toggle {
+            Some(UiaOp::Toggle)
+        } else if supports_invoke {
+            Some(UiaOp::Invoke)
+        } else if supports_select {
+            Some(UiaOp::Select)
+        } else if supports_legacy_action {
+            Some(UiaOp::Invoke)
+        } else if supports_expand && !is_combo_box {
+            Some(UiaOp::ExpandToggle)
+        } else {
+            None
+        }
+    }
+}
+
 fn type_text_background(
     root: &WindowRoot<'_>,
     el: &IUIAutomationElement,
@@ -769,6 +1037,7 @@ fn type_text_background(
     if text.is_empty() {
         return Ok(ActionEffect::suspected_noop("empty text payload"));
     }
+    let current_val = current_editable_value(el);
     // 1. If the element exposes TextPattern with an active selection (e.g. after select_text),
     //    splice `text` into the selected range and commit via ValuePattern/LegacyIAccessible.
     // SAFETY: Read-only UIA TextPattern selection inspection on the verified element.
@@ -780,22 +1049,18 @@ fn type_text_background(
             }
             let sel = sel_arr.GetElement(0).ok()?;
             let doc = tp.DocumentRange().ok()?;
-            let full = current_editable_value(el).or_else(|| doc.GetText(-1).ok().map(|b| b.to_string()))?;
+            let doc_text = doc.GetText(-1).ok().map(|b| b.to_string());
             let prefix_range = doc.Clone().ok()?;
             prefix_range
                 .MoveEndpointByRange(TextPatternRangeEndpoint_End, &sel, TextPatternRangeEndpoint_Start)
                 .ok()?;
             let start_chars = prefix_range.GetText(-1).ok()?.to_string().chars().count();
             let sel_chars = sel.GetText(-1).ok()?.to_string().chars().count();
-            splice_char_range(&full, start_chars, start_chars.saturating_add(sel_chars), text)
+            splice_text_pattern_selection(doc_text.as_deref(), current_val.as_deref(), start_chars, sel_chars, text)
         })
     };
-    if let Some(next_value) = spliced {
+    if let Some(next_value) = background_type_text_next_value(spliced, current_val.as_deref(), text) {
         return set_value_with_readback(root, el, element_id, &next_value, mode, fence);
-    }
-    // 2. If the field is currently empty, writing `text` via set_value loses nothing.
-    if current_editable_value(el).is_some_and(|cur| cur.is_empty()) {
-        return set_value_with_readback(root, el, element_id, text, mode, fence);
     }
     Err(refuse(
         "Windows background type_text requires an empty field or prior select_text; use set_value for full-field \
@@ -1117,6 +1382,24 @@ pub(super) fn dispatch(
     };
     if let Err(effect) = fence.check().and_then(|()| root.check(el, None, mode)) {
         return effect;
+    }
+    // Best-effort scroll into view for offscreen semantic controls without requiring onscreen bounds.
+    if matches!(
+        op,
+        UiaOp::Invoke
+            | UiaOp::Select
+            | UiaOp::Toggle
+            | UiaOp::Check(_)
+            | UiaOp::Expand(_)
+            | UiaOp::ExpandToggle
+    ) {
+        // SAFETY: Read-only offscreen query on the verified element before optional ScrollIntoView.
+        let is_offscreen = unsafe { el.CurrentIsOffscreen().is_ok_and(|b| b.as_bool()) };
+        if is_offscreen
+            && let Err(effect) = try_scroll_into_view(root, el, mode, fence)
+        {
+            return effect;
+        }
     }
     // SAFETY: Patterns are obtained from the resolved element; every mutating pattern checks the fence.
     let result = unsafe {

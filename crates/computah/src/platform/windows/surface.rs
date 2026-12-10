@@ -20,7 +20,7 @@ use crate::tree::AxTree;
 use super::contract::{CycleGuard, WindowElementIdTable};
 use super::logic::{
     CHROMIUM_WARMUP_BACKOFF_MS, CHROMIUM_WARMUP_BUDGET_MS, chromium_needs_warmup, has_populated_document,
-    select_default_window,
+    select_observe_window,
 };
 use super::runtime_id;
 use super::uia::{
@@ -236,6 +236,7 @@ fn wake_chromium_accessibility(uia: &IUIAutomation, hwnd: HWND, pid: u32, root: 
 pub(super) fn observe(
     pid: u32,
     requested: Option<u64>,
+    explicit_window: bool,
     surface: ObserveSurface,
     whole: bool,
     windows: Vec<WindowInfo>,
@@ -244,17 +245,12 @@ pub(super) fn observe(
     put_id_table: impl FnOnce((u32, u64), WindowElementIdTable),
 ) -> Result<(AxTree, HashMap<u32, CachedWinElement>), DriverError> {
     super::desktop::require_unlocked()?;
-    let base = match requested {
-        Some(id) => windows.iter().find(|w| w.window_id == id),
-        None => {
-            let candidates: Vec<_> =
-                windows.iter().enumerate().filter_map(|(z, w)| window::window_candidate(w, pid, z)).collect();
-            select_default_window(&candidates, surface)
-                .and_then(|wid| windows.iter().find(|w| w.window_id == wid))
-                .or_else(|| windows.iter().find(|w| w.selectable))
-        }
-    }
-    .ok_or_else(|| unproven("no visible, same-PID HWND for the requested surface"))?;
+    let candidates: Vec<_> =
+        windows.iter().enumerate().filter_map(|(z, w)| window::window_candidate(w, pid, z)).collect();
+    let base = select_observe_window(&candidates, requested, explicit_window, surface)
+        .and_then(|wid| windows.iter().find(|w| w.window_id == wid))
+        .or_else(|| (!explicit_window).then(|| windows.iter().find(|w| w.selectable)).flatten())
+        .ok_or_else(|| unproven("no visible, same-PID HWND for the requested surface"))?;
     let base_hwnd = verified_hwnd(base.window_id, pid)?;
     let (mut uia, mut cache) = uia_with_cache()?;
     let deadline = Instant::now() + Duration::from_millis(if whole { 3000 } else { 1500 });
