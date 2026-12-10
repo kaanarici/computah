@@ -26,6 +26,7 @@ use super::ffi::{
     AXUIElementCreateApplication, AXUIElementPerformAction, AXUIElementSetAttributeValue,
     AXUIElementSetMessagingTimeout, CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex, CFGetTypeID,
     CGEventPostToPid, CGEventRef, CGEventSetIntegerValueField, CGPoint, CGWindowListCopyWindowInfo, CfRef,
+    GetProcessForPID, ProcessSerialNumber,
     COMPUTAH_SYNTHETIC_EVENT_MAGIC, K_CG_EVENT_APPKIT_DEFINED, K_CG_EVENT_FOCUS_CHANGE,
     K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, K_CG_EVENT_SOURCE_USER_DATA,
     K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS, K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY, SUBTYPE_APP_ACTIVATED,
@@ -297,6 +298,14 @@ impl BackgroundFocusScope {
         Ok(scope)
     }
 
+    /// True while the tap holds a swallowed focus-lost for the user's app with no matching gain yet.
+    pub(super) fn user_focus_pending(&self) -> bool {
+        let (Some(tap), Some(Ok(user))) = (&self.tap, self.user_pid.map(i32::try_from)) else {
+            return false;
+        };
+        tap.shared.pending_loss.lock().is_ok_and(|g| g.contains_key(&user))
+    }
+
     /// Start a short-lived concurrent Z-order guard strictly for the duration of a background
     /// popup-menu selection (`NSPopUpButton`). Pre-resolves `user_pid`'s focused window once and
     /// issues `AXRaise` (without `AXFrontmost`, so the menu is not aborted) within ~1ms whenever
@@ -433,6 +442,19 @@ impl Drop for BackgroundFocusScope {
         let pending = tap.shared.pending_loss.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
         for (recipient, ev) in pending {
             if u32::try_from(recipient).ok().is_some_and(|pid| live_front == Some(pid)) {
+                // The frontmost app's loss was swallowed and WindowServer never sent the matching
+                // gain: tell it it is key again and drop the target's WindowServer key focus.
+                if !took_over && self.user_pid == live_front {
+                    drop(post_synthetic_other_event(
+                        recipient,
+                        K_CG_EVENT_FOCUS_CHANGE,
+                        0,
+                        0,
+                        SUBTYPE_FOCUS_GAINED as i16,
+                        false,
+                    ));
+                    release_target_key_focus(self.target_pid);
+                }
                 continue;
             }
             if let Ok(pid) = u32::try_from(recipient) {
@@ -442,6 +464,17 @@ impl Drop for BackgroundFocusScope {
             // SAFETY: `ev` is an owned copy of the swallowed event; the tap is already stopped.
             unsafe { CGEventPostToPid(recipient, ev.as_mut_ptr()) };
         }
+    }
+}
+
+fn release_target_key_focus(target_pid: u32) {
+    let Ok(pid) = i32::try_from(target_pid) else {
+        return;
+    };
+    let mut psn = ProcessSerialNumber::default();
+    // SAFETY: `psn` is a writable stack PSN for `GetProcessForPID`.
+    if unsafe { GetProcessForPID(pid, &raw mut psn) } == 0 && psn.high_long_of_psn == 0 && psn.low_long_of_psn != 0 {
+        let _ = release_key_focus(psn.low_long_of_psn);
     }
 }
 

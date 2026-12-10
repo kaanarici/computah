@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::platform::planner::{drag_duration_secs, smootherstep};
+use crate::platform::planner::{WindowOverlayRecord, drag_duration_secs, smootherstep};
 use crate::protocol::{DeliveryMode, ElementSummary, ScrollDirection};
 use crate::receipt::{ActionEffect, RefusalCode};
 
@@ -29,7 +29,8 @@ use super::verify::ensure_foreground_mouse_target;
 
 const DRAG_POST_PRESS_SETTLE: Duration = Duration::from_millis(40);
 const DRAG_PRE_RELEASE_PAUSE: Duration = Duration::from_millis(45);
-const DRAG_POST_RELEASE_BG_SETTLE: Duration = Duration::from_millis(40);
+const DRAG_POST_RELEASE_BG_SETTLE_MAX: Duration = Duration::from_millis(300);
+const DRAG_POST_RELEASE_BG_TICK: Duration = Duration::from_millis(10);
 const DRAG_HYSTERESIS_BREAKOUT_PT: f64 = 6.0;
 const DRAG_IMAGE_LAYER: i32 = 500;
 const DRAG_SESSION_BUDGET: Duration = Duration::from_millis(700);
@@ -39,6 +40,19 @@ fn target_has_drag_image(target: &MouseTarget) -> bool {
     u32::try_from(target.window_id).ok().is_some_and(|wid| {
         query_above_window_records(wid).iter().any(|w| w.owner_pid == target.pid && w.layer == DRAG_IMAGE_LAYER)
     })
+}
+
+/// True when another app's layer-0 window above `target.window_id` covers `point`. Native
+/// drag-and-drop resolves the drop by screen position, so such a window would receive the drop.
+fn drop_point_covered_by_other_app(target: &MouseTarget, point: (f64, f64)) -> bool {
+    u32::try_from(target.window_id).ok().is_some_and(|wid| {
+        covers_point_from_other_app(&query_above_window_records(wid), target.pid, point)
+    })
+}
+
+#[must_use]
+fn covers_point_from_other_app(above: &[WindowOverlayRecord], target_pid: u32, point: (f64, f64)) -> bool {
+    above.iter().any(|w| w.owner_pid != target_pid && w.layer == 0 && w.bounds.contains(point.0, point.1))
 }
 
 fn hold_native_drop(
@@ -209,13 +223,20 @@ pub(super) fn perform_drag(
         return eff;
     }
     let watch_native_drag = target.mode == DeliveryMode::Background;
+    if watch_native_drag && drop_point_covered_by_other_app(target, to) {
+        return ActionEffect::refused(
+            RefusalCode::CoveredTarget,
+            "drop point is covered by another window; native drag-and-drop resolves drops on screen — use \
+             foreground() or move the window",
+        );
+    }
     if watch_native_drag && target_has_drag_image(target) {
         return ActionEffect::refused(
             RefusalCode::BackgroundUnavailable,
             "the target already has an active native drag",
         );
     }
-    let _scope = match background_scope(target.mode, target.pid, target.window_id, true) {
+    let scope = match background_scope(target.mode, target.pid, target.window_id, true) {
         Ok(scope) => scope,
         Err(eff) => return eff,
     };
@@ -242,10 +263,17 @@ pub(super) fn perform_drag(
     if motion.is_err() || pressed.release(1, 0, last_self_input).is_err() {
         return ActionEffect::unverifiable("drag interrupted after mouse-down; verify the app before retrying");
     }
-    if watch_native_drag && check_fence().is_ok() {
-        // Keep the mutation-scoped focus guard alive briefly after mouse-up so asynchronous
-        // AppKit drag-session teardown cannot claim WindowServer key focus right after drop.
-        thread::sleep(DRAG_POST_RELEASE_BG_SETTLE);
+    if watch_native_drag {
+        // Keep the focus guard alive after mouse-up until AppKit's drag-session teardown is done:
+        // the drag image is gone and WindowServer has handed key focus back to the user's app.
+        let deadline = Instant::now() + DRAG_POST_RELEASE_BG_SETTLE_MAX;
+        while check_fence().is_ok() && Instant::now() < deadline {
+            thread::sleep(DRAG_POST_RELEASE_BG_TICK);
+            let user_focus_pending = scope.as_ref().is_some_and(super::focus::BackgroundFocusScope::user_focus_pending);
+            if !user_focus_pending && !target_has_drag_image(target) {
+                break;
+            }
+        }
     }
     if matches!(motion, Ok(true)) {
         return ActionEffect::unverifiable(
@@ -371,6 +399,22 @@ mod tests {
         fence.revoke();
         drop(pressed);
         assert_eq!(take_native_post_locations(), vec![endpoint]);
+    }
+
+    #[test]
+    fn drop_point_cover_check_ignores_own_and_non_standard_windows() {
+        use super::{WindowOverlayRecord, covers_point_from_other_app};
+        let rec = |owner_pid: u32, layer: i32| WindowOverlayRecord {
+            window_id: 9,
+            owner_pid,
+            layer,
+            bounds: Rect { x: 100.0, y: 100.0, width: 200.0, height: 200.0 },
+        };
+        assert!(covers_point_from_other_app(&[rec(2, 0)], 1, (150.0, 150.0)));
+        assert!(!covers_point_from_other_app(&[rec(2, 0)], 1, (50.0, 150.0)));
+        assert!(!covers_point_from_other_app(&[rec(1, 0)], 1, (150.0, 150.0)));
+        assert!(!covers_point_from_other_app(&[rec(2, 25), rec(2, 500)], 1, (150.0, 150.0)));
+        assert!(!covers_point_from_other_app(&[], 1, (150.0, 150.0)));
     }
 
     #[test]

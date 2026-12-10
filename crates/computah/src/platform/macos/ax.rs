@@ -38,7 +38,7 @@ pub(super) use super::ax_security::{
     check_live_element, check_live_point_target, check_live_point_target_hit, rebind_stale_ax_element,
 };
 use super::ax_security::{is_blocked_menubar_labels, select_menu_shortcut};
-use super::capture::{find_nonnegative_layer_window_by_id, list_windows as list_cg_windows};
+use super::capture::{find_nonnegative_layer_window_by_id, list_windows as list_cg_windows, preferred_focused_window};
 use super::cf_helpers::{
     ax_create_range, ax_value_point, ax_value_range, ax_value_size, ax_window_id, bundle_root_from_exec,
     cf_array_from_refs, cf_number_from_i32, cf_string, cf_string_to_rust, process_path, process_start_time,
@@ -562,6 +562,39 @@ pub(super) fn attached_sheet_window_ids(pid: u32, window_id: u64) -> Vec<u64> {
         .collect()
 }
 
+/// When a newer same-PID window is stacked over the AX-focused window `focused_wid`
+/// (`capture::preferred_focused_window`), resolve and return that window instead.
+fn prefer_stacked_window(
+    pid: u32,
+    app_el: AXUIElementRef,
+    focused_wid: u64,
+    deadline: Instant,
+) -> Option<(CfRef, u64, Option<WindowInfo>)> {
+    let windows = list_cg_windows(Some(pid)).ok()?;
+    let wid = preferred_focused_window(&windows, Some(focused_wid)).filter(|&w| w != focused_wid)?;
+    let info = windows.into_iter().find(|w| w.window_id == wid)?;
+    for attr in ["AXWindows", "AXChildren"] {
+        if !apply_deadline_timeout(app_el, deadline) {
+            return None;
+        }
+        for win in copy_ax_element_array_paged(app_el, attr, 64) {
+            if apply_deadline_timeout(win.as_ptr(), deadline) && ax_window_id(win.as_ptr()) == Some(wid) {
+                return Some((win, wid, Some(info)));
+            }
+        }
+    }
+    None
+}
+
+/// The app's `AXFocusedWindow` id, bounded by a short AX timeout.
+pub(super) fn ax_focused_window_id(pid: u32) -> Option<u64> {
+    let pid_i32 = i32::try_from(pid).ok()?;
+    // SAFETY: Creates an owned AX application handle for a read-only attribute query.
+    let app_el = CfRef::from_owned(unsafe { AXUIElementCreateApplication(pid_i32) })?;
+    set_ax_timeout_secs(app_el.as_ptr(), 0.15);
+    copy_ax_ui_element(app_el.as_ptr(), "AXFocusedWindow").and_then(|win| ax_window_id(win.as_ptr()))
+}
+
 fn select_target_window(
     pid: u32,
     app_el: AXUIElementRef,
@@ -583,12 +616,17 @@ fn select_target_window(
             && apply_deadline_timeout(focused.as_ptr(), deadline)
             && !is_sharing_indicator(focused.as_ptr(), Some(deadline))
             && let Some(fwid) = ax_window_id(focused.as_ptr())
-            && fwid != target_wid
-            && let Ok(Some(info)) = find_nonnegative_layer_window_by_id(pid, fwid)
-            && info.on_screen
-            && info.selectable
         {
-            return Ok((focused, fwid, Some(info)));
+            if let Some(stacked) = prefer_stacked_window(pid, app_el, fwid, deadline) {
+                return Ok(stacked);
+            }
+            if fwid != target_wid
+                && let Ok(Some(info)) = find_nonnegative_layer_window_by_id(pid, fwid)
+                && info.on_screen
+                && info.selectable
+            {
+                return Ok((focused, fwid, Some(info)));
+            }
         }
         for attempt in 0..2 {
             if attempt > 0 {
@@ -665,6 +703,11 @@ fn select_target_window(
                 && let Some(wid) = ax_window_id(candidate.as_ptr())
                 && let Ok(Some(info)) = find_nonnegative_layer_window_by_id(pid, wid)
             {
+                if attr == "AXFocusedWindow"
+                    && let Some(stacked) = prefer_stacked_window(pid, app_el, wid, deadline)
+                {
+                    return Some(stacked);
+                }
                 return Some((candidate, wid, Some(info)));
             }
         }
