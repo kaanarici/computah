@@ -1780,6 +1780,20 @@ impl SurfaceDriver for LinuxDriver {
             return eff;
         }
         let pid = ctx.lease.app.pid;
+        // An app-modal dialog blocks the app's other windows, but AT-SPI actions there still run.
+        if !matches!(ctx.kind, ActionKind::WindowOp { .. })
+            && let Some(target) = self.proven_xid(self.surface(ctx.snapshot.window_id).as_ref(), pid)
+            && let Some((modal, title)) = self.with_x(|c| c.app_modal_window(pid)).flatten()
+            && modal != target
+        {
+            return ActionEffect::refused(
+                RefusalCode::CoveredTarget,
+                format!(
+                    "window {target} is blocked by app-modal window {modal} (\"{title}\"); call \
+                     read({{ windowId: {modal} }}) to inspect or dismiss it"
+                ),
+            );
+        }
         let allow_popup = ctx.delivery_mode == DeliveryMode::Foreground || self.is_owned_virtual_display();
         match ctx.kind {
             ActionKind::SetChecked { checked, .. } => return self.stateful(ctx, Stateful::Checked, *checked),

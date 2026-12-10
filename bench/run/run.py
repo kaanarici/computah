@@ -3,18 +3,20 @@
 
   bench/run/run.py --os linux --commit HEAD --model claude-sonnet-5-5 --key-file KEY cdb-g02-foreground ir-01-r1-background
 
-Linux and Windows run on a Boat Ubuntu 24.04 VM (Windows under its KVM); macOS on a Revyl cloud Mac. The VM builds the
-commit, stages it as the bench's `lumen` driver and runs the probe, then each task with its stock task file (see
-remote.sh). Whatever happens, out/ is copied home before the VM is deleted, and report.py turns it into
-bench/results/<run>/summary.md: a grade per trial, or infra_error with its cause. KEY is an Anthropic API key file,
-never printed. Task names are the bench's, without the OS prefix (windows-/macos- is added).
+Linux and Windows run on a Boat Ubuntu 24.04 VM (Windows under its KVM); macOS on this Mac, in one local Lume macOS 26
+VM at a time. The host builds the commit, stages it as the bench's `lumen` driver scoped to each task's target apps,
+and runs the probe, then each task with its stock task file (see remote.sh). Whatever happens, out/ is copied home
+before the VM is deleted, and report.py turns it into bench/results/<run>/summary.md: a grade per trial, or
+infra_error with its cause. KEY is an Anthropic API key file, never printed. Task names are the bench's, without the OS prefix (windows-/macos- is added).
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import platform
 import shlex
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -24,7 +26,6 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
-REMOTE = "/home/user/benchrun"
 BOAT = os.environ.get("BOAT_BIN", str(Path.home() / ".ascii/bin/boat"))
 PREFIX = {"linux": "", "windows": "windows-", "macos": "macos-"}
 
@@ -51,6 +52,8 @@ def jsonl(text: str) -> list[dict]:
 
 class Boat:
     """A Boat VM driven over its HTTPS API (exec, files), so no SSH port is needed."""
+
+    root = "/home/user/benchrun"
 
     def __init__(self, name: str, machine: str, snapshot: str | None, ttl_s: int):
         self.name, self.machine, self.snapshot, self.ttl_s = name, machine, snapshot, ttl_s
@@ -98,6 +101,40 @@ class Boat:
             self._boat("delete", "--yes", self.id, timeout=300)
 
 
+class Local:
+    """This Mac: agent-env runs here and boots the macOS VM in Lume. The work folder persists (bench checkout, venv);
+    each run starts with an empty out/."""
+
+    def __init__(self) -> None:
+        self.root = str(Path.home() / ".cache/computah-bench/macos")
+        self.id: str | None = None
+
+    def create(self) -> dict:
+        if shutil.disk_usage(Path.home()).free < 25 * 2**30:
+            raise RuntimeError("under 25 GiB free; a macOS 26 Lume VM needs room for its disk")
+        Path(self.root).mkdir(parents=True, exist_ok=True)
+        for old in ("out", "out.tgz", "src", "payload", "harness"):
+            subprocess.run(["rm", "-rf", f"{self.root}/{old}"], check=True)
+        self.id = "local"
+        return {"host": "local", "vm": "lume macos-26", "machine": platform.node()}
+
+    def sh(self, script: str, timeout: int = 120) -> tuple[int, str]:
+        try:
+            done = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return 124, "timed out"
+        return done.returncode, done.stdout + done.stderr
+
+    def put(self, local: Path, remote: str) -> None:
+        shutil.copy(local, remote)
+
+    def get(self, remote: str, local: Path) -> None:
+        shutil.copy(remote, local)
+
+    def delete(self) -> None:
+        pass
+
+
 def harness_tgz(path: Path) -> None:
     with tarfile.open(path, "w:gz") as tar:
         for f in sorted(HERE.rglob("*")):
@@ -118,8 +155,6 @@ def main() -> int:
     ap.add_argument("--keep", action="store_true", help="stop, rather than delete, the VM afterwards")
     ap.add_argument("--out", type=Path, help="results folder (default bench/results/<utc>-<os>-<sha>)")
     a = ap.parse_args()
-    if a.os == "macos":
-        sys.exit("macOS runs on Revyl/Lume are not wired into run.py yet; see bench/README.md")
     if not a.key_file or not Path(a.key_file).is_file():
         sys.exit("--key-file (an Anthropic API key file) is required")
 
@@ -134,7 +169,9 @@ def main() -> int:
             "harness": f"{git('rev-parse', 'HEAD')[:12]}{'+dirty' if harness_dirty else ''} (bench/run)",
             "bench": f"{lock['BENCH_REPO']}@{lock['BENCH_COMMIT'][:12]}", "agentenv": lock["AGENTENV_VERSION"]}
     snapshot = a.snapshot if a.snapshot is not None else ("win11-base" if a.os == "windows" else None)
-    host = Boat(f"computah-bench-{a.os}-{sha[:7]}", "large", snapshot or None, int(a.hours * 3600) + 1800)
+    host = Local() if a.os == "macos" else Boat(
+        f"computah-bench-{a.os}-{sha[:7]}", "large", snapshot or None, int(a.hours * 3600) + 1800)
+    root = host.root
 
     src, harness = res / "src.tgz", res / "harness.tgz"
     subprocess.run(["git", "-C", str(REPO), "archive", "--format=tar.gz", "-o", str(src), sha], check=True)
@@ -145,33 +182,33 @@ def main() -> int:
         meta["vm"] = host.create()
         (res / "meta.json").write_text(json.dumps(meta, indent=1) + "\n")
         log(f"VM {host.id}; uploading")
-        host.sh(f"mkdir -p {REMOTE}")
-        host.put(src, f"{REMOTE}/src.tgz")
-        host.put(harness, f"{REMOTE}/harness.tgz")
-        host.put(Path(a.key_file), f"{REMOTE}/key")
-        cmd = shlex.join(["bash", f"{REMOTE}/harness/remote.sh", a.os, a.model, *tasks])
-        rc, out = host.sh(f"cd {REMOTE} && chmod 600 key && mkdir -p harness && tar -xzf harness.tgz -C harness && "
-                          f"(setsid nohup {cmd} </dev/null >/dev/null 2>&1 &) && echo started")
+        host.sh(f"mkdir -p {root}")
+        host.put(src, f"{root}/src.tgz")
+        host.put(harness, f"{root}/harness.tgz")
+        host.put(Path(a.key_file), f"{root}/key")
+        cmd = shlex.join(["bash", f"{root}/harness/remote.sh", a.os, a.model, *tasks])
+        rc, out = host.sh(f"cd {root} && chmod 600 key && mkdir -p harness && tar -xzf harness.tgz -C harness && "
+                          f"($(command -v setsid) nohup {cmd} </dev/null >/dev/null 2>&1 &) && echo started")
         if rc:
             raise RuntimeError(f"could not start remote.sh: {out}")
         deadline, seen = time.time() + a.hours * 3600, 0
         while True:
             time.sleep(60)
-            rc, out = host.sh(f"cat {REMOTE}/out/exit 2>/dev/null || echo RUNNING; wc -l < {REMOTE}/out/remote.log; "
-                              f"tail -n +{seen + 1} {REMOTE}/out/remote.log | grep -E '^[0-9]{{4}}-' | tail -20")
+            rc, out = host.sh(f"cat {root}/out/exit 2>/dev/null || echo RUNNING; wc -l < {root}/out/remote.log; "
+                              f"tail -n +{seen + 1} {root}/out/remote.log | grep -E '^[0-9]{{4}}-' | tail -20")
             lines = out.splitlines()
             if rc or len(lines) < 2:
                 log(f"poll failed ({rc}): {out[-200:]}")
                 continue
             for line in lines[2:]:
                 log(f"  {line}")
-            seen = int(lines[1]) if lines[1].isdigit() else seen
+            seen = int(lines[1].strip()) if lines[1].strip().isdigit() else seen
             if lines[0] != "RUNNING":
                 status = int(lines[0]) if lines[0].isdigit() else 1
                 break
             if time.time() > deadline:
                 log("out of time; stopping the remote run")
-                host.sh(f"pkill -TERM -f '{REMOTE}/harness/remote.sh'; sleep 90; true", timeout=200)
+                host.sh(f"pkill -TERM -f '{root}/harness/remote.sh'; sleep 90; true", timeout=200)
                 break
     except (Exception, KeyboardInterrupt) as e:
         log(f"run stopped: {type(e).__name__}: {e}")
@@ -180,14 +217,14 @@ def main() -> int:
         if host.id:
             log("copying outputs off the VM")
             try:
-                host.sh(f"rm -f {REMOTE}/key {REMOTE}/model.env; tar -czf {REMOTE}/out.tgz -C {REMOTE} out", timeout=600)
-                host.get(f"{REMOTE}/out.tgz", res / "out.tgz")
+                host.sh(f"rm -f {root}/key {root}/model.env; tar -czf {root}/out.tgz -C {root} out", timeout=600)
+                host.get(f"{root}/out.tgz", res / "out.tgz")
                 with tarfile.open(res / "out.tgz") as tar:
                     tar.extractall(res, filter="data")
             except Exception as e:  # noqa: BLE001 - recorded, and the VM still goes
                 meta["copy_error"] = f"{type(e).__name__}: {e}"
                 log(f"copy failed: {e}")
-            if a.keep:
+            if a.keep and isinstance(host, Boat):
                 host._boat("stop", host.id)
             else:
                 host.delete()

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Runs on the bench host (a Boat Ubuntu 24.04 VM, or a Mac for macOS): builds computah from src.tgz, stages it as the
+# Runs on the bench host (a Boat Ubuntu 24.04 VM; for macOS this Mac, whose Lume runs the macOS 26 VM): builds computah from src.tgz, stages it as the
 # `lumen` computer driver in the pinned Cua Driver Bench checkout, runs the probe and each trial with stock task files
 # (the driver swapped in by `agent-env run --set`), and keeps every output under out/. run.py drives it.
 #   remote.sh <linux|windows|macos> <model> <task>...
 set -uo pipefail
+export COPYFILE_DISABLE=1 # macOS tar: no ._ AppleDouble files in the payload
 os=$1 model=$2
 shift 2
 W=$(cd "$(dirname "$0")/.." && pwd) # ~/benchrun: src.tgz, harness/, key, out/
@@ -35,7 +36,13 @@ fact os "$os"; fact model "$model"; fact uname "$(uname -a)"
 fact bench "$BENCH_REPO@$BENCH_COMMIT"; fact agentenv "$AGENTENV_VERSION"
 
 host_setup() {
-  [ "$os" = macos ] && return 0
+  if [ "$os" = macos ]; then
+    fact image "$(sw_vers -productName) $(sw_vers -productVersion), $(sysctl -n hw.ncpu) CPU, $(($(sysctl -n hw.memsize) / 1073741824)) GB"
+    # One VM at a time: this laptop is shared and loaded, so a running Lume VM means someone else's run.
+    if lume ls 2>/dev/null | grep -q ' running '; then say "a Lume VM is already running"; return 1; fi
+    curl -sf http://127.0.0.1:5000/v2/ >/dev/null || { say "no OCI registry on 127.0.0.1:5000 (agent-env needs one)"; return 1; }
+    return 0
+  fi
   fact image "$(. /etc/os-release && echo "$PRETTY_NAME"), $(nproc) vCPU, $(free -g | awk '/Mem:/{print $2}') GB"
   if [ "$os" = windows ]; then
     [ -w /dev/kvm ] || { say "no writable /dev/kvm"; return 1; }
@@ -53,7 +60,8 @@ host_setup() {
 }
 
 bench_setup() {
-  [ -x "$W/venv/bin/agent-env" ] || python3 -m venv "$W/venv" || return 1
+  local py=python3; [ "$os" = macos ] && py=$(command -v python3.12 || command -v python3.13)
+  [ -x "$W/venv/bin/agent-env" ] || "$py" -m venv "$W/venv" || return 1
   "$W/venv/bin/pip" install -q "agentenv-framework==$AGENTENV_VERSION" || return 1
   if [ ! -d "$W/bench/.git" ]; then git clone -q "$BENCH_REPO" "$W/bench" || return 1; fi
   git -C "$W/bench" checkout -q --force "$BENCH_COMMIT" && git -C "$W/bench" clean -qfdx -e artifacts/taskpack || return 1
@@ -77,7 +85,7 @@ build_driver() {
   printf '["%s", "%s"]\n' "$os" "$arch" >"$d/payload-target.json"
   # The driver checks at readiness that the server it runs serves exactly this manifest.
   node mcp/dist/host/computer-use-mcp-cli.js --print-manifest >"$d/mcp.json" || return 1
-  fact computah_sha256 "$(sha256sum "$p/bin/"* | cut -c1-64)"
+  fact computah_sha256 "$(shasum -a 256 "$p/bin/"* | cut -c1-64)"
   fact node "$(node --version)"
   fact rustc "$(rustc --version)"
 }
@@ -109,24 +117,53 @@ for env in sorted({s["env_id"] for s in steps if s.get("type") == "deploy_env"})
 EOF
 }
 
+# The task's target apps as the bench itself names them: its macos-aside-<task> twin scopes its driver to exactly
+# them (the same apps on every OS). Prints a JSON list, or nothing when the bench declares none.
+targets() {
+  python3 - "$W/bench/tasks" "${1#"$prefix"}" <<'EOF'
+import json, pathlib, sys
+f = pathlib.Path(sys.argv[1]) / f"macos-aside-{sys.argv[2]}.json"
+for step in json.loads(f.read_text()) if f.is_file() else []:
+    apps = (step.get("env_params") or {}).get("driver_settings", {}).get("allowed_apps")
+    if step.get("type") == "deploy_env" and apps:
+        print(json.dumps(apps))
+        break
+EOF
+}
+
+limit() { # GNU timeout where there is one (Linux); macOS has none, so an alarm ends the trial there (exit 142)
+  if command -v timeout >/dev/null; then timeout -k 60 "$@"; else perl -e '$t = shift; alarm $t; exec @ARGV' "$@"; fi
+}
+
 run_one() { # run_one <index> <task> <tools> [extra agent-env args...]
   local i=$1 task=$2 tools=$3
   shift 3
   local dir=$OUT/trials/$(printf %02d "$i")-$task
   mkdir -p "$dir"
   [ -f "$W/bench/tasks/$task.json" ] || { echo "no such task file: tasks/$task.json" >"$dir/run.log"; echo 2 >"$dir/exit"; return; }
+  # Scope the driver to the task's target apps (README: allowed_apps = the task's target app). The probe checks the
+  # driver itself and targets no app, so it runs unscoped. A trial whose task declares no targets is not run.
+  local scope=$W/bench/envs/lumen/allowed_apps.json want=null
+  rm -f "$scope"
+  if [ "$task" != probe ]; then
+    want=$(targets "$task")
+    [ -n "$want" ] || { echo "the bench declares no target apps for $task" >"$dir/run.log"; echo 3 >"$dir/exit"; return; }
+    echo "$want" >"$scope"
+  fi
+  echo "$want" >"$dir/allowed_apps.json"
   # shellcheck disable=SC2046
   local args=(run . --task "$task" --model "$model" $(sets "$task" "$tools") "$@")
   printf '%s\n' "agent-env ${args[*]}" >"$dir/command"
   date -u +%FT%TZ >"$dir/started"
   say "trial $i: $task"
-  (cd "$W/bench" && . "$W/model.env" && timeout -k 60 "${TRIAL_TIMEOUT_S:-5400}" "$W/venv/bin/agent-env" -v "${args[@]}") \
+  (cd "$W/bench" && . "$W/model.env" && limit "${TRIAL_TIMEOUT_S:-5400}" "$W/venv/bin/agent-env" -v "${args[@]}") \
     >"$dir/run.log" 2>&1
   echo $? >"$dir/exit"
   date -u +%FT%TZ >"$dir/ended"
   say "trial $i: $task exit $(cat "$dir/exit")"
 }
 
+prefix=''; [ "$os" = linux ] || prefix=$os-
 step host_setup
 step bench_setup
 step build_driver

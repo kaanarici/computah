@@ -4,8 +4,9 @@ Spawns Lumen's standalone computer-use MCP server (`service/src/host/computer-us
 `service/src/domain/agent-mcp.ts` and `service/src/features/computer-use/feature.ts`, exposing ONLY:
 - `repl`: Lumen's sandboxed QuickJS VM whose sole API is the frozen `computer` global (no fs, network, shell, or browser).
 
-Each agent session gets its own stdio MCP server with `--app` for every app named in `driver_settings.allowed_apps`
-(or unrestricted non-blocked apps when `allowed_apps` is None), closed on idle/LRU eviction.
+Each agent session gets its own stdio MCP server with `--app` for every app named in `driver_settings.allowed_apps`,
+else in `allowed_apps.json` beside this file (bench/run stages it per trial), else unrestricted non-blocked apps; closed
+on idle/LRU eviction.
 """
 from __future__ import annotations
 
@@ -25,6 +26,7 @@ from typing import Any, AsyncIterator, Callable, NamedTuple, TextIO
 
 HERE = Path(__file__).resolve().parent
 MANIFEST = HERE / "mcp.json"
+STAGED_SCOPE = HERE / "allowed_apps.json"
 
 
 class _OS(NamedTuple):
@@ -134,6 +136,10 @@ def resolve_helper(prefix: Path | None = None) -> Path:
         if bundled.is_file():
             return bundled
     return base / "bin" / OS.helper
+
+
+def staged_scope(path: Path = STAGED_SCOPE) -> list[str] | None:
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
 
 
 def build_cli_args(
@@ -402,7 +408,7 @@ try:
         async def _server(self) -> AsyncIterator[tuple[ClientSession, InitializeResult]]:
             params = StdioServerParameters(
                 command=resolve_node(),
-                args=build_cli_args(resolve_cli(), resolve_helper(), self.settings.allowed_apps),
+                args=build_cli_args(resolve_cli(), resolve_helper(), self.settings.allowed_apps or staged_scope()),
                 env=build_env(),
             )
             with _record_mcp_stderr() as errlog:
