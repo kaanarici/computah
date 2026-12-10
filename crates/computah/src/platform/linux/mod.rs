@@ -1084,7 +1084,7 @@ impl SurfaceDriver for LinuxDriver {
     }
 
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, DriverError> {
-        let mut out: Vec<DisplayInfo> = {
+        let out: Vec<DisplayInfo> = {
             let monitors = self.with_x(|c| c.randr_monitors()).unwrap_or_default();
             if !monitors.is_empty() {
                 let has_primary = monitors.iter().any(|(_, primary)| *primary);

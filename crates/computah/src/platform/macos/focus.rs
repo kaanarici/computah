@@ -363,7 +363,7 @@ impl Drop for PopupZOrderGuard {
     }
 }
 
-fn target_jumped_above_user_l0(user_pid: u32, target_pid: u32, target_window_id: u64) -> bool {
+fn target_jumped_above_user_l0(user_pid: u32, target_pid: u32, _target_window_id: u64) -> bool {
     let options = K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS;
     // SAFETY: Returns owned (+1) front-to-back window list.
     let Some(arr) = CfRef::from_owned(unsafe { CGWindowListCopyWindowInfo(options, 0) }) else {
@@ -390,11 +390,10 @@ fn target_jumped_above_user_l0(user_pid: u32, target_pid: u32, target_window_id:
             else {
                 continue;
             };
-            let Some(wid) = cf_number_i64(cf_dict_get(dict, "kCGWindowNumber")).and_then(|v| u64::try_from(v).ok())
-            else {
-                continue;
-            };
-            if target_idx.is_none() && pid == target_pid && wid == target_window_id {
+            // Check ANY layer-0 window of `target_pid` (not only `target_window_id`), because
+            // dismissing a floating panel (`layer > 0`) or clicking a background control can order
+            // the target app's main layer-0 window forward above the user's window.
+            if target_idx.is_none() && pid == target_pid {
                 target_idx = Some(i);
             }
             if user_idx.is_none() && pid == user_pid {
@@ -446,10 +445,12 @@ impl Drop for BackgroundFocusScope {
     }
 }
 
-/// Strictly bounded Z-order check: if `target_window_id` rose above `user_pid`'s topmost
-/// ordinary layer-0 window during the mutation, push `user_pid`'s focused/main window back on top.
+/// Strictly bounded focus & Z-order check: if `target_pid` stole frontmost application focus OR
+/// any layer-0 window of `target_pid` rose above `user_pid`'s topmost layer-0 window during a
+/// background mutation (e.g. dismissing a floating panel or sheet), restore `user_pid`'s focus.
 pub(super) fn restore_user_z_order_if_jumped(user_pid: u32, target_pid: u32, target_window_id: u64) {
-    if target_jumped_above_user_l0(user_pid, target_pid, target_window_id)
+    let stole_frontmost = frontmost_application_pid() == Some(target_pid);
+    if (stole_frontmost || target_jumped_above_user_l0(user_pid, target_pid, target_window_id))
         && let Ok(user_i32) = i32::try_from(user_pid)
     {
         // SAFETY: Short-timeout AXFrontmost + AXRaise on the user's window.

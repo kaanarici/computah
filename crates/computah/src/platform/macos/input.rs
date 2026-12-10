@@ -465,7 +465,12 @@ pub(super) fn dispatch_action(
             {
                 if mode == DeliveryMode::Background {
                     let user_pid = frontmost_application_pid().filter(|&u| u != pid && u != std::process::id());
-                    let clicked_in_modal = summary.role == "AXButton" && is_element_in_modal(el.as_ptr());
+                    let clicked_in_modal = summary.role == "AXButton"
+                        && (is_element_in_modal(el.as_ptr())
+                            || super::capture::find_nonnegative_layer_window_by_id(pid, window_id)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|w| w.layer > 0));
                     let mut semantic_res =
                         try_semantic_click(el.as_ptr(), summary.element_id, &summary.role, pid, win_bounds);
                     if semantic_res.as_ref().and_then(ActionEffect::refusal_code) == Some(RefusalCode::StaleElement) {
