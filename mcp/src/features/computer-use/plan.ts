@@ -76,12 +76,17 @@ function validateStepFields(s: StepArgs, node?: Node): Refusal | undefined {
   if (node) {
     const allowed =
       node.verbs.includes(s.action) ||
+      (s.action === 'type' && s.mode === 'keys' && node.verbs.includes('press')) ||
       (s.action === 'paste' && node.verbs.includes('type')) ||
       (s.action === 'select_text' && node.verbs.includes('type')) ||
       (s.action === 'hover' && node.bounds !== undefined);
     if (!allowed) {
       const hint =
-        s.action === 'expand' && node.verbs.includes('select') ? '; use select(ref, value) to choose an option' : '';
+        s.action === 'expand' && node.verbs.includes('select')
+          ? '; use select(ref, value) to choose an option'
+          : s.action === 'select' && node.verbs.includes('click')
+            ? '; use click(ref) on an option/menu item or select(comboBoxRef, value) on its combo box'
+            : '';
       return { code: 'invalid', params: { message: `${describeNode(node)} cannot ${s.action}${hint}` } };
     }
   }

@@ -1752,7 +1752,7 @@ fn type_text(
             }
         };
         t.fence.check().map_err(fail_or_partial)?;
-        if !t.conn.focus_within(t.xid) {
+        if !has_proven_keyboard_focus(t) {
             return Err(fail_or_partial(refused(
                 RefusalCode::CoveredTarget,
                 "keyboard focus left the target X11 window during typing",
@@ -1790,7 +1790,7 @@ fn type_text(
         } else {
             effective_shift_for_caps_lock(raw_shifted, c, caps_lock)
         };
-        if !t.conn.focus_within(t.xid) {
+        if !has_proven_keyboard_focus(t) {
             return Err(fail_or_partial(refused(
                 RefusalCode::CoveredTarget,
                 "keyboard focus left the target X11 window before key injection",
