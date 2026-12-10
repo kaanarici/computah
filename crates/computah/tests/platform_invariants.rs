@@ -16,9 +16,8 @@ use computah::platform::planner::{
 };
 use computah::policy::{PlatformOs, refused_key_chord_in_mode_for_platform};
 use computah::{
-    ActRequest, ActionContext, ActionEffect, ActionKind, AppInfo, AsyncEvent, AxTree, CapturedImage, ComputerEngine,
-    DeliveryMode, DriverError, ElementTarget, ObserveRequest, PermissionStatus, PlatformCapabilities, Rect,
-    RefusalCode, StartRequest, SurfaceDriver, WindowInfo,
+    ActRequest, ActionKind, AsyncEvent, ComputerEngine, DeliveryMode, ElementTarget, ObserveRequest, Rect, RefusalCode,
+    StartRequest, SurfaceDriver,
 };
 
 use common::{HarnessDriver, start_and_observe};
@@ -225,50 +224,17 @@ struct SharingCallbackDriver {
 }
 
 impl SurfaceDriver for SharingCallbackDriver {
+    crate::delegate!(
+        inner: capabilities, permissions, list_apps, list_windows, window_bounds, verify_app_identity, observe_tree, capture_window, perform_action, enter_foreground, leave_foreground
+    );
     fn platform_name(&self) -> &'static str {
         "share-test"
     }
     fn minimum_os(&self) -> &'static str {
         "1"
     }
-    fn supported_os(&self) -> bool {
-        true
-    }
-    fn capabilities(&self) -> PlatformCapabilities {
-        self.inner.capabilities()
-    }
-    fn permissions(&self) -> PermissionStatus {
-        self.inner.permissions()
-    }
-    fn list_apps(&self) -> Result<Vec<AppInfo>, DriverError> {
-        self.inner.list_apps()
-    }
-    fn list_windows(&self, p: Option<u32>) -> Result<Vec<WindowInfo>, DriverError> {
-        self.inner.list_windows(p)
-    }
-    fn window_bounds(&self, p: u32, w: u64) -> Result<Option<Rect>, DriverError> {
-        self.inner.window_bounds(p, w)
-    }
-    fn verify_app_identity(&self, a: &AppInfo) -> Result<(), RefusalCode> {
-        self.inner.verify_app_identity(a)
-    }
     fn human_interacted_since(&self, _: u32, _: u64, _: u64) -> bool {
         false
-    }
-    fn observe_tree(&self, p: u32, w: Option<u64>, wh: bool, m: usize, s: &str) -> Result<AxTree, DriverError> {
-        self.inner.observe_tree(p, w, wh, m, s)
-    }
-    fn capture_window(&self, p: u32, w: u64, s: u32) -> Result<CapturedImage, DriverError> {
-        self.inner.capture_window(p, w, s)
-    }
-    fn perform_action(&self, ctx: &ActionContext<'_>) -> ActionEffect {
-        self.inner.perform_action(ctx)
-    }
-    fn enter_foreground(&self, l: &str, r: &str) -> Result<(), DriverError> {
-        self.inner.enter_foreground(l, r)
-    }
-    fn leave_foreground(&self, l: &str) {
-        self.inner.leave_foreground(l)
     }
     fn set_sharing_stopped_callback(&self, callback: Arc<dyn Fn(String, String) + Send + Sync>) {
         if let Ok(mut g) = self.cb.lock() {

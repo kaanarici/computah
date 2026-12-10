@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex};
 use computah::platform::planner::clipboard_restore_allowed;
 use computah::{AxFlags, AxNode, format_node_line, summarize_elements};
 use computah::{
-    ActRequest, ActionContext, ActionEffect, ActionKind, ActionTarget, AppInfo, AxTree, CapturedImage, ComputerEngine,
-    DeliveryMode, DriverError, ForegroundRequest, ObserveRequest, ObserveSurface, PermissionStatus,
-    PlatformCapabilities, Rect, RefusalCode, RootKind, StartRequest, SurfaceDriver, TreeOutputMode, WindowInfo,
+    ActRequest, ActionContext, ActionEffect, ActionKind, ActionTarget, AppInfo, AxTree, ComputerEngine, DeliveryMode,
+    DriverError, ForegroundRequest, ObserveRequest, ObserveSurface, Rect, RefusalCode, RootKind, StartRequest,
+    SurfaceDriver, TreeOutputMode,
 };
 
 use common::{HarnessDriver, start_and_observe};
@@ -64,41 +64,17 @@ impl RaceDriver {
 }
 
 impl SurfaceDriver for RaceDriver {
+    crate::delegate!(
+        inner: capabilities, permissions, list_apps, list_windows, window_bounds, verify_app_identity, observe_tree, capture_window
+    );
     fn platform_name(&self) -> &'static str {
         "race"
     }
     fn minimum_os(&self) -> &'static str {
         "1"
     }
-    fn supported_os(&self) -> bool {
-        true
-    }
-    fn capabilities(&self) -> PlatformCapabilities {
-        self.inner.capabilities()
-    }
-    fn permissions(&self) -> PermissionStatus {
-        self.inner.permissions()
-    }
-    fn list_apps(&self) -> Result<Vec<AppInfo>, DriverError> {
-        self.inner.list_apps()
-    }
-    fn list_windows(&self, p: Option<u32>) -> Result<Vec<WindowInfo>, DriverError> {
-        self.inner.list_windows(p)
-    }
-    fn window_bounds(&self, p: u32, w: u64) -> Result<Option<Rect>, DriverError> {
-        self.inner.window_bounds(p, w)
-    }
-    fn verify_app_identity(&self, a: &AppInfo) -> Result<(), RefusalCode> {
-        self.inner.verify_app_identity(a)
-    }
     fn human_interacted_since(&self, _: u32, _: u64, _: u64) -> bool {
         false
-    }
-    fn observe_tree(&self, p: u32, w: Option<u64>, wh: bool, m: usize, s: &str) -> Result<AxTree, DriverError> {
-        self.inner.observe_tree(p, w, wh, m, s)
-    }
-    fn capture_window(&self, p: u32, w: u64, s: u32) -> Result<CapturedImage, DriverError> {
-        self.inner.capture_window(p, w, s)
     }
     fn perform_action(&self, ctx: &ActionContext<'_>) -> ActionEffect {
         assert!(!ctx.fence.is_revoked(), "fence must be live when dispatch starts");
@@ -431,38 +407,11 @@ struct SurfaceCaptureDriver {
 }
 
 impl SurfaceDriver for SurfaceCaptureDriver {
-    fn platform_name(&self) -> &'static str {
-        self.inner.platform_name()
-    }
-    fn minimum_os(&self) -> &'static str {
-        self.inner.minimum_os()
-    }
-    fn supported_os(&self) -> bool {
-        true
-    }
-    fn capabilities(&self) -> PlatformCapabilities {
-        self.inner.capabilities()
-    }
-    fn permissions(&self) -> PermissionStatus {
-        self.inner.permissions()
-    }
-    fn list_apps(&self) -> Result<Vec<AppInfo>, DriverError> {
-        self.inner.list_apps()
-    }
-    fn list_windows(&self, p: Option<u32>) -> Result<Vec<WindowInfo>, DriverError> {
-        self.inner.list_windows(p)
-    }
-    fn window_bounds(&self, p: u32, w: u64) -> Result<Option<Rect>, DriverError> {
-        self.inner.window_bounds(p, w)
-    }
-    fn verify_app_identity(&self, a: &AppInfo) -> Result<(), RefusalCode> {
-        self.inner.verify_app_identity(a)
-    }
+    crate::delegate!(
+        inner: platform_name, minimum_os, capabilities, permissions, list_apps, list_windows, window_bounds, verify_app_identity, observe_tree, capture_window, perform_action, enter_foreground
+    );
     fn human_interacted_since(&self, _: u32, _: u64, _: u64) -> bool {
         false
-    }
-    fn observe_tree(&self, p: u32, w: Option<u64>, wh: bool, m: usize, s: &str) -> Result<AxTree, DriverError> {
-        self.inner.observe_tree(p, w, wh, m, s)
     }
     fn observe_surface_tree(
         &self,
@@ -483,15 +432,6 @@ impl SurfaceDriver for SurfaceCaptureDriver {
             tree.title = "Menu Bar".to_string();
         }
         Ok(tree)
-    }
-    fn capture_window(&self, p: u32, w: u64, s: u32) -> Result<CapturedImage, DriverError> {
-        self.inner.capture_window(p, w, s)
-    }
-    fn perform_action(&self, ctx: &ActionContext<'_>) -> ActionEffect {
-        self.inner.perform_action(ctx)
-    }
-    fn enter_foreground(&self, f: &str, r: &str) -> Result<(), DriverError> {
-        self.inner.enter_foreground(f, r)
     }
     fn leave_foreground(&self, f: &str) {
         self.inner.leave_foreground(f);

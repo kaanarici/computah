@@ -13,6 +13,62 @@ use computah::{
     Rect, RefusalCode, RootKind, StartRequest, SurfaceDriver, WindowInfo,
 };
 
+/// Inside an `impl SurfaceDriver`, forward the named required methods unchanged to `self.$inner`,
+/// so a test driver spells out only the methods it changes. `supported_os` is always `true`.
+#[macro_export]
+macro_rules! delegate {
+    ($i:tt: $($m:ident),+ $(,)?) => {
+        fn supported_os(&self) -> bool {
+            true
+        }
+        $( $crate::delegate!(@ $i $m); )+
+    };
+    (@ $i:tt platform_name) => { fn platform_name(&self) -> &'static str { self.$i.platform_name() } };
+    (@ $i:tt minimum_os) => { fn minimum_os(&self) -> &'static str { self.$i.minimum_os() } };
+    (@ $i:tt capabilities) => { fn capabilities(&self) -> computah::PlatformCapabilities { self.$i.capabilities() } };
+    (@ $i:tt permissions) => { fn permissions(&self) -> computah::PermissionStatus { self.$i.permissions() } };
+    (@ $i:tt list_apps) => {
+        fn list_apps(&self) -> Result<Vec<computah::AppInfo>, computah::DriverError> { self.$i.list_apps() }
+    };
+    (@ $i:tt list_windows) => {
+        fn list_windows(&self, p: Option<u32>) -> Result<Vec<computah::WindowInfo>, computah::DriverError> {
+            self.$i.list_windows(p)
+        }
+    };
+    (@ $i:tt window_bounds) => {
+        fn window_bounds(&self, p: u32, w: u64) -> Result<Option<computah::Rect>, computah::DriverError> {
+            self.$i.window_bounds(p, w)
+        }
+    };
+    (@ $i:tt verify_app_identity) => {
+        fn verify_app_identity(&self, a: &computah::AppInfo) -> Result<(), computah::RefusalCode> {
+            self.$i.verify_app_identity(a)
+        }
+    };
+    (@ $i:tt human_interacted_since) => {
+        fn human_interacted_since(&self, p: u32, w: u64, s: u64) -> bool { self.$i.human_interacted_since(p, w, s) }
+    };
+    (@ $i:tt observe_tree) => {
+        fn observe_tree(
+            &self, p: u32, w: Option<u64>, wh: bool, m: usize, slot: &str,
+        ) -> Result<computah::AxTree, computah::DriverError> {
+            self.$i.observe_tree(p, w, wh, m, slot)
+        }
+    };
+    (@ $i:tt capture_window) => {
+        fn capture_window(&self, p: u32, w: u64, s: u32) -> Result<computah::CapturedImage, computah::DriverError> {
+            self.$i.capture_window(p, w, s)
+        }
+    };
+    (@ $i:tt perform_action) => {
+        fn perform_action(&self, ctx: &computah::ActionContext<'_>) -> computah::ActionEffect { self.$i.perform_action(ctx) }
+    };
+    (@ $i:tt enter_foreground) => {
+        fn enter_foreground(&self, f: &str, r: &str) -> Result<(), computah::DriverError> { self.$i.enter_foreground(f, r) }
+    };
+    (@ $i:tt leave_foreground) => { fn leave_foreground(&self, f: &str) { self.$i.leave_foreground(f) } };
+}
+
 pub type Point = Option<(f64, f64)>;
 pub type EscapeHook = Arc<dyn Fn(String) + Send + Sync>;
 pub type SharingHook = Arc<dyn Fn(String, String) + Send + Sync>;

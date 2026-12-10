@@ -5,10 +5,9 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use computah::{
-    ActionContext, ActionEffect, ActionKind, ActionTarget, AppInfo, AxFlags, AxNode, AxTree, CapturedImage,
-    ComputerEngine, DeliveryMode, DisplayInfo, DriverError, ElementTarget, MouseButton, ObserveRequest, ObserveSurface,
-    PermissionStatus, PlatformCapabilities, ReadbackEvidence, Rect, RefusalCode, RootKind, StartRequest,
-    SurfaceDriver, WindowInfo, WindowOperation, WindowsRequest,
+    ActionContext, ActionEffect, ActionKind, ActionTarget, AxFlags, AxNode, AxTree, CapturedImage, ComputerEngine,
+    DeliveryMode, DisplayInfo, DriverError, ElementTarget, MouseButton, ObserveRequest, ObserveSurface,
+    ReadbackEvidence, Rect, RefusalCode, RootKind, StartRequest, SurfaceDriver, WindowOperation, WindowsRequest,
 };
 
 use common::HarnessDriver;
@@ -82,41 +81,17 @@ impl MultiDisplayDriver {
 }
 
 impl SurfaceDriver for MultiDisplayDriver {
+    crate::delegate!(
+        inner: capabilities, permissions, list_apps, list_windows, window_bounds, verify_app_identity, human_interacted_since, enter_foreground
+    );
     fn platform_name(&self) -> &'static str {
         "macos-multi-display-test"
     }
     fn minimum_os(&self) -> &'static str {
         "14.0"
     }
-    fn supported_os(&self) -> bool {
-        true
-    }
-    fn capabilities(&self) -> PlatformCapabilities {
-        self.inner.capabilities()
-    }
-    fn permissions(&self) -> PermissionStatus {
-        self.inner.permissions()
-    }
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, DriverError> {
         Ok(self.displays.clone())
-    }
-    fn list_apps(&self) -> Result<Vec<AppInfo>, DriverError> {
-        self.inner.list_apps()
-    }
-    fn list_windows(&self, pid: Option<u32>) -> Result<Vec<WindowInfo>, DriverError> {
-        self.inner.list_windows(pid)
-    }
-    fn window_bounds(&self, pid: u32, window_id: u64) -> Result<Option<Rect>, DriverError> {
-        self.inner.window_bounds(pid, window_id)
-    }
-    fn verify_app_identity(&self, app: &AppInfo) -> Result<(), RefusalCode> {
-        self.inner.verify_app_identity(app)
-    }
-    fn human_interacted_since(&self, pid: u32, window_id: u64, since_epoch_ms: u64) -> bool {
-        self.inner.human_interacted_since(pid, window_id, since_epoch_ms)
-    }
-    fn enter_foreground(&self, foreground_id: &str, reason: &str) -> Result<(), DriverError> {
-        self.inner.enter_foreground(foreground_id, reason)
     }
     fn leave_foreground(&self, lease_id: &str) {
         self.inner.leave_foreground(lease_id);
