@@ -555,12 +555,6 @@ fn normalize_key_name(key: &str) -> Option<(String, bool)> {
 /// Returns true if `raw` is a platform clipboard chord (`cmd+c/x/v` on macOS; `ctrl+c/x/v`
 /// on Windows and Linux so background shortcuts never disturb the user's clipboard).
 #[must_use]
-pub fn is_clipboard_key_chord(raw: &str) -> bool {
-    is_clipboard_key_chord_for_platform(raw, cfg!(target_os = "macos"))
-}
-
-/// Platform-parameterized clipboard chord check (allows cross-OS unit testing on any host).
-#[must_use]
 pub fn is_clipboard_key_chord_for_platform(raw: &str, is_macos: bool) -> bool {
     let Ok(normalized) = normalize_key_chord(raw) else {
         return false;
@@ -593,12 +587,6 @@ pub fn refused_key_chord_for_platform(raw: &str, os: PlatformOs) -> Option<Strin
         return Some(format!("system key chord \"{raw}\" ({normalized}) is refused during automated control"));
     }
     None
-}
-
-/// Returns the refusal reason if a key chord is disallowed globally or invalid on the current OS.
-#[must_use]
-pub fn refused_key_chord(raw: &str) -> Option<String> {
-    refused_key_chord_for_platform(raw, PlatformOs::current())
 }
 
 /// Mode- and OS-aware key chord refusal.

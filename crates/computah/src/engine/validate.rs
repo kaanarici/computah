@@ -310,3 +310,37 @@ pub(super) fn refuse(
 pub(super) fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(app_id: &str, name: &str, pid: u32) -> AppInfo {
+        AppInfo {
+            app_id: app_id.into(),
+            name: name.into(),
+            pid,
+            bundle_path: None,
+            code_identity: None,
+            active: false,
+            hidden: false,
+        }
+    }
+
+    #[test]
+    fn resolve_app_disambiguates_pid_suffixed_windows_runtimes() {
+        let apps = [
+            app("electron.exe#5001", "Alpha Reader", 5001),
+            app("electron.exe#5002", "Beta Notes", 5002),
+            app("pythonw.exe#5003", "pythonw.exe", 5003),
+            app("notepad.exe", "notepad", 6001),
+        ];
+        let pid = |q: &str| resolve_app(&apps, Some(q), None).ok().map(|a| a.pid);
+        assert_eq!(pid("electron.exe#5002"), Some(5002));
+        assert_eq!(pid("Alpha Reader"), Some(5001));
+        assert_eq!(pid("pythonw.exe"), Some(5003));
+        assert_eq!(pid("notepad.exe"), Some(6001));
+        assert_eq!(pid("electron.exe"), None, "ambiguous across two running instances");
+        assert_eq!(pid("Electron.exe#5001"), Some(5001));
+    }
+}

@@ -8,7 +8,7 @@ use computah::platform::planner::{
 };
 use computah::policy::{
     PlatformOs, blocked_app_reason, is_clipboard_key_chord_for_platform, is_password_node, is_sensitive_field_label,
-    normalize_key_chord, plain_label, refused_key_chord, refused_key_chord_for_platform,
+    normalize_key_chord, plain_label, refused_key_chord_for_platform,
     refused_key_chord_in_mode_for_platform,
 };
 use computah::{ActionKind, ActionTarget, DeliveryMode, ElementTarget, MouseButton, Rect, RefusalCode};
@@ -39,7 +39,7 @@ fn policy_blocks_sensitive_apps_chords_and_strips_bidi_spoofing() {
 
     assert_eq!(normalize_key_chord("Super_L + Shift_L + a").ok().as_deref(), Some("shift+cmd+a"));
     assert!(refused_key_chord_for_platform("Control+Super_L+q", PlatformOs::MacOs).is_some());
-    assert!(refused_key_chord("Ctrl+Alt+Delete").is_some());
+    assert!(refused_key_chord_for_platform("Ctrl+Alt+Delete", PlatformOs::current()).is_some());
     assert!(refused_key_chord_for_platform("Super_L+q", PlatformOs::MacOs).is_none());
     assert!(refused_key_chord_for_platform("Alt+F4", PlatformOs::Windows).is_none());
     assert!(refused_key_chord_for_platform("Super_L+k", PlatformOs::MacOs).is_none());
@@ -310,7 +310,7 @@ fn punctuation_key_chords_normalize_and_are_permitted() {
     assert_eq!(normalize_key_chord("cmd+]").as_deref(), Ok("cmd+]"));
     assert_eq!(normalize_key_chord("cmd+/").as_deref(), Ok("cmd+/"));
     assert_eq!(normalize_key_chord("ctrl+grave").as_deref(), Ok("ctrl+`"));
-    assert!(refused_key_chord("cmd+,").is_none());
+    assert!(refused_key_chord_for_platform("cmd+,", PlatformOs::current()).is_none());
 }
 
 #[test]

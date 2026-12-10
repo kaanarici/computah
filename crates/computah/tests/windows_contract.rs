@@ -25,7 +25,7 @@ use logic::{
     classify_window_style, clickable_window_bounds, composite_bgra_overlay, evaluate_value_pattern_readback,
     has_populated_document, hwnd_matches_target, is_generic_windows_runtime, is_overlay_popup_candidate,
     is_tiny_ghost_window, is_uia_container_control_type, normalize_uia_name, option_label_matches,
-    point_in_rect_with_tolerance, point_to_screen_pixel, rect_intersection, resolve_windows_app_query,
+    point_in_rect_with_tolerance, point_to_screen_pixel, rect_intersection,
     select_default_window, select_fallback_observe_window, select_observe_window, select_rebind_candidate,
     splice_char_range, splice_text_pattern_selection, strip_pid_suffix, visible_point_in_window,
     window_root_identity_valid, windows_exe_file_and_stem, windows_launch_command,
@@ -96,11 +96,6 @@ fn generic_runtime_hosts_disambiguate_single_and_multi_instance_by_pid_and_title
     assert_eq!(single_apps[0].name, "Acme Workspace");
     assert!(single_apps[0].active);
 
-    // Query resolution accepts `<exe>#<pid>`, window-title name, and unambiguous plain `<exe>`.
-    assert_eq!(resolve_windows_app_query(&single_apps, "electron.exe#4100").map(|a| a.pid), Some(4100));
-    assert_eq!(resolve_windows_app_query(&single_apps, "Acme Workspace").map(|a| a.pid), Some(4100));
-    assert_eq!(resolve_windows_app_query(&single_apps, "electron.exe").map(|a| a.pid), Some(4100));
-
     // Multiple Electron + Python + standard + UWP processes on one desktop.
     let multi_wins = vec![
         win(201, 5001, "Alpha Reader", 0, false, rect(0.0, 0.0, 1200.0, 760.0)),
@@ -122,21 +117,7 @@ fn generic_runtime_hosts_disambiguate_single_and_multi_instance_by_pid_and_title
     });
 
     assert_eq!(apps.len(), 7);
-    assert_eq!(resolve_windows_app_query(&apps, "electron.exe#5001").map(|a| a.name.as_str()), Some("Alpha Reader"));
-    assert_eq!(resolve_windows_app_query(&apps, "electron.exe#5002").map(|a| a.name.as_str()), Some("Beta Notes"));
-    assert_eq!(resolve_windows_app_query(&apps, "Alpha Reader").map(|a| a.pid), Some(5001));
-    assert_eq!(resolve_windows_app_query(&apps, "Beta Notes").map(|a| a.pid), Some(5002));
-    // Plain `electron.exe` is ambiguous across 2 running instances -> refuses cleanly (`None`).
-    assert!(resolve_windows_app_query(&apps, "electron.exe").is_none());
-    // Untitled `pythonw.exe` falls back cleanly to `<exe>` for `name` while keeping `#pid` `app_id`.
-    let py = resolve_windows_app_query(&apps, "pythonw.exe#5003");
-    assert_eq!(py.map(|a| a.name.as_str()), Some("pythonw.exe"));
-    assert_eq!(resolve_windows_app_query(&apps, "pythonw.exe").map(|a| a.pid), Some(5003));
-    // Standard `.exe` and UWP apps keep their exact existing IDs.
-    assert_eq!(resolve_windows_app_query(&apps, "notepad.exe").map(|a| a.app_id.as_str()), Some("notepad.exe"));
-    assert_eq!(resolve_windows_app_query(&apps, "chrome.exe").map(|a| a.app_id.as_str()), Some("chrome.exe"));
-    assert_eq!(resolve_windows_app_query(&apps, "uwp:calculator").map(|a| a.name.as_str()), Some("Calculator"));
-    assert_eq!(resolve_windows_app_query(&apps, "uwp:settings").map(|a| a.name.as_str()), Some("Settings"));
+    assert!(apps.iter().any(|a| a.app_id == "pythonw.exe#5003" && a.name == "pythonw.exe"));
 
     // Launch command preserves UWP AUMIDs, standard `.exe`, and strips `#pid` suffixes cleanly.
     assert_eq!(
@@ -743,9 +724,6 @@ fn colliding_non_generic_executables_disambiguate_by_pid_and_title_while_single_
     assert!(apps.iter().any(|a| a.app_id == "custom-shell.exe#501" && a.name == "Inbox — Mail"));
     assert!(apps.iter().any(|a| a.app_id == "custom-shell.exe#502" && a.name == "Team Chat"));
     assert!(apps.iter().any(|a| a.app_id == "notepad.exe" && a.name == "notepad"));
-    assert_eq!(resolve_windows_app_query(&apps, "Team Chat").map(|a| a.pid), Some(502));
-    assert_eq!(resolve_windows_app_query(&apps, "custom-shell.exe"), None);
-    assert_eq!(resolve_windows_app_query(&apps, "custom-shell.exe#501").map(|a| a.pid), Some(501));
 }
 
 #[test]
