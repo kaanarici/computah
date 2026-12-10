@@ -10,13 +10,14 @@ use std::time::{Duration, Instant};
 use crate::protocol::{DeliveryMode, ElementSummary, NewlineMode, Rect};
 use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode};
 
-use super::ax::copy_ax_string;
+use super::ax::{copy_ax_bool_or_int, copy_ax_string, set_ax_timeout_secs};
 use super::ax_security::{MenuShortcutLookup, find_background_menu_shortcut_item};
 use super::cf_helpers::{cf_string, optional_spis};
 use super::fence::check_fence;
 use super::ffi::{
-    AXUIElementPerformAction, CGEventCreateKeyboardEvent, CGEventKeyboardSetUnicodeString, CGEventPost,
-    CGEventPostToPid, CGEventSetFlags, CGEventSetIntegerValueField, CfRef, COMPUTAH_SYNTHETIC_EVENT_MAGIC,
+    AXUIElementCreateApplication, AXUIElementPerformAction, CGEventCreateKeyboardEvent,
+    CGEventKeyboardSetUnicodeString, CGEventPost, CGEventPostToPid, CGEventSetFlags, CGEventSetIntegerValueField, CfRef,
+    COMPUTAH_SYNTHETIC_EVENT_MAGIC,
     K_AX_ERROR_ACTION_UNSUPPORTED, K_AX_ERROR_ATTRIBUTE_UNSUPPORTED, K_AX_ERROR_SUCCESS,
     K_CG_EVENT_FLAG_MASK_ALTERNATE, K_CG_EVENT_FLAG_MASK_COMMAND, K_CG_EVENT_FLAG_MASK_CONTROL,
     K_CG_EVENT_FLAG_MASK_SHIFT, K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, K_CG_EVENT_SOURCE_USER_DATA, K_CG_EVENT_WINDOW_ID,
@@ -558,6 +559,15 @@ pub(super) fn post_key_chord(
     {
         return effect;
     }
+    if mode == DeliveryMode::Background && app_is_hidden(pid) {
+        return ActionEffect::refused(
+            RefusalCode::BackgroundUnavailable,
+            format!(
+                "app is hidden, so background key chord \"{normalized}\" would be dropped; show the app's \
+                 window or call foreground() first"
+            ),
+        );
+    }
     if let Err(eff) = post_key_pair(pid, window_id, mode, keycode, flags, unicode_slice) {
         return eff;
     }
@@ -572,6 +582,19 @@ pub(super) fn post_key_chord(
         *guard = Some(Instant::now());
     }
     ActionEffect::unverifiable(format!("key chord \"{normalized}\" delivered"))
+}
+
+/// Live `AXHidden` (Cmd+H): AppKit drops posted key events for a hidden app.
+fn app_is_hidden(pid: u32) -> bool {
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: Creates an owned AX application handle for `pid`.
+    let Some(app_el) = CfRef::from_owned(unsafe { AXUIElementCreateApplication(pid_i32) }) else {
+        return false;
+    };
+    set_ax_timeout_secs(app_el.as_ptr(), 0.25);
+    copy_ax_bool_or_int(app_el.as_ptr(), "AXHidden") == Some(true)
 }
 
 /// Command shortcuts other than focused-field select/clipboard chords (`cmd+a`/`c`/`v`/`x`)

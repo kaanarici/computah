@@ -510,20 +510,14 @@ pub(super) fn dispatch_action(
                                 .ok()
                                 .flatten()
                                 .is_some_and(|w| w.layer > 0));
-                    let mut semantic_res =
-                        try_semantic_click(el.as_ptr(), summary.element_id, &summary.role, pid, win_bounds);
+                    let mut semantic_res = try_semantic_click(el.as_ptr(), summary.element_id, &summary.role);
                     if semantic_res.as_ref().and_then(ActionEffect::refusal_code) == Some(RefusalCode::StaleElement) {
                         match rebind_primary_once() {
                             Ok(Some((fresh, _))) => {
                                 active_el = Some(fresh);
                                 if let Some(ref fresh_el) = active_el {
-                                    semantic_res = try_semantic_click(
-                                        fresh_el.as_ptr(),
-                                        summary.element_id,
-                                        &summary.role,
-                                        pid,
-                                        win_bounds,
-                                    );
+                                    semantic_res =
+                                        try_semantic_click(fresh_el.as_ptr(), summary.element_id, &summary.role);
                                 }
                             }
                             Ok(None) => {}
