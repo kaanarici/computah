@@ -1293,7 +1293,7 @@ pub(super) fn element_window_id(el: AXUIElementRef) -> Option<u64> {
 
 /// Enumerate web-area descendants quickly via `AXUIElementsForSearchPredicate`, optionally
 /// scoping to the visible viewport (`AXVisibleOnly`) or searching the entire document (`AXSearchText`).
-fn web_area_search_predicate(
+pub(super) fn web_area_search_predicate(
     web_area: AXUIElementRef,
     limit: i32,
     visible_only: bool,

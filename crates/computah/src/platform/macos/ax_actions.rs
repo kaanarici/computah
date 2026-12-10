@@ -737,9 +737,10 @@ pub(super) fn perform_ax_set_value(
             // after confirmed AXSetValue so a follow-up `press("Enter")` submits this field rather
             // than the previously focused control. Best-effort and strictly in-window (no activation).
             if check_fence().is_ok()
+                && !value.contains('\n')
                 && matches!(
                     copy_ax_string(el, "AXRole").as_deref(),
-                    Some("AXComboBox" | "AXTextField" | "AXSearchField")
+                    Some("AXComboBox" | "AXTextField" | "AXSearchField" | "AXTextArea")
                 )
                 && is_attr_settable(el, "AXFocused")
                 && let Some(focus_attr) = cf_string("AXFocused")

@@ -630,10 +630,20 @@ fn verify_focused_element(
         match focused_window {
             Some(fwid) if window_matches_or_overlays(pid, window_id, fwid) => {}
             Some(fwid) => {
-                return Err(ActionEffect::refused(
-                    RefusalCode::CoveredTarget,
-                    format!("AXFocusedUIElement belongs to window {fwid}, not leased window {window_id}"),
-                ));
+                // Non-Cocoa toolkits (e.g. GTK3/Quartz) often leave `AXFocusedUIElement` pointing
+                // at the bare parent `AXWindow` even after opening and focusing a child dialog whose
+                // `AXFocusedWindow` already equals `window_id`. Allow window-level keystrokes ONLY
+                // when `AXFocusedWindow == window_id` and the lagging `AXFocusedUIElement` is a
+                // bare `AXWindow` (never a real input control or password field in another window).
+                let bare_parent_lag = target_el.is_none()
+                    && copy_ax_string(focused.as_ptr(), "AXRole").as_deref() == Some("AXWindow")
+                    && verify_window_level_keyboard_focus(pid, window_id).is_ok();
+                if !bare_parent_lag {
+                    return Err(ActionEffect::refused(
+                        RefusalCode::CoveredTarget,
+                        format!("AXFocusedUIElement belongs to window {fwid}, not leased window {window_id}"),
+                    ));
+                }
             }
             None => {
                 verify_window_level_keyboard_focus(pid, window_id)?;

@@ -975,8 +975,9 @@ pub(super) fn rebind_stale_ax_element(
         if ax_element_pid_checked(cur.as_ptr()).ok() != Some(pid) {
             continue;
         }
-        if let Some(role) = copy_ax_raw(cur.as_ptr(), "AXRole").ok().flatten().and_then(|v| cf_string_to_rust(v.as_ptr()))
-            && roles_match_ax(&role, expected_role)
+        let cur_role = copy_ax_raw(cur.as_ptr(), "AXRole").ok().flatten().and_then(|v| cf_string_to_rust(v.as_ptr()));
+        if let Some(ref role) = cur_role
+            && roles_match_ax(role, expected_role)
             && live_label_matches_exact(cur.as_ptr(), expected_label)
         {
             let live_role = match check_live_element_probe(cur.as_ptr(), mode) {
@@ -992,6 +993,24 @@ pub(super) fn rebind_stale_ax_element(
                 if exact_matches.len() > 1 {
                     return Ok(None);
                 }
+            }
+        }
+        if cur_role.as_deref() == Some("AXWebArea") {
+            // Fast single-IPC Chromium/Electron search avoids burning the 300 ms rebind budget on
+            // deep DOM wrapper groups when rebinding stale buttons/checkboxes on compact reads.
+            let hits = super::ax::web_area_search_predicate(cur.as_ptr(), 32, false, Some(expected_label));
+            if !hits.is_empty() {
+                for hit in hits {
+                    if let Ok(Some(parent)) = copy_ax_parent_strict(hit.as_ptr(), deadline)
+                        && mark_cf_visited(&mut visited, &parent)
+                    {
+                        queue.push_back(parent);
+                    }
+                    if mark_cf_visited(&mut visited, &hit) {
+                        queue.push_back(hit);
+                    }
+                }
+                continue;
             }
         }
         for child in copy_ax_element_array_paged(cur.as_ptr(), "AXChildren", 64) {
