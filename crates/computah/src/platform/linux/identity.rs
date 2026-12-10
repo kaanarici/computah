@@ -815,6 +815,62 @@ pub fn is_safe_linux_app_id(app_id: &str) -> bool {
         && app_id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
+fn is_safe_desktop_env_assignment(tok: &str) -> bool {
+    let Some((key, _)) = tok.split_once('=') else {
+        return false;
+    };
+    if key.is_empty()
+        || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || key.bytes().next().is_some_and(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let upper = key.to_ascii_uppercase();
+    // Reject loader/interpreter/shell-hijack environment variables unconditionally.
+    !(upper.starts_with("LD_")
+        || upper.starts_with("PYTHON")
+        || upper.starts_with("PERL")
+        || upper.starts_with("RUBY")
+        || upper.starts_with("NODE_")
+        || upper.starts_with("BASH_")
+        || matches!(
+            upper.as_str(),
+            "PATH" | "ENV" | "IFS" | "PROMPT_COMMAND" | "GCONV_PATH" | "HOSTALIASES" | "TMPDIR" | "SHELL"
+        ))
+}
+
+/// Validates a Linux launch query (`app_id` or human-readable desktop `Name`, e.g. `"LibreOffice Calc"`):
+/// permits ASCII spaces in display names while rejecting path traversal, flags, control/shell chars.
+fn is_safe_linux_launch_query(query: &str) -> bool {
+    let trimmed = query.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 255
+        && !trimmed.starts_with('-')
+        && !trimmed.contains("..")
+        && trimmed.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '))
+}
+
+/// Normalize a desktop app identifier or display name into lowercase space-separated words.
+fn normalize_launch_words(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.trim().chars() {
+        if matches!(ch, '-' | '_' | ' ') {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
 /// Context from the enclosing `[Desktop Entry]` section used for spec-compliant `%c`, `%k`, and `%i`
 /// field-code expansion.
 #[derive(Debug, Clone, Default)]
@@ -900,7 +956,30 @@ pub fn parse_desktop_exec_with_context(
         return None;
     }
 
-    let (raw_program, _) = tokens.remove(0);
+    let (mut raw_program, _) = tokens.remove(0);
+    // Unwrap Snap/freedesktop `Exec=env BAMF_DESKTOP_FILE_HINT=... /snap/bin/<app> ...` ONLY when
+    // `env` is immediately followed by one or more benign `KEY=VALUE` assignments and a real
+    // non-disallowed executable (never permits bare `env <cmd>`, `env -S`, or loader env vars).
+    let prog_base = Path::new(&raw_program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(raw_program.as_str())
+        .to_ascii_lowercase();
+    if prog_base == "env" {
+        let mut assignment_count = 0usize;
+        while let Some((tok, quoted)) = tokens.first() {
+            if !*quoted && is_safe_desktop_env_assignment(tok) {
+                tokens.remove(0);
+                assignment_count += 1;
+            } else {
+                break;
+            }
+        }
+        if assignment_count == 0 || tokens.is_empty() {
+            return None;
+        }
+        raw_program = tokens.remove(0).0;
+    }
     // Reject field codes in argv[0]; allow only literal `%%` -> `%`.
     let mut program = String::with_capacity(raw_program.len());
     let mut pchars = raw_program.chars().peekable();
@@ -1164,8 +1243,25 @@ fn verify_desktop_entry_in_dirs(
     Ok((canonical.to_string_lossy().into_owned(), args))
 }
 
-fn desktop_entry_matches_wm_class(contents: &str, app_id: &str) -> bool {
+const MAX_DESKTOP_SCAN_BYTES: u64 = 512 * 1024;
+
+struct DesktopEntryMeta {
+    is_application: bool,
+    hidden: bool,
+    no_display: bool,
+    name: Option<String>,
+    wm_class: Option<String>,
+}
+
+fn parse_desktop_meta(contents: &str) -> DesktopEntryMeta {
     let mut in_desktop_entry = false;
+    let mut meta = DesktopEntryMeta {
+        is_application: false,
+        hidden: false,
+        no_display: false,
+        name: None,
+        wm_class: None,
+    };
     for raw_line in contents.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -1178,87 +1274,197 @@ fn desktop_entry_matches_wm_class(contents: &str, app_id: &str) -> bool {
         if !in_desktop_entry {
             continue;
         }
-        if let Some((key, val)) = line.split_once('=')
-            && key.trim() == "StartupWMClass"
-        {
-            let wm = val.trim();
-            if wm.eq_ignore_ascii_case(app_id)
-                || wm.strip_suffix("-browser").is_some_and(|s| s.eq_ignore_ascii_case(app_id))
-            {
-                return true;
+        if let Some((key, val)) = line.split_once('=') {
+            let key = key.trim();
+            let val = val.trim();
+            match key {
+                "Type" => meta.is_application = val == "Application",
+                "Hidden" => meta.hidden = val.eq_ignore_ascii_case("true"),
+                "NoDisplay" => meta.no_display = val.eq_ignore_ascii_case("true"),
+                "Name" if meta.name.is_none() => meta.name = Some(val.to_string()),
+                "StartupWMClass" if meta.wm_class.is_none() => meta.wm_class = Some(val.to_string()),
+                _ => {}
             }
         }
     }
-    false
+    meta
 }
 
-/// Safely resolve `app_id` to `(canonical_program, args)` from freedesktop `.desktop` entries
-/// (matching exact `<id>.desktop`, snap `<id>_<id>.desktop`, `<id>-browser.desktop`, or
-/// `StartupWMClass=<id>`) or trusted system binary directories, with zero shell invocation,
-/// zero `PATH` lookup, symlink canonicalization, and strict blocked-app/wrapper enforcement.
+fn strip_browser_suffix(s: &str) -> &str {
+    s.strip_suffix("-browser")
+        .or_else(|| s.strip_suffix("_browser"))
+        .or_else(|| s.strip_suffix(" web browser"))
+        .or_else(|| s.strip_suffix(" browser"))
+        .unwrap_or(s)
+}
+
+fn desktop_meta_matches_query(meta: &DesktopEntryMeta, stem: &str, query: &str) -> Option<u8> {
+    if !meta.is_application || meta.hidden {
+        return None;
+    }
+    let q_low = query.trim().to_ascii_lowercase();
+    let q_words = normalize_launch_words(&q_low);
+    let q_base = strip_browser_suffix(&q_low);
+    let q_base_words = strip_browser_suffix(&q_words);
+    let q_hyphen = q_words.replace(' ', "-");
+
+    let stem_low = stem.to_ascii_lowercase();
+    let stem_words = normalize_launch_words(&stem_low);
+    let stem_base = strip_browser_suffix(&stem_low);
+
+    // Tier 1: exact stem, hyphenated display-name stem, snap `<id>_<id>`, or `<id>-browser`.
+    if stem_low == q_low || stem_low == q_hyphen {
+        return Some(1);
+    }
+    let snap_stem = format!("{q_base}_{q_base}");
+    if stem_low == snap_stem
+        || stem_base == q_base
+        || stem_words == q_words
+        || (q_low == "chrome" && stem_low == "google-chrome")
+    {
+        return Some(2);
+    }
+
+    // Tier 3: reverse-DNS last segment (e.g. `org.chromium.Chromium`, `com.google.Chrome`).
+    if let Some((_, last_seg)) = stem_low.rsplit_once('.')
+        && (last_seg == q_low || last_seg == q_base)
+    {
+        return Some(3);
+    }
+
+    // Tier 4: `StartupWMClass` match (handling `-browser` on either side and `google-chrome` for `chrome`).
+    if let Some(wm) = meta.wm_class.as_deref() {
+        let wm_low = wm.trim().to_ascii_lowercase();
+        let wm_base = strip_browser_suffix(&wm_low);
+        if wm_low == q_low
+            || wm_base == q_base
+            || wm_low == q_hyphen
+            || (q_low == "chrome" && wm_low == "google-chrome")
+        {
+            return Some(4);
+        }
+    }
+
+    // Tier 5: `[Desktop Entry] Name=` match (exact, word-normalized, stripping `Web Browser`, or `Google Chrome` for `chrome`).
+    if let Some(name) = meta.name.as_deref() {
+        let name_words = normalize_launch_words(name);
+        let name_base_words = strip_browser_suffix(&name_words);
+        if name_words == q_words
+            || name_base_words == q_base_words
+            || (q_low == "chrome" && name_words == "google chrome")
+        {
+            return Some(5);
+        }
+    }
+    None
+}
+
+/// Safely resolve `app_id` (desktop stem, `StartupWMClass`, or display `Name` such as
+/// `"LibreOffice Calc"`) to `(canonical_program, args)` from freedesktop `.desktop` entries or
+/// trusted system binary directories, with zero shell invocation, zero `PATH` lookup, symlink
+/// canonicalization, and strict blocked-app/wrapper enforcement.
 pub(super) fn resolve_launch_command_in(
     app_id: &str,
     desktop_dirs: &[PathBuf],
     trusted_bin_dirs: &[&Path],
 ) -> Result<(String, Vec<String>), DriverError> {
-    if let Some(reason) = blocked_app_reason(app_id) {
-        return Err(DriverError::refused(RefusalCode::BlockedApp, format!("{app_id} is blocked: {reason}")));
+    let trimmed = app_id.trim();
+    if let Some(reason) = blocked_app_reason(trimmed) {
+        return Err(DriverError::refused(RefusalCode::BlockedApp, format!("{trimmed} is blocked: {reason}")));
     }
-    if !is_safe_linux_app_id(app_id) {
+    if !is_safe_linux_launch_query(trimmed) {
         return Err(DriverError::refused(
             RefusalCode::InvalidAction,
             format!("\"{app_id}\" is not a valid Linux application identifier"),
         ));
     }
-    let want_file = format!("{app_id}.desktop");
-    let snap_file = format!("{app_id}_{app_id}.desktop");
-    let browser_file = format!("{app_id}-browser.desktop");
-    let mut secondary_desktop: Option<(PathBuf, String)> = None;
-    let mut wm_class_desktop: Option<(PathBuf, String)> = None;
+    let want_hyphen = normalize_launch_words(trimmed).replace(' ', "-");
+    let direct_files: Vec<String> = if want_hyphen.eq_ignore_ascii_case(trimmed) {
+        vec![format!("{trimmed}.desktop")]
+    } else {
+        vec![format!("{trimmed}.desktop"), format!("{want_hyphen}.desktop")]
+    };
+    let mut best_match: Option<((u8, bool), PathBuf, String)> = None;
     for dir in desktop_dirs {
-        let exact = dir.join(&want_file);
-        if let Ok(contents) = fs::read_to_string(&exact) {
-            return verify_desktop_entry_in_dirs(app_id, &exact, &contents, trusted_bin_dirs);
+        for candidate_file in &direct_files {
+            if !candidate_file.contains(' ') {
+                let exact = dir.join(candidate_file);
+                if let Ok(contents) = fs::read_to_string(&exact) {
+                    return verify_desktop_entry_in_dirs(trimmed, &exact, &contents, trusted_bin_dirs);
+                }
+            }
         }
         if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
-                if !name_str.to_ascii_lowercase().ends_with(".desktop") {
+                let Some(stem) = name_str.strip_suffix(".desktop").or_else(|| name_str.strip_suffix(".DESKTOP")) else {
+                    continue;
+                };
+                let path = entry.path();
+                if !fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_DESKTOP_SCAN_BYTES) {
                     continue;
                 }
-                let path = entry.path();
-                if name_str.eq_ignore_ascii_case(&want_file)
-                    && let Ok(contents) = fs::read_to_string(&path)
-                {
-                    return verify_desktop_entry_in_dirs(app_id, &path, &contents, trusted_bin_dirs);
+                let Ok(contents) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                let meta = parse_desktop_meta(&contents);
+                let Some(tier) = desktop_meta_matches_query(&meta, stem, trimmed) else {
+                    continue;
+                };
+                // Lower `(tier, no_display)` wins: exact visible entries beat `NoDisplay=true` entries.
+                let key = (tier, meta.no_display);
+                if key == (1, false) {
+                    return verify_desktop_entry_in_dirs(trimmed, &path, &contents, trusted_bin_dirs);
                 }
-                if secondary_desktop.is_none()
-                    && (name_str.eq_ignore_ascii_case(&snap_file) || name_str.eq_ignore_ascii_case(&browser_file))
-                    && let Ok(contents) = fs::read_to_string(&path)
-                {
-                    secondary_desktop = Some((path, contents));
-                } else if wm_class_desktop.is_none()
-                    && fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 32 * 1024)
-                    && let Ok(contents) = fs::read_to_string(&path)
-                    && desktop_entry_matches_wm_class(&contents, app_id)
-                {
-                    wm_class_desktop = Some((path, contents));
+                if best_match.as_ref().is_none_or(|(best_key, _, _)| key < *best_key) {
+                    best_match = Some((key, path, contents));
                 }
             }
         }
     }
-    if let Some((path, contents)) = secondary_desktop.or(wm_class_desktop) {
-        return verify_desktop_entry_in_dirs(app_id, &path, &contents, trusted_bin_dirs);
+    if let Some((_, path, contents)) = best_match {
+        return verify_desktop_entry_in_dirs(trimmed, &path, &contents, trusted_bin_dirs);
     }
-    if is_disallowed_launcher_binary(app_id) {
+    if !is_safe_linux_app_id(trimmed) {
+        return Err(DriverError::new(format!("no desktop entry found for \"{trimmed}\"")));
+    }
+    if is_disallowed_launcher_binary(trimmed) {
         return Err(DriverError::refused(
             RefusalCode::BlockedApp,
-            format!("refusing to spawn generic shell/wrapper binary \"{app_id}\""),
+            format!("refusing to spawn generic shell/wrapper binary \"{trimmed}\""),
         ));
     }
-    let canonical = resolve_and_verify_executable_in_dirs(app_id, trusted_bin_dirs)?;
-    Ok((canonical.to_string_lossy().into_owned(), Vec::new()))
+    let mut bin_candidates: Vec<String> = vec![trimmed.to_string()];
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(stripped) = lower.strip_suffix(".bin")
+        && !stripped.is_empty()
+    {
+        bin_candidates.push(stripped.to_string());
+    }
+    let stripped_browser = strip_browser_suffix(&lower);
+    if stripped_browser != lower && !stripped_browser.is_empty() {
+        bin_candidates.push(stripped_browser.to_string());
+    }
+    if lower == "chrome" {
+        bin_candidates.push("google-chrome".to_string());
+        bin_candidates.push("google-chrome-stable".to_string());
+    }
+    let mut last_err = None;
+    for cand in &bin_candidates {
+        match resolve_and_verify_executable_in_dirs(cand, trusted_bin_dirs) {
+            Ok(canonical) => return Ok((canonical.to_string_lossy().into_owned(), Vec::new())),
+            Err(err) if err.refusal.is_some() => return Err(err),
+            Err(err) => {
+                if last_err.is_none() {
+                    last_err = Some(err);
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        DriverError::new(format!("executable \"{trimmed}\" not found in trusted system directories"))
+    }))
 }
 
 pub(super) fn resolve_launch_command(
@@ -1584,6 +1790,86 @@ mod tests {
             assert!(prog.ends_with("fake-chromium"));
             assert_eq!(args, vec!["--new-window"]);
         }
+        drop(std::fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_launch_command_handles_ubuntu_libreoffice_snap_env_and_chrome_aliases() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("computah-ubuntu-desktop-test-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        let bin_dir = dir.join("bin");
+        let app_dir = dir.join("applications");
+        std::fs::create_dir_all(&bin_dir)?;
+        std::fs::create_dir_all(&app_dir)?;
+        let make_exec = |name: &str| -> std::io::Result<std::path::PathBuf> {
+            let p = bin_dir.join(name);
+            std::fs::write(&p, "#!/bin/sh\n")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))?;
+            }
+            Ok(p)
+        };
+        let lo_bin = make_exec("libreoffice")?;
+        let soffice_bin = make_exec("soffice")?;
+        let snap_chromium = make_exec("snap-chromium")?;
+        let gchrome = make_exec("google-chrome-stable")?;
+
+        std::fs::write(
+            app_dir.join("libreoffice-calc.desktop"),
+            "[Desktop Entry]\nType=Application\nName=LibreOffice Calc\nStartupWMClass=libreoffice-calc\nExec=libreoffice --calc %U\n",
+        )?;
+        std::fs::write(
+            app_dir.join("chromium_chromium.desktop"),
+            format!(
+                "[Desktop Entry]\nType=Application\nName=Chromium Web Browser\nStartupWMClass=chromium-browser\nExec=env BAMF_DESKTOP_FILE_HINT=/var/lib/snapd/desktop/applications/chromium_chromium.desktop {} %U\n",
+                snap_chromium.display()
+            ),
+        )?;
+        std::fs::write(
+            app_dir.join("google-chrome.desktop"),
+            format!(
+                "[Desktop Entry]\nType=Application\nName=Google Chrome\nStartupWMClass=google-chrome\nExec={} %U\n",
+                gchrome.display()
+            ),
+        )?;
+        std::fs::write(
+            app_dir.join("com.google.Chrome.desktop"),
+            format!(
+                "[Desktop Entry]\nType=Application\nNoDisplay=true\nName=Google Chrome\nStartupWMClass=google-chrome\nExec={} %U\n",
+                gchrome.display()
+            ),
+        )?;
+
+        let dirs = std::slice::from_ref(&app_dir);
+        let bins = [bin_dir.as_path()];
+
+        let check = |query: &str, want_bin: &std::path::Path, want_args: &[&str]| {
+            let resolved = super::resolve_launch_command_in(query, dirs, &bins);
+            assert!(resolved.is_ok(), "{query} should resolve: {resolved:?}");
+            if let Ok((prog, args)) = resolved {
+                assert_eq!(std::path::Path::new(&prog).file_name(), want_bin.file_name(), "query={query}");
+                let want: Vec<String> = want_args.iter().map(|s| (*s).to_string()).collect();
+                assert_eq!(args, want, "query={query}");
+            }
+        };
+
+        check("libreoffice-calc", &lo_bin, &["--calc"]);
+        check("LibreOffice Calc", &lo_bin, &["--calc"]);
+        check("soffice", &soffice_bin, &[]);
+        check("soffice.bin", &soffice_bin, &[]);
+        check("chromium", &snap_chromium, &[]);
+        check("chromium-browser", &snap_chromium, &[]);
+        check("chrome", &gchrome, &[]);
+
+        // Security: dangerous env vars or bare `env` wrapper MUST still be rejected.
+        assert_eq!(parse_desktop_exec("env /usr/bin/app"), None);
+        assert_eq!(parse_desktop_exec("env LD_PRELOAD=/evil.so /usr/bin/app"), None);
+        assert_eq!(parse_desktop_exec("env PATH=/tmp /usr/bin/app"), None);
+        assert_eq!(parse_desktop_exec("env BAMF_DESKTOP_FILE_HINT=ok /bin/sh -c id"), None);
+
         drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }

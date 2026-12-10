@@ -49,10 +49,7 @@ pub(super) fn validate_action_targets<'a>(
             check_element_security(el, mode)?;
             out.element = Some(el);
         }
-        ActionKind::SelectOption { target, value } => {
-            if value.trim().is_empty() {
-                return Err(LeaseViolation::new(RefusalCode::InvalidAction, "select_option requires a non-empty value"));
-            }
+        ActionKind::SelectOption { target, .. } => {
             let el = guard.validate_element(snapshot, target.element_id, &target.element_token)?;
             check_element_security(el, mode)?;
             out.element = Some(el);

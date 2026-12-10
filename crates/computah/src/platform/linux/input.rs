@@ -855,12 +855,23 @@ pub fn is_web_document_role(role: &str) -> bool {
     matches!(role.trim().to_ascii_lowercase().as_str(), "document web" | "document frame")
 }
 
+fn has_specific_clickable_action(conn: &Connection, o: &Obj) -> bool {
+    if !atspi::interfaces(conn, o).iter().any(|i| i.ends_with(".Action")) {
+        return false;
+    }
+    let names = atspi::action_names(conn, o);
+    names.iter().any(|n| {
+        let lower = n.trim().to_ascii_lowercase();
+        !lower.is_empty() && !is_context_menu_action(&lower) && lower != "dodefault"
+    })
+}
+
 /// True when `node` lies inside a `document web` / `document frame` ancestor below `win`
-/// (bounded to 24 hops so cycles never loop).
+/// (bounded to 128 hops so deep React/Electron DOM trees succeed while cycles never loop).
 fn has_web_document_ancestor(conn: &Connection, node: &Obj, win: &Obj) -> bool {
     let mut cur = node.clone();
     let mut seen = HashSet::new();
-    for _ in 0..24 {
+    for _ in 0..128 {
         if cur == *win || cur.bus != win.bus || !seen.insert((cur.bus.clone(), cur.path.clone())) {
             return false;
         }
@@ -882,43 +893,122 @@ fn has_web_document_ancestor(conn: &Connection, node: &Obj, win: &Obj) -> bool {
     false
 }
 
+/// Bounded BFS below `win` locating `document web` / `document frame` roots (used when Electron's
+/// outer Views panels stop `win.GetAccessibleAtPoint` before reaching the Chromium web document).
+fn find_web_documents_in_window(conn: &Connection, win: &Obj, max_docs: usize) -> Vec<Obj> {
+    let deadline = Instant::now() + Duration::from_millis(180);
+    let mut queue = VecDeque::from([(win.clone(), 0usize)]);
+    let mut visited = HashSet::new();
+    let mut budget = 300usize;
+    let mut docs = Vec::new();
+    while let Some((node, depth)) = queue.pop_front() {
+        if budget == 0 || docs.len() >= max_docs || Instant::now() >= deadline {
+            break;
+        }
+        if !visited.insert((node.bus.clone(), node.path.clone())) {
+            continue;
+        }
+        budget -= 1;
+        let role = atspi::try_role_name(conn, &node).unwrap_or_default();
+        if is_web_document_role(&role) {
+            docs.push(node);
+            continue;
+        }
+        if matches!(role.as_str(), "menu bar" | "tool bar" | "status bar" | "notification" | "alert")
+            || depth >= 14
+        {
+            continue;
+        }
+        if atspi::states(conn, &node).is_some_and(|st| st.has(state::MANAGES_DESCENDANTS)) {
+            continue;
+        }
+        for child in atspi::children(conn, &node).into_iter().take(48) {
+            if child.bus == win.bus && !visited.contains(&(child.bus.clone(), child.path.clone())) {
+                queue.push_back((child, depth + 1));
+            }
+        }
+    }
+    docs
+}
+
 /// Resolve an in-window `(px, py)` coordinate click inside a web document (`document web` /
 /// `document frame`, e.g. Chromium/Electron/Gecko/WebKit) in background mode to a verified
-/// same-PID actionable AT-SPI2 target (via live `Component.GetAccessibleAtPoint` with
-/// snapshot-bounds fallback), enforcing password and background popup-focus-steal guards.
+/// same-PID actionable AT-SPI2 target (via live `Component.GetAccessibleAtPoint` on both the
+/// window and its `document web`/`document frame` roots, plus snapshot-bounds fallback),
+/// enforcing password and background popup-focus-steal guards.
 /// Native non-web windows return `Ok(None)` so external/shared Xvfb pointer-input refusals stay intact.
 pub(super) fn resolve_background_point_target(
     conn: &Connection,
     win: &Obj,
     pid: u32,
-    px: f64,
-    py: f64,
+    point: (f64, f64),
     snapshot_hit: Option<&AtSpiRef>,
+    web_doc_hints: &[Obj],
     allow_popup: bool,
 ) -> Result<Option<AtSpiRef>, ActionEffect> {
+    let (px, py) = point;
     if atspi::bus_pid(conn, &win.bus) != Some(pid) {
         return Ok(None);
     }
-    let live_hit = deepest_atspi_node_at_point(conn, win, px, py);
-    let mut seeds: Vec<Obj> = Vec::with_capacity(2);
-    if live_hit != *win && live_hit.bus == win.bus {
-        seeds.push(live_hit);
+    let mut seeds: Vec<Obj> = Vec::with_capacity(6);
+    let mut push_seed = |obj: Obj| {
+        if obj != *win && obj.bus == win.bus && !seeds.contains(&obj) {
+            seeds.push(obj);
+        }
+    };
+
+    // 1. Probe live `document web` / `document frame` roots directly first: Electron's outer
+    //    Views `panel` wrappers stop `win.GetAccessibleAtPoint` at hop 1 before reaching the DOM,
+    //    whereas `doc.GetAccessibleAtPoint(px, py, SCREEN)` hits the live DOM node directly.
+    let mut doc_candidates: Vec<Obj> = web_doc_hints.iter().filter(|d| d.bus == win.bus).cloned().collect();
+    if doc_candidates.is_empty() {
+        doc_candidates = find_web_documents_in_window(conn, win, 6);
     }
+    let mut ranked_docs: Vec<(Obj, Option<f64>)> = Vec::with_capacity(doc_candidates.len());
+    for doc in doc_candidates {
+        match atspi::extents(conn, &doc) {
+            Some(ext) if ext.width > 0.0 && ext.height > 0.0 => {
+                if ext.contains(px, py) {
+                    ranked_docs.push((doc, Some(ext.width * ext.height)));
+                }
+            }
+            _ => ranked_docs.push((doc, None)),
+        }
+    }
+    ranked_docs.sort_by(|a, b| match (a.1, b.1) {
+        (Some(area_a), Some(area_b)) => area_a.total_cmp(&area_b),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+    for (doc, _) in ranked_docs {
+        let hit = deepest_atspi_node_at_point(conn, &doc, px, py);
+        if hit != doc {
+            push_seed(hit);
+        }
+    }
+
+    // 2. Also probe from the top-level window frame (covers direct Chromium/WebKit hit-testing).
+    let live_hit = deepest_atspi_node_at_point(conn, win, px, py);
+    push_seed(live_hit);
+
+    // 3. Snapshot-retained element bounds fallback (always enforces password check).
     if let Some(snap) = snapshot_hit {
         if snap.is_password {
             return Err(refused(RefusalCode::PasswordField, "target coordinate lies inside a password field"));
         }
-        if snap.obj.bus == win.bus && !seeds.contains(&snap.obj) {
-            seeds.push(snap.obj.clone());
-        }
+        push_seed(snap.obj.clone());
     }
+
     for seed in seeds {
         if !has_web_document_ancestor(conn, &seed, win) {
             continue;
         }
         let mut cur = seed;
         let mut seen = HashSet::new();
-        for _ in 0..6 {
+        let mut generic_fallback: Option<(Obj, String)> = None;
+        let mut fallback_hops_left: usize = 0;
+        for _ in 0..16 {
             if cur == *win || cur.bus != win.bus || !seen.insert((cur.bus.clone(), cur.path.clone())) {
                 break;
             }
@@ -951,18 +1041,35 @@ pub(super) fn resolve_background_point_target(
                          use select(comboBoxRef, value) or click(menuItemRef) directly instead",
                     ));
                 }
-                if let Ok((_, st)) = live_guard(conn, &cur, false)
-                    && (has_clickable_action(conn, &cur) || has_selectable_parent(conn, &cur, &role, st))
-                {
-                    let label = atspi::name(conn, &cur).map(|s| plain_label(&s, 120)).unwrap_or_default();
-                    let bounds = atspi::extents(conn, &cur);
-                    return Ok(Some(build_live_atspi_ref(conn, &cur, role, label, bounds)));
+                if let Ok((_, st)) = live_guard(conn, &cur, false) {
+                    let specific =
+                        has_specific_clickable_action(conn, &cur) || has_selectable_parent(conn, &cur, &role, st);
+                    if specific {
+                        let label = atspi::name(conn, &cur).map(|s| plain_label(&s, 120)).unwrap_or_default();
+                        let bounds = atspi::extents(conn, &cur);
+                        return Ok(Some(build_live_atspi_ref(conn, &cur, role, label, bounds)));
+                    }
+                    if generic_fallback.is_none() && has_clickable_action(conn, &cur) {
+                        generic_fallback = Some((cur.clone(), role));
+                        fallback_hops_left = 6;
+                    }
                 }
+            }
+            if generic_fallback.is_some() {
+                if fallback_hops_left == 0 {
+                    break;
+                }
+                fallback_hops_left -= 1;
             }
             let Some(parent) = atspi::parent(conn, &cur) else {
                 break;
             };
             cur = parent;
+        }
+        if let Some((fb_obj, fb_role)) = generic_fallback {
+            let label = atspi::name(conn, &fb_obj).map(|s| plain_label(&s, 120)).unwrap_or_default();
+            let bounds = atspi::extents(conn, &fb_obj);
+            return Ok(Some(build_live_atspi_ref(conn, &fb_obj, fb_role, label, bounds)));
         }
     }
     Ok(None)
@@ -1479,14 +1586,10 @@ pub(super) fn scroll_action_repeat_count(amount: f64) -> usize {
     ((amount.abs() / 3.0).round() as usize).clamp(1, 5)
 }
 
-fn deepest_atspi_node_at_point(conn: &Connection, root: &Obj, x: f64, y: f64) -> Obj {
-    if !x.is_finite() || !y.is_finite() {
-        return root.clone();
-    }
-    let (ix, iy) = (x.round() as i32, y.round() as i32);
+fn deepest_atspi_node_at_point_in_coords(conn: &Connection, root: &Obj, ix: i32, iy: i32, coord_type: u32) -> Obj {
     let mut cur = root.clone();
     let mut seen = HashSet::new();
-    for _ in 0..16 {
+    for _ in 0..64 {
         if !seen.insert((cur.bus.clone(), cur.path.clone())) {
             break;
         }
@@ -1495,7 +1598,7 @@ fn deepest_atspi_node_at_point(conn: &Connection, root: &Obj, x: f64, y: f64) ->
             &cur,
             "org.a11y.atspi.Component",
             "GetAccessibleAtPoint",
-            &(ix, iy, 0u32),
+            &(ix, iy, coord_type),
         ) else {
             break;
         };
@@ -1510,6 +1613,31 @@ fn deepest_atspi_node_at_point(conn: &Connection, root: &Obj, x: f64, y: f64) ->
         cur = next;
     }
     cur
+}
+
+fn deepest_atspi_node_at_point(conn: &Connection, root: &Obj, x: f64, y: f64) -> Obj {
+    if !x.is_finite() || !y.is_finite() {
+        return root.clone();
+    }
+    let (ix, iy) = (x.round() as i32, y.round() as i32);
+    let screen_hit = deepest_atspi_node_at_point_in_coords(conn, root, ix, iy, 0u32);
+    if screen_hit != *root {
+        return screen_hit;
+    }
+    // Fallback for toolkits expecting `ATSPI_COORD_TYPE_WINDOW` (1) relative to root extents.
+    if let Some(ext) = atspi::extents(conn, root)
+        && ext.x.is_finite()
+        && ext.y.is_finite()
+    {
+        let (wx, wy) = ((x - ext.x).round() as i32, (y - ext.y).round() as i32);
+        if wx >= 0 && wy >= 0 {
+            let win_hit = deepest_atspi_node_at_point_in_coords(conn, root, wx, wy, 1u32);
+            if win_hit != *root {
+                return win_hit;
+            }
+        }
+    }
+    screen_hit
 }
 
 fn find_scroll_action_on_node(conn: &Connection, o: &Obj, wanted: &[&str]) -> Option<i32> {
@@ -1818,6 +1946,94 @@ fn try_select_child_via_selection_iface(
     Ok(None)
 }
 
+const MAX_SELECT_OPTION_LABELS: usize = 30;
+
+/// Format the refusal reason when `select_option` is called with an empty value on a container
+/// (matching macOS `ax_actions.rs` parity).
+#[must_use]
+pub fn format_select_option_missing_value(element_id: u32, available: &[String]) -> String {
+    if available.is_empty() {
+        "select_option requires a non-empty option value".to_string()
+    } else {
+        format!(
+            "select_option requires an option value; available on element [{element_id}]: {}",
+            available.join(", ")
+        )
+    }
+}
+
+/// Format the refusal reason when `select_option` cannot match `want` under `element_id`.
+#[must_use]
+pub fn format_select_option_not_found(want: &str, element_id: u32, available: &[String]) -> String {
+    let clean_want = plain_label(want, 64);
+    if available.is_empty() {
+        format!("option \"{clean_want}\" not found under AT-SPI2 element [{element_id}]")
+    } else {
+        format!(
+            "option \"{clean_want}\" not found under AT-SPI2 element [{element_id}]; available: {}",
+            available.join(", ")
+        )
+    }
+}
+
+/// Enumerate selectable option labels under a `combo box` / `list` / `list box` / `menu` container
+/// purely via read-only AT-SPI2 children (zero popup expansion, zero focus steal), capped at
+/// `max_labels`.
+fn collect_atspi_option_labels(conn: &Connection, container: &Obj, max_labels: usize) -> Vec<String> {
+    if max_labels == 0 {
+        return Vec::new();
+    }
+    let mut holders: Vec<Obj> = Vec::new();
+    let direct_kids = atspi::children(conn, container);
+    for child in direct_kids.iter().take(8) {
+        let role = atspi::role_name(conn, child);
+        if matches!(role.as_str(), "menu" | "popup menu" | "list" | "list box") {
+            holders.push(child.clone());
+        }
+    }
+    let mut labels: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let push_label = |labels: &mut Vec<String>, seen: &mut HashSet<String>, raw: String| {
+        let clean = plain_label(&raw, 48);
+        if !clean.is_empty() && labels.len() < max_labels && seen.insert(clean.to_ascii_lowercase()) {
+            labels.push(clean);
+        }
+    };
+    for holder in &holders {
+        for kid in atspi::children(conn, holder).into_iter().take(128) {
+            if labels.len() >= max_labels {
+                break;
+            }
+            if let Some(lbl) = option_label(conn, &kid) {
+                push_label(&mut labels, &mut seen, lbl);
+            }
+        }
+    }
+    if labels.is_empty() {
+        let container_role = atspi::role_name(conn, container);
+        let container_is_list =
+            matches!(container_role.as_str(), "list" | "list box" | "menu" | "popup menu" | "page tab list");
+        for kid in direct_kids.into_iter().take(128) {
+            if labels.len() >= max_labels {
+                break;
+            }
+            let kid_role = atspi::role_name(conn, &kid);
+            let is_option = matches!(
+                kid_role.as_str(),
+                "menu item" | "list item" | "radio menu item" | "check menu item" | "page tab" | "tree item"
+            ) || (container_is_list
+                && !matches!(
+                    kid_role.as_str(),
+                    "scroll bar" | "push button" | "toggle button" | "separator"
+                ));
+            if is_option && let Some(lbl) = option_label(conn, &kid) {
+                push_label(&mut labels, &mut seen, lbl);
+            }
+        }
+    }
+    labels
+}
+
 /// Select an option on a Linux AT-SPI2 combo box / dropdown menu (or directly on a combo box
 /// `menu item` / `list item`) by label, avoiding focus-stealing popup expansion in background mode.
 #[allow(clippy::too_many_arguments, reason = "AT-SPI2 select_option target, capabilities, popup policy, and fence")]
@@ -1831,18 +2047,40 @@ pub(super) fn select_option(
     allow_popup: bool,
     fence: &RevocationFence,
 ) -> ActionEffect {
-    let want = value.trim();
-    if want.is_empty() {
-        return refused(RefusalCode::InvalidAction, "select_option requires a non-empty option value");
-    }
     let (role, _) = match live_guard(conn, o, false) {
         Ok(ok) => ok,
         Err(eff) => return eff,
     };
+    let want = value.trim();
+    let is_option_item = matches!(role.as_str(), "menu item" | "list item" | "radio menu item" | "check menu item");
+
+    // Empty value: on a selectable option item, select it directly via Selection.SelectChild
+    // (zero focus steal); on a container (`combo box`/`list`/`list box`), enumerate available
+    // child option labels without opening any popup (matching macOS `ax_actions.rs` parity).
+    if want.is_empty() {
+        if is_option_item && let Some(eff) = try_select_combo_menu_item(conn, o, element_id, fence) {
+            return eff;
+        }
+        let mut container = o.clone();
+        if is_option_item && let Some(parent) = atspi::parent(conn, o) {
+            let p_role = atspi::role_name(conn, &parent);
+            if matches!(p_role.as_str(), "combo box" | "list" | "list box") {
+                container = parent;
+            } else if matches!(p_role.as_str(), "menu" | "popup menu")
+                && let Some(gp) = atspi::parent(conn, &parent)
+                && atspi::role_name(conn, &gp) == "combo box"
+            {
+                container = gp;
+            }
+        }
+        let available = collect_atspi_option_labels(conn, &container, MAX_SELECT_OPTION_LABELS);
+        return refused(RefusalCode::InvalidAction, format_select_option_missing_value(element_id, &available));
+    }
+
     // If called directly on a `menu item` or `list item` inside a combo box / list, either select
     // it directly when its label matches `want` or redirect to its enclosing combo box / list.
     let mut target_obj = o.clone();
-    if matches!(role.as_str(), "menu item" | "list item" | "radio menu item" | "check menu item") {
+    if is_option_item {
         if option_label(conn, o).is_some_and(|lbl| lbl.eq_ignore_ascii_case(want))
             && let Some(eff) = try_select_combo_menu_item(conn, o, element_id, fence)
         {
@@ -1888,10 +2126,8 @@ pub(super) fn select_option(
         found = find_atspi_option_child(conn, &target_obj, want, 3, &mut visited);
     }
     let Some((option, label)) = found else {
-        return refused(
-            RefusalCode::InvalidAction,
-            format!("option \"{want}\" not found under AT-SPI2 element [{element_id}]"),
-        );
+        let available = collect_atspi_option_labels(conn, &target_obj, MAX_SELECT_OPTION_LABELS);
+        return refused(RefusalCode::InvalidAction, format_select_option_not_found(want, element_id, &available));
     };
     if let Err(eff) = live_guard(conn, &option, false) {
         return eff;
@@ -3084,10 +3320,32 @@ pub(super) fn paste_x11(
 #[cfg(test)]
 mod tests {
     use super::{
-        default_click_action_priority, is_background_popup_trigger_role, is_context_menu_action, is_web_document_role,
+        default_click_action_priority, format_select_option_missing_value, format_select_option_not_found,
+        is_background_popup_trigger_role, is_context_menu_action, is_web_document_role,
         scroll_action_names_for_direction, scroll_action_repeat_count,
     };
     use crate::protocol::ScrollDirection;
+
+    #[test]
+    fn select_option_error_messages_list_available_options_with_macos_parity() {
+        assert_eq!(
+            format_select_option_missing_value(7, &[]),
+            "select_option requires a non-empty option value"
+        );
+        let opts = vec!["Alpha".to_string(), "Beta".to_string(), "Gamma".to_string()];
+        assert_eq!(
+            format_select_option_missing_value(7, &opts),
+            "select_option requires an option value; available on element [7]: Alpha, Beta, Gamma"
+        );
+        assert_eq!(
+            format_select_option_not_found("Delta", 7, &opts),
+            "option \"Delta\" not found under AT-SPI2 element [7]; available: Alpha, Beta, Gamma"
+        );
+        assert_eq!(
+            format_select_option_not_found("Delta", 7, &[]),
+            "option \"Delta\" not found under AT-SPI2 element [7]"
+        );
+    }
 
     #[test]
     fn scroll_action_names_cover_all_four_directions() {

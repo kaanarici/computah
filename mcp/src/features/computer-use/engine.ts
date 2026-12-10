@@ -112,6 +112,10 @@ function stripPidSuffix(id: string): string {
   return id;
 }
 
+function stripBinSuffix(id: string): string {
+  return stripPidSuffix(id).replace(/\.(?:bin|exe)$/i, '');
+}
+
 function normalizeAppWords(raw: string): string {
   return normalizeAppId(raw)
     .replace(/[-_]+/g, ' ')
@@ -128,14 +132,18 @@ function matchRunningApp(
   const byName = all.filter((a) => normalizeAppId(a.name) === wanted);
   if (byName.length === 1) return byName[0]!;
   if (byName.length > 1) return { ambiguous: byName };
-  const byBase = all.filter((a) => normalizeAppId(stripPidSuffix(a.id)) === wanted);
+  const byBase = all.filter(
+    (a) => normalizeAppId(stripPidSuffix(a.id)) === wanted || normalizeAppId(stripBinSuffix(a.id)) === wanted,
+  );
   if (byBase.length === 1) return byBase[0]!;
   if (byBase.length > 1) return { ambiguous: byBase };
   const wantWords = normalizeAppWords(wanted);
   if (wantWords) {
     const byWords = all.filter(
       (a) =>
-        normalizeAppWords(a.name) === wantWords || normalizeAppWords(stripPidSuffix(a.id)) === wantWords,
+        normalizeAppWords(a.name) === wantWords ||
+        normalizeAppWords(stripPidSuffix(a.id)) === wantWords ||
+        normalizeAppWords(stripBinSuffix(a.id)) === wantWords,
     );
     if (byWords.length === 1) return byWords[0]!;
     if (byWords.length > 1) return { ambiguous: byWords };

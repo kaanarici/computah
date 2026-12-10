@@ -1069,6 +1069,7 @@ pub(super) fn settle_woken_web_tree(
 ) -> bool {
     let deadline = Instant::now() + max_wait;
     let mut attempt = 0u32;
+    let mut saw_doc = false;
     while Instant::now() < deadline {
         if attempt.is_multiple_of(3) {
             wake_accessible_tree(conn, app, win);
@@ -1094,8 +1095,13 @@ pub(super) fn settle_woken_web_tree(
             if kids.len() > initial_win_children {
                 return true;
             }
-            if find_descendant(conn, win, &["document web", "document frame"], &[], 8, deadline).is_some() {
-                return true;
+            if let Some(doc) = find_descendant(conn, win, &["document web", "document frame"], &[], 14, deadline) {
+                saw_doc = true;
+                let _ = attributes(conn, &doc);
+                let count = prop::<i32>(conn, &doc, ACCESSIBLE, "ChildCount").unwrap_or(0);
+                if count > 0 || !children_bounded(conn, &doc).0.is_empty() {
+                    return true;
+                }
             }
             if initial_win_children == 0 {
                 for kid in &kids {
@@ -1111,7 +1117,7 @@ pub(super) fn settle_woken_web_tree(
         }
         thread::sleep(rem.min(Duration::from_millis(100)));
     }
-    false
+    saw_doc
 }
 
 /// Top-level AT-SPI2 windows across ALL application objects owned by `pid` (or any PID), preserving

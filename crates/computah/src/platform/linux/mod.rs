@@ -843,6 +843,26 @@ impl LinuxDriver {
         Ok(best.map(|(r, _)| r.clone()))
     }
 
+    /// Collect retained `document web` / `document frame` objects on `bus` for direct AT-SPI2
+    /// hit-testing in Electron/Chromium windows where outer Views panels do not forward
+    /// `Component.GetAccessibleAtPoint` into the embedded web document.
+    fn retained_web_docs(&self, snapshot_id: &str, bus: &str) -> Vec<Obj> {
+        let Ok(guard) = self.retained.lock() else { return Vec::new() };
+        let Some(snap) = guard.get(snapshot_id) else { return Vec::new() };
+        let mut docs = Vec::new();
+        let mut seen = HashSet::new();
+        for r in snap.elements.values() {
+            if r.obj.bus == bus
+                && input::is_web_document_role(&r.role)
+                && docs.len() < 8
+                && seen.insert((r.obj.bus.clone(), r.obj.path.clone()))
+            {
+                docs.push(r.obj.clone());
+            }
+        }
+        docs
+    }
+
     /// Collect bounded AT-SPI2 scroll seed candidates from the retained snapshot:
     /// smallest-area element containing `point` first (so nested scrollable containers win),
     /// followed by `scroll pane`, `document web`, and `document frame` nodes.
@@ -1893,7 +1913,16 @@ impl SurfaceDriver for LinuxDriver {
                 Ok(hit) => hit,
                 Err(eff) => return eff,
             };
-            match input::resolve_background_point_target(conn, win, pid, px, py, snap_hit.as_ref(), allow_popup) {
+            let web_docs = self.retained_web_docs(&ctx.snapshot.snapshot_id, &win.bus);
+            match input::resolve_background_point_target(
+                conn,
+                win,
+                pid,
+                (px, py),
+                snap_hit.as_ref(),
+                &web_docs,
+                allow_popup,
+            ) {
                 Ok(Some(hit)) => resolved_ref = Some(hit),
                 Ok(None) => {}
                 Err(eff) => return eff,

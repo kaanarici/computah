@@ -203,11 +203,18 @@ function expandDesktopTokens(values: readonly string[]): readonly string[] {
     out.add(trimmed);
     const words = normalizeAppWords(trimmed);
     if (words) out.add(words);
-    // Standard Freedesktop suffixes: `chromium-browser` -> `chromium`, `Chromium Web Browser` -> `Chromium`.
-    const strippedSuffix = trimmed.replace(/(?:[-_](?:browser|desktop)|\s+web\s+browser)$/i, '').trim();
+    // Standard Freedesktop suffixes: `chromium-browser` -> `chromium`, `google-chrome-stable` -> `google-chrome` / `chrome`.
+    const strippedSuffix = trimmed
+      .replace(/(?:[-_](?:browser|desktop|stable|beta|unstable)|\s+web\s+browser)$/i, '')
+      .trim();
     if (strippedSuffix.length >= 2 && strippedSuffix !== trimmed) {
       out.add(strippedSuffix);
       out.add(normalizeAppWords(strippedSuffix));
+    }
+    const vendorStripped = (strippedSuffix || trimmed).replace(/^(?:google|org\.chromium)[-_.\s]+/i, '').trim();
+    if (vendorStripped.length >= 2 && vendorStripped !== trimmed && vendorStripped !== strippedSuffix) {
+      out.add(vendorStripped);
+      out.add(normalizeAppWords(vendorStripped));
     }
   }
   return [...out];
@@ -332,10 +339,68 @@ export async function findInstalledLinuxApp(
   }
   const tier = exactMatches.length > 0 ? exactMatches : primaryMatches.length > 0 ? primaryMatches : execMatches;
   const uniqueIds = new Set(tier.map((m) => normalizeAppId(m.id)));
-  if (uniqueIds.size !== 1) return undefined;
-  const hit = tier[0]!;
-  return { id: hit.id, name: hit.name, signer: 'unverified', running: false };
+  if (uniqueIds.size === 1) {
+    const hit = tier[0]!;
+    return { id: hit.id, name: hit.name, signer: 'unverified', running: false };
+  }
+  // Minimal container fallback: when no `.desktop` file matches (e.g. headless Ubuntu/Debian containers
+  // with `/usr/bin/chromium`, `/usr/bin/localc`, `/usr/bin/soffice`), check standard trusted bin dirs
+  // for a safe non-shell GUI executable name (Rust `resolve_launch_command` enforces final allow/block).
+  if (tier.length === 0 && !dirsOverride) {
+    const safeBin = query.trim().toLowerCase();
+    if (
+      /^[a-z0-9][a-z0-9._+-]{1,63}$/.test(safeBin) &&
+      !DISALLOWED_LINUX_BINARIES.has(safeBin)
+    ) {
+      for (const binDir of ['/usr/bin', '/usr/local/bin', '/snap/bin']) {
+        const candidate = join(binDir, safeBin);
+        const info = await stat(candidate).catch(() => undefined);
+        if (info && info.isFile() && (info.mode & 0o111) !== 0) {
+          return { id: safeBin, name: safeBin, signer: 'unverified', running: false };
+        }
+      }
+    }
+  }
+  return undefined;
 }
+
+const DISALLOWED_LINUX_BINARIES = new Set([
+  'sh',
+  'bash',
+  'zsh',
+  'dash',
+  'fish',
+  'csh',
+  'tcsh',
+  'ksh',
+  'env',
+  'sudo',
+  'su',
+  'pkexec',
+  'python',
+  'python2',
+  'python3',
+  'perl',
+  'ruby',
+  'node',
+  'nodejs',
+  'npx',
+  'npm',
+  'xdg-open',
+  'gio',
+  'nohup',
+  'setsid',
+  'xargs',
+  'find',
+  'awk',
+  'sed',
+  'curl',
+  'wget',
+  'ssh',
+  'scp',
+  'nc',
+  'netcat',
+]);
 
 const WELL_KNOWN_WINDOWS_APPS: Readonly<Record<string, { readonly id: string; readonly name: string }>> = {
   notepad: { id: 'notepad.exe', name: 'Notepad' },
