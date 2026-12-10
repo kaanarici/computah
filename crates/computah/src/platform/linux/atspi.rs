@@ -56,6 +56,7 @@ pub mod state {
     pub const HORIZONTAL: u32 = 14;
     pub const ICONIFIED: u32 = 15;
     pub const MODAL: u32 = 16;
+    pub const SELECTABLE: u32 = 22;
     pub const SELECTED: u32 = 23;
     pub const SENSITIVE: u32 = 24;
     pub const SHOWING: u32 = 25;
@@ -254,7 +255,8 @@ pub(super) struct DbusPool {
     system_connecting: Arc<AtomicBool>,
     env_a11y_address: Option<String>,
     allow_screen_reader: bool,
-    a11y_status_checked: AtomicBool,
+    a11y_status_confirmed: AtomicBool,
+    last_a11y_status_attempt: Mutex<Option<Instant>>,
     flipped_a11y_props: Mutex<Vec<&'static str>>,
     a11y_address: Mutex<Option<String>>,
     a11y_addr_err_seq: AtomicU64,
@@ -317,7 +319,8 @@ impl DbusPool {
             system_connecting: Arc::new(AtomicBool::new(false)),
             env_a11y_address: env_addr.clone(),
             allow_screen_reader,
-            a11y_status_checked: AtomicBool::new(false),
+            a11y_status_confirmed: AtomicBool::new(false),
+            last_a11y_status_attempt: Mutex::new(None),
             flipped_a11y_props: Mutex::new(Vec::new()),
             a11y_address: Mutex::new(env_addr),
             a11y_addr_err_seq: AtomicU64::new(A11Y_TRANSPORT_ERR_SEQ.load(Ordering::Acquire)),
@@ -429,49 +432,87 @@ impl DbusPool {
     /// Lazily enable `org.a11y.Status.IsEnabled` (and `ScreenReaderEnabled` only on desktops where
     /// doing so does not auto-launch Orca) on first AT-SPI2 use, recording any properties flipped
     /// from `false` to `true` so `restore_a11y_status()` can revert them cleanly on exit.
+    /// Retries cleanly after a short backoff if cold D-Bus activation timed out on the first call.
     fn ensure_a11y_enabled(&self) {
-        if self.a11y_status_checked.swap(true, Ordering::AcqRel) {
+        if self.a11y_status_confirmed.load(Ordering::Acquire) {
             return;
         }
-        let Ok(session) = self.session() else {
+        {
+            let Ok(mut last) = self.last_a11y_status_attempt.lock() else { return };
+            if last.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        let Ok(session) = self.session_within(ATSPI_DBUS_TIMEOUT) else {
             return;
         };
         let props: &[&'static str] =
             if self.allow_screen_reader { &["IsEnabled", "ScreenReaderEnabled"] } else { &["IsEnabled"] };
+        let mut all_ok = true;
         for &prop_name in props {
-            let already_enabled = session
-                .call_method(
+            let mut prop_ok = false;
+            for attempt in 0..2 {
+                let get_res = session.call_method(
                     Some("org.a11y.Bus"),
                     "/org/a11y/bus",
                     Some("org.freedesktop.DBus.Properties"),
                     "Get",
                     &("org.a11y.Status", prop_name),
-                )
-                .ok()
-                .and_then(|reply| reply.body().deserialize::<zbus::zvariant::OwnedValue>().ok())
-                .and_then(|val| bool::try_from(val).ok())
-                .unwrap_or(false);
-            if already_enabled {
-                continue;
-            }
-            match session.call_method(
-                Some("org.a11y.Bus"),
-                "/org/a11y/bus",
-                Some("org.freedesktop.DBus.Properties"),
-                "Set",
-                &("org.a11y.Status", prop_name, zbus::zvariant::Value::Bool(true)),
-            ) {
-                Ok(_) => {
-                    if let Ok(mut guard) = self.flipped_a11y_props.lock() {
-                        guard.push(prop_name);
+                );
+                let already_enabled = match get_res {
+                    Ok(reply) => reply
+                        .body()
+                        .deserialize::<zbus::zvariant::OwnedValue>()
+                        .ok()
+                        .and_then(|val| bool::try_from(val).ok())
+                        .unwrap_or(false),
+                    Err(err) if is_transport_error(&err) => {
+                        self.invalidate_session();
+                        return;
                     }
-                }
-                Err(err) if is_transport_error(&err) => {
-                    self.invalidate_session();
+                    Err(err) if is_timeout_error(&err) && attempt == 0 => {
+                        thread::sleep(Duration::from_millis(80));
+                        continue;
+                    }
+                    Err(_) => false,
+                };
+                if already_enabled {
+                    prop_ok = true;
                     break;
                 }
-                Err(_) => {}
+                match session.call_method(
+                    Some("org.a11y.Bus"),
+                    "/org/a11y/bus",
+                    Some("org.freedesktop.DBus.Properties"),
+                    "Set",
+                    &("org.a11y.Status", prop_name, zbus::zvariant::Value::Bool(true)),
+                ) {
+                    Ok(_) => {
+                        if let Ok(mut guard) = self.flipped_a11y_props.lock()
+                            && !guard.contains(&prop_name)
+                        {
+                            guard.push(prop_name);
+                        }
+                        prop_ok = true;
+                        break;
+                    }
+                    Err(err) if is_transport_error(&err) => {
+                        self.invalidate_session();
+                        return;
+                    }
+                    Err(err) if is_timeout_error(&err) && attempt == 0 => {
+                        thread::sleep(Duration::from_millis(80));
+                    }
+                    Err(_) => break,
+                }
             }
+            if !prop_ok {
+                all_ok = false;
+            }
+        }
+        if all_ok {
+            self.a11y_status_confirmed.store(true, Ordering::Release);
         }
     }
 
@@ -851,10 +892,21 @@ pub(super) fn states(conn: &Connection, o: &Obj) -> Option<StateSet> {
     call::<Vec<u32>>(conn, o, ACCESSIBLE, "GetState", &()).map(|w| StateSet::from_words(&w))
 }
 
+/// Reject ATK/AT-SPI2 unmapped sentinel coordinates (`i32::MIN` / `-2147483648`) and non-positive
+/// sizes so hidden GTK3 menu items and 0x0 chrome stubs never leak bogus bounds into snapshots.
+#[must_use]
+pub fn sanitize_atspi_extents(x: i32, y: i32, w: i32, h: i32) -> Option<Rect> {
+    const MAX_COORD: i32 = 1_000_000;
+    if w <= 0 || h <= 0 || !(-MAX_COORD..=MAX_COORD).contains(&x) || !(-MAX_COORD..=MAX_COORD).contains(&y) {
+        return None;
+    }
+    Some(Rect { x: f64::from(x), y: f64::from(y), width: f64::from(w), height: f64::from(h) })
+}
+
 pub(super) fn extents(conn: &Connection, o: &Obj) -> Option<Rect> {
     // coord_type 0 = ATSPI_COORD_TYPE_SCREEN
     let (x, y, w, h): (i32, i32, i32, i32) = call(conn, o, "org.a11y.atspi.Component", "GetExtents", &(0u32,))?;
-    Some(Rect { x: f64::from(x), y: f64::from(y), width: f64::from(w.max(0)), height: f64::from(h.max(0)) })
+    sanitize_atspi_extents(x, y, w, h)
 }
 
 pub(super) fn action_names(conn: &Connection, o: &Obj) -> Vec<String> {
@@ -988,10 +1040,11 @@ pub(super) fn is_lazy_web_engine(conn: &Connection, app: Option<&Obj>, win: &Obj
 /// populated its renderer accessibility children and merits a bounded settle poll.
 #[must_use]
 pub fn tree_needs_web_settle(nodes: &[AxNode], is_web_engine: bool) -> bool {
+    let has_any_web_doc = nodes.iter().any(|n| matches!(n.role.as_str(), "document web" | "document frame"));
     let has_empty_web_doc = nodes
         .iter()
         .any(|n| matches!(n.role.as_str(), "document web" | "document frame") && n.children.is_empty());
-    has_empty_web_doc || (is_web_engine && nodes.len() <= 2)
+    has_empty_web_doc || (is_web_engine && (nodes.len() <= 2 || !has_any_web_doc))
 }
 
 /// Collect the live AT-SPI2 `Obj` handles of any empty `document web` / `document frame` nodes.
@@ -1004,7 +1057,8 @@ pub(super) fn empty_web_doc_objs(nodes: &[AxNode], refs: &HashMap<u32, AtSpiRef>
 }
 
 /// Bounded settle poll (up to `max_wait`, typically 1500 ms) after waking a Chromium/Electron
-/// accessibility tree via `Accessible.GetAttributes`, returning `true` as soon as children appear.
+/// accessibility tree via `Accessible.GetAttributes`, returning `true` as soon as children or a
+/// `document web`/`document frame` appear.
 pub(super) fn settle_woken_web_tree(
     conn: &Connection,
     app: Option<&Obj>,
@@ -1021,6 +1075,11 @@ pub(super) fn settle_woken_web_tree(
             for doc in doc_objs {
                 let _ = attributes(conn, doc);
             }
+            if doc_objs.is_empty() {
+                for kid in children_bounded(conn, win).0.into_iter().take(8) {
+                    let _ = attributes(conn, &kid);
+                }
+            }
         }
         attempt = attempt.saturating_add(1);
         if !doc_objs.is_empty() {
@@ -1035,9 +1094,14 @@ pub(super) fn settle_woken_web_tree(
             if kids.len() > initial_win_children {
                 return true;
             }
-            for kid in &kids {
-                if prop::<i32>(conn, kid, ACCESSIBLE, "ChildCount").unwrap_or(0) > 0 {
-                    return true;
+            if find_descendant(conn, win, &["document web", "document frame"], &[], 8, deadline).is_some() {
+                return true;
+            }
+            if initial_win_children == 0 {
+                for kid in &kids {
+                    if prop::<i32>(conn, kid, ACCESSIBLE, "ChildCount").unwrap_or(0) > 0 {
+                        return true;
+                    }
                 }
             }
         }
@@ -1574,6 +1638,54 @@ fn is_non_interactive_layout_role(role: &str) -> bool {
     )
 }
 
+/// Roles that represent selectable items inside a parent container exposing `Selection`.
+#[must_use]
+pub(super) fn is_selectable_item_role(role: &str) -> bool {
+    matches!(
+        role,
+        "menu item"
+            | "check menu item"
+            | "radio menu item"
+            | "list item"
+            | "page tab"
+            | "tree item"
+            | "table row"
+            | "table cell"
+    )
+}
+
+/// Pure predicate deciding whether `Walk` should fetch `Component.GetExtents` for a node:
+/// always fetches when `include_geometry` (`whole == true`) is set, for interactive roles, and for
+/// labeled actionable content nodes (`static`, `section`, `paragraph`, `heading`, `table row`,
+/// `label`, `panel` exposing `.Action` — e.g. React/Electron delegated click rows) while skipping
+/// outer window/document chrome containers during fast walks.
+#[must_use]
+pub fn should_read_node_extents(include_geometry: bool, role: &str, supports_action: bool, label: &str) -> bool {
+    if include_geometry || !is_non_interactive_layout_role(role) {
+        return true;
+    }
+    supports_action
+        && !label.trim().is_empty()
+        && !matches!(
+            role,
+            "frame"
+                | "window"
+                | "root pane"
+                | "layered pane"
+                | "document web"
+                | "document frame"
+                | "scroll pane"
+                | "viewport"
+                | "filler"
+                | "menu bar"
+                | "tool bar"
+                | "status bar"
+                | "separator"
+                | "split pane"
+                | "splitter"
+        )
+}
+
 /// Roles that can meaningfully expose secondary AT-SPI2 actions beyond default click/activate.
 fn should_read_secondary_actions(role: &str) -> bool {
     matches!(
@@ -1655,7 +1767,7 @@ impl<'a> Walk<'a> {
         index_in_parent: usize,
     ) -> Option<u32> {
         let mut out = Vec::with_capacity(1);
-        self.visit_into(o, parent_id, depth, 0, index_in_parent, false, &mut out);
+        self.visit_into(o, parent_id, depth, 0, index_in_parent, false, false, &mut out);
         out.into_iter().next()
     }
 
@@ -1668,6 +1780,7 @@ impl<'a> Walk<'a> {
         raw_depth: usize,
         index_in_parent: usize,
         in_web_doc: bool,
+        parent_has_selection: bool,
         out_ids: &mut Vec<u32>,
     ) {
         if self.nodes.len() >= MAX_NODES || depth > MAX_DEPTH || raw_depth > MAX_DEPTH * 2 || self.budget_exhausted() {
@@ -1715,7 +1828,8 @@ impl<'a> Walk<'a> {
         };
 
         let has = |suffix: &str| ifaces.iter().any(|i| i.ends_with(suffix));
-        let (supports_action, supports_editable) = (has(".Action"), has(".EditableText"));
+        let self_has_selection = has(".Selection");
+        let (has_action_iface, supports_editable) = (has(".Action"), has(".EditableText"));
 
         let st = if let Some((_, _, _, cached_states)) = cached {
             cached_states
@@ -1725,6 +1839,8 @@ impl<'a> Walk<'a> {
             }
             states(conn, o).unwrap_or_default()
         };
+        let supports_action = has_action_iface
+            || (parent_has_selection && (st.has(state::SELECTABLE) || is_selectable_item_role(&role)));
 
         let mut is_password = is_password_node(&role, false);
         let value_bearing = supports_editable || is_text_input_role(&role);
@@ -1802,7 +1918,7 @@ impl<'a> Walk<'a> {
                 }
             }
 
-            let bounds = if has(".Component") && (self.include_geometry || !is_non_interactive_layout_role(&role)) {
+            let bounds = if has(".Component") && should_read_node_extents(self.include_geometry, &role, supports_action, &label) {
                 if self.budget_exhausted() {
                     return;
                 }
@@ -1811,7 +1927,7 @@ impl<'a> Walk<'a> {
                 None
             };
 
-            let secondary_actions = if supports_action && !is_password && should_read_secondary_actions(&role) {
+            let secondary_actions = if has_action_iface && !is_password && should_read_secondary_actions(&role) {
                 if self.budget_exhausted() {
                     return;
                 }
@@ -1984,9 +2100,27 @@ impl<'a> Walk<'a> {
                 break;
             }
             if emitted.is_some() {
-                self.visit_into(&child, next_parent, next_depth, raw_depth + 1, child_idx, child_in_web, &mut child_ids);
+                self.visit_into(
+                    &child,
+                    next_parent,
+                    next_depth,
+                    raw_depth + 1,
+                    child_idx,
+                    child_in_web,
+                    self_has_selection,
+                    &mut child_ids,
+                );
             } else {
-                self.visit_into(&child, next_parent, next_depth, raw_depth + 1, child_idx, child_in_web, out_ids);
+                self.visit_into(
+                    &child,
+                    next_parent,
+                    next_depth,
+                    raw_depth + 1,
+                    child_idx,
+                    child_in_web,
+                    self_has_selection,
+                    out_ids,
+                );
             }
         }
         if let Some((_, idx)) = emitted
@@ -2033,7 +2167,12 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{atspi_text_read_end, clean_atspi_text_value};
+    use super::{
+        atspi_text_read_end, clean_atspi_text_value, sanitize_atspi_extents, should_read_node_extents,
+        tree_needs_web_settle,
+    };
+    use crate::protocol::Rect;
+    use crate::tree::{AxFlags, AxNode};
 
     #[test]
     fn atspi_text_read_end_clamps_to_character_count_for_qt6_and_skips_empty() {
@@ -2051,5 +2190,54 @@ mod tests {
         assert_eq!(clean_atspi_text_value("\u{fffc}".into()), None);
         assert_eq!(clean_atspi_text_value("\u{fffc} \u{fffc}".into()), None);
         assert_eq!(clean_atspi_text_value("hello".into()), Some("hello".into()));
+    }
+
+    #[test]
+    fn sanitize_atspi_extents_drops_atk_unmapped_sentinels_and_non_positive_sizes() {
+        assert_eq!(sanitize_atspi_extents(i32::MIN, i32::MIN, 1, 1), None);
+        assert_eq!(sanitize_atspi_extents(40, 40, 0, 0), None);
+        assert_eq!(sanitize_atspi_extents(40, 40, -10, 20), None);
+        assert_eq!(
+            sanitize_atspi_extents(40, 60, 200, 32),
+            Some(Rect { x: 40.0, y: 60.0, width: 200.0, height: 32.0 })
+        );
+    }
+
+    #[test]
+    fn should_read_node_extents_includes_labeled_actionable_web_content_in_fast_walks() {
+        assert!(should_read_node_extents(false, "push button", true, "Save"));
+        assert!(should_read_node_extents(false, "static", true, "Invoice #42"));
+        assert!(should_read_node_extents(false, "section", true, "Inbox"));
+        assert!(should_read_node_extents(false, "table row", true, "Row 1"));
+        assert!(!should_read_node_extents(false, "static", false, "Plain text"));
+        assert!(!should_read_node_extents(false, "section", true, ""));
+        assert!(!should_read_node_extents(false, "document web", true, "Inbox"));
+        assert!(should_read_node_extents(true, "document web", true, "Inbox"));
+    }
+
+    #[test]
+    fn tree_needs_web_settle_waits_when_web_chrome_loaded_without_document_web() {
+        let mk = |id: u32, role: &str, children: Vec<u32>| AxNode {
+            id,
+            parent_id: None,
+            depth: 0,
+            flags: AxFlags::default(),
+            role: role.into(),
+            label: String::new(),
+            value: None,
+            value_total_chars: None,
+            bounds: None,
+            shortcut: None,
+            secondary_actions: Vec::new(),
+            children,
+        };
+        let chrome_only = vec![
+            mk(1, "frame", vec![2]),
+            mk(2, "panel", vec![3, 4]),
+            mk(3, "tool bar", vec![]),
+            mk(4, "filler", vec![]),
+        ];
+        assert!(tree_needs_web_settle(&chrome_only, true));
+        assert!(!tree_needs_web_settle(&chrome_only, false));
     }
 }

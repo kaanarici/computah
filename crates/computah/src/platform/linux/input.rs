@@ -413,6 +413,22 @@ fn live_guard(conn: &Connection, o: &Obj, editable: bool) -> Result<(String, Sta
     Ok((role, st))
 }
 
+fn has_selectable_parent(conn: &Connection, o: &Obj, role: &str, st: StateSet) -> bool {
+    if !(st.has(state::SELECTABLE) || atspi::is_selectable_item_role(role)) {
+        return false;
+    }
+    let Some(parent) = atspi::parent(conn, o) else {
+        return false;
+    };
+    if atspi::interfaces(conn, &parent).iter().any(|i| i.ends_with(".Selection")) {
+        return true;
+    }
+    let parent_role = atspi::role_name(conn, &parent);
+    matches!(parent_role.as_str(), "menu" | "popup menu")
+        && atspi::parent(conn, &parent)
+            .is_some_and(|gp| atspi::interfaces(conn, &gp).iter().any(|i| i.ends_with(".Selection")))
+}
+
 fn build_live_atspi_ref(
     conn: &Connection,
     o: &Obj,
@@ -422,13 +438,15 @@ fn build_live_atspi_ref(
 ) -> AtSpiRef {
     let ifaces = atspi::interfaces(conn, o);
     let has = |suffix: &str| ifaces.iter().any(|i| i.ends_with(suffix));
+    let st = atspi::states(conn, o).unwrap_or_default();
+    let supports_action = has(".Action") || has_selectable_parent(conn, o, &role, st);
     AtSpiRef {
         obj: o.clone(),
         role,
         label,
         bounds,
         is_password: false,
-        supports_action: has(".Action"),
+        supports_action,
         supports_editable: has(".EditableText"),
     }
 }
@@ -719,44 +737,96 @@ fn confirm_combo_selection(
     ActionEffect::unverifiable(fallback_reason)
 }
 
-/// For a GTK3 `GtkComboBox` child (`combo box` -> `menu`/`popup menu` -> `menu item`), clicking
-/// the `menu item` via `DoAction(0)` while its popup is closed often no-ops; selecting its sibling
-/// index via `org.a11y.atspi.Selection.SelectChild(idx)` on the ancestor `combo box` directly
-/// updates the active option and emits GTK's `"changed"` signal in background mode without opening
-/// a focus-stealing popup menu.
+/// Roles whose default `DoAction(0)` pops open a focus-grabbing X11 override-redirect menu
+/// (e.g. GTK3 `GtkComboBox` calls `gtk_combo_box_popup()` -> `gdk_seat_grab()`, sending `FocusOut`
+/// to the user's focused foreground window). Refused on default background clicks in favor of
+/// `select(comboBoxRef, value)` or `click(menuItemRef)`.
+#[must_use]
+pub fn is_background_popup_trigger_role(role: &str) -> bool {
+    matches!(role.trim().to_ascii_lowercase().as_str(), "combo box")
+}
+
+/// Priority-ordered default click action names across GTK, Qt, LibreOffice, and Chromium/Electron.
+/// Excludes `"showContextMenu"` so primary clicks never accidentally open a focus-grabbing context menu.
+#[must_use]
+pub fn default_click_action_priority() -> &'static [&'static str] {
+    &[
+        "click",
+        "press",
+        "activate",
+        "select",
+        "toggle",
+        "check",
+        "uncheck",
+        "jump",
+        "clickancestor",
+        "dodefault",
+        "open",
+    ]
+}
+
+fn is_context_menu_action(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "showcontextmenu" | "show context menu" | "contextmenu" | "context menu")
+}
+
+fn has_clickable_action(conn: &Connection, o: &Obj) -> bool {
+    if !atspi::interfaces(conn, o).iter().any(|i| i.ends_with(".Action")) {
+        return false;
+    }
+    let names = atspi::action_names(conn, o);
+    if names.is_empty() {
+        return true;
+    }
+    names.iter().any(|n| !is_context_menu_action(n))
+}
+
+/// For a GTK3 `GtkComboBox` child (`combo box` -> `menu`/`popup menu` -> `menu item`) or any
+/// selectable item inside a `Selection`-capable container (`list`, `list box`, `page tab list`,
+/// `tree`, `table`, `combo box`), select its sibling index via `org.a11y.atspi.Selection.SelectChild`
+/// directly in background mode without opening a focus-stealing popup menu.
 fn try_select_combo_menu_item(
     conn: &Connection,
     item: &Obj,
     element_id: u32,
     fence: &RevocationFence,
 ) -> Option<ActionEffect> {
-    let menu = atspi::parent(conn, item)?;
-    let menu_role = atspi::role_name(conn, &menu);
-    let combo = if matches!(menu_role.as_str(), "menu" | "popup menu") {
-        let gp = atspi::parent(conn, &menu)?;
+    let parent = atspi::parent(conn, item)?;
+    let parent_role = atspi::role_name(conn, &parent);
+    let (holder, sel_target, combo_root) = if matches!(parent_role.as_str(), "menu" | "popup menu") {
+        let gp = atspi::parent(conn, &parent)?;
         if atspi::role_name(conn, &gp) != "combo box" {
             return None;
         }
-        gp
-    } else if menu_role == "combo box" {
-        menu.clone()
+        (parent, gp.clone(), gp)
+    } else if parent_role == "combo box" {
+        (parent.clone(), parent.clone(), parent)
+    } else if matches!(
+        parent_role.as_str(),
+        "list" | "list box" | "page tab list" | "tree" | "tree table" | "table"
+    ) {
+        let root = atspi::parent(conn, &parent)
+            .filter(|gp| atspi::role_name(conn, gp) == "combo box")
+            .unwrap_or_else(|| parent.clone());
+        (parent.clone(), parent, root)
     } else {
         return None;
     };
-    if !atspi::interfaces(conn, &combo).iter().any(|i| i.ends_with(".Selection")) {
+    if !atspi::interfaces(conn, &sel_target).iter().any(|i| i.ends_with(".Selection")) {
         return None;
     }
-    let siblings = atspi::children(conn, &menu);
+    let siblings = atspi::children(conn, &holder);
     let idx = siblings.iter().position(|c| c == item).and_then(|i| i32::try_from(i).ok())?;
     let label = option_label(conn, item).unwrap_or_default();
     if let Err(eff) = fence.check() {
         return Some(eff);
     }
-    let ok = call::<bool>(conn, &combo, "org.a11y.atspi.Selection", "SelectChild", &(idx,)).unwrap_or(false);
+    let ok = call::<bool>(conn, &sel_target, "org.a11y.atspi.Selection", "SelectChild", &(idx,)).unwrap_or(false);
     if !ok {
         // GTK3 `gtk_combo_box_accessible_add_selection` returns FALSE when `idx` is already active.
         if !label.is_empty()
-            && selected_child_label(conn, &combo).is_some_and(|cur| cur.eq_ignore_ascii_case(&label))
+            && (selected_child_label(conn, &sel_target).is_some_and(|cur| cur.eq_ignore_ascii_case(&label))
+                || atspi::states(conn, item).is_some_and(|st| st.has(state::SELECTED)))
         {
             return Some(ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
                 element_id,
@@ -769,14 +839,133 @@ fn try_select_combo_menu_item(
     if !label.is_empty() {
         return Some(confirm_combo_selection(
             conn,
-            (&combo, &combo, item),
+            (&combo_root, &sel_target, item),
             &label,
             element_id,
             label.clone(),
-            "AT-SPI2 combo box Selection.SelectChild succeeded in background".to_string(),
+            "AT-SPI2 Selection.SelectChild succeeded in background".to_string(),
         ));
     }
-    Some(ActionEffect::unverifiable("AT-SPI2 combo box Selection.SelectChild succeeded in background"))
+    Some(ActionEffect::unverifiable("AT-SPI2 Selection.SelectChild succeeded in background"))
+}
+
+/// True when an AT-SPI2 role marks a web engine document root (`document web` / `document frame`).
+#[must_use]
+pub fn is_web_document_role(role: &str) -> bool {
+    matches!(role.trim().to_ascii_lowercase().as_str(), "document web" | "document frame")
+}
+
+/// True when `node` lies inside a `document web` / `document frame` ancestor below `win`
+/// (bounded to 24 hops so cycles never loop).
+fn has_web_document_ancestor(conn: &Connection, node: &Obj, win: &Obj) -> bool {
+    let mut cur = node.clone();
+    let mut seen = HashSet::new();
+    for _ in 0..24 {
+        if cur == *win || cur.bus != win.bus || !seen.insert((cur.bus.clone(), cur.path.clone())) {
+            return false;
+        }
+        let Some(parent) = atspi::parent(conn, &cur) else {
+            return false;
+        };
+        if parent.bus != win.bus {
+            return false;
+        }
+        let role = atspi::role_name(conn, &parent);
+        if is_web_document_role(&role) {
+            return true;
+        }
+        if matches!(role.as_str(), "frame" | "dialog" | "window" | "application" | "desktop frame") {
+            return false;
+        }
+        cur = parent;
+    }
+    false
+}
+
+/// Resolve an in-window `(px, py)` coordinate click inside a web document (`document web` /
+/// `document frame`, e.g. Chromium/Electron/Gecko/WebKit) in background mode to a verified
+/// same-PID actionable AT-SPI2 target (via live `Component.GetAccessibleAtPoint` with
+/// snapshot-bounds fallback), enforcing password and background popup-focus-steal guards.
+/// Native non-web windows return `Ok(None)` so external/shared Xvfb pointer-input refusals stay intact.
+pub(super) fn resolve_background_point_target(
+    conn: &Connection,
+    win: &Obj,
+    pid: u32,
+    px: f64,
+    py: f64,
+    snapshot_hit: Option<&AtSpiRef>,
+    allow_popup: bool,
+) -> Result<Option<AtSpiRef>, ActionEffect> {
+    if atspi::bus_pid(conn, &win.bus) != Some(pid) {
+        return Ok(None);
+    }
+    let live_hit = deepest_atspi_node_at_point(conn, win, px, py);
+    let mut seeds: Vec<Obj> = Vec::with_capacity(2);
+    if live_hit != *win && live_hit.bus == win.bus {
+        seeds.push(live_hit);
+    }
+    if let Some(snap) = snapshot_hit {
+        if snap.is_password {
+            return Err(refused(RefusalCode::PasswordField, "target coordinate lies inside a password field"));
+        }
+        if snap.obj.bus == win.bus && !seeds.contains(&snap.obj) {
+            seeds.push(snap.obj.clone());
+        }
+    }
+    for seed in seeds {
+        if !has_web_document_ancestor(conn, &seed, win) {
+            continue;
+        }
+        let mut cur = seed;
+        let mut seen = HashSet::new();
+        for _ in 0..6 {
+            if cur == *win || cur.bus != win.bus || !seen.insert((cur.bus.clone(), cur.path.clone())) {
+                break;
+            }
+            if let Some((role_id, role)) = atspi::live_role(conn, &cur) {
+                if role_id == atspi::ROLE_PASSWORD_TEXT || is_password_node(&role, false) {
+                    return Err(refused(
+                        RefusalCode::PasswordField,
+                        "live AT-SPI2 target at background click coordinate is a password field",
+                    ));
+                }
+                if is_web_document_role(&role)
+                    || matches!(
+                        role.as_str(),
+                        "frame"
+                            | "dialog"
+                            | "window"
+                            | "application"
+                            | "desktop frame"
+                            | "scroll pane"
+                            | "viewport"
+                            | "menu bar"
+                    )
+                {
+                    break;
+                }
+                if !allow_popup && is_background_popup_trigger_role(&role) {
+                    return Err(refused(
+                        RefusalCode::BackgroundUnavailable,
+                        "clicking a combo box in background mode would open a focus-stealing popup menu; \
+                         use select(comboBoxRef, value) or click(menuItemRef) directly instead",
+                    ));
+                }
+                if let Ok((_, st)) = live_guard(conn, &cur, false)
+                    && (has_clickable_action(conn, &cur) || has_selectable_parent(conn, &cur, &role, st))
+                {
+                    let label = atspi::name(conn, &cur).map(|s| plain_label(&s, 120)).unwrap_or_default();
+                    let bounds = atspi::extents(conn, &cur);
+                    return Ok(Some(build_live_atspi_ref(conn, &cur, role, label, bounds)));
+                }
+            }
+            let Some(parent) = atspi::parent(conn, &cur) else {
+                break;
+            };
+            cur = parent;
+        }
+    }
+    Ok(None)
 }
 
 /// Default (`None`) or named AT-SPI2 action; checkable targets are confirmed by a live state flip.
@@ -785,21 +974,50 @@ pub(super) fn invoke_action(
     o: &Obj,
     action_name: Option<&str>,
     element_id: u32,
+    allow_popup: bool,
     fence: &RevocationFence,
 ) -> ActionEffect {
     let (role, st) = match live_guard(conn, o, false) {
         Ok(ok) => ok,
         Err(eff) => return eff,
     };
+    if !allow_popup && action_name.is_none() && is_background_popup_trigger_role(&role) {
+        return refused(
+            RefusalCode::BackgroundUnavailable,
+            "clicking a combo box in background mode would open a focus-stealing popup menu; \
+             use select(comboBoxRef, value) or click(menuItemRef) directly instead",
+        );
+    }
     if action_name.is_none()
-        && role == "menu item"
+        && matches!(role.as_str(), "menu item" | "radio menu item" | "check menu item")
         && let Some(eff) = try_select_combo_menu_item(conn, o, element_id, fence)
     {
         return eff;
     }
+    let has_action_iface = atspi::interfaces(conn, o).iter().any(|i| i.ends_with(".Action"));
+    if action_name.is_none() && !has_action_iface {
+        if let Some(eff) = try_select_combo_menu_item(conn, o, element_id, fence) {
+            return eff;
+        }
+        return refused(RefusalCode::BackgroundUnavailable, "element exposes no AT-SPI2 Action or Selection parent");
+    }
     let index = match action_name {
-        None => action_index(conn, o, &["click", "press", "activate", "select", "toggle", "check", "uncheck", "jump"])
-            .unwrap_or(0),
+        None => match action_index(conn, o, default_click_action_priority()) {
+            Some(i) => i,
+            None => {
+                let names = atspi::action_names(conn, o);
+                if !names.is_empty() && names.iter().all(|n| is_context_menu_action(n)) {
+                    if let Some(eff) = try_select_combo_menu_item(conn, o, element_id, fence) {
+                        return eff;
+                    }
+                    return refused(
+                        RefusalCode::BackgroundUnavailable,
+                        "element only exposes showContextMenu; no primary AT-SPI2 click action available",
+                    );
+                }
+                0
+            }
+        },
         Some(wanted) => match action_index(conn, o, &[wanted]) {
             Some(i) => i,
             None => {
@@ -1600,7 +1818,9 @@ fn try_select_child_via_selection_iface(
     Ok(None)
 }
 
-/// Select an option on a Linux AT-SPI2 combo box / dropdown menu by label.
+/// Select an option on a Linux AT-SPI2 combo box / dropdown menu (or directly on a combo box
+/// `menu item` / `list item`) by label, avoiding focus-stealing popup expansion in background mode.
+#[allow(clippy::too_many_arguments, reason = "AT-SPI2 select_option target, capabilities, popup policy, and fence")]
 pub(super) fn select_option(
     conn: &Connection,
     o: &Obj,
@@ -1608,24 +1828,44 @@ pub(super) fn select_option(
     value: &str,
     supports_editable: bool,
     supports_action: bool,
+    allow_popup: bool,
     fence: &RevocationFence,
 ) -> ActionEffect {
     let want = value.trim();
     if want.is_empty() {
         return refused(RefusalCode::InvalidAction, "select_option requires a non-empty option value");
     }
-    if supports_editable {
-        return set_text(conn, o, element_id, value, fence);
+    let (role, _) = match live_guard(conn, o, false) {
+        Ok(ok) => ok,
+        Err(eff) => return eff,
+    };
+    // If called directly on a `menu item` or `list item` inside a combo box / list, either select
+    // it directly when its label matches `want` or redirect to its enclosing combo box / list.
+    let mut target_obj = o.clone();
+    if matches!(role.as_str(), "menu item" | "list item" | "radio menu item" | "check menu item") {
+        if option_label(conn, o).is_some_and(|lbl| lbl.eq_ignore_ascii_case(want))
+            && let Some(eff) = try_select_combo_menu_item(conn, o, element_id, fence)
+        {
+            return eff;
+        }
+        if let Some(parent) = atspi::parent(conn, o) {
+            let p_role = atspi::role_name(conn, &parent);
+            if matches!(p_role.as_str(), "combo box" | "list" | "list box") {
+                target_obj = parent;
+            } else if matches!(p_role.as_str(), "menu" | "popup menu")
+                && let Some(gp) = atspi::parent(conn, &parent)
+                && atspi::role_name(conn, &gp) == "combo box"
+            {
+                target_obj = gp;
+            }
+        }
     }
-    if let Err(eff) = live_guard(conn, o, false) {
-        return eff;
-    }
-    match try_select_child_via_selection_iface(conn, o, want, fence) {
+    match try_select_child_via_selection_iface(conn, &target_obj, want, fence) {
         Err(eff) => return eff,
         Ok(Some((sel_target, opt_obj, label))) => {
             return confirm_combo_selection(
                 conn,
-                (o, &sel_target, &opt_obj),
+                (&target_obj, &sel_target, &opt_obj),
                 &label,
                 element_id,
                 value.to_string(),
@@ -1634,15 +1874,18 @@ pub(super) fn select_option(
         }
         Ok(None) => {}
     }
+    if supports_editable && target_obj == *o {
+        return set_text(conn, o, element_id, value, fence);
+    }
     let mut visited = HashSet::new();
-    let mut found = find_atspi_option_child(conn, o, want, 3, &mut visited);
-    if found.is_none() && supports_action {
-        if let Err(eff) = do_action(conn, o, 0, fence) {
+    let mut found = find_atspi_option_child(conn, &target_obj, want, 3, &mut visited);
+    if found.is_none() && allow_popup && supports_action {
+        if let Err(eff) = do_action(conn, &target_obj, 0, fence) {
             return eff;
         }
         thread::sleep(Duration::from_millis(80));
         visited.clear();
-        found = find_atspi_option_child(conn, o, want, 3, &mut visited);
+        found = find_atspi_option_child(conn, &target_obj, want, 3, &mut visited);
     }
     let Some((option, label)) = found else {
         return refused(
@@ -1658,10 +1901,10 @@ pub(super) fn select_option(
         Err(eff) => eff,
         Ok(false) => ActionEffect::suspected_noop(format!("AT-SPI2 DoAction on option \"{label}\" returned false")),
         Ok(true) => {
-            let sel_holder = atspi::parent(conn, &option).unwrap_or_else(|| o.clone());
+            let sel_holder = atspi::parent(conn, &option).unwrap_or_else(|| target_obj.clone());
             confirm_combo_selection(
                 conn,
-                (o, &sel_holder, &option),
+                (&target_obj, &sel_holder, &option),
                 &label,
                 element_id,
                 value.to_string(),
@@ -2840,7 +3083,10 @@ pub(super) fn paste_x11(
 
 #[cfg(test)]
 mod tests {
-    use super::{scroll_action_names_for_direction, scroll_action_repeat_count};
+    use super::{
+        default_click_action_priority, is_background_popup_trigger_role, is_context_menu_action, is_web_document_role,
+        scroll_action_names_for_direction, scroll_action_repeat_count,
+    };
     use crate::protocol::ScrollDirection;
 
     #[test]
@@ -2860,5 +3106,23 @@ mod tests {
         assert_eq!(scroll_action_repeat_count(-9.0), 3);
         assert_eq!(scroll_action_repeat_count(f64::NAN), 1);
         assert_eq!(scroll_action_repeat_count(f64::INFINITY), 1);
+    }
+
+    #[test]
+    fn background_popup_trigger_and_click_action_priority_exclude_context_menus() {
+        assert!(is_background_popup_trigger_role("combo box"));
+        assert!(is_background_popup_trigger_role("Combo Box"));
+        assert!(!is_background_popup_trigger_role("push button"));
+        assert!(!is_background_popup_trigger_role("menu item"));
+
+        let prio = default_click_action_priority();
+        assert!(prio.contains(&"clickancestor"));
+        assert!(prio.contains(&"dodefault"));
+        assert!(prio.iter().all(|a| !is_context_menu_action(a)));
+        assert!(is_context_menu_action("showContextMenu"));
+        assert!(!is_context_menu_action("clickAncestor"));
+        assert!(is_web_document_role("document web"));
+        assert!(is_web_document_role("document frame"));
+        assert!(!is_web_document_role("frame"));
     }
 }

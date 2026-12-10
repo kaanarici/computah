@@ -45,8 +45,8 @@ use crate::platform::planner::{
 };
 use crate::policy::plain_label;
 use crate::protocol::{
-    ActionKind, AppInfo, CapturedImage, DeliveryMode, DisplayInfo, ObserveSurface, PermissionStatus,
-    PlatformCapabilities, Rect, RootKind, WindowInfo, WindowOperation,
+    ActionKind, ActionTarget, AppInfo, CapturedImage, DeliveryMode, DisplayInfo, MouseButton, ObserveSurface,
+    PermissionStatus, PlatformCapabilities, Rect, RootKind, WindowInfo, WindowOperation,
 };
 use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode};
 use crate::tree::AxTree;
@@ -644,7 +644,31 @@ impl LinuxDriver {
                     .collect();
                 let xid = atspi::window_id_hint(conn, &win)
                     .filter(|hint| candidates.iter().any(|c| c.0 == *hint))
-                    .or_else(|| match_x11_window(&candidates, &title, extents));
+                    .or_else(|| match_x11_window(&candidates, &title, extents))
+                    .or_else(|| {
+                        // Reparenting WMs (Openbox, xfwm4) offset client geometry by `_NET_FRAME_EXTENTS`
+                        // while AT-SPI2 `frame` extents often include the WM titlebar/borders.
+                        let outer_candidates: Vec<(u64, String, Rect)> = clients
+                            .iter()
+                            .filter(|c| c.pid == Some(pid) && !used.contains(&c.xid))
+                            .filter_map(|c| {
+                                let (l, r, t, b) = c.frame_extents?;
+                                let g = c.geometry.bounds;
+                                Some((
+                                    c.xid,
+                                    plain_label(&c.title, 120),
+                                    Rect {
+                                        x: g.x - f64::from(l),
+                                        y: g.y - f64::from(t),
+                                        width: g.width + f64::from(l + r),
+                                        height: g.height + f64::from(t + b),
+                                    },
+                                ))
+                            })
+                            .collect();
+                        match_x11_window(&outer_candidates, &title, extents)
+                    })
+                    .or_else(|| match_x11_window_by_title_prefix(&candidates, &title));
                 let client = xid.and_then(|x| clients.iter().find(|c| c.xid == x));
                 if let Some(x) = xid {
                     used.insert(x);
@@ -792,6 +816,31 @@ impl LinuxDriver {
         let el = ctx.resolved_element?;
         let guard = self.retained.lock().ok()?;
         guard.get(&ctx.snapshot.snapshot_id).and_then(|s| s.elements.get(&el.element_id)).cloned()
+    }
+
+    /// Find the smallest-area retained AT-SPI2 element containing `(px, py)` on `bus`,
+    /// flagging immediately if any password element in the snapshot covers `(px, py)`.
+    fn retained_point_hit(&self, snapshot_id: &str, bus: &str, px: f64, py: f64) -> Result<Option<AtSpiRef>, ActionEffect> {
+        let Ok(guard) = self.retained.lock() else { return Ok(None) };
+        let Some(snap) = guard.get(snapshot_id) else { return Ok(None) };
+        let mut best: Option<(&AtSpiRef, f64)> = None;
+        for r in snap.elements.values().filter(|r| r.obj.bus == bus) {
+            let Some(b) = r.bounds else { continue };
+            if b.width <= 0.0 || b.height <= 0.0 || !b.contains(px, py) {
+                continue;
+            }
+            if r.is_password {
+                return Err(ActionEffect::refused(
+                    RefusalCode::PasswordField,
+                    "target coordinate lies inside a password field",
+                ));
+            }
+            let area = b.width * b.height;
+            if best.is_none_or(|(_, best_area)| area < best_area) {
+                best = Some((r, area));
+            }
+        }
+        Ok(best.map(|(r, _)| r.clone()))
     }
 
     /// Collect bounded AT-SPI2 scroll seed candidates from the retained snapshot:
@@ -1480,11 +1529,26 @@ impl SurfaceDriver for LinuxDriver {
             {
                 // Cold Chromium/Electron processes register on AT-SPI2 asynchronously after
                 // `org.a11y.Status.IsEnabled`/`ScreenReaderEnabled` flips. Wait briefly for the
-                // top-level AT-SPI2 frame to attach before returning an empty X11-only tree.
+                // matching top-level AT-SPI2 frame (preferring title/size match over hidden
+                // popup frames) before returning an empty X11-only tree.
                 let settle_end = Instant::now() + WEB_SETTLE_TIMEOUT;
+                let want_title = target.title.trim().to_ascii_lowercase();
                 while Instant::now() < settle_end {
                     let wins = atspi::app_windows_with_apps(conn, Some(pid));
-                    if let Some((_, app_obj, win_obj)) = wins.into_iter().next() {
+                    let best = wins
+                        .into_iter()
+                        .max_by_key(|(_, _, win_obj)| {
+                            let wt = atspi::name(conn, win_obj).map(|s| plain_label(&s, 120)).unwrap_or_default();
+                            let wt_low = wt.trim().to_ascii_lowercase();
+                            let exact = !want_title.is_empty() && wt_low == want_title;
+                            let partial = !want_title.is_empty()
+                                && !wt_low.is_empty()
+                                && (wt_low.contains(&want_title) || want_title.contains(&wt_low));
+                            let area = atspi::extents(conn, win_obj)
+                                .map_or(0u64, |r| (r.width.max(0.0) * r.height.max(0.0)).round() as u64);
+                            (exact, partial, !wt_low.is_empty(), area)
+                        });
+                    if let Some((_, app_obj, win_obj)) = best {
                         target.surface.atspi_app = Some(app_obj);
                         target.surface.atspi = Some(win_obj);
                         self.record_window_surface(target.window_id, target.surface.clone());
@@ -1696,6 +1760,7 @@ impl SurfaceDriver for LinuxDriver {
             return eff;
         }
         let pid = ctx.lease.app.pid;
+        let allow_popup = ctx.delivery_mode == DeliveryMode::Foreground || self.is_owned_virtual_display();
         match ctx.kind {
             ActionKind::SetChecked { checked, .. } => return self.stateful(ctx, Stateful::Checked, *checked),
             ActionKind::SetExpanded { expanded, .. } => return self.stateful(ctx, Stateful::Expanded, *expanded),
@@ -1773,6 +1838,7 @@ impl SurfaceDriver for LinuxDriver {
                     value,
                     r.supports_editable,
                     r.supports_action,
+                    allow_popup,
                     ctx.fence,
                 );
             }
@@ -1803,7 +1869,7 @@ impl SurfaceDriver for LinuxDriver {
         let xid = self.proven_xid(surface.as_ref(), pid);
         let a11y = self.connect_a11y().ok();
         let is_editable_op = matches!(ctx.kind, ActionKind::SetValue { .. } | ActionKind::TypeText { .. });
-        let resolved_ref = match (surface.as_ref().and_then(|s| s.atspi.as_ref()), a11y.as_ref(), atspi_ref.as_ref()) {
+        let mut resolved_ref = match (surface.as_ref().and_then(|s| s.atspi.as_ref()), a11y.as_ref(), atspi_ref.as_ref()) {
             (Some(win), Some(conn), Some(r)) if r.obj.bus == win.bus && atspi::bus_pid(conn, &win.bus) == Some(pid) => {
                 match self.resolve_semantic_ref(conn, win, pid, r, ctx, is_editable_op) {
                     Ok(fresh) => Some(fresh),
@@ -1812,6 +1878,27 @@ impl SurfaceDriver for LinuxDriver {
             }
             _ => None,
         };
+        // Background coordinate click (`click(x, y)`): hit-test the live AT-SPI2 tree (and
+        // retained snapshot bounds) so plain left clicks on actionable web/GTK/Qt controls work
+        // semantically in background mode with zero focus steal or pointer movement.
+        if resolved_ref.is_none()
+            && ctx.delivery_mode == DeliveryMode::Background
+            && let ActionKind::Click { target: ActionTarget::Point { .. }, button: MouseButton::Left, click_count: 1, modifiers } = ctx.kind
+            && modifiers.is_empty()
+            && let (Some(conn), Some(win), Some((px, py))) =
+                (a11y.as_ref(), surface.as_ref().and_then(|s| s.atspi.as_ref()), ctx.resolved_point)
+            && atspi::bus_pid(conn, &win.bus) == Some(pid)
+        {
+            let snap_hit = match self.retained_point_hit(&ctx.snapshot.snapshot_id, &win.bus, px, py) {
+                Ok(hit) => hit,
+                Err(eff) => return eff,
+            };
+            match input::resolve_background_point_target(conn, win, pid, px, py, snap_hit.as_ref(), allow_popup) {
+                Ok(Some(hit)) => resolved_ref = Some(hit),
+                Ok(None) => {}
+                Err(eff) => return eff,
+            }
+        }
         let semantic = match (a11y.as_ref(), resolved_ref.as_ref()) {
             (Some(conn), Some(r)) => Some((conn, r)),
             _ => None,
@@ -1893,6 +1980,7 @@ impl SurfaceDriver for LinuxDriver {
                     &Obj::new(bus_name, object_path),
                     action_name.as_deref(),
                     element_id,
+                    allow_popup,
                     ctx.fence,
                 )
             }
@@ -2093,6 +2181,22 @@ impl SurfaceDriver for LinuxDriver {
     }
 }
 
+/// Fallback same-PID X11 window matcher when WM decorations shift geometry and titles differ by a
+/// browser/app suffix (e.g. AT-SPI2 `"Copperfield Mail"` vs X11 `"Copperfield Mail - Chromium"`).
+/// Fails closed (`None`) on short titles (< 4 chars) or ambiguous multiple matches.
+fn match_x11_window_by_title_prefix(candidates: &[(u64, String, Rect)], title: &str) -> Option<u64> {
+    let clean = title.trim().to_ascii_lowercase();
+    if clean.len() < 4 {
+        return None;
+    }
+    let mut hits = candidates.iter().filter(|(_, ct, _)| {
+        let c = ct.trim().to_ascii_lowercase();
+        c.len() >= 4 && (c.starts_with(&clean) || clean.starts_with(&c))
+    });
+    let first = hits.next()?;
+    hits.next().is_none().then_some(first.0)
+}
+
 /// Select the primary `WM_CLASS` per PID across multiple X11 windows, preferring specific
 /// component/application classes over suite wrappers (`libreoffice-startcenter`, `Soffice`) and
 /// generic runtimes, then viewable non-minimized, focused, non-modal, larger windows.
@@ -2166,5 +2270,18 @@ mod tests {
         ];
         let picked = pick_primary_wm_class_by_pid(&windows);
         assert_eq!(picked.get(&801).map(String::as_str), Some("Chromium-browser"));
+    }
+
+    #[test]
+    fn title_prefix_fallback_matches_browser_suffixed_titles_and_rejects_ties() {
+        let r = Rect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 };
+        let single = vec![(0x10, "Copperfield Mail - Chromium".to_string(), r)];
+        assert_eq!(super::match_x11_window_by_title_prefix(&single, "Copperfield Mail"), Some(0x10));
+        assert_eq!(super::match_x11_window_by_title_prefix(&single, "Ab"), None);
+        let tie = vec![
+            (0x10, "Mail - Inbox".to_string(), r),
+            (0x20, "Mail - Sent".to_string(), r),
+        ];
+        assert_eq!(super::match_x11_window_by_title_prefix(&tie, "Mail"), None);
     }
 }

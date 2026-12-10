@@ -178,6 +178,13 @@ pub fn disambiguate_linux_apps(apps: &mut [AppInfo], primary_titles: &HashMap<u3
             .and_then(|p| Path::new(p).file_name())
             .and_then(|n| n.to_str())
             .unwrap_or("");
+        if matches!(exe_name.to_ascii_lowercase().as_str(), "soffice.bin" | "soffice")
+            && is_libreoffice_suite_wrapper(&a.name)
+            && let Some(title) = primary_titles.get(&a.pid)
+            && let Some(comp) = infer_libreoffice_component_from_title(title)
+        {
+            a.name = comp.to_string();
+        }
         let generic = is_generic_runtime(&a.app_id)
             || is_generic_runtime(&a.name)
             || (is_generic_runtime(exe_name) && a.name.eq_ignore_ascii_case(exe_name));
@@ -255,7 +262,7 @@ pub(super) fn wm_class_specificity_rank(cls: &str) -> u8 {
     let lower = cls.trim().to_ascii_lowercase();
     if lower.is_empty() || is_generic_runtime(&lower) {
         0
-    } else if matches!(lower.as_str(), "soffice" | "soffice.bin" | "libreoffice" | "libreoffice-startcenter") {
+    } else if is_libreoffice_suite_wrapper(&lower) {
         1
     } else {
         2
@@ -263,10 +270,44 @@ pub(super) fn wm_class_specificity_rank(cls: &str) -> u8 {
 }
 
 fn is_libreoffice_suite_wrapper(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
     matches!(
-        name.trim().to_ascii_lowercase().as_str(),
-        "soffice" | "soffice.bin" | "libreoffice" | "libreoffice-startcenter"
-    )
+        lower.as_str(),
+        "soffice"
+            | "soffice.bin"
+            | "libreoffice"
+            | "libreoffice-startcenter"
+            | "vclsalframe"
+            | "vclsalframe.documentwindow"
+    ) || lower.starts_with("libreoffice ") && !lower.contains("calc")
+        && !lower.contains("writer")
+        && !lower.contains("impress")
+        && !lower.contains("draw")
+        && !lower.contains("base")
+        && !lower.contains("math")
+}
+
+/// Infer the specific LibreOffice component (`libreoffice-calc`, `libreoffice-writer`, etc.) from
+/// a primary window title (e.g. `"budget.ods — LibreOffice Calc"`) when `soffice.bin` was started
+/// without component flags and its X11 `WM_CLASS` stayed on a suite wrapper.
+#[must_use]
+pub fn infer_libreoffice_component_from_title(title: &str) -> Option<&'static str> {
+    let lower = title.to_ascii_lowercase();
+    if lower.contains("libreoffice calc") {
+        Some("libreoffice-calc")
+    } else if lower.contains("libreoffice writer") {
+        Some("libreoffice-writer")
+    } else if lower.contains("libreoffice impress") {
+        Some("libreoffice-impress")
+    } else if lower.contains("libreoffice draw") {
+        Some("libreoffice-draw")
+    } else if lower.contains("libreoffice base") {
+        Some("libreoffice-base")
+    } else if lower.contains("libreoffice math") {
+        Some("libreoffice-math")
+    } else {
+        None
+    }
 }
 
 /// Infer the specific LibreOffice component (`libreoffice-calc`, `libreoffice-writer`, etc.) from
@@ -408,7 +449,8 @@ pub(super) fn resolve_app_info_full(
     let atspi_is_raw_exe = specific_atspi
         .as_deref()
         .zip(exe_name.as_deref())
-        .is_some_and(|(a, e)| strip_bin_ext(a).eq_ignore_ascii_case(strip_bin_ext(e)));
+        .is_some_and(|(a, e)| strip_bin_ext(a).eq_ignore_ascii_case(strip_bin_ext(e)))
+        || specific_atspi.as_deref().is_some_and(is_libreoffice_suite_wrapper);
 
     let mut name = specific_pkg
         .clone()
@@ -1426,6 +1468,43 @@ mod tests {
             true,
         );
         assert_eq!(specific_wins.name, "libreoffice-writer");
+
+        // Generic "LibreOffice" AT-SPI2 app name and VCLSalFrame WM_CLASS defer to specific component.
+        assert_eq!(
+            super::super::x11::choose_wm_class_name(Some("libreoffice-calc".into()), Some("VCLSalFrame".into())),
+            Some("libreoffice-calc".into())
+        );
+        let generic_atspi = super::resolve_app_info_full(
+            504,
+            Some("/usr/lib/libreoffice/program/soffice.bin".into()),
+            Some("soffice.bin".into()),
+            Some("LibreOffice".into()),
+            Some("libreoffice-calc".into()),
+            None,
+            None,
+            true,
+        );
+        assert_eq!(generic_atspi.name, "libreoffice-calc");
+
+        // StartCenter-launched soffice.bin upgraded from primary window title when WM_CLASS stayed generic.
+        assert_eq!(
+            super::infer_libreoffice_component_from_title("budget.ods — LibreOffice Calc"),
+            Some("libreoffice-calc")
+        );
+        let mut apps = vec![super::resolve_app_info_full(
+            505,
+            Some("/usr/lib/libreoffice/program/soffice.bin".into()),
+            Some("soffice.bin".into()),
+            Some("soffice".into()),
+            Some("libreoffice-startcenter".into()),
+            None,
+            None,
+            true,
+        )];
+        let titles = std::collections::HashMap::from([(505u32, "budget.ods — LibreOffice Calc".to_string())]);
+        super::disambiguate_linux_apps(&mut apps, &titles);
+        assert_eq!(apps[0].app_id, "soffice.bin");
+        assert_eq!(apps[0].name, "libreoffice-calc");
     }
 
     #[test]

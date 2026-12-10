@@ -74,6 +74,7 @@ pub(crate) struct ClientWindow {
     pub title: String,
     pub wm_class: Option<String>,
     pub geometry: Geometry,
+    pub frame_extents: Option<(i32, i32, i32, i32)>,
     pub minimized: bool,
     pub focused: bool,
     pub transient_for: Option<u64>,
@@ -698,14 +699,16 @@ impl XConn {
     }
 
     /// Server-verified owning client PID via `XResQueryClientIds` (`XRES_CLIENT_ID_PID_MASK`).
-    /// Never trusts client-spoofable `_NET_WM_PID` when XRes is available; falls back to
-    /// `_NET_WM_PID` only on verified headless Xvfb servers without `libXRes`.
+    /// Never trusts client-spoofable `_NET_WM_PID` on real desktops; falls back to `_NET_WM_PID`
+    /// only on verified headless Xvfb servers when `libXRes` is absent or cannot resolve a PID.
     pub(crate) fn window_pid(&self, w: u64) -> Option<u32> {
         if self.is_dead() {
             return None;
         }
-        if self.xres {
-            return self.libs.xres.as_ref().and_then(|res| query_xres_pid(self.d(), self.x(), res, w));
+        if self.xres
+            && let Some(pid) = self.libs.xres.as_ref().and_then(|res| query_xres_pid(self.d(), self.x(), res, w))
+        {
+            return Some(pid);
         }
         if !self.allow_wm_pid_fallback {
             return None;
@@ -888,6 +891,7 @@ impl XConn {
                     title: self.title(xid),
                     wm_class: self.wm_class(xid),
                     geometry,
+                    frame_extents: self.frame_extents(xid),
                     minimized: self.minimized(xid),
                     focused: focus_top.is_some() && self.top_level(xid) == focus_top,
                     transient_for: self.transient_for(xid),
@@ -1081,18 +1085,26 @@ impl XConn {
         })
     }
 
-    /// Reads EWMH `_NET_FRAME_EXTENTS` (`[left, right, top, bottom]`) and returns `(left, top)`
-    /// for reparenting window managers whose titlebar/border shifts client root coordinates.
-    pub(crate) fn frame_extents_origin(&self, w: u64) -> Option<(i32, i32)> {
+    /// Reads full EWMH `_NET_FRAME_EXTENTS` (`left, right, top, bottom`) when all 4 edges are valid.
+    pub(crate) fn frame_extents(&self, w: u64) -> Option<(i32, i32, i32, i32)> {
         let vals = self.longs(w, self.atoms.frame_extents, XA_CARDINAL);
         if vals.len() >= 4 {
             let left = i32::try_from(vals[0]).ok()?;
+            let right = i32::try_from(vals[1]).ok()?;
             let top = i32::try_from(vals[2]).ok()?;
-            if left >= 0 && top >= 0 {
-                return Some((left, top));
+            let bottom = i32::try_from(vals[3]).ok()?;
+            if left >= 0 && right >= 0 && top >= 0 && bottom >= 0 {
+                return Some((left, right, top, bottom));
             }
         }
         None
+    }
+
+    /// Reads EWMH `_NET_FRAME_EXTENTS` (`[left, right, top, bottom]`) and returns `(left, top)`
+    /// for reparenting window managers whose titlebar/border shifts client root coordinates.
+    pub(crate) fn frame_extents_origin(&self, w: u64) -> Option<(i32, i32)> {
+        let (left, _, top, _) = self.frame_extents(w)?;
+        Some((left, top))
     }
 
     pub(crate) fn set_focus(&self, w: u64) -> bool {
@@ -1988,7 +2000,7 @@ pub(super) fn choose_wm_class_name(instance: Option<String>, class: Option<Strin
             0u8
         } else {
             match s.to_ascii_lowercase().as_str() {
-                "soffice" | "soffice.bin" => 1,
+                "soffice" | "soffice.bin" | "vclsalframe" | "vclsalframe.documentwindow" => 1,
                 "libreoffice-startcenter" | "libreoffice" => 2,
                 _ => 3,
             }
