@@ -297,6 +297,48 @@ pub fn editable_state_allows_write(st: StateSet) -> bool {
     st.has(state::EDITABLE) && !st.has(state::READ_ONLY)
 }
 
+/// Background `InsertText` offset when no selection is active. A caret is a real insertion point
+/// only on a focused field or where `select_text` placed it; an unfocused field's caret is a toolkit
+/// artifact (GTK3 parks it at 0 after a programmatic `set_text`), so typing there appends at `end`.
+#[must_use]
+pub fn background_insert_offset(focused: bool, live_caret: Option<i32>, placed_caret: Option<i32>, end: i32) -> i32 {
+    match live_caret.filter(|c| (0..=end).contains(c)) {
+        Some(c) if focused || placed_caret == Some(c) => c,
+        _ => end,
+    }
+}
+
+/// `before` with `text` inserted at `offset` (Unicode scalars, or UTF-16 units when `utf16`).
+#[must_use]
+pub fn splice_at_offset(before: &str, offset: i32, utf16: bool, text: &str) -> Option<String> {
+    let want = usize::try_from(offset).ok()?;
+    let mut units = 0usize;
+    for (byte, c) in before.char_indices() {
+        if units == want {
+            return Some(format!("{}{text}{}", &before[..byte], &before[byte..]));
+        }
+        units += if utf16 { c.len_utf16() } else { 1 };
+    }
+    (units == want).then(|| format!("{before}{text}"))
+}
+
+/// Carets `select_text` placed (keyed by AT-SPI2 bus + path), so background typing honors them.
+fn placed_carets() -> &'static Mutex<std::collections::HashMap<(String, String), i32>> {
+    static MAP: std::sync::OnceLock<Mutex<std::collections::HashMap<(String, String), i32>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(Default::default)
+}
+
+fn set_placed_caret(o: &Obj, caret: Option<i32>) {
+    if let Ok(mut m) = placed_carets().lock() {
+        let key = (o.bus.clone(), o.path.clone());
+        match caret {
+            Some(c) => m.insert(key, c),
+            None => m.remove(&key),
+        };
+    }
+}
+
 /// True when a live AT-SPI2 role is compatible with an expected cached role during stale-element rebind.
 #[must_use]
 pub fn roles_compatible_for_rebind(expected: &str, live: &str) -> bool {
@@ -1179,6 +1221,7 @@ pub(super) fn set_text(
         return eff;
     }
     let before = read_text(conn, o);
+    set_placed_caret(o, None);
     match call::<bool>(conn, o, "org.a11y.atspi.EditableText", "SetTextContents", &(text,)) {
         Some(true) => {
             let deadline = Instant::now() + TEXT_READBACK_DEADLINE;
@@ -1352,19 +1395,16 @@ pub(super) fn try_insert_text(
         insert_at = Some(sel_start);
         deleted_selection = true;
     }
+    let placed = placed_carets().lock().ok().and_then(|mut m| m.remove(&(o.bus.clone(), o.path.clone())));
+    // Base text after any selection deletion, in the units the toolkit indexes offsets by.
+    let base = if deleted_selection { read_text(conn, o) } else { before.clone() };
+    let utf16 = base.as_deref().is_some_and(|b| atspi_uses_utf16_offsets(conn, o, b));
     let caret = insert_at.unwrap_or_else(|| {
-        atspi::prop::<i32>(conn, o, "org.a11y.atspi.Text", "CaretOffset")
-            .filter(|&c| c >= 0)
-            .unwrap_or_else(|| {
-                before.as_ref().map_or(0, |b| {
-                    let len = if atspi_uses_utf16_offsets(conn, o, b) {
-                        b.encode_utf16().count()
-                    } else {
-                        b.chars().count()
-                    };
-                    i32::try_from(len).unwrap_or(0)
-                })
-            })
+        let end = base.as_deref().map_or(0, |b| {
+            i32::try_from(if utf16 { b.encode_utf16().count() } else { b.chars().count() }).unwrap_or(0)
+        });
+        let live = atspi::prop::<i32>(conn, o, "org.a11y.atspi.Text", "CaretOffset");
+        background_insert_offset(st.has(state::FOCUSED), live, placed, end)
     });
     if call::<bool>(conn, o, "org.a11y.atspi.EditableText", "InsertText", &(caret, text, byte_len)) != Some(true) {
         if deleted_selection {
@@ -1375,12 +1415,13 @@ pub(super) fn try_insert_text(
         return None;
     }
     // InsertText already mutated the target; never fall back to XTest (which would double-type).
+    let expected = base.as_deref().and_then(|b| splice_at_offset(b, caret, utf16, text));
     match read_text(conn, o) {
-        Some(observed) if observed.contains(text) && before.as_deref() != Some(observed.as_str()) => {
+        Some(observed) if expected.as_deref().map_or(observed.contains(text), |e| e == observed) => {
             Some(ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
                 element_id,
                 observed_value: observed,
-                expected_value: None,
+                expected_value: expected,
             }))
         }
         Some(observed) if before.as_deref() == Some(observed.as_str()) => {
@@ -1475,6 +1516,7 @@ pub(super) fn select_text(
 
     match mode {
         TextSelectionMode::Select => {
+            set_placed_caret(o, None);
             let applied = call::<bool>(conn, o, "org.a11y.atspi.Text", "AddSelection", &(start_chars, end_chars))
                 .unwrap_or(false)
                 || call::<bool>(conn, o, "org.a11y.atspi.Text", "SetSelection", &(0i32, start_chars, end_chars))
@@ -1505,6 +1547,7 @@ pub(super) fn select_text(
             if call::<bool>(conn, o, "org.a11y.atspi.Text", "SetCaretOffset", &(offset,)) != Some(true) {
                 return refused(RefusalCode::BackgroundUnavailable, "AT-SPI2 Text.SetCaretOffset failed");
             }
+            set_placed_caret(o, Some(offset));
             let expected = if mode == TextSelectionMode::Before {
                 format!("caret before {text}")
             } else {
@@ -3320,11 +3363,35 @@ pub(super) fn paste_x11(
 #[cfg(test)]
 mod tests {
     use super::{
-        default_click_action_priority, format_select_option_missing_value, format_select_option_not_found,
+        background_insert_offset, default_click_action_priority, format_select_option_missing_value, format_select_option_not_found,
         is_background_popup_trigger_role, is_context_menu_action, is_web_document_role,
-        scroll_action_names_for_direction, scroll_action_repeat_count,
+        scroll_action_names_for_direction, scroll_action_repeat_count, splice_at_offset,
     };
     use crate::protocol::ScrollDirection;
+
+    #[test]
+    fn unfocused_background_typing_appends_unless_caret_was_placed() {
+        // GTK3 parks an unfocused entry's caret at 0 after set_text: typing must append, not prepend.
+        assert_eq!(background_insert_offset(false, Some(0), None, 5), 5);
+        assert_eq!(background_insert_offset(false, None, None, 5), 5);
+        // A caret the agent placed with select_text (and still live) is honored.
+        assert_eq!(background_insert_offset(false, Some(0), Some(0), 5), 0);
+        assert_eq!(background_insert_offset(false, Some(2), Some(3), 5), 5);
+        // A focused field's caret is a real insertion point; out-of-range carets fall back to the end.
+        assert_eq!(background_insert_offset(true, Some(2), None, 5), 2);
+        assert_eq!(background_insert_offset(true, Some(9), None, 5), 5);
+        assert_eq!(background_insert_offset(true, Some(-1), None, 5), 5);
+    }
+
+    #[test]
+    fn splice_at_offset_counts_scalars_or_utf16_units() {
+        assert_eq!(splice_at_offset("Alice", 5, false, " Smith").as_deref(), Some("Alice Smith"));
+        assert_eq!(splice_at_offset("Alice", 0, false, ">").as_deref(), Some(">Alice"));
+        assert_eq!(splice_at_offset("a😀b", 2, false, "-").as_deref(), Some("a😀-b"));
+        assert_eq!(splice_at_offset("a😀b", 3, true, "-").as_deref(), Some("a😀-b"));
+        assert_eq!(splice_at_offset("a😀b", 2, true, "-"), None);
+        assert_eq!(splice_at_offset("ab", 3, false, "-"), None);
+    }
 
     #[test]
     fn select_option_error_messages_list_available_options_with_macos_parity() {
