@@ -794,6 +794,48 @@ impl LinuxDriver {
         guard.get(&ctx.snapshot.snapshot_id).and_then(|s| s.elements.get(&el.element_id)).cloned()
     }
 
+    /// Collect bounded AT-SPI2 scroll seed candidates from the retained snapshot:
+    /// smallest-area element containing `point` first (so nested scrollable containers win),
+    /// followed by `scroll pane`, `document web`, and `document frame` nodes.
+    fn retained_scroll_hints(&self, snapshot_id: &str, bus: &str, point: Option<(f64, f64)>) -> Vec<Obj> {
+        let Ok(guard) = self.retained.lock() else { return Vec::new() };
+        let Some(snap) = guard.get(snapshot_id) else { return Vec::new() };
+        let mut hints = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push_unique = |obj: &Obj| {
+            if obj.bus == bus && hints.len() < 8 && seen.insert((obj.bus.clone(), obj.path.clone())) {
+                hints.push(obj.clone());
+            }
+        };
+        if let Some((px, py)) = point {
+            let hit = snap
+                .elements
+                .values()
+                .filter(|r| r.obj.bus == bus)
+                .filter_map(|r| {
+                    let b = r.bounds?;
+                    if b.width > 0.0 && b.height > 0.0 && b.contains(px, py) {
+                        Some((r, b.width * b.height))
+                    } else {
+                        None
+                    }
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(r, _)| r);
+            if let Some(r) = hit {
+                push_unique(&r.obj);
+            }
+        }
+        for role_want in ["scroll pane", "document web", "document frame"] {
+            for r in snap.elements.values() {
+                if r.role == role_want {
+                    push_unique(&r.obj);
+                }
+            }
+        }
+        hints
+    }
+
     /// Resolve a snapshot-retained AT-SPI2 reference, safely rebinding within `win` by
     /// `(role, name, bounds proximity)` when dynamic React/Electron/web re-renders invalidate the
     /// cached object path, while preserving all security/non-secret invariants.
@@ -925,6 +967,12 @@ impl LinuxDriver {
                 return effect;
             }
         }
+        // Element without a cached in-window center: fall back to its live AT-SPI2 extents.
+        let point = ctx.resolved_point.or_else(|| {
+            let (conn, r) = semantic?;
+            ctx.snapshot.window_bounds.contained_point(atspi::extents(conn, &r.obj)?.center())
+        });
+        let mut click_to_focus = false;
         if targeted {
             let Some((conn, r)) = semantic else {
                 return ActionEffect::refused(
@@ -932,35 +980,55 @@ impl LinuxDriver {
                     "element-targeted keyboard input needs an AT-SPI2 element to focus",
                 );
             };
-            if let Err(eff) = input::grab_focus(conn, &r.obj, editable && r.supports_editable, ctx.fence) {
-                return eff;
+            if let Err(eff) = input::grab_focus(conn, &r.obj, editable, ctx.fence) {
+                // Composite controls such as Chromium `<input type="time">` (`date editor`) delegate
+                // keyboard focus to an inner spinbutton child so `GrabFocus` on the parent never sets
+                // `STATE_FOCUSED` on the parent itself. When `live_guard` passed (only `GrabFocus`
+                // failed with `BackgroundUnavailable`) and we have a verified in-window point, click
+                // the element in XTest to focus it instead of aborting.
+                if eff.refusal_code() == Some(RefusalCode::BackgroundUnavailable) && point.is_some() {
+                    click_to_focus = true;
+                } else {
+                    return eff;
+                }
             }
         }
-        // Element without a cached in-window center: fall back to its live AT-SPI2 extents.
-        let point = ctx.resolved_point.or_else(|| {
-            let (conn, r) = semantic?;
-            ctx.snapshot.window_bounds.contained_point(atspi::extents(conn, &r.obj)?.center())
-        });
         let pid = ctx.lease.app.pid;
         let effect = self
             .with_x(|c| {
                 let target = XTarget { conn: c, xid, pid, fence: ctx.fence, escape_gate: Some(&self.escape_gate) };
-                input::dispatch_xtest(&target, ctx.kind, point, ctx.secondary_point)
+                input::dispatch_xtest(&target, ctx.kind, point, ctx.secondary_point, click_to_focus)
             })
             .unwrap_or_else(|| {
                 ActionEffect::refused(RefusalCode::BackgroundUnavailable, "X11 display connection unavailable")
             });
-        // Typed text into a known editable element is confirmed by reading its contents back.
-        if let (ActionKind::TypeText { text, target: Some(_), .. }, Some((conn, r)), ActionEffect::Unverifiable { .. }) =
-            (ctx.kind, semantic, &effect)
-            && r.supports_editable
-            && let Some(observed) = input::read_text(conn, &r.obj).filter(|o| o.contains(text.as_str()))
-        {
-            return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
-                element_id: ctx.resolved_element.map_or(0, |e| e.element_id),
-                observed_value: observed,
-                expected_value: None,
-            });
+        // Typed/set text into a known AT-SPI2 element is confirmed by reading its contents back.
+        if let (Some((conn, r)), ActionEffect::Unverifiable { .. }) = (semantic, &effect) {
+            match ctx.kind {
+                ActionKind::TypeText { text, target: Some(_), .. } => {
+                    if let Some(observed) =
+                        input::read_text_if_supported(conn, &r.obj).filter(|o| o.contains(text.as_str()))
+                    {
+                        return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                            element_id: ctx.resolved_element.map_or(0, |e| e.element_id),
+                            observed_value: observed,
+                            expected_value: None,
+                        });
+                    }
+                }
+                ActionKind::SetValue { value, .. } => {
+                    if let Some(observed) =
+                        input::read_text_if_supported(conn, &r.obj).filter(|o| o == value)
+                    {
+                        return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                            element_id: ctx.resolved_element.map_or(0, |e| e.element_id),
+                            observed_value: observed,
+                            expected_value: Some(value.clone()),
+                        });
+                    }
+                }
+                _ => {}
+            }
         }
         effect
     }
@@ -1038,11 +1106,16 @@ impl LinuxDriver {
         }
         let restore_once = || {
             let _ = self.with_x(|c| {
-                if c.active_client_window().is_some_and(|(_, active_pid)| active_pid == target_pid)
+                let stolen = c.active_client_window().is_some_and(|(_, active_pid)| active_pid == target_pid)
+                    || c.focus_window_pid() == Some(target_pid);
+                if stolen
                     && c.window_pid(prior_xid) == Some(prior_pid)
                     && c.geometry(prior_xid).is_some_and(|g| g.viewable)
                 {
                     let _ = c.request_active(prior_xid);
+                    if !c.has_wm() {
+                        let _ = c.set_focus(prior_xid);
+                    }
                     c.flush();
                 }
             });
@@ -1147,12 +1220,7 @@ impl SurfaceDriver for LinuxDriver {
     fn list_apps(&self) -> Result<Vec<AppInfo>, DriverError> {
         let windows = self.collect_windows_checked(None)?;
         let active: HashSet<u32> = windows.iter().filter(|w| w.focused).map(|w| w.surface.pid).collect();
-        let mut wm_class_by_pid: HashMap<u32, String> = HashMap::new();
-        for w in &windows {
-            if let Some(cls) = w.wm_class.as_ref().filter(|c| !c.trim().is_empty()) {
-                wm_class_by_pid.entry(w.surface.pid).or_insert_with(|| cls.clone());
-            }
-        }
+        let wm_class_by_pid = pick_primary_wm_class_by_pid(&windows);
         let mut seen = HashSet::new();
         let mut apps = Vec::new();
         if let Ok(conn) = self.connect_a11y() {
@@ -1756,6 +1824,14 @@ impl SurfaceDriver for LinuxDriver {
                 return effect;
             }
         }
+        if let (ActionKind::SetValue { value, .. }, Some((conn, r))) = (ctx.kind, semantic)
+            && !r.supports_editable
+        {
+            let element_id = ctx.resolved_element.map_or(0, |e| e.element_id);
+            if let Some(effect) = input::try_set_numeric_value(conn, &r.obj, element_id, value, ctx.fence) {
+                return effect;
+            }
+        }
         if let (ActionKind::Scroll { direction, amount, .. }, DeliveryMode::Background) = (ctx.kind, ctx.delivery_mode)
             && let Some(conn) = a11y.as_ref()
             && let Some(win) = surface.as_ref().and_then(|s| s.atspi.as_ref())
@@ -1764,9 +1840,22 @@ impl SurfaceDriver for LinuxDriver {
             let is_element_target = semantic.is_some();
             let target_obj = semantic.map(|(_, r)| &r.obj).unwrap_or(win);
             let element_id = ctx.resolved_element.map_or(0, |e| e.element_id);
-            if let Some(effect) =
-                input::try_scroll_atspi(conn, target_obj, element_id, is_element_target, *direction, *amount, ctx.fence)
-            {
+            let hints = if is_element_target {
+                Vec::new()
+            } else {
+                self.retained_scroll_hints(&ctx.snapshot.snapshot_id, &win.bus, ctx.resolved_point)
+            };
+            if let Some(effect) = input::try_scroll_atspi(
+                conn,
+                target_obj,
+                element_id,
+                is_element_target,
+                ctx.resolved_point,
+                &hints,
+                *direction,
+                *amount,
+                ctx.fence,
+            ) {
                 return effect;
             }
         }
@@ -2001,5 +2090,81 @@ impl SurfaceDriver for LinuxDriver {
         if let Ok(mut guard) = self.retained.lock() {
             guard.remove(snapshot_slot);
         }
+    }
+}
+
+/// Select the primary `WM_CLASS` per PID across multiple X11 windows, preferring specific
+/// component/application classes over suite wrappers (`libreoffice-startcenter`, `Soffice`) and
+/// generic runtimes, then viewable non-minimized, focused, non-modal, larger windows.
+fn pick_primary_wm_class_by_pid(windows: &[WindowRecord]) -> HashMap<u32, String> {
+    type WmClassRank = (u8, bool, bool, bool, u64);
+    let mut best: HashMap<u32, (WmClassRank, String)> = HashMap::new();
+    for w in windows {
+        let Some(cls) = w.wm_class.as_ref().map(|c| c.trim()).filter(|c| !c.is_empty()) else {
+            continue;
+        };
+        let area = (w.bounds.width.max(0.0) * w.bounds.height.max(0.0)).round() as u64;
+        let key = (
+            identity::wm_class_specificity_rank(cls),
+            w.viewable && !w.minimized,
+            w.focused,
+            !w.is_modal && w.transient_for.is_none(),
+            area,
+        );
+        match best.get_mut(&w.surface.pid) {
+            Some((existing_key, _)) if *existing_key >= key => {}
+            Some(entry) => *entry = (key, cls.to_string()),
+            None => {
+                best.insert(w.surface.pid, (key, cls.to_string()));
+            }
+        }
+    }
+    best.into_iter().map(|(pid, (_, cls))| (pid, cls)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LinuxWindowSurface, WindowRecord, pick_primary_wm_class_by_pid};
+    use crate::protocol::Rect;
+
+    fn win(pid: u32, wm_class: &str, viewable: bool, focused: bool, width: f64, height: f64) -> WindowRecord {
+        WindowRecord {
+            window_id: 1,
+            title: String::new(),
+            wm_class: Some(wm_class.to_string()),
+            bounds: Rect { x: 0.0, y: 0.0, width, height },
+            focused,
+            minimized: false,
+            viewable,
+            transient_for: None,
+            is_modal: false,
+            surface: LinuxWindowSurface { pid, atspi_app: None, atspi: None, compositor_window_id: Some(1) },
+        }
+    }
+
+    #[test]
+    fn visible_libreoffice_calc_window_beats_hidden_or_first_startcenter_window() {
+        let windows = vec![
+            win(701, "libreoffice-startcenter", false, false, 800.0, 600.0),
+            win(701, "libreoffice-calc", true, true, 1200.0, 800.0),
+            win(702, "libreoffice-startcenter", true, false, 900.0, 700.0),
+            win(702, "libreoffice-calc", true, false, 600.0, 400.0),
+            win(703, "Soffice", true, false, 100.0, 100.0),
+            win(703, "libreoffice-writer", true, false, 1000.0, 700.0),
+        ];
+        let picked = pick_primary_wm_class_by_pid(&windows);
+        assert_eq!(picked.get(&701).map(String::as_str), Some("libreoffice-calc"));
+        assert_eq!(picked.get(&702).map(String::as_str), Some("libreoffice-calc"));
+        assert_eq!(picked.get(&703).map(String::as_str), Some("libreoffice-writer"));
+    }
+
+    #[test]
+    fn viewable_window_wm_class_beats_unmapped_helper_window_of_same_specificity() {
+        let windows = vec![
+            win(801, "helper-window", false, false, 100.0, 100.0),
+            win(801, "Chromium-browser", true, true, 1280.0, 800.0),
+        ];
+        let picked = pick_primary_wm_class_by_pid(&windows);
+        assert_eq!(picked.get(&801).map(String::as_str), Some("Chromium-browser"));
     }
 }

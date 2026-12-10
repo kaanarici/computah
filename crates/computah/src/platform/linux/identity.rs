@@ -247,6 +247,95 @@ fn read_electron_package_name(pid: u32, exe: Option<&str>) -> Option<String> {
     read_electron_package_name_from_cmdline(&bytes)
 }
 
+/// Specificity rank for choosing a primary `WM_CLASS` across multiple X11 windows of the same PID:
+/// specific app/component classes (`libreoffice-calc`, `Chromium`) outrank suite wrappers
+/// (`libreoffice-startcenter`, `Soffice`), which outrank generic runtimes (`electron`, `python3`).
+#[must_use]
+pub(super) fn wm_class_specificity_rank(cls: &str) -> u8 {
+    let lower = cls.trim().to_ascii_lowercase();
+    if lower.is_empty() || is_generic_runtime(&lower) {
+        0
+    } else if matches!(lower.as_str(), "soffice" | "soffice.bin" | "libreoffice" | "libreoffice-startcenter") {
+        1
+    } else {
+        2
+    }
+}
+
+fn is_libreoffice_suite_wrapper(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "soffice" | "soffice.bin" | "libreoffice" | "libreoffice-startcenter"
+    )
+}
+
+/// Infer the specific LibreOffice component (`libreoffice-calc`, `libreoffice-writer`, etc.) from
+/// immutable `/proc/<pid>/cmdline` flags (`--calc`, `--writer`, ...) or launched document extensions
+/// when `WM_CLASS` only reports a suite wrapper (`soffice` / `libreoffice-startcenter`).
+pub(super) fn read_libreoffice_component_from_cmdline(cmdline: &[u8]) -> Option<String> {
+    let mut args = cmdline.split(|&b| b == 0).map(|s| String::from_utf8_lossy(s)).filter(|s| !s.is_empty());
+    let _argv0 = args.next()?;
+    let mut from_ext: Option<&'static str> = None;
+    for arg in args {
+        let s = arg.trim();
+        let lower = s.to_ascii_lowercase();
+        let explicit = match lower.as_str() {
+            "--calc" | "-calc" => Some("libreoffice-calc"),
+            "--writer" | "-writer" => Some("libreoffice-writer"),
+            "--impress" | "-impress" => Some("libreoffice-impress"),
+            "--draw" | "-draw" => Some("libreoffice-draw"),
+            "--base" | "-base" => Some("libreoffice-base"),
+            "--math" | "-math" => Some("libreoffice-math"),
+            _ => None,
+        };
+        if let Some(comp) = explicit {
+            return Some(comp.to_string());
+        }
+        if from_ext.is_none() && !s.starts_with('-') {
+            let ext = Path::new(s).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+            from_ext = match ext.as_deref() {
+                Some("ods" | "fods" | "xlsx" | "xls" | "xlsm" | "csv" | "tsv") => Some("libreoffice-calc"),
+                Some("odt" | "fodt" | "docx" | "doc" | "rtf") => Some("libreoffice-writer"),
+                Some("odp" | "fodp" | "pptx" | "ppt") => Some("libreoffice-impress"),
+                Some("odg" | "fodg") => Some("libreoffice-draw"),
+                Some("odb") => Some("libreoffice-base"),
+                Some("odf") => Some("libreoffice-math"),
+                _ => None,
+            };
+        }
+    }
+    from_ext.map(ToString::to_string)
+}
+
+fn read_libreoffice_component(pid: u32, exe: Option<&str>) -> Option<String> {
+    let exe_base = exe
+        .and_then(|p| Path::new(p).file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if !matches!(exe_base.to_ascii_lowercase().as_str(), "soffice.bin" | "soffice") {
+        return None;
+    }
+    let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    if bytes.len() > 16 * 1024 {
+        return None;
+    }
+    read_libreoffice_component_from_cmdline(&bytes)
+}
+
+/// True when a `chrome` binary lives inside a Chromium installation directory (e.g. Debian/Ubuntu
+/// `/usr/lib/chromium/chrome`, snap `/snap/chromium/.../chrome`, or Playwright `chromium-.../chrome`).
+fn exe_is_chromium_bundle(exe_path: &str) -> bool {
+    let path = Path::new(exe_path);
+    let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    if base != "chrome" {
+        return false;
+    }
+    path.ancestors().skip(1).filter_map(|p| p.file_name()?.to_str()).any(|seg| {
+        let lower = seg.to_ascii_lowercase();
+        lower == "chromium" || lower == "chromium-browser" || lower.starts_with("chromium-")
+    })
+}
+
 /// Resolves Linux `AppInfo` from `/proc/<pid>/exe`, `/proc/<pid>/comm`, AT-SPI2 app name, and X11 `WM_CLASS`.
 /// Generic runtimes use their specific `WM_CLASS`, AT-SPI2 app name, or immutable Electron `package.json`
 /// name as `app_id` so multiple hosted apps do not collide on one executable name, while `bundle_path`
@@ -263,6 +352,7 @@ pub(super) fn resolve_app_info(
     resolve_app_info_with_pkg(pid, exe, comm, atspi_name, wm_class, None, active)
 }
 
+#[cfg(test)]
 pub(super) fn resolve_app_info_with_pkg(
     pid: u32,
     exe: Option<String>,
@@ -270,6 +360,20 @@ pub(super) fn resolve_app_info_with_pkg(
     atspi_name: Option<String>,
     wm_class: Option<String>,
     pkg_name: Option<String>,
+    active: bool,
+) -> AppInfo {
+    resolve_app_info_full(pid, exe, comm, atspi_name, wm_class, pkg_name, None, active)
+}
+
+#[allow(clippy::too_many_arguments, reason = "pure Linux app-identity resolver inputs")]
+pub(super) fn resolve_app_info_full(
+    pid: u32,
+    exe: Option<String>,
+    comm: Option<String>,
+    atspi_name: Option<String>,
+    wm_class: Option<String>,
+    pkg_name: Option<String>,
+    suite_component: Option<String>,
     active: bool,
 ) -> AppInfo {
     let exe_name = exe
@@ -283,14 +387,21 @@ pub(super) fn resolve_app_info_with_pkg(
     let clean_class = wm_class.map(|s| plain_label(&s, 80)).filter(|s| !s.is_empty());
     let clean_comm = comm.map(|s| plain_label(&s, 80)).filter(|s| !s.is_empty());
     let clean_pkg = pkg_name.map(|s| plain_label(&s, 80)).filter(|s| !s.is_empty());
+    let clean_suite = suite_component.map(|s| plain_label(&s, 80)).filter(|s| !s.is_empty());
 
     let specific_atspi = clean_atspi.as_ref().filter(|n| !is_generic_runtime(n)).cloned();
-    let specific_class = clean_class.as_ref().filter(|n| !is_generic_runtime(n)).cloned();
+    let effective_class = match (clean_class.as_ref(), clean_suite.as_ref()) {
+        (Some(cls), Some(suite)) if is_libreoffice_suite_wrapper(cls) => Some(suite.clone()),
+        (None, Some(suite)) => Some(suite.clone()),
+        _ => clean_class.clone(),
+    };
+    let specific_class = effective_class.as_ref().filter(|n| !is_generic_runtime(n)).cloned();
     let specific_pkg = clean_pkg.as_ref().filter(|n| !is_generic_runtime(n)).cloned();
 
-    // When AT-SPI2 merely echoes the raw binary basename (e.g. `soffice` / `soffice.bin`), prefer
-    // the more specific `WM_CLASS` component name (e.g. `libreoffice-calc`) for display matching
-    // while keeping `app_id` pinned to `exe_name` for non-generic native executables.
+    // When AT-SPI2 merely echoes the raw binary basename (e.g. `soffice` / `soffice.bin` or
+    // `chrome`), prefer the more specific `WM_CLASS` / suite component name (e.g.
+    // `libreoffice-calc` or `Chromium-browser`) for display matching while keeping `app_id`
+    // pinned to `exe_name` for non-generic native executables.
     fn strip_bin_ext(s: &str) -> &str {
         s.strip_suffix(".bin").or_else(|| s.strip_suffix(".BIN")).unwrap_or(s)
     }
@@ -299,15 +410,22 @@ pub(super) fn resolve_app_info_with_pkg(
         .zip(exe_name.as_deref())
         .is_some_and(|(a, e)| strip_bin_ext(a).eq_ignore_ascii_case(strip_bin_ext(e)));
 
-    let name = specific_pkg
+    let mut name = specific_pkg
         .clone()
         .or_else(|| if atspi_is_raw_exe { specific_class.clone() } else { None })
         .or_else(|| specific_atspi.clone())
         .or_else(|| specific_class.clone())
         .or(clean_atspi)
-        .or(clean_class)
+        .or(effective_class)
         .or(clean_comm)
         .unwrap_or_else(|| pid.to_string());
+
+    // Snap/deb/Playwright Chromium packages ship a `chrome` executable inside a `chromium*` path;
+    // when neither AT-SPI2 nor WM_CLASS reported a distinct Chromium name, expose `"Chromium"` so
+    // `list_apps()` and allowlist matching recognize it accurately.
+    if exe.as_deref().is_some_and(exe_is_chromium_bundle) && name.eq_ignore_ascii_case("chrome") {
+        name = "Chromium".to_string();
+    }
 
     let app_id = match exe_name {
         Some(ref bin) if is_generic_runtime(bin) => {
@@ -323,8 +441,9 @@ pub(super) fn resolve_app_info_with_pkg(
 pub(super) fn app_info(pid: u32, name: Option<String>, wm_class: Option<String>, active: bool) -> AppInfo {
     let exe = read_proc_exe(pid);
     let pkg = read_electron_package_name(pid, exe.as_deref());
+    let suite = read_libreoffice_component(pid, exe.as_deref());
     let comm = fs::read_to_string(format!("/proc/{pid}/comm")).ok().map(|s| s.trim().to_string());
-    resolve_app_info_with_pkg(pid, exe, comm, name, wm_class, pkg, active)
+    resolve_app_info_full(pid, exe, comm, name, wm_class, pkg, suite, active)
 }
 
 /// Observed inputs to the fail-closed Linux screen-lock decision.
@@ -969,11 +1088,6 @@ pub fn resolve_and_verify_executable_in_dirs(program: &str, trusted_dirs: &[&Pat
     Ok(canonical)
 }
 
-fn resolve_and_verify_executable(program: &str) -> Result<String, DriverError> {
-    let dirs: Vec<&Path> = TRUSTED_BIN_DIRS.iter().map(Path::new).collect();
-    resolve_and_verify_executable_in_dirs(program, &dirs).map(|p| p.to_string_lossy().into_owned())
-}
-
 fn desktop_search_dirs(home_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::with_capacity(6);
     if let Some(home) = home_dir {
@@ -987,10 +1101,11 @@ fn desktop_search_dirs(home_dir: Option<&Path>) -> Vec<PathBuf> {
     dirs
 }
 
-fn verify_desktop_entry(
+fn verify_desktop_entry_in_dirs(
     app_id: &str,
     desktop_path: &Path,
     contents: &str,
+    trusted_bin_dirs: &[&Path],
 ) -> Result<(String, Vec<String>), DriverError> {
     if let Some(stem) = desktop_path.file_stem().and_then(|s| s.to_str())
         && let Some(reason) = blocked_app_reason(stem)
@@ -1003,16 +1118,46 @@ fn verify_desktop_entry(
             format!("desktop entry for {app_id} is missing a safe, non-blocked Application Exec command"),
         )
     })?;
-    let canonical = resolve_and_verify_executable(&raw_program)?;
-    Ok((canonical, args))
+    let canonical = resolve_and_verify_executable_in_dirs(&raw_program, trusted_bin_dirs)?;
+    Ok((canonical.to_string_lossy().into_owned(), args))
 }
 
-/// Safely resolve `app_id` to `(canonical_program, args)` from freedesktop `.desktop` entries or
-/// trusted system binary directories, with zero shell invocation, zero `PATH` lookup, symlink
-/// canonicalization, and strict blocked-app/wrapper enforcement.
-pub(super) fn resolve_launch_command(
+fn desktop_entry_matches_wm_class(contents: &str, app_id: &str) -> bool {
+    let mut in_desktop_entry = false;
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_desktop_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_desktop_entry {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=')
+            && key.trim() == "StartupWMClass"
+        {
+            let wm = val.trim();
+            if wm.eq_ignore_ascii_case(app_id)
+                || wm.strip_suffix("-browser").is_some_and(|s| s.eq_ignore_ascii_case(app_id))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Safely resolve `app_id` to `(canonical_program, args)` from freedesktop `.desktop` entries
+/// (matching exact `<id>.desktop`, snap `<id>_<id>.desktop`, `<id>-browser.desktop`, or
+/// `StartupWMClass=<id>`) or trusted system binary directories, with zero shell invocation,
+/// zero `PATH` lookup, symlink canonicalization, and strict blocked-app/wrapper enforcement.
+pub(super) fn resolve_launch_command_in(
     app_id: &str,
-    home_dir: Option<&Path>,
+    desktop_dirs: &[PathBuf],
+    trusted_bin_dirs: &[&Path],
 ) -> Result<(String, Vec<String>), DriverError> {
     if let Some(reason) = blocked_app_reason(app_id) {
         return Err(DriverError::refused(RefusalCode::BlockedApp, format!("{app_id} is blocked: {reason}")));
@@ -1024,22 +1169,45 @@ pub(super) fn resolve_launch_command(
         ));
     }
     let want_file = format!("{app_id}.desktop");
-    for dir in desktop_search_dirs(home_dir) {
+    let snap_file = format!("{app_id}_{app_id}.desktop");
+    let browser_file = format!("{app_id}-browser.desktop");
+    let mut secondary_desktop: Option<(PathBuf, String)> = None;
+    let mut wm_class_desktop: Option<(PathBuf, String)> = None;
+    for dir in desktop_dirs {
         let exact = dir.join(&want_file);
         if let Ok(contents) = fs::read_to_string(&exact) {
-            return verify_desktop_entry(app_id, &exact, &contents);
+            return verify_desktop_entry_in_dirs(app_id, &exact, &contents, trusted_bin_dirs);
         }
-        if let Ok(entries) = fs::read_dir(&dir) {
+        if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
-                if name.to_string_lossy().eq_ignore_ascii_case(&want_file) {
-                    let path = entry.path();
-                    if let Ok(contents) = fs::read_to_string(&path) {
-                        return verify_desktop_entry(app_id, &path, &contents);
-                    }
+                let name_str = name.to_string_lossy();
+                if !name_str.to_ascii_lowercase().ends_with(".desktop") {
+                    continue;
+                }
+                let path = entry.path();
+                if name_str.eq_ignore_ascii_case(&want_file)
+                    && let Ok(contents) = fs::read_to_string(&path)
+                {
+                    return verify_desktop_entry_in_dirs(app_id, &path, &contents, trusted_bin_dirs);
+                }
+                if secondary_desktop.is_none()
+                    && (name_str.eq_ignore_ascii_case(&snap_file) || name_str.eq_ignore_ascii_case(&browser_file))
+                    && let Ok(contents) = fs::read_to_string(&path)
+                {
+                    secondary_desktop = Some((path, contents));
+                } else if wm_class_desktop.is_none()
+                    && fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 32 * 1024)
+                    && let Ok(contents) = fs::read_to_string(&path)
+                    && desktop_entry_matches_wm_class(&contents, app_id)
+                {
+                    wm_class_desktop = Some((path, contents));
                 }
             }
         }
+    }
+    if let Some((path, contents)) = secondary_desktop.or(wm_class_desktop) {
+        return verify_desktop_entry_in_dirs(app_id, &path, &contents, trusted_bin_dirs);
     }
     if is_disallowed_launcher_binary(app_id) {
         return Err(DriverError::refused(
@@ -1047,8 +1215,17 @@ pub(super) fn resolve_launch_command(
             format!("refusing to spawn generic shell/wrapper binary \"{app_id}\""),
         ));
     }
-    let canonical = resolve_and_verify_executable(app_id)?;
-    Ok((canonical, Vec::new()))
+    let canonical = resolve_and_verify_executable_in_dirs(app_id, trusted_bin_dirs)?;
+    Ok((canonical.to_string_lossy().into_owned(), Vec::new()))
+}
+
+pub(super) fn resolve_launch_command(
+    app_id: &str,
+    home_dir: Option<&Path>,
+) -> Result<(String, Vec<String>), DriverError> {
+    let desktop_dirs = desktop_search_dirs(home_dir);
+    let bin_dirs: Vec<&Path> = TRUSTED_BIN_DIRS.iter().map(Path::new).collect();
+    resolve_launch_command_in(app_id, &desktop_dirs, &bin_dirs)
 }
 
 #[cfg(test)]
@@ -1199,8 +1376,136 @@ mod tests {
             Some("libreoffice-calc".into())
         );
         assert_eq!(
+            super::super::x11::choose_wm_class_name(Some("libreoffice-calc".into()), Some("libreoffice-startcenter".into())),
+            Some("libreoffice-calc".into())
+        );
+        assert_eq!(
+            super::super::x11::choose_wm_class_name(Some("libreoffice-startcenter".into()), Some("Soffice".into())),
+            Some("libreoffice-startcenter".into())
+        );
+        assert_eq!(
             super::super::x11::choose_wm_class_name(Some("navigator".into()), Some("Firefox".into())),
             Some("Firefox".into())
         );
+    }
+
+    #[test]
+    fn libreoffice_cmdline_upgrades_startcenter_wrapper_without_overriding_specific_wm_class() {
+        let calc_flag = b"/usr/lib/libreoffice/program/soffice.bin\0--calc\0/tmp/budget.xlsx\0";
+        assert_eq!(super::read_libreoffice_component_from_cmdline(calc_flag).as_deref(), Some("libreoffice-calc"));
+        let calc_file = b"/usr/lib/libreoffice/program/soffice.bin\0/tmp/sheet.ods\0";
+        assert_eq!(super::read_libreoffice_component_from_cmdline(calc_file).as_deref(), Some("libreoffice-calc"));
+        let writer_flag = b"/usr/lib/libreoffice/program/soffice.bin\0--writer\0";
+        assert_eq!(super::read_libreoffice_component_from_cmdline(writer_flag).as_deref(), Some("libreoffice-writer"));
+        let bare = b"/usr/lib/libreoffice/program/soffice.bin\0";
+        assert_eq!(super::read_libreoffice_component_from_cmdline(bare), None);
+
+        // Startcenter WM_CLASS gets upgraded by immutable cmdline component.
+        let upgraded = super::resolve_app_info_full(
+            502,
+            Some("/usr/lib/libreoffice/program/soffice.bin".into()),
+            Some("soffice.bin".into()),
+            Some("soffice.bin".into()),
+            Some("libreoffice-startcenter".into()),
+            None,
+            Some("libreoffice-calc".into()),
+            true,
+        );
+        assert_eq!(upgraded.app_id, "soffice.bin");
+        assert_eq!(upgraded.name, "libreoffice-calc");
+
+        // Specific visible WM_CLASS (e.g. Writer opened later) beats launch-time cmdline component.
+        let specific_wins = super::resolve_app_info_full(
+            503,
+            Some("/usr/lib/libreoffice/program/soffice.bin".into()),
+            Some("soffice.bin".into()),
+            Some("soffice".into()),
+            Some("libreoffice-writer".into()),
+            None,
+            Some("libreoffice-calc".into()),
+            true,
+        );
+        assert_eq!(specific_wins.name, "libreoffice-writer");
+    }
+
+    #[test]
+    fn chromium_variants_and_snap_desktop_entries_resolve_cleanly() -> std::io::Result<()> {
+        // Standard deb /usr/lib/chromium/chromium
+        let deb = resolve_app_info(
+            601,
+            Some("/usr/lib/chromium/chromium".into()),
+            Some("chromium".into()),
+            Some("chromium".into()),
+            Some("Chromium".into()),
+            true,
+        );
+        assert_eq!(deb.app_id, "chromium");
+        assert_eq!(deb.name, "Chromium");
+
+        // Snap /snap/chromium/.../chrome with Chromium-browser WM_CLASS
+        let snap = resolve_app_info(
+            602,
+            Some("/snap/chromium/2993/usr/lib/chromium-browser/chrome".into()),
+            Some("chrome".into()),
+            Some("chrome".into()),
+            Some("Chromium-browser".into()),
+            true,
+        );
+        assert_eq!(snap.app_id, "chrome");
+        assert_eq!(snap.name, "Chromium-browser");
+
+        // Snap/Playwright chrome binary inside chromium* dir when WM_CLASS is Chrome or absent
+        let raw_chrome = resolve_app_info(
+            603,
+            Some("/snap/chromium/2993/usr/lib/chromium-browser/chrome".into()),
+            Some("chrome".into()),
+            Some("chrome".into()),
+            Some("Chrome".into()),
+            false,
+        );
+        assert_eq!(raw_chrome.app_id, "chrome");
+        assert_eq!(raw_chrome.name, "Chromium");
+
+        // Google Chrome remains Google Chrome (must NOT be rewritten to Chromium)
+        let gchrome = resolve_app_info(
+            604,
+            Some("/opt/google/chrome/chrome".into()),
+            Some("chrome".into()),
+            Some("Google Chrome".into()),
+            Some("Google-chrome".into()),
+            true,
+        );
+        assert_eq!(gchrome.app_id, "chrome");
+        assert_eq!(gchrome.name, "Google Chrome");
+
+        // Snap-style chromium_chromium.desktop and StartupWMClass lookup in resolve_launch_command_in
+        let dir = std::env::temp_dir().join(format!("computah-desktop-test-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        let bin_dir = dir.join("bin");
+        let app_dir = dir.join("applications");
+        std::fs::create_dir_all(&bin_dir)?;
+        std::fs::create_dir_all(&app_dir)?;
+        let fake_bin = bin_dir.join("fake-chromium");
+        std::fs::write(&fake_bin, "#!/bin/sh\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755))?;
+        }
+        std::fs::write(
+            app_dir.join("chromium_chromium.desktop"),
+            format!(
+                "[Desktop Entry]\nType=Application\nName=Chromium\nStartupWMClass=chromium-browser\nExec={} --new-window %U\n",
+                fake_bin.display()
+            ),
+        )?;
+        let resolved = super::resolve_launch_command_in("chromium", std::slice::from_ref(&app_dir), &[bin_dir.as_path()]);
+        assert!(resolved.is_ok(), "chromium snap desktop should resolve: {resolved:?}");
+        if let Ok((prog, args)) = resolved {
+            assert!(prog.ends_with("fake-chromium"));
+            assert_eq!(args, vec!["--new-window"]);
+        }
+        drop(std::fs::remove_dir_all(&dir));
+        Ok(())
     }
 }

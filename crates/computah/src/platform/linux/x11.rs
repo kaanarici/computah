@@ -1979,16 +1979,26 @@ impl XConn {
     }
 }
 
-/// Prefer `res_name` over `res_class` when `res_class` is a generic runtime, a multi-app suite
-/// wrapper (`soffice` / `soffice.bin`), or a coarse prefix of a hyphenated component name
-/// (e.g. `("libreoffice-calc", "Soffice")` or `("libreoffice-calc", "libreoffice")`).
+/// Prefer `res_name` over `res_class` when `res_class` is less specific (a generic runtime,
+/// multi-app suite wrapper `soffice`/`soffice.bin`, or `libreoffice-startcenter`), or when
+/// `res_name` is a hyphenated component of `res_class` (e.g. `("libreoffice-calc", "libreoffice")`).
 pub(super) fn choose_wm_class_name(instance: Option<String>, class: Option<String>) -> Option<String> {
-    let is_suite_host = |s: &str| {
-        super::identity::is_generic_runtime(s)
-            || matches!(s.to_ascii_lowercase().as_str(), "soffice" | "soffice.bin")
+    let rank = |s: &str| {
+        if super::identity::is_generic_runtime(s) {
+            0u8
+        } else {
+            match s.to_ascii_lowercase().as_str() {
+                "soffice" | "soffice.bin" => 1,
+                "libreoffice-startcenter" | "libreoffice" => 2,
+                _ => 3,
+            }
+        }
     };
     match (class, instance) {
-        (Some(c), Some(i)) if !is_suite_host(&i) && (is_suite_host(&c) || i.to_ascii_lowercase().starts_with(&format!("{}-", c.to_ascii_lowercase()))) => {
+        (Some(c), Some(i))
+            if rank(&i) > rank(&c)
+                || (rank(&i) >= 3 && i.to_ascii_lowercase().starts_with(&format!("{}-", c.to_ascii_lowercase()))) =>
+        {
             Some(i)
         }
         (Some(c), _) => Some(c),

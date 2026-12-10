@@ -464,7 +464,7 @@ pub(super) fn rebind_stale_atspi_element(
             return None;
         }
         let (live_role, st) = live_guard(conn, cand, editable).ok()?;
-        if editable && !editable_state_allows_write(st) {
+        if editable && stale.supports_editable && !editable_state_allows_write(st) {
             return None;
         }
         if !roles_compatible_for_rebind(expected_role, &live_role) {
@@ -608,10 +608,122 @@ fn poll_state(conn: &Connection, o: &Obj, pred: impl Fn(StateSet) -> bool) -> Op
     }
 }
 
+/// Read an option/menu-item's visible label, falling back to its first child `label`/`static`
+/// node when the menu item itself exposes an empty `Name` (e.g. custom GTK3 `GtkMenuItem`
+/// wrapping a `GtkLabel`).
+fn option_label(conn: &Connection, o: &Obj) -> Option<String> {
+    if let Some(name) = atspi::name(conn, o) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    for child in atspi::children(conn, o).into_iter().take(4) {
+        let role = atspi::role_name(conn, &child);
+        if matches!(role.as_str(), "label" | "static" | "text")
+            && let Some(name) = atspi::name(conn, &child)
+        {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Read the trimmed label of `Selection.GetSelectedChild(0)` on `sel_target`, if any.
+fn selected_child_label(conn: &Connection, sel_target: &Obj) -> Option<String> {
+    let (bus, path) = call::<(String, OwnedObjectPath)>(
+        conn,
+        sel_target,
+        "org.a11y.atspi.Selection",
+        "GetSelectedChild",
+        &(0_i32,),
+    )?;
+    let p = path.as_str();
+    if bus.is_empty() || p.is_empty() || p == "/org/a11y/atspi/null" {
+        return None;
+    }
+    option_label(conn, &Obj::new(bus, p))
+}
+
+/// Check whether `combo` (or its `Selection` / child entry / toggle-button display) currently
+/// reflects `label`, without calling `Text.GetText` on nodes that do not expose `.Text`
+/// (avoiding GTK3 `ATK_IS_TEXT` critical assertions).
+fn combo_selection_matches(
+    conn: &Connection,
+    combo: &Obj,
+    sel_target: &Obj,
+    opt_obj: &Obj,
+    label: &str,
+    combo_has_text: bool,
+    sel_has_selection: bool,
+) -> bool {
+    if sel_has_selection
+        && selected_child_label(conn, sel_target).is_some_and(|n| n.eq_ignore_ascii_case(label))
+    {
+        return true;
+    }
+    if sel_target != combo && atspi::states(conn, opt_obj).is_some_and(|st| st.has(state::SELECTED)) {
+        return true;
+    }
+    if combo_has_text
+        && read_text(conn, combo).as_deref().is_some_and(|t| t.trim().eq_ignore_ascii_case(label))
+    {
+        return true;
+    }
+    if atspi::name(conn, combo).as_deref().is_some_and(|n| n.trim().eq_ignore_ascii_case(label)) {
+        return true;
+    }
+    for child in atspi::children(conn, combo).into_iter().take(4) {
+        let role = atspi::role_name(conn, &child);
+        if matches!(role.as_str(), "text" | "entry") {
+            if read_text_if_supported(conn, &child).as_deref().is_some_and(|t| t.trim().eq_ignore_ascii_case(label)) {
+                return true;
+            }
+        } else if matches!(role.as_str(), "toggle button" | "push button" | "label")
+            && atspi::name(conn, &child).as_deref().is_some_and(|n| n.trim().eq_ignore_ascii_case(label))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn confirm_combo_selection(
+    conn: &Connection,
+    targets: (&Obj, &Obj, &Obj),
+    label: &str,
+    element_id: u32,
+    expected_value: String,
+    fallback_reason: String,
+) -> ActionEffect {
+    let (combo, sel_target, opt_obj) = targets;
+    let combo_has_text = atspi::interfaces(conn, combo).iter().any(|i| i.ends_with(".Text"));
+    let sel_has_selection = atspi::interfaces(conn, sel_target).iter().any(|i| i.ends_with(".Selection"));
+    let deadline = Instant::now() + Duration::from_millis(120);
+    loop {
+        if combo_selection_matches(conn, combo, sel_target, opt_obj, label, combo_has_text, sel_has_selection) {
+            return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                element_id,
+                observed_value: label.to_string(),
+                expected_value: Some(expected_value),
+            });
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    ActionEffect::unverifiable(fallback_reason)
+}
+
 /// For a GTK3 `GtkComboBox` child (`combo box` -> `menu`/`popup menu` -> `menu item`), clicking
 /// the `menu item` via `DoAction(0)` while its popup is closed often no-ops; selecting its sibling
 /// index via `org.a11y.atspi.Selection.SelectChild(idx)` on the ancestor `combo box` directly
-/// updates the active option and emits GTK's `"changed"` signal in background mode.
+/// updates the active option and emits GTK's `"changed"` signal in background mode without opening
+/// a focus-stealing popup menu.
 fn try_select_combo_menu_item(
     conn: &Connection,
     item: &Obj,
@@ -631,33 +743,38 @@ fn try_select_combo_menu_item(
     } else {
         return None;
     };
+    if !atspi::interfaces(conn, &combo).iter().any(|i| i.ends_with(".Selection")) {
+        return None;
+    }
     let siblings = atspi::children(conn, &menu);
     let idx = siblings.iter().position(|c| c == item).and_then(|i| i32::try_from(i).ok())?;
+    let label = option_label(conn, item).unwrap_or_default();
     if let Err(eff) = fence.check() {
         return Some(eff);
     }
     let ok = call::<bool>(conn, &combo, "org.a11y.atspi.Selection", "SelectChild", &(idx,)).unwrap_or(false);
     if !ok {
+        // GTK3 `gtk_combo_box_accessible_add_selection` returns FALSE when `idx` is already active.
+        if !label.is_empty()
+            && selected_child_label(conn, &combo).is_some_and(|cur| cur.eq_ignore_ascii_case(&label))
+        {
+            return Some(ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                element_id,
+                observed_value: label.clone(),
+                expected_value: Some(label),
+            }));
+        }
         return None;
     }
-    let label = atspi::name(conn, item).unwrap_or_default();
-    let trimmed = label.trim();
-    if !trimmed.is_empty() {
-        let deadline = Instant::now() + Duration::from_millis(120);
-        loop {
-            let combo_val = read_text(conn, &combo).or_else(|| atspi::name(conn, &combo));
-            if combo_val.as_deref().is_some_and(|v| v.trim().eq_ignore_ascii_case(trimmed)) {
-                return Some(ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
-                    element_id,
-                    observed_value: trimmed.to_string(),
-                    expected_value: Some(trimmed.to_string()),
-                }));
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-            thread::sleep(Duration::from_millis(15));
-        }
+    if !label.is_empty() {
+        return Some(confirm_combo_selection(
+            conn,
+            (&combo, &combo, item),
+            &label,
+            element_id,
+            label.clone(),
+            "AT-SPI2 combo box Selection.SelectChild succeeded in background".to_string(),
+        ));
     }
     Some(ActionEffect::unverifiable("AT-SPI2 combo box Selection.SelectChild succeeded in background"))
 }
@@ -681,7 +798,8 @@ pub(super) fn invoke_action(
         return eff;
     }
     let index = match action_name {
-        None => action_index(conn, o, &["click", "press", "activate", "toggle", "jump"]).unwrap_or(0),
+        None => action_index(conn, o, &["click", "press", "activate", "select", "toggle", "check", "uncheck", "jump"])
+            .unwrap_or(0),
         Some(wanted) => match action_index(conn, o, &[wanted]) {
             Some(i) => i,
             None => {
@@ -787,6 +905,84 @@ pub(super) fn read_text(conn: &Connection, o: &Obj) -> Option<String> {
         Some(c) => call(conn, o, "org.a11y.atspi.Text", "GetText", &(0i32, c.min(65_536))),
         None => call(conn, o, "org.a11y.atspi.Text", "GetText", &(0i32, -1i32)),
     }
+}
+
+/// Read live `org.a11y.atspi.Text` ONLY when `o` actually advertises `.Text` in `GetInterfaces`,
+/// preventing GTK3 `ATK_IS_TEXT` critical assertions on non-Text controls such as `GtkComboBox`.
+pub(super) fn read_text_if_supported(conn: &Connection, o: &Obj) -> Option<String> {
+    if !atspi::interfaces(conn, o).iter().any(|i| i.ends_with(".Text")) {
+        return None;
+    }
+    read_text(conn, o)
+}
+
+/// Pure background numeric `SetValue` via `org.a11y.atspi.Value.CurrentValue` for controls that
+/// expose `Value` instead of `EditableText` (e.g. Chromium `<input type="number">`, `<input type="range">`,
+/// `<input type="time">` spin buttons, GTK3 `GtkSpinButton` / `GtkScale`).
+pub(super) fn try_set_numeric_value(
+    conn: &Connection,
+    o: &Obj,
+    element_id: u32,
+    value: &str,
+    fence: &RevocationFence,
+) -> Option<ActionEffect> {
+    let parsed = value.trim().parse::<f64>().ok().filter(|v| v.is_finite())?;
+    if !atspi::interfaces(conn, o).iter().any(|i| i.ends_with(".Value")) {
+        return None;
+    }
+    let (_, st) = match live_guard(conn, o, true) {
+        Ok(ok) => ok,
+        Err(eff) => return Some(eff),
+    };
+    if st.has(state::READ_ONLY) {
+        return Some(refused(
+            RefusalCode::InvalidAction,
+            "target AT-SPI2 Value node is read-only; refusing CurrentValue update",
+        ));
+    }
+    if let Err(eff) = fence.check() {
+        return Some(eff);
+    }
+    let min_v = atspi::prop::<f64>(conn, o, "org.a11y.atspi.Value", "MinimumValue").filter(|v| v.is_finite());
+    let max_v = atspi::prop::<f64>(conn, o, "org.a11y.atspi.Value", "MaximumValue").filter(|v| v.is_finite());
+    let target_val = match (min_v, max_v) {
+        (Some(lo), Some(hi)) if hi > lo => parsed.clamp(lo, hi),
+        _ => parsed,
+    };
+    let val = zbus::zvariant::Value::F64(target_val);
+    if conn
+        .call_method(
+            Some(o.bus.as_str()),
+            o.path.as_str(),
+            Some("org.freedesktop.DBus.Properties"),
+            "Set",
+            &("org.a11y.atspi.Value", "CurrentValue", val),
+        )
+        .is_err()
+    {
+        return None;
+    }
+    let deadline = Instant::now() + Duration::from_millis(120);
+    loop {
+        if let Some(after) = atspi::prop::<f64>(conn, o, "org.a11y.atspi.Value", "CurrentValue")
+            && (after - target_val).abs() < 1e-3
+        {
+            return Some(ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                element_id,
+                observed_value: if after.fract().abs() < 1e-6 {
+                    format!("{}", after.round() as i64)
+                } else {
+                    format!("{after}")
+                },
+                expected_value: Some(value.to_string()),
+            }));
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    Some(ActionEffect::unverifiable("AT-SPI2 Value.CurrentValue updated in background"))
 }
 
 /// Prefer semantic AT-SPI2 `EditableText.InsertText` for targeted text entry (zero keymap mutation,
@@ -1049,14 +1245,159 @@ fn find_matching_scrollbar(
     None
 }
 
-/// Pure background AT-SPI2 scrolling via `Value.CurrentValue` on a matching scroll bar or
-/// `Component.ScrollTo` on an off-screen element. Returns `None` when neither is exposed so callers
-/// on foreground/Xvfb can fall back cleanly.
+pub(super) fn scroll_action_names_for_direction(direction: ScrollDirection) -> &'static [&'static str] {
+    match direction {
+        ScrollDirection::Down => &["scrollDown", "scrollForward"],
+        ScrollDirection::Up => &["scrollUp", "scrollBackward"],
+        ScrollDirection::Right => &["scrollRight"],
+        ScrollDirection::Left => &["scrollLeft"],
+    }
+}
+
+pub(super) fn scroll_action_repeat_count(amount: f64) -> usize {
+    if !amount.is_finite() {
+        return 1;
+    }
+    ((amount.abs() / 3.0).round() as usize).clamp(1, 5)
+}
+
+fn deepest_atspi_node_at_point(conn: &Connection, root: &Obj, x: f64, y: f64) -> Obj {
+    if !x.is_finite() || !y.is_finite() {
+        return root.clone();
+    }
+    let (ix, iy) = (x.round() as i32, y.round() as i32);
+    let mut cur = root.clone();
+    let mut seen = HashSet::new();
+    for _ in 0..16 {
+        if !seen.insert((cur.bus.clone(), cur.path.clone())) {
+            break;
+        }
+        let Some((bus, path)) = call::<(String, OwnedObjectPath)>(
+            conn,
+            &cur,
+            "org.a11y.atspi.Component",
+            "GetAccessibleAtPoint",
+            &(ix, iy, 0u32),
+        ) else {
+            break;
+        };
+        let p = path.as_str();
+        if bus.is_empty() || p.is_empty() || p == "/org/a11y/atspi/null" || bus != root.bus {
+            break;
+        }
+        let next = Obj::new(bus, p);
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
+fn find_scroll_action_on_node(conn: &Connection, o: &Obj, wanted: &[&str]) -> Option<i32> {
+    if !atspi::interfaces(conn, o).iter().any(|i| i.ends_with(".Action")) {
+        return None;
+    }
+    action_index(conn, o, wanted)
+}
+
+fn find_scroll_action_target(
+    conn: &Connection,
+    start: &Obj,
+    root: &Obj,
+    hints: &[Obj],
+    wanted: &[&str],
+) -> Option<(Obj, i32)> {
+    let mut visited = HashSet::new();
+    // 1. Check `start` (and any snapshot-hit hints) plus their ancestors up to the window frame so
+    //    scrolling inside a nested scrollable container (`overflow: scroll/auto`) scrolls it first.
+    for seed in std::iter::once(start).chain(hints.iter()) {
+        if seed.bus != root.bus {
+            continue;
+        }
+        let mut cur = seed.clone();
+        for _ in 0..16 {
+            if !visited.insert((cur.bus.clone(), cur.path.clone())) {
+                break;
+            }
+            if let Some(idx) = find_scroll_action_on_node(conn, &cur, wanted) {
+                return Some((cur, idx));
+            }
+            let role = atspi::role_name(conn, &cur);
+            if matches!(role.as_str(), "frame" | "dialog" | "window" | "application" | "desktop frame") {
+                break;
+            }
+            let Some(anc) = atspi::parent(conn, &cur) else { break };
+            if anc.bus != root.bus {
+                break;
+            }
+            cur = anc;
+        }
+    }
+    // 2. Bounded BFS below `root` skipping toolbar/menubar/notification chrome to locate
+    //    Chromium/Electron `document web` / scrollable panes.
+    let mut queue = VecDeque::from([(root.clone(), 0usize)]);
+    let mut bfs_visited = HashSet::new();
+    let mut budget = 300usize;
+    while let Some((node, depth)) = queue.pop_front() {
+        if budget == 0 {
+            break;
+        }
+        if !bfs_visited.insert((node.bus.clone(), node.path.clone())) {
+            continue;
+        }
+        budget -= 1;
+        let role = atspi::try_role_name(conn, &node).unwrap_or_default();
+        if matches!(role.as_str(), "menu bar" | "tool bar" | "status bar" | "notification" | "alert") {
+            continue;
+        }
+        if let Some(idx) = find_scroll_action_on_node(conn, &node, wanted) {
+            return Some((node, idx));
+        }
+        if depth >= 12 {
+            continue;
+        }
+        if atspi::states(conn, &node).is_some_and(|st| st.has(state::MANAGES_DESCENDANTS)) {
+            continue;
+        }
+        for child in atspi::children(conn, &node).into_iter().take(48) {
+            if child.bus == root.bus && !bfs_visited.contains(&(child.bus.clone(), child.path.clone())) {
+                queue.push_back((child, depth + 1));
+            }
+        }
+    }
+    None
+}
+
+fn sample_scrollable_child_axis(conn: &Connection, container: &Obj, vertical: bool) -> Option<(Obj, f64)> {
+    for child in atspi::children(conn, container).into_iter().take(12) {
+        if let Some(ext) = atspi::extents(conn, &child)
+            && ext.width > 0.0
+            && ext.height > 0.0
+            && ext.x.is_finite()
+            && ext.y.is_finite()
+        {
+            return Some((child, if vertical { ext.y } else { ext.x }));
+        }
+    }
+    None
+}
+
+/// Pure background AT-SPI2 scrolling via:
+/// 1. `Value.CurrentValue` on a matching `scroll bar`,
+/// 2. native AT-SPI2 scroll actions (`scrollDown`/`scrollUp`/`scrollLeft`/`scrollRight`, exposed
+///    by Chromium/Electron `document web` and `overflow: scroll/auto` containers), or
+/// 3. `Component.ScrollTo` on an off-screen element target.
+///
+/// Returns `None` when none is exposed so callers on foreground/owned Xvfb can fall back cleanly.
+#[allow(clippy::too_many_arguments, reason = "background AT-SPI2 scroll target + point + hints + direction")]
 pub(super) fn try_scroll_atspi(
     conn: &Connection,
     o: &Obj,
     element_id: u32,
     is_element_target: bool,
+    point: Option<(f64, f64)>,
+    scroll_hints: &[Obj],
     direction: ScrollDirection,
     amount: f64,
     fence: &RevocationFence,
@@ -1070,22 +1411,29 @@ pub(super) fn try_scroll_atspi(
     if let Err(eff) = fence.check() {
         return Some(eff);
     }
+    let start = if is_element_target {
+        o.clone()
+    } else if let Some((px, py)) = point {
+        deepest_atspi_node_at_point(conn, o, px, py)
+    } else {
+        o.clone()
+    };
     let vertical = matches!(direction, ScrollDirection::Up | ScrollDirection::Down);
     let sign = match direction {
         ScrollDirection::Down | ScrollDirection::Right => 1.0,
         ScrollDirection::Up | ScrollDirection::Left => -1.0,
     };
     let mut visited = HashSet::new();
-    let mut matched = find_matching_scrollbar(conn, o, vertical, 4, &mut visited);
+    let mut matched = find_matching_scrollbar(conn, &start, vertical, 6, &mut visited);
     if matched.is_none() {
-        let mut cursor = o.clone();
-        for _ in 0..4 {
+        let mut cursor = start.clone();
+        for _ in 0..6 {
             let Some(anc) = atspi::parent(conn, &cursor) else { break };
             let anc_role = atspi::role_name(conn, &anc);
             if matches!(anc_role.as_str(), "application" | "desktop frame") {
                 break;
             }
-            matched = find_matching_scrollbar(conn, &anc, vertical, 3, &mut visited);
+            matched = find_matching_scrollbar(conn, &anc, vertical, 4, &mut visited);
             if matched.is_some() || matches!(anc_role.as_str(), "frame" | "dialog" | "window") {
                 break;
             }
@@ -1129,6 +1477,35 @@ pub(super) fn try_scroll_atspi(
             };
         }
     }
+    let wanted_actions = scroll_action_names_for_direction(direction);
+    if let Some((scroll_node, action_idx)) = find_scroll_action_target(conn, &start, o, scroll_hints, wanted_actions) {
+        let probe_before = sample_scrollable_child_axis(conn, &scroll_node, vertical);
+        let steps = scroll_action_repeat_count(amount);
+        let mut any_ok = false;
+        for _ in 0..steps {
+            match do_action(conn, &scroll_node, action_idx, fence) {
+                Ok(true) => any_ok = true,
+                Ok(false) => break,
+                Err(eff) => return Some(eff),
+            }
+        }
+        if any_ok {
+            if let Some((probe_obj, before_pos)) = probe_before {
+                thread::sleep(Duration::from_millis(30));
+                if let Some(after_ext) = atspi::extents(conn, &probe_obj) {
+                    let after_pos = if vertical { after_ext.y } else { after_ext.x };
+                    if (after_pos - before_pos).abs() >= 1.0 {
+                        return Some(ActionEffect::confirmed_one(ReadbackEvidence::ScrollChanged {
+                            element_id,
+                            before_scroll: Some(before_pos),
+                            after_scroll: Some(after_pos),
+                        }));
+                    }
+                }
+            }
+            return Some(ActionEffect::unverifiable("AT-SPI2 scroll action delivered in background"));
+        }
+    }
     if is_element_target
         && atspi::interfaces(conn, o).iter().any(|i| i.ends_with(".Component"))
         && call::<bool>(conn, o, "org.a11y.atspi.Component", "ScrollTo", &(0u32,)) == Some(true)
@@ -1150,13 +1527,12 @@ fn find_atspi_option_child(
     }
     let mut ci_match: Option<(Obj, String)> = None;
     for child in atspi::children(conn, root).into_iter().take(64) {
-        if let Some(label) = atspi::name(conn, &child) {
-            let trimmed = label.trim();
+        if let Some(trimmed) = option_label(conn, &child) {
             if trimmed == want {
-                return Some((child, trimmed.to_string()));
+                return Some((child, trimmed));
             }
             if ci_match.is_none() && trimmed.eq_ignore_ascii_case(want) {
-                ci_match = Some((child.clone(), trimmed.to_string()));
+                ci_match = Some((child.clone(), trimmed));
             }
         }
         if let Some(found) = find_atspi_option_child(conn, &child, want, depth - 1, visited) {
@@ -1187,6 +1563,9 @@ fn try_select_child_via_selection_iface(
         }
     }
     for (holder, sel_target) in pairs {
+        if !atspi::interfaces(conn, &sel_target).iter().any(|i| i.ends_with(".Selection")) {
+            continue;
+        }
         let kids = atspi::children(conn, &holder);
         if kids.is_empty() {
             continue;
@@ -1197,16 +1576,15 @@ fn try_select_child_via_selection_iface(
             let Ok(idx_i32) = i32::try_from(idx) else {
                 break;
             };
-            let Some(label) = atspi::name(conn, &kid) else {
+            let Some(trimmed) = option_label(conn, &kid) else {
                 continue;
             };
-            let trimmed = label.trim();
             if trimmed == want {
-                exact = Some((idx_i32, kid, trimmed.to_string()));
+                exact = Some((idx_i32, kid, trimmed));
                 break;
             }
             if ci.is_none() && trimmed.eq_ignore_ascii_case(want) {
-                ci = Some((idx_i32, kid, trimmed.to_string()));
+                ci = Some((idx_i32, kid, trimmed));
             }
         }
         let Some((idx_i32, opt_obj, label)) = exact.or(ci) else {
@@ -1215,7 +1593,7 @@ fn try_select_child_via_selection_iface(
         live_guard(conn, &opt_obj, false)?;
         fence.check()?;
         let ok = call::<bool>(conn, &sel_target, "org.a11y.atspi.Selection", "SelectChild", &(idx_i32,)).unwrap_or(false);
-        if ok {
+        if ok || selected_child_label(conn, &sel_target).is_some_and(|cur| cur.eq_ignore_ascii_case(&label)) {
             return Ok(Some((sel_target, opt_obj, label)));
         }
     }
@@ -1245,38 +1623,13 @@ pub(super) fn select_option(
     match try_select_child_via_selection_iface(conn, o, want, fence) {
         Err(eff) => return eff,
         Ok(Some((sel_target, opt_obj, label))) => {
-            let deadline = Instant::now() + Duration::from_millis(120);
-            loop {
-                let parent_text = read_text(conn, o).or_else(|| atspi::name(conn, o));
-                let selected_child_matches = call::<(String, zbus::zvariant::OwnedObjectPath)>(
-                    conn,
-                    &sel_target,
-                    "org.a11y.atspi.Selection",
-                    "GetSelectedChild",
-                    &(0_i32,),
-                )
-                .map(|(bus, path)| Obj::new(bus, path.to_string()))
-                .and_then(|sel| atspi::name(conn, &sel))
-                .is_some_and(|n| n.trim().eq_ignore_ascii_case(&label));
-                let opt_selected =
-                    sel_target != *o && atspi::states(conn, &opt_obj).is_some_and(|st| st.has(state::SELECTED));
-                if selected_child_matches
-                    || opt_selected
-                    || parent_text.as_deref().is_some_and(|t| t.trim().eq_ignore_ascii_case(&label))
-                {
-                    return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
-                        element_id,
-                        observed_value: label,
-                        expected_value: Some(value.to_string()),
-                    });
-                }
-                if Instant::now() >= deadline {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(15));
-            }
-            return ActionEffect::unverifiable(
-                "AT-SPI2 Selection.SelectChild returned true without readback confirmation",
+            return confirm_combo_selection(
+                conn,
+                (o, &sel_target, &opt_obj),
+                &label,
+                element_id,
+                value.to_string(),
+                "AT-SPI2 Selection.SelectChild returned true without readback confirmation".to_string(),
             );
         }
         Ok(None) => {}
@@ -1300,23 +1653,20 @@ pub(super) fn select_option(
     if let Err(eff) = live_guard(conn, &option, false) {
         return eff;
     }
-    match do_action(conn, &option, 0, fence) {
+    let act_idx = action_index(conn, &option, &["select", "click", "press", "activate"]).unwrap_or(0);
+    match do_action(conn, &option, act_idx, fence) {
         Err(eff) => eff,
         Ok(false) => ActionEffect::suspected_noop(format!("AT-SPI2 DoAction on option \"{label}\" returned false")),
         Ok(true) => {
-            let parent_text = read_text(conn, o).or_else(|| atspi::name(conn, o));
-            let opt_selected = atspi::states(conn, &option).is_some_and(|st| st.has(state::SELECTED));
-            if opt_selected || parent_text.as_deref().is_some_and(|t| t.trim().eq_ignore_ascii_case(&label)) {
-                ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
-                    element_id,
-                    observed_value: label,
-                    expected_value: Some(value.to_string()),
-                })
-            } else {
-                ActionEffect::unverifiable(format!(
-                    "AT-SPI2 DoAction on option \"{label}\" succeeded; selected state read-back unavailable"
-                ))
-            }
+            let sel_holder = atspi::parent(conn, &option).unwrap_or_else(|| o.clone());
+            confirm_combo_selection(
+                conn,
+                (o, &sel_holder, &option),
+                &label,
+                element_id,
+                value.to_string(),
+                format!("AT-SPI2 DoAction on option \"{label}\" succeeded; selected state read-back unavailable"),
+            )
         }
     }
 }
@@ -1657,6 +2007,7 @@ pub(super) fn dispatch_xtest(
     kind: &ActionKind,
     point: Option<(f64, f64)>,
     secondary: Option<(f64, f64)>,
+    click_to_focus: bool,
 ) -> ActionEffect {
     if !t.conn.has_xtest() {
         return refused(RefusalCode::BackgroundUnavailable, "the X server does not offer the XTEST extension");
@@ -1673,8 +2024,20 @@ pub(super) fn dispatch_xtest(
         }),
         ActionKind::Drag { .. } => drag(t, point, secondary),
         ActionKind::Scroll { direction, amount, .. } => scroll(t, point, *direction, *amount),
-        ActionKind::TypeText { text, newline_mode, .. } => type_text(t, text, *newline_mode),
-        ActionKind::PressKey { chord, .. } => press_chord(t, chord),
+        ActionKind::TypeText { text, newline_mode, .. } => (|| {
+            if click_to_focus && point.is_some() {
+                click(t, point, MouseButton::Left, 1, &[])?;
+                thread::sleep(Duration::from_millis(30));
+            }
+            type_text(t, text, *newline_mode)
+        })(),
+        ActionKind::PressKey { chord, .. } => (|| {
+            if click_to_focus && point.is_some() {
+                click(t, point, MouseButton::Left, 1, &[])?;
+                thread::sleep(Duration::from_millis(30));
+            }
+            press_chord(t, chord)
+        })(),
         ActionKind::SetValue { value, .. } => (|| {
             if point.is_some() {
                 click(t, point, MouseButton::Left, 1, &[])?;
@@ -2473,4 +2836,29 @@ pub(super) fn paste_x11(
         ActionEffect::suspected_noop("target application did not request X11 CLIPBOARD data after Ctrl+V")
     };
     PasteOutcome { effect, restore_holder }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{scroll_action_names_for_direction, scroll_action_repeat_count};
+    use crate::protocol::ScrollDirection;
+
+    #[test]
+    fn scroll_action_names_cover_all_four_directions() {
+        assert_eq!(scroll_action_names_for_direction(ScrollDirection::Down), &["scrollDown", "scrollForward"]);
+        assert_eq!(scroll_action_names_for_direction(ScrollDirection::Up), &["scrollUp", "scrollBackward"]);
+        assert_eq!(scroll_action_names_for_direction(ScrollDirection::Right), &["scrollRight"]);
+        assert_eq!(scroll_action_names_for_direction(ScrollDirection::Left), &["scrollLeft"]);
+    }
+
+    #[test]
+    fn scroll_action_repeat_count_is_bounded_and_handles_non_finite() {
+        assert_eq!(scroll_action_repeat_count(1.0), 1);
+        assert_eq!(scroll_action_repeat_count(3.0), 1);
+        assert_eq!(scroll_action_repeat_count(6.0), 2);
+        assert_eq!(scroll_action_repeat_count(100.0), 5);
+        assert_eq!(scroll_action_repeat_count(-9.0), 3);
+        assert_eq!(scroll_action_repeat_count(f64::NAN), 1);
+        assert_eq!(scroll_action_repeat_count(f64::INFINITY), 1);
+    }
 }

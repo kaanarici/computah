@@ -860,7 +860,30 @@ pub(super) fn extents(conn: &Connection, o: &Obj) -> Option<Rect> {
 pub(super) fn action_names(conn: &Connection, o: &Obj) -> Vec<String> {
     let acts: Vec<(String, String, String)> =
         call(conn, o, "org.a11y.atspi.Action", "GetActions", &()).unwrap_or_default();
-    acts.into_iter().take(16).map(|(n, _, _)| n).collect()
+    if !acts.is_empty() {
+        // `at-spi2-atk` populates `GetActions()[i].0` from `atk_action_get_localized_name`, which
+        // Chromium/Electron leaves empty while still implementing `Action.GetName(i)`. Fall back
+        // to `GetName(i)` per blank slot while preserving exact action indices.
+        return acts
+            .into_iter()
+            .take(16)
+            .enumerate()
+            .map(|(idx, (localized, _, _))| {
+                if !localized.trim().is_empty() {
+                    localized
+                } else {
+                    i32::try_from(idx)
+                        .ok()
+                        .and_then(|i| call::<String>(conn, o, "org.a11y.atspi.Action", "GetName", &(i,)))
+                        .unwrap_or_default()
+                }
+            })
+            .collect();
+    }
+    let n = prop::<i32>(conn, o, "org.a11y.atspi.Action", "NActions").unwrap_or(0).clamp(0, 16);
+    (0..n)
+        .map(|i| call::<String>(conn, o, "org.a11y.atspi.Action", "GetName", &(i,)).unwrap_or_default())
+        .collect()
 }
 
 /// Read `org.a11y.atspi.Accessible.GetAttributes` (also triggers lazy Chromium/Electron renderer a11y).
@@ -1358,6 +1381,30 @@ fn atspi_cache_disabled() -> bool {
     })
 }
 
+/// Filter out AT-SPI2 `Text.GetText` payloads consisting solely of U+FFFC object-replacement
+/// placeholders (emitted by Chromium/Electron on composite `combo box` / `date editor` nodes).
+#[must_use]
+pub(super) fn clean_atspi_text_value(raw: String) -> Option<String> {
+    if raw.is_empty() || raw.chars().all(|c| c == '\u{fffc}' || c.is_whitespace()) {
+        None
+    } else {
+        Some(raw)
+    }
+}
+
+/// Read the active selected option's label on a `combo box` implementing `org.a11y.atspi.Selection`
+/// (e.g. GTK3 `GtkComboBox` / `GtkComboBoxText`, where options lack `STATE_SELECTED` and the combo
+/// itself has no `Text` interface).
+fn selected_combo_value(conn: &Connection, o: &Obj) -> Option<String> {
+    let (bus, path) = call::<(String, OwnedObjectPath)>(conn, o, "org.a11y.atspi.Selection", "GetSelectedChild", &(0i32,))?;
+    let p = path.as_str();
+    if bus.is_empty() || p.is_empty() || p == NULL_PATH {
+        return None;
+    }
+    let child = Obj::new(bus, p);
+    name(conn, &child).map(|s| plain_label(&s, 120)).filter(|s| !s.is_empty())
+}
+
 /// Compute the bounded `end_offset` for `org.a11y.atspi.Text.GetText(0, end)`:
 /// - `Some(c)` with `c <= 0`: empty field — skip `GetText` entirely (`None`).
 /// - `Some(c)` with `c > 0`: clamp to `c.min(4096)` so Qt6's AT-SPI2 bridge (which returns `""`
@@ -1773,7 +1820,7 @@ impl<'a> Walk<'a> {
                 Vec::new()
             };
 
-            let (value, value_total_chars) =
+            let (mut value, value_total_chars) =
                 if !is_password && !sensitive && value_bearing && has(".Text") && live_role_verified_non_password {
                     if self.budget_exhausted() {
                         return;
@@ -1788,14 +1835,16 @@ impl<'a> Walk<'a> {
                             if self.budget_exhausted() {
                                 return;
                             }
-                            match call::<String>(conn, o, "org.a11y.atspi.Text", "GetText", &(0i32, -1i32)) {
-                                Some(text) if !text.is_empty() => {
+                            match call::<String>(conn, o, "org.a11y.atspi.Text", "GetText", &(0i32, -1i32))
+                                .and_then(clean_atspi_text_value)
+                            {
+                                Some(text) => {
                                     let total = text.chars().count();
                                     let clamped =
                                         if total > 4096 { text.chars().take(4096).collect() } else { text };
                                     (Some(clamped), Some(total))
                                 }
-                                _ => (None, None),
+                                None => (None, None),
                             }
                         }
                         Some(end) => {
@@ -1811,21 +1860,31 @@ impl<'a> Walk<'a> {
                                     } else {
                                         None
                                     }
-                                });
+                                })
+                                .and_then(clean_atspi_text_value);
                             match raw {
-                                Some(text) if !text.is_empty() => {
+                                Some(text) => {
                                     let total = char_count
                                         .and_then(|c| usize::try_from(c).ok())
                                         .unwrap_or_else(|| text.chars().count());
                                     (Some(text), Some(total))
                                 }
-                                _ => (None, None),
+                                None => (None, None),
                             }
                         }
                     }
                 } else {
                     (None, None)
                 };
+            if value.is_none()
+                && !is_password
+                && !sensitive
+                && role == "combo box"
+                && has(".Selection")
+                && !self.budget_exhausted()
+            {
+                value = selected_combo_value(conn, o);
+            }
 
             let id = self.id_table.id_for(&o.bus, &o.path, parent_id, &role, index_in_parent, &mut self.used_ids);
             let idx = self.nodes.len();
@@ -1891,7 +1950,7 @@ impl<'a> Walk<'a> {
             && c.child_count >= 0
         {
             let expected = c.child_count as usize;
-            if expected == 0 && role != "document web" {
+            if expected == 0 && !matches!(role.as_str(), "document web" | "document frame") {
                 (Vec::new(), false)
             } else if expected > 0
                 && let Some(cached_kids) = self.cache.children_by_parent.get(&key)
@@ -1974,7 +2033,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::atspi_text_read_end;
+    use super::{atspi_text_read_end, clean_atspi_text_value};
 
     #[test]
     fn atspi_text_read_end_clamps_to_character_count_for_qt6_and_skips_empty() {
@@ -1984,5 +2043,13 @@ mod tests {
         assert_eq!(atspi_text_read_end(Some(4096)), Some(4096));
         assert_eq!(atspi_text_read_end(Some(10_000)), Some(4096));
         assert_eq!(atspi_text_read_end(None), Some(-1));
+    }
+
+    #[test]
+    fn clean_atspi_text_value_strips_object_replacement_only_placeholders() {
+        assert_eq!(clean_atspi_text_value(String::new()), None);
+        assert_eq!(clean_atspi_text_value("\u{fffc}".into()), None);
+        assert_eq!(clean_atspi_text_value("\u{fffc} \u{fffc}".into()), None);
+        assert_eq!(clean_atspi_text_value("hello".into()), Some("hello".into()));
     }
 }
