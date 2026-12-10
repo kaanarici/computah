@@ -476,10 +476,21 @@ pub(super) fn check_live_point_target(
     pt: (f64, f64),
     mode: DeliveryMode,
 ) -> Result<(), ActionEffect> {
+    check_live_point_target_hit(pid, expected_window_id, pt, mode).map(|_| ())
+}
+
+pub(super) fn check_live_point_target_hit(
+    pid: u32,
+    expected_window_id: u64,
+    pt: (f64, f64),
+    mode: DeliveryMode,
+) -> Result<Option<(CfRef, String)>, ActionEffect> {
     let mut terminal_hit_cannot_complete = false;
+    let mut verified_hit: Option<(CfRef, String)> = None;
     let mut res = verify_point_with_recovery(
         |deadline| {
-            let outcome = check_live_point_target_once(pid, expected_window_id, pt, mode, deadline);
+            verified_hit = None;
+            let outcome = check_live_point_target_once(pid, expected_window_id, pt, mode, deadline, &mut verified_hit);
             terminal_hit_cannot_complete = matches!(
                 outcome,
                 Err(PointProbeError::Ax("hit-test", K_AX_ERROR_CANNOT_COMPLETE | K_AX_ERROR_NOT_IMPLEMENTED))
@@ -495,7 +506,9 @@ pub(super) fn check_live_point_target(
         terminal_hit_cannot_complete = false;
         res = verify_point_with_recovery(
             |deadline| {
-                let outcome = check_live_point_target_once(pid, expected_window_id, pt, mode, deadline);
+                verified_hit = None;
+                let outcome =
+                    check_live_point_target_once(pid, expected_window_id, pt, mode, deadline, &mut verified_hit);
                 terminal_hit_cannot_complete = matches!(
                     outcome,
                     Err(PointProbeError::Ax("hit-test", K_AX_ERROR_CANNOT_COMPLETE | K_AX_ERROR_NOT_IMPLEMENTED))
@@ -506,9 +519,9 @@ pub(super) fn check_live_point_target(
         );
     }
     match res {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(verified_hit),
         Err(eff) if terminal_hit_cannot_complete => {
-            verify_point_via_exhaustive_window_scan(pid, expected_window_id, pt, mode, eff)
+            verify_point_via_exhaustive_window_scan(pid, expected_window_id, pt, mode, eff).map(|()| None)
         }
         Err(eff) => Err(eff),
     }
@@ -520,6 +533,7 @@ fn check_live_point_target_once(
     pt: (f64, f64),
     mode: DeliveryMode,
     deadline: Instant,
+    verified_hit: &mut Option<(CfRef, String)>,
 ) -> Result<PointProbe, PointProbeError> {
     let Ok(pid_i32) = i32::try_from(pid) else {
         return Err(ActionEffect::refused(RefusalCode::InvalidAction, "invalid target pid for hit-test").into());
@@ -667,6 +681,7 @@ fn check_live_point_target_once(
             }
         }
     }
+    *verified_hit = Some((hit, hit_role));
     Ok(PointProbe::Verified)
 }
 

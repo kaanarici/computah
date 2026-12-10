@@ -34,7 +34,9 @@ pub(super) use super::ax_filters::{
     copy_ax_bool_or_int, copy_ax_checked_state as read_checked_state, copy_ax_element, copy_ax_f64, copy_ax_i64,
     copy_ax_string, is_attr_settable, read_element_bounds, set_ax_timeout_secs,
 };
-pub(super) use super::ax_security::{check_live_element, check_live_point_target, rebind_stale_ax_element};
+pub(super) use super::ax_security::{
+    check_live_element, check_live_point_target, check_live_point_target_hit, rebind_stale_ax_element,
+};
 use super::ax_security::{is_blocked_menubar_labels, select_menu_shortcut};
 use super::capture::{find_nonnegative_layer_window_by_id, list_windows as list_cg_windows};
 use super::cf_helpers::{

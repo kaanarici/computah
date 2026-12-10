@@ -18,8 +18,8 @@ use crate::protocol::{ActionKind, DeliveryMode, ElementSummary, MouseButton, Rec
 use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode};
 
 use super::ax::{
-    check_live_element, check_live_point_target, copy_ax_bool_or_int, copy_ax_string, read_checked_state,
-    read_element_bounds, rebind_stale_ax_element, set_ax_timeout_secs,
+    check_live_element, check_live_point_target, check_live_point_target_hit, copy_ax_bool_or_int, copy_ax_string,
+    read_checked_state, read_element_bounds, rebind_stale_ax_element, set_ax_timeout_secs,
 };
 use super::ax_actions::{
     action_definitely_unrun, classify_scroll_readback, is_background_popup_trigger_role, is_element_in_modal,
@@ -1048,9 +1048,23 @@ fn perform_pointer_click(
     make_key: &MakeKeyState,
     readback_target: Option<(&CfRef, &ElementSummary)>,
 ) -> ActionEffect {
-    if let Err(eff) = check_live_point_target(target.pid, target.window_id, pt, target.mode) {
-        return eff;
-    }
+    let verified_hit = match check_live_point_target_hit(target.pid, target.window_id, pt, target.mode) {
+        Ok(hit) => hit,
+        Err(eff) => return eff,
+    };
+    let hit_text_before_focused = if readback_target.is_none()
+        && target.mode == DeliveryMode::Background
+        && button == MouseButton::Left
+        && click_count == 1
+        && flags == 0
+    {
+        verified_hit
+            .as_ref()
+            .filter(|(_, role)| crate::policy::is_text_input_role(role))
+            .map(|(el, _)| copy_ax_bool_or_int(el.as_ptr(), "AXFocused").unwrap_or(false))
+    } else {
+        None
+    };
     let before_checked = readback_target.and_then(|(el, summary)| {
         if summary.role.contains("CheckBox") || summary.role.contains("Radio") {
             match read_checked_state(el.as_ptr()) {
@@ -1209,6 +1223,15 @@ fn perform_pointer_click(
                     "pointer click did not focus text input; use type(ref, text) directly or call foreground()",
                 );
             }
+        }
+    } else if let (Some(false), Some((hit_el, hit_role))) = (hit_text_before_focused, verified_hit) {
+        let after_focused = copy_ax_bool_or_int(hit_el.as_ptr(), "AXFocused").unwrap_or(false);
+        if after_focused || super::ax_actions::try_focus_element_background(hit_el.as_ptr()) {
+            return ActionEffect::confirmed_one(ReadbackEvidence::FocusChanged {
+                element_id: None,
+                observed_role: Some(hit_role),
+                observed_label: copy_ax_string(hit_el.as_ptr(), "AXTitle"),
+            });
         }
     }
     ActionEffect::unverifiable("pointer click delivered; observe again to inspect updated UI state")
