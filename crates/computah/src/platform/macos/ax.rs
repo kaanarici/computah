@@ -1283,11 +1283,11 @@ fn web_area_search_predicate(
     let dict = CfRef::from_owned(unsafe {
         let mut keys: Vec<CFTypeRef> = vec![k_search.as_ptr(), k_dir.as_ptr(), k_limit.as_ptr(), k_imm.as_ptr()];
         let mut vals: Vec<CFTypeRef> = vec![v_any.as_ptr(), v_next.as_ptr(), v_limit.as_ptr(), kCFBooleanFalse];
-        if let Some(ref kv) = k_vis {
+        if let Some(kv) = &k_vis {
             keys.push(kv.as_ptr());
             vals.push(kCFBooleanTrue);
         }
-        if let (Some(ref kt), Some(ref vt)) = (&k_text, &v_text) {
+        if let (Some(kt), Some(vt)) = (&k_text, &v_text) {
             keys.push(kt.as_ptr());
             vals.push(vt.as_ptr());
         }

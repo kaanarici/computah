@@ -429,9 +429,8 @@ pub(super) fn post_unicode_text_acquired(
         let settle_deadline = Instant::now() + Duration::from_millis(250);
         let mut prev_sample: Option<String> = None;
         let mut stable_ticks = 0u8;
-        let mut after_val: Option<String> = None;
         thread::sleep(Duration::from_millis(20));
-        loop {
+        let after_val = loop {
             let sample = copy_ax_string(el.as_ptr(), "AXValue");
             let expected_landed = match (&before_val, &sample) {
                 (Some(before), Some(after)) => after.contains(text) && after.len() >= before.len() + text.len(),
@@ -439,25 +438,22 @@ pub(super) fn post_unicode_text_acquired(
                 _ => false,
             };
             if expected_landed {
-                after_val = sample;
-                break;
+                break sample;
             }
             if sample.is_some() && sample == prev_sample {
                 stable_ticks = stable_ticks.saturating_add(1);
                 if stable_ticks >= 2 && sample != before_val {
-                    after_val = sample;
-                    break;
+                    break sample;
                 }
             } else {
                 stable_ticks = 0;
             }
-            prev_sample = sample.clone();
-            after_val = sample;
             if Instant::now() >= settle_deadline || check_fence().is_err() {
-                break;
+                break sample;
             }
+            prev_sample = sample;
             thread::sleep(Duration::from_millis(25));
-        }
+        };
         return match (before_val, after_val) {
             (Some(before), Some(after)) if after == before && !navigated => {
                 ActionEffect::suspected_noop("AXValue did not change after typing")

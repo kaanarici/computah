@@ -802,13 +802,16 @@ mod tests {
     #[test]
     fn plain_ax_button_skips_secondary_actions_while_menu_and_zoom_buttons_keep_them() {
         use super::should_read_secondary_actions;
-        assert!(!should_read_secondary_actions("AXButton", None));
-        assert!(!should_read_secondary_actions("AXButton", Some("AXCloseButton")));
-        assert!(should_read_secondary_actions("AXButton", Some("AXMenuButton")));
-        assert!(should_read_secondary_actions("AXButton", Some("AXFullScreenButton")));
-        assert!(should_read_secondary_actions("AXButton", Some("AXZoomButton")));
-        assert!(should_read_secondary_actions("AXPopUpButton", None));
-        assert!(should_read_secondary_actions("AXDisclosureTriangle", None));
-        assert!(!should_read_secondary_actions("AXStaticText", None));
+        assert!(!should_read_secondary_actions("AXButton", None, false));
+        assert!(!should_read_secondary_actions("AXButton", Some("AXCloseButton"), false));
+        assert!(should_read_secondary_actions("AXButton", Some("AXMenuButton"), false));
+        assert!(should_read_secondary_actions("AXButton", Some("AXFullScreenButton"), false));
+        assert!(should_read_secondary_actions("AXButton", Some("AXZoomButton"), false));
+        assert!(should_read_secondary_actions("AXPopUpButton", None, false));
+        assert!(should_read_secondary_actions("AXDisclosureTriangle", None, false));
+        assert!(!should_read_secondary_actions("AXStaticText", None, false));
+        assert!(should_read_secondary_actions("AXRow", None, false));
+        assert!(!should_read_secondary_actions("AXRow", None, true));
+        assert!(!should_read_secondary_actions("AXCell", None, true));
     }
 }
