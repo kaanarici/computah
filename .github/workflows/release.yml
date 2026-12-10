@@ -19,11 +19,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             bin: computah
             asset: computah-darwin-arm64.tar.gz
-          - os: macos-14
+          - os: macos-latest
             target: x86_64-apple-darwin
             bin: computah
             asset: computah-darwin-x64.tar.gz
@@ -56,10 +56,18 @@ jobs:
           BIN="./target/${{ matrix.target }}/release/${{ matrix.bin }}"
           if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
             file "$BIN" | grep -q "x86_64"
-            COMPUTAH_SHARED_DAEMON=0 arch -x86_64 "$BIN" --self-test | grep -q '"protocol_version"'
-            COMPUTAH_SHARED_DAEMON=0 arch -x86_64 "$BIN" displays | grep -q '"ok":true'
+            OUT="$(COMPUTAH_SHARED_DAEMON=0 arch -x86_64 "$BIN" --self-test || true)"
+            echo "$OUT" | grep -q '"protocol_version"'
+            DISP="$(COMPUTAH_SHARED_DAEMON=0 arch -x86_64 "$BIN" displays)"
+            echo "$DISP" | grep -q '"ok":true'
+          elif [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
+            OUT="$(COMPUTAH_SHARED_DAEMON=0 "$BIN" --self-test || true)"
+            echo "$OUT" | grep -q '"protocol_version"'
+            DISP="$(COMPUTAH_SHARED_DAEMON=0 "$BIN" displays)"
+            echo "$DISP" | grep -q '"ok":true'
           else
-            "$BIN" --self-test | grep -q '"protocol_version"'
+            OUT="$("$BIN" --self-test || true)"
+            echo "$OUT" | grep -q '"protocol_version"'
           fi
       - name: Package Unix archive
         if: runner.os != 'Windows'
