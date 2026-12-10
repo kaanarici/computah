@@ -380,11 +380,7 @@ pub(super) fn ensure_foreground_keyboard_target(
         })?;
         return verify_focused_element(pid, window_id, &focused, Some(expected), DeliveryMode::Foreground);
     }
-    if let Some(focused) = system_focused_element().or_else(|| app_focused_element(pid)) {
-        verify_focused_element(pid, window_id, &focused, None, DeliveryMode::Foreground)
-    } else {
-        verify_window_level_keyboard_focus(pid, window_id)
-    }
+    verify_untargeted_focused_element(pid, window_id, DeliveryMode::Foreground)
 }
 
 /// Before background typing/keys (`CGEventPostToPid`), after activation: focus `target_el` inside
@@ -433,11 +429,36 @@ pub(super) fn ensure_background_keyboard_target(
         })?;
         return verify_focused_element(pid, window_id, &focused_el, Some(expected), DeliveryMode::Background);
     }
-    if let Some(focused_el) = focused {
-        verify_focused_element(pid, window_id, &focused_el, None, DeliveryMode::Background)
-    } else {
-        verify_window_level_keyboard_focus(pid, window_id)
+    verify_untargeted_focused_element(pid, window_id, DeliveryMode::Background)
+}
+
+/// Verify untargeted (window-level) keyboard focus, retrying up to 2 times after a 25 ms settle
+/// when `app_focused_element` returns a transient inline editor destroyed mid-transition (e.g.
+/// `kAXErrorInvalidUIElement / -25202` right after `Tab` or `Enter` in a spreadsheet/table).
+/// Policy/password/covered refusals are never retried.
+fn verify_untargeted_focused_element(pid: u32, window_id: u64, mode: DeliveryMode) -> Result<(), ActionEffect> {
+    for attempt in 0..3 {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(25));
+            check_fence()?;
+        }
+        let focused = if mode == DeliveryMode::Background {
+            app_focused_element(pid)
+        } else {
+            system_focused_element().or_else(|| app_focused_element(pid))
+        };
+        let res = if let Some(focused_el) = focused {
+            verify_focused_element(pid, window_id, &focused_el, None, mode)
+        } else {
+            verify_window_level_keyboard_focus(pid, window_id)
+        };
+        match res {
+            Ok(()) => return Ok(()),
+            Err(eff) if eff.refusal_code() == Some(RefusalCode::StaleElement) && attempt < 2 => {}
+            Err(eff) => return Err(eff),
+        }
     }
+    verify_window_level_keyboard_focus(pid, window_id)
 }
 
 /// Read-only recheck between keyboard chunks: never activates or focuses anything, only proves

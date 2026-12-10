@@ -359,6 +359,16 @@ const { computer } = (function (__tools) {
     return callTool("computer", args);
   }
 
+  function normalizePressObj(obj) {
+    if (!obj || typeof obj !== "object") return obj;
+    if (Array.isArray(obj.keys) && obj.key === undefined) {
+      const copy = Object.assign({}, obj, { key: obj.keys.map(String).join("+") });
+      delete copy.keys;
+      return copy;
+    }
+    return obj;
+  }
+
   function buildPressArgs(appId, refOrKeyOrOpts, keyOrOpts, maybeOpts, fourthOpts) {
     if (
       !appId &&
@@ -380,11 +390,16 @@ const { computer } = (function (__tools) {
             maybeOpts,
           );
         }
-        const extra =
-          typeof refOrKeyOrOpts.windowId === "number" ? { windowId: refOrKeyOrOpts.windowId } : undefined;
-        return normalizeArgModifiers(mergeOpts(appBase, extra, maybeOpts, { key: keyOrOpts }));
+        const merged = mergeOpts(
+          Object.assign({}, appBase, { key: keyOrOpts }),
+          Object.assign({}, refOrKeyOrOpts, maybeOpts && typeof maybeOpts === "object" ? maybeOpts : null),
+        );
+        if (typeof merged.ref === "string") {
+          return normalizeArgModifiers(withRefApp(appId, merged.ref, merged));
+        }
+        return normalizeArgModifiers(merged);
       }
-      return normalizeArgModifiers(mergeOpts(appBase, refOrKeyOrOpts));
+      return normalizeArgModifiers(mergeOpts(appBase, normalizePressObj(refOrKeyOrOpts), maybeOpts));
     }
     if (typeof refOrKeyOrOpts === "string") {
       if (keyOrOpts === undefined) {
@@ -422,9 +437,14 @@ const { computer } = (function (__tools) {
         if (isPointLike(refOrTextOrOpts) || isPointLike(refOrTextOrOpts.point)) {
           return buildPointThenActionPair(appId, refOrTextOrOpts, { action, text: textOrOpts }, maybeOpts);
         }
-        const extra =
-          typeof refOrTextOrOpts.windowId === "number" ? { windowId: refOrTextOrOpts.windowId } : undefined;
-        return mergeOpts(appBase, extra, maybeOpts, { text: textOrOpts });
+        const merged = mergeOpts(
+          Object.assign({}, appBase, { text: textOrOpts }),
+          Object.assign({}, refOrTextOrOpts, maybeOpts && typeof maybeOpts === "object" ? maybeOpts : null),
+        );
+        if (typeof merged.ref === "string") {
+          return withRefApp(appId, merged.ref, merged);
+        }
+        return merged;
       }
       return mergeOpts(appBase, refOrTextOrOpts);
     }

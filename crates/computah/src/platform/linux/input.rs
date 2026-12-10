@@ -608,6 +608,60 @@ fn poll_state(conn: &Connection, o: &Obj, pred: impl Fn(StateSet) -> bool) -> Op
     }
 }
 
+/// For a GTK3 `GtkComboBox` child (`combo box` -> `menu`/`popup menu` -> `menu item`), clicking
+/// the `menu item` via `DoAction(0)` while its popup is closed often no-ops; selecting its sibling
+/// index via `org.a11y.atspi.Selection.SelectChild(idx)` on the ancestor `combo box` directly
+/// updates the active option and emits GTK's `"changed"` signal in background mode.
+fn try_select_combo_menu_item(
+    conn: &Connection,
+    item: &Obj,
+    element_id: u32,
+    fence: &RevocationFence,
+) -> Option<ActionEffect> {
+    let menu = atspi::parent(conn, item)?;
+    let menu_role = atspi::role_name(conn, &menu);
+    let combo = if matches!(menu_role.as_str(), "menu" | "popup menu") {
+        let gp = atspi::parent(conn, &menu)?;
+        if atspi::role_name(conn, &gp) != "combo box" {
+            return None;
+        }
+        gp
+    } else if menu_role == "combo box" {
+        menu.clone()
+    } else {
+        return None;
+    };
+    let siblings = atspi::children(conn, &menu);
+    let idx = siblings.iter().position(|c| c == item).and_then(|i| i32::try_from(i).ok())?;
+    if let Err(eff) = fence.check() {
+        return Some(eff);
+    }
+    let ok = call::<bool>(conn, &combo, "org.a11y.atspi.Selection", "SelectChild", &(idx,)).unwrap_or(false);
+    if !ok {
+        return None;
+    }
+    let label = atspi::name(conn, item).unwrap_or_default();
+    let trimmed = label.trim();
+    if !trimmed.is_empty() {
+        let deadline = Instant::now() + Duration::from_millis(120);
+        loop {
+            let combo_val = read_text(conn, &combo).or_else(|| atspi::name(conn, &combo));
+            if combo_val.as_deref().is_some_and(|v| v.trim().eq_ignore_ascii_case(trimmed)) {
+                return Some(ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                    element_id,
+                    observed_value: trimmed.to_string(),
+                    expected_value: Some(trimmed.to_string()),
+                }));
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+    Some(ActionEffect::unverifiable("AT-SPI2 combo box Selection.SelectChild succeeded in background"))
+}
+
 /// Default (`None`) or named AT-SPI2 action; checkable targets are confirmed by a live state flip.
 pub(super) fn invoke_action(
     conn: &Connection,
@@ -620,8 +674,14 @@ pub(super) fn invoke_action(
         Ok(ok) => ok,
         Err(eff) => return eff,
     };
+    if action_name.is_none()
+        && role == "menu item"
+        && let Some(eff) = try_select_combo_menu_item(conn, o, element_id, fence)
+    {
+        return eff;
+    }
     let index = match action_name {
-        None => 0,
+        None => action_index(conn, o, &["click", "press", "activate", "toggle", "jump"]).unwrap_or(0),
         Some(wanted) => match action_index(conn, o, &[wanted]) {
             Some(i) => i,
             None => {

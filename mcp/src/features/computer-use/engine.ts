@@ -17,7 +17,7 @@ import { findInstalledApp, type FindInstalledApp } from './installed.ts';
 import { matchesAppIdentifier, normalizeAppId, plain } from './policy.ts';
 import { readWindowId, type WindowId } from './protocol.ts';
 import { fail, planCall, type Planned, type Refusal } from './plan.ts';
-import { latestWindowReadForApp, recordRead, type Read } from './render.ts';
+import { latestWindowReadForApp, recordRead, sameWindowId, type Read } from './render.ts';
 import { COMPUTER_TOOL_PARAMETERS, Params, type Expectation } from './schema.ts';
 import { HelperSupervisor } from './supervisor.ts';
 
@@ -229,6 +229,56 @@ export function isBareWindowTree(tree: Tree): boolean {
   return true;
 }
 
+function otherVisibleWindowsNote(
+  rt: EngineRuntime,
+  app: AppInfo,
+  observedWindowId: WindowId | undefined,
+  meta: CallMeta,
+  allowed: Effect.Effect<boolean>,
+) {
+  return Effect.gen(function* () {
+    if (observedWindowId === undefined) return '';
+    const res = yield* Effect.result(useDriver(rt, (d) => d.windows(app.id, meta), allowed));
+    if (res._tag !== 'Success') return '';
+    const others = res.success
+      .filter(
+        (w) =>
+          !w.minimized &&
+          !w.offSpace &&
+          !sameWindowId(w.id, observedWindowId) &&
+          w.title.trim().length > 0 &&
+          (w.bounds === undefined || (w.bounds.width >= 48 && w.bounds.height >= 48)),
+      )
+      .slice(0, 4);
+    if (others.length === 0) return '';
+    const desc = others
+      .map((w) => `id=${w.id} “${rt.scrubber.scrub(plain(w.title, 80))}”`)
+      .join(', ');
+    return `\nOther visible windows in ${app.name}: ${desc} (pass { windowId } to inspect or act on them).`;
+  });
+}
+
+function joinWithinObservationCap(text: string, sibNote: string): string {
+  if (!sibNote) return text;
+  const maxBytes = 32_768;
+  const noteBytes = Buffer.byteLength(sibNote);
+  if (Buffer.byteLength(text) + noteBytes <= maxBytes) {
+    return `${text}${sibNote}`;
+  }
+  const lines = text.split('\n');
+  // Preserve header (line 0) and any trailing non-node footer (e.g. "Tree incomplete ...").
+  const tailLines: string[] = [];
+  while (lines.length > 1 && !/^\s*([-+~]\s*)?\[@/.test(lines[lines.length - 1]!)) {
+    tailLines.unshift(lines.pop()!);
+  }
+  const suffix = `${tailLines.length > 0 ? `\n${tailLines.join('\n')}` : ''}${sibNote}`;
+  const budget = Math.max(0, maxBytes - Buffer.byteLength(suffix) - 8);
+  while (lines.length > 1 && Buffer.byteLength(lines.join('\n')) > budget) {
+    lines.pop();
+  }
+  return `${lines.join('\n')}\n…${suffix}`;
+}
+
 function attachBareWindowScreenshot(
   rt: EngineRuntime,
   app: AppInfo,
@@ -242,13 +292,21 @@ function attachBareWindowScreenshot(
       recordRead(rt.reads, () => String(++rt.readSeq), app, 'window', tree, (s) => rt.scrubber.scrub(s));
     if (!isBareWindowTree(tree) || rt.scrubber.isScreenshotPaused()) {
       const recorded = fallbackRecord();
-      return { text: prefix ? `${prefix}\n${recorded.text}` : recorded.text, details: recorded.details } satisfies ToolResult;
+      const sibNote = yield* otherVisibleWindowsNote(rt, app, tree.windowId, meta, allowed);
+      return {
+        text: joinWithinObservationCap(prefix ? `${prefix}\n${recorded.text}` : recorded.text, sibNote),
+        details: recorded.details,
+      } satisfies ToolResult;
     }
     const shotMeta: CallMeta = { ...meta, ...(tree.windowId !== undefined ? { windowId: tree.windowId } : {}) };
     const shotRes = yield* Effect.result(useDriver(rt, (d) => d.screenshot(app.id, shotMeta), allowed));
     if (shotRes._tag !== 'Success' || rt.scrubber.isScreenshotPaused()) {
       const recorded = fallbackRecord();
-      return { text: prefix ? `${prefix}\n${recorded.text}` : recorded.text, details: recorded.details } satisfies ToolResult;
+      const sibNote = yield* otherVisibleWindowsNote(rt, app, tree.windowId, meta, allowed);
+      return {
+        text: joinWithinObservationCap(prefix ? `${prefix}\n${recorded.text}` : recorded.text, sibNote),
+        details: recorded.details,
+      } satisfies ToolResult;
     }
     const shot = shotRes.success;
     const baseTree = shot.tree ?? tree;
@@ -270,12 +328,19 @@ function attachBareWindowScreenshot(
       calibratedTree,
       (s) => rt.scrubber.scrub(s),
     );
+    const sibNote = yield* otherVisibleWindowsNote(rt, app, calibratedTree.windowId, meta, allowed);
     if (rt.scrubber.isScreenshotPaused()) {
-      return { text: prefix ? `${prefix}\n${observed.text}` : observed.text, details: observed.details } satisfies ToolResult;
+      return {
+        text: joinWithinObservationCap(prefix ? `${prefix}\n${observed.text}` : observed.text, sibNote),
+        details: observed.details,
+      } satisfies ToolResult;
     }
     const heading = `Screenshot of ${app.name}, ${shot.width}×${shot.height}.`;
     return {
-      text: prefix ? `${prefix}\n${heading}\n${observed.text}` : `${heading}\n${observed.text}`,
+      text: joinWithinObservationCap(
+        prefix ? `${prefix}\n${heading}\n${observed.text}` : `${heading}\n${observed.text}`,
+        sibNote,
+      ),
       details: observed.details,
       images: [{ data: shot.data, mimeType: shot.mimeType }],
     } satisfies ToolResult;
@@ -501,10 +566,15 @@ function runSteps(
       ...(paused || failure || readback === 'full' ? { disableDiffing: true } : {}),
     };
     const after = yield* Effect.result(readTree(rt, app, 'window', afterMeta, allowed));
+    const afterWid =
+      after._tag === 'Success'
+        ? (latestWindowReadForApp(rt.reads, app.id, attemptedWindow)?.windowId ?? attemptedWindow)
+        : attemptedWindow;
+    const sibNote = yield* otherVisibleWindowsNote(rt, app, afterWid, meta, allowed);
     const nowText =
       after._tag === 'Success'
-        ? after.success.text
-        : `(could not read ${app.name} again: ${after.failure instanceof Revoked ? 'computer use was withdrawn' : after.failure.message})`;
+        ? joinWithinObservationCap(after.success.text, sibNote)
+        : `(could not read ${app.name} again: ${after.failure instanceof Revoked ? 'computer use was withdrawn' : after.failure.message})${sibNote}`;
     if (done === 0 && failure) {
       return { text: `${renderBlock('failed', { message: failure })}\n${nowText}`, isError: true };
     }
@@ -816,9 +886,16 @@ export function createComputerEngine(
             ? recordRead(rt.reads, () => String(++rt.readSeq), app, 'window', shot.tree, (s) => rt.scrubber.scrub(s))
             : undefined;
           if (rt.scrubber.isScreenshotPaused()) return yield* fail('sensitive-screen', { app: app.name });
+          const sibNote = yield* otherVisibleWindowsNote(
+            rt,
+            app,
+            shot.tree?.windowId ?? meta.windowId,
+            meta,
+            allowed,
+          );
           const heading = `Screenshot of ${app.name}, ${shot.width}×${shot.height}.`;
           return {
-            text: observed ? `${heading}\n${observed.text}` : heading,
+            text: joinWithinObservationCap(observed ? `${heading}\n${observed.text}` : heading, sibNote),
             ...(observed ? { details: observed.details } : {}),
             images: [{ data: shot.data, mimeType: shot.mimeType }],
           } satisfies ToolResult;
@@ -925,7 +1002,11 @@ export function createComputerEngine(
           const recorded = recordRead(rt.reads, () => String(++rt.readSeq), app, surface, tree, (s) =>
             rt.scrubber.scrub(s),
           );
-          return { text: recorded.text, details: recorded.details } satisfies ToolResult;
+          const sibNote =
+            surface === 'window'
+              ? yield* otherVisibleWindowsNote(rt, app, tree.windowId, meta, allowed)
+              : '';
+          return { text: joinWithinObservationCap(recorded.text, sibNote), details: recorded.details } satisfies ToolResult;
         }
 
         if (p.action === 'wait') {

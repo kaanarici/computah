@@ -214,7 +214,24 @@ pub fn blit_rgb_overlay(
 
 /// Grab exactly `xid`'s own pixels while holding the X11 connection; call `encode_capture` afterward
 /// outside the X11 lock so concurrent AT-SPI2 / window queries never block on PNG encoding.
+/// Retries once after a brief 40 ms settle if the window was mid-reposition during the grab, while
+/// still failing closed with `WindowMoved` if it keeps moving or unmaps.
 pub(super) fn grab_x11_pixels(
+    conn: &mut XConn,
+    xid: u64,
+    pid: u32,
+    verified_xvfb: bool,
+) -> Result<GrabbedX11Pixels, DriverError> {
+    match grab_x11_pixels_once(conn, xid, pid, verified_xvfb) {
+        Err(err) if err.refusal == Some(RefusalCode::WindowMoved) => {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            grab_x11_pixels_once(conn, xid, pid, verified_xvfb)
+        }
+        other => other,
+    }
+}
+
+fn grab_x11_pixels_once(
     conn: &mut XConn,
     xid: u64,
     pid: u32,

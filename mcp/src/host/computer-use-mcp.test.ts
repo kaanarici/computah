@@ -2187,3 +2187,79 @@ test('code-mode prelude supports point-target type/press, scroll options object,
     await cu.close();
   }
 });
+
+test('sibling visible windows are surfaced on read/screenshot and type({ref}, text) + press({keys}) work cleanly', async () => {
+  const seenActions: Array<Record<string, unknown>> = [];
+  const driver = Layer.succeed(Driver, {
+    kind: 'memory',
+    apps: () => Effect.succeed([{ id: 'org.example.ledger', name: 'Ledger', signer: '', running: true }]),
+    windows: () =>
+      Effect.succeed([
+        { id: 10, title: 'Main Ledger', bounds: { x: 0, y: 0, width: 900, height: 700 }, focused: true, minimized: false },
+        { id: 22, title: 'Save changes?', bounds: { x: 200, y: 200, width: 320, height: 180 }, focused: false, minimized: false },
+        { id: 23, title: '', bounds: { x: 0, y: 0, width: 500, height: 500 }, focused: false, minimized: false },
+        { id: 24, title: 'Minimized', bounds: { x: 0, y: 0, width: 300, height: 200 }, focused: false, minimized: true },
+        { id: 25, title: 'Other Space', bounds: { x: 0, y: 0, width: 300, height: 200 }, focused: false, minimized: false, offSpace: true },
+      ]),
+    permissions: () => Effect.succeed({ accessibility: 'granted', screen: 'granted' }),
+    open: () => Effect.void,
+    read: () =>
+      Effect.succeed({
+        title: 'Main Ledger',
+        windowId: 10,
+        bounds: { x: 0, y: 0, width: 900, height: 700 },
+        traversalComplete: true,
+        nodes: [
+          { id: '1', role: 'AXWindow', label: 'Main Ledger', depth: 0, verbs: ['click'] },
+          { id: '2', role: 'AXTextField', label: 'Name Box', depth: 1, flags: ['settable'], verbs: ['click', 'type', 'press'] },
+        ],
+      }),
+    screenshot: () =>
+      Effect.succeed({
+        data: 'iVBORw0KGgo=',
+        mimeType: 'image/jpeg',
+        width: 900,
+        height: 700,
+        tree: {
+          title: 'Main Ledger',
+          windowId: 10,
+          bounds: { x: 0, y: 0, width: 900, height: 700 },
+          imageWidth: 900,
+          imageHeight: 700,
+          scaleX: 1,
+          scaleY: 1,
+          traversalComplete: true,
+          nodes: [
+            { id: '1', role: 'AXWindow', label: 'Main Ledger', depth: 0, verbs: ['click'] },
+            { id: '2', role: 'AXTextField', label: 'Name Box', depth: 1, flags: ['settable'], verbs: ['click', 'type', 'press'] },
+          ],
+        },
+      }),
+    act: (_app, step) => {
+      seenActions.push(step as unknown as Record<string, unknown>);
+      return Effect.succeed({ effect: 'unverifiable', summary: 'ok' });
+    },
+  });
+
+  const cu = await createComputah({ driver });
+  try {
+    const res = await cu.eval(`
+      const l = computer.getApp("Ledger");
+      const r = await l.read();
+      const s = await l.screenshot();
+      await l.type({ ref: "@1:e2" }, "E1\\n");
+      await l.press({ keys: ["Meta", "z"] });
+      return r + "\\n---\\n" + s;
+    `);
+    assert.equal(res.ok, true, res.text);
+    assert.match(res.text, /Other visible windows in Ledger: id=22 “Save changes\?”/);
+    assert.doesNotMatch(res.text, /Minimized|Other Space|id=23/);
+    assert.equal(seenActions[0]?.verb, 'type');
+    assert.equal(seenActions[0]?.node, '2');
+    assert.equal(seenActions[0]?.value, 'E1\n');
+    assert.equal(seenActions[1]?.verb, 'press');
+    assert.equal(seenActions[1]?.value, 'Meta+z');
+  } finally {
+    await cu.close();
+  }
+});

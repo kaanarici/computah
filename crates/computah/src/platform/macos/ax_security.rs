@@ -621,18 +621,31 @@ fn check_live_point_target_once(
                 is_same_pid_foreground_target(pid, expected_window_id, Some((pid, wid)), &above, &sheets)
             });
             if !overlay_ok {
-                let off_space_hint = if resolved_wid.is_none() {
-                    " (window may be on an inactive macOS Space or off-screen; call setFrame({ displayId }) to move it onto an active display)"
-                } else {
-                    ""
-                };
-                return Err(ActionEffect::refused(
-                    RefusalCode::CoveredTarget,
-                    format!(
-                        "live pointer hit-test resolved window {resolved_wid:?}, not leased window {expected_window_id}{off_space_hint}"
+                let detail = match resolved_wid {
+                    None => format!(
+                        "live pointer hit-test resolved window None, not leased window {expected_window_id} \
+                         (window may be covered by a dialog or on an inactive macOS Space; call listWindows() or \
+                         setFrame({{ displayId }}))"
                     ),
-                )
-                .into());
+                    Some(other_wid) => {
+                        let title = find_ax_window(pid, other_wid)
+                            .and_then(|w| copy_ax_raw(w.as_ptr(), "AXTitle").ok().flatten())
+                            .and_then(|v| cf_string_to_rust(v.as_ptr()))
+                            .map(|t| t.trim().to_string())
+                            .filter(|t| !t.is_empty());
+                        match title {
+                            Some(t) => format!(
+                                "live pointer hit-test resolved same-app window {other_wid} “{t}”, not leased \
+                                 window {expected_window_id} (pass {{ windowId: {other_wid} }} to inspect or close it)"
+                            ),
+                            None => format!(
+                                "live pointer hit-test resolved same-app window {other_wid}, not leased window \
+                                 {expected_window_id} (pass {{ windowId: {other_wid} }} to inspect or close it)"
+                            ),
+                        }
+                    }
+                };
+                return Err(ActionEffect::refused(RefusalCode::CoveredTarget, detail).into());
             }
         }
     }
