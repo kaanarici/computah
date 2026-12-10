@@ -1,4 +1,4 @@
-//! Tests for clean-room security policy and portable Windows 11 / Linux cross-OS planners.
+//! Tests for security policy and portable Windows 11 / Linux cross-OS planners.
 
 use computah::platform::planner::{
     LinuxCaptureMethod, LinuxDispatchPlan, LinuxDisplayBackend, LinuxEnvSnapshot, LinuxSurfaceIdentity,
@@ -7,8 +7,9 @@ use computah::platform::planner::{
     plan_windows_action, plan_windows_capture,
 };
 use computah::policy::{
-    blocked_app_reason, is_password_node, is_sensitive_field_label, normalize_key_chord, plain_label,
-    refused_key_chord, refused_key_chord_in_mode,
+    PlatformOs, blocked_app_reason, is_clipboard_key_chord_for_platform, is_password_node, is_sensitive_field_label,
+    normalize_key_chord, plain_label, refused_key_chord, refused_key_chord_for_platform,
+    refused_key_chord_in_mode_for_platform,
 };
 use computah::{ActionKind, ActionTarget, DeliveryMode, ElementTarget, MouseButton, Rect, RefusalCode};
 
@@ -16,7 +17,16 @@ use computah::{ActionKind, ActionTarget, DeliveryMode, ElementTarget, MouseButto
 fn policy_blocks_sensitive_apps_chords_and_strips_bidi_spoofing() {
     // Safety floor: computah itself, password managers, and OS auth/lock prompts stay hard-blocked.
     assert!(blocked_app_reason("computah").is_some());
+    assert!(blocked_app_reason("computah-driver").is_some());
     assert!(blocked_app_reason("com.1password.1password").is_some());
+    assert!(blocked_app_reason("com.keepersecurity.keeper").is_some());
+    assert!(blocked_app_reason("com.siber.roboform").is_some());
+    assert!(blocked_app_reason("com.hicknhacksoftware.macpass").is_some());
+    assert!(blocked_app_reason("enpass").is_some());
+    assert!(blocked_app_reason("kwalletmanager6").is_some());
+    assert!(blocked_app_reason("org.kde.kwalletmanager").is_some());
+    assert!(blocked_app_reason("polkit-mate-authentication-agent-1").is_some());
+    assert!(blocked_app_reason("lxpolkit").is_some());
     assert!(blocked_app_reason("com.apple.SecurityAgent").is_some());
     assert!(blocked_app_reason("com.apple.keychainaccess").is_some());
     // Normal apps (including System Settings, browsers, editors, terminals) are NOT hard-blocked.
@@ -33,11 +43,28 @@ fn policy_blocks_sensitive_apps_chords_and_strips_bidi_spoofing() {
     assert!(refused_key_chord("Super_L+q").is_none());
     assert!(refused_key_chord("Alt+F4").is_none());
     assert!(refused_key_chord("Super_L+k").is_none());
-    assert!(refused_key_chord("Super_L+l").is_none());
     assert!(refused_key_chord("Super_L+backspace").is_none());
+    // Per-OS chord tables: macOS keeps cmd+l for browser address bars; Windows/Linux block win+l/super+l/alt+tab.
+    assert!(refused_key_chord_for_platform("cmd+l", PlatformOs::MacOs).is_none());
+    assert!(refused_key_chord_for_platform("cmd+tab", PlatformOs::MacOs).is_some());
+    assert!(refused_key_chord_for_platform("win+l", PlatformOs::Windows).is_some());
+    assert!(refused_key_chord_for_platform("alt+tab", PlatformOs::Windows).is_some());
+    assert!(refused_key_chord_for_platform("ctrl+shift+escape", PlatformOs::Windows).is_some());
+    assert!(refused_key_chord_for_platform("win+r", PlatformOs::Windows).is_some());
+    assert!(refused_key_chord_for_platform("win+d", PlatformOs::Windows).is_some());
+    assert!(refused_key_chord_for_platform("win+x", PlatformOs::Windows).is_some());
+    assert!(!is_clipboard_key_chord_for_platform("win+x", false));
+    assert!(refused_key_chord_for_platform("super+l", PlatformOs::Linux).is_some());
+    assert!(refused_key_chord_for_platform("alt+tab", PlatformOs::Linux).is_some());
+    assert!(refused_key_chord_for_platform("ctrl+alt+backspace", PlatformOs::Linux).is_some());
+    assert!(refused_key_chord_for_platform("ctrl+alt+l", PlatformOs::Linux).is_some());
     // Clipboard chords are refused in background mode, allowed in explicit foreground mode.
-    assert!(refused_key_chord_in_mode("Command+V", DeliveryMode::Background).is_some());
-    assert!(refused_key_chord_in_mode("Command+V", DeliveryMode::Foreground).is_none());
+    assert!(refused_key_chord_in_mode_for_platform("Command+V", DeliveryMode::Background, PlatformOs::MacOs).is_some());
+    assert!(refused_key_chord_in_mode_for_platform("Command+V", DeliveryMode::Foreground, PlatformOs::MacOs).is_none());
+    assert!(refused_key_chord_in_mode_for_platform("Ctrl+V", DeliveryMode::Background, PlatformOs::Windows).is_some());
+    assert!(refused_key_chord_in_mode_for_platform("Ctrl+V", DeliveryMode::Foreground, PlatformOs::Windows).is_none());
+    assert!(refused_key_chord_in_mode_for_platform("Ctrl+C", DeliveryMode::Background, PlatformOs::MacOs).is_none());
+    assert!(refused_key_chord_in_mode_for_platform("Ctrl+C", DeliveryMode::Background, PlatformOs::Linux).is_some());
 
     // BiDi RLO/LRO spoofing chars stripped cleanly.
     let spoofed = "Save \u{202E}txt.exe\u{202C}\u{200B}  Draft";
@@ -48,6 +75,12 @@ fn policy_blocks_sensitive_apps_chords_and_strips_bidi_spoofing() {
     assert!(!is_password_node("AXTextField", false));
     assert!(is_sensitive_field_label("One-Time Code"));
     assert!(is_sensitive_field_label("Credit Card Number"));
+    assert!(is_sensitive_field_label("Passwort"));
+    assert!(is_sensitive_field_label("Mot de passe"));
+    assert!(is_sensitive_field_label("Contraseña"));
+    assert!(is_sensitive_field_label("Seed phrase"));
+    // Cyrillic 'а' homoglyph in "Pаssword"
+    assert!(is_sensitive_field_label("P\u{0430}ssword"));
     assert!(!is_sensitive_field_label("Search query"));
     assert!(!is_sensitive_field_label("Submit"));
 }

@@ -1,15 +1,11 @@
-export type WirePermissionState = 'granted' | 'denied' | 'not_determined' | 'unknown' | 'unsupported';
-export type ControlPlaceKind = 'local' | 'remote';
-export type ForegroundControl = {
+import type { Json } from '../../contracts/json.ts';
+
+export type ForegroundState = {
   readonly active: boolean;
   readonly targetApp?: string;
   readonly bundleId?: string;
-  readonly place?: string;
-  readonly placeKind?: ControlPlaceKind;
-  readonly conversation?: number;
   readonly action?: string;
 };
-import type { Json } from '../../contracts/json.ts';
 
 /** Exact NDJSON stdio RPC methods spoken by the `computah` helper. */
 export const HELPER_METHODS = [
@@ -22,7 +18,6 @@ export const HELPER_METHODS = [
   'start',
   'stop',
   'keepalive',
-  'update_permissions',
   'observe',
   'act',
   'preview',
@@ -33,9 +28,6 @@ export const HELPER_METHODS = [
 ] as const;
 
 export type HelperMethod = (typeof HELPER_METHODS)[number];
-
-export type PlaceKind = ControlPlaceKind;
-export type ForegroundState = ForegroundControl;
 
 export type WindowId = number | string;
 
@@ -48,13 +40,6 @@ export function readWindowId(value: Json | undefined): WindowId | undefined {
 }
 
 export type Permission = 'granted' | 'missing' | 'not-checked' | 'unsupported';
-
-export function toWirePermission(value: Permission | WirePermissionState): WirePermissionState {
-  if (value === 'granted') return 'granted';
-  if (value === 'missing' || value === 'denied') return 'denied';
-  if (value === 'unsupported') return 'unsupported';
-  return 'unknown';
-}
 
 type EvidenceKind =
   | 'value_readback'
@@ -355,24 +340,6 @@ export type HelperRequest = {
   readonly params?: { readonly [key: string]: Json };
 };
 
-type HelperSelfTestPermissions = {
-  readonly accessibility_trusted?: boolean;
-  readonly screen_recording_trusted?: boolean;
-  readonly input_monitoring_trusted?: boolean;
-  readonly screen_locked?: boolean;
-  readonly secure_input_active?: boolean;
-  readonly responsible_self?: boolean;
-};
-
-type HelperSelfTestReply = {
-  readonly ok: true;
-  readonly protocol_version: number;
-  readonly platform?: 'macos' | 'windows' | 'linux';
-  readonly capabilities?: JsonObject;
-  readonly permissions?: HelperSelfTestPermissions;
-  readonly elapsed_ms?: number;
-};
-
 export type HelperPushEventKind = 'foreground_ended' | 'lease_stopped' | 'shutdown_ack';
 
 export type HelperPushEvent = {
@@ -388,11 +355,6 @@ const VALID_PUSH_EVENTS: ReadonlySet<string> = new Set<HelperPushEventKind>([
   'lease_stopped',
   'shutdown_ack',
 ]);
-
-function parseHelperPlatform(raw: Json | undefined): 'macos' | 'windows' | 'linux' | undefined {
-  if (raw === 'macos' || raw === 'windows' || raw === 'linux') return raw;
-  return undefined;
-}
 
 export function parseHelperPushEvent(raw: Json | undefined): HelperPushEvent | undefined {
   const obj = asJsonObject(raw);
@@ -410,50 +372,5 @@ export function parseHelperPushEvent(raw: Json | undefined): HelperPushEvent | u
     ...(leaseId !== undefined ? { lease_id: leaseId } : {}),
     ...(foregroundId !== undefined ? { foreground_id: foregroundId } : {}),
     ...(reason !== undefined ? { reason } : {}),
-  };
-}
-
-export function parseHelperSelfTest(stdout: string): HelperSelfTestReply | undefined {
-  let parsed: Json;
-  try {
-    // SAFETY: JSON.parse returns valid JSON matching `Json`; structure is validated right below.
-    parsed = JSON.parse(stdout.trim()) as Json;
-  } catch {
-    return undefined;
-  }
-  const obj = asJsonObject(parsed);
-  if (!obj || obj.ok !== true) return undefined;
-  if (typeof obj.protocol_version !== 'number' || !Number.isInteger(obj.protocol_version) || obj.protocol_version < 1) {
-    return undefined;
-  }
-  const platform = parseHelperPlatform(obj.platform);
-  const capabilities = asJsonObject(obj.capabilities);
-  const rawPerms = asJsonObject(obj.permissions);
-  const permissions: HelperSelfTestPermissions | undefined = rawPerms
-    ? {
-        ...(typeof rawPerms.accessibility_trusted === 'boolean'
-          ? { accessibility_trusted: rawPerms.accessibility_trusted }
-          : {}),
-        ...(typeof rawPerms.screen_recording_trusted === 'boolean'
-          ? { screen_recording_trusted: rawPerms.screen_recording_trusted }
-          : {}),
-        ...(typeof rawPerms.input_monitoring_trusted === 'boolean'
-          ? { input_monitoring_trusted: rawPerms.input_monitoring_trusted }
-          : {}),
-        ...(typeof rawPerms.screen_locked === 'boolean' ? { screen_locked: rawPerms.screen_locked } : {}),
-        ...(typeof rawPerms.secure_input_active === 'boolean'
-          ? { secure_input_active: rawPerms.secure_input_active }
-          : {}),
-        ...(typeof rawPerms.responsible_self === 'boolean' ? { responsible_self: rawPerms.responsible_self } : {}),
-      }
-    : undefined;
-  const elapsedMs = typeof obj.elapsed_ms === 'number' && Number.isFinite(obj.elapsed_ms) ? obj.elapsed_ms : undefined;
-  return {
-    ok: true,
-    protocol_version: obj.protocol_version,
-    ...(platform !== undefined ? { platform } : {}),
-    ...(capabilities !== undefined ? { capabilities } : {}),
-    ...(permissions !== undefined ? { permissions } : {}),
-    ...(elapsedMs !== undefined ? { elapsed_ms: elapsedMs } : {}),
   };
 }

@@ -20,6 +20,7 @@ type CliArgs = {
   readonly transport: 'stdio' | 'http';
   readonly allowedApps?: readonly string[];
   readonly deniedApps?: readonly string[];
+  readonly allowHostApp?: boolean;
   readonly scrubCards?: boolean;
   readonly helperPath?: string;
   readonly helperArgs?: readonly string[];
@@ -58,8 +59,8 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
   const apps: string[] = [];
   const denied: string[] = [];
   let hasAppFlag = false;
-  let hasDenyFlag = false;
   let allApps = false;
+  let allowHostApp = process.env.COMPUTAH_ALLOW_HOST_APP === '1';
   let scrubCards = process.env.COMPUTAH_SCRUB_CARDS === '1';
   let helperPath: string | undefined = process.env.COMPUTAH_BIN?.trim() || undefined;
   let helperArgs: string[] | undefined;
@@ -124,8 +125,9 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
     } else if (arg === '--deny-app') {
       const val = argv[++i];
       if (!val || !val.trim()) throw new Error('--deny-app requires a non-empty app name or bundle ID');
-      hasDenyFlag = true;
       denied.push(val.trim());
+    } else if (arg === '--allow-host-app') {
+      allowHostApp = true;
     } else if (arg === '--scrub-cards') {
       scrubCards = true;
     } else if (arg === '--all-apps') {
@@ -162,23 +164,24 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
     } else if (arg === '--help' || arg === '-h') {
       process.stderr.write(
         [
-          'Usage: computah [mcp|doctor|eval <code>|install <client>|uninstall <client>] [options]',
+          'Usage: computah-driver [mcp|doctor|eval <code>|install <client>|uninstall <client>] [options]',
           '',
           'Options:',
           '  --app <name|bundleId>   Allow a specific app (repeatable)',
-          '  --deny-app <name|id>    Deny a specific app (repeatable)',
-          '  --all-apps              Allow all non-blocked apps',
+          '  --deny-app <name|id>    Deny a specific app (repeatable; unions with COMPUTAH_DENY_APPS)',
+          '  --all-apps              Allow all non-blocked apps (still auto-denies own host app)',
+          '  --allow-host-app        Opt out of auto-denying the agent host / launching terminal',
           '  --scrub-cards           Redact Luhn payment card numbers and pause screenshots',
           '  --transport stdio|http  MCP transport (default: stdio)',
           '  --port <1..65535>       Loopback port for --http (127.0.0.1 only; pair with tailscale serve or ssh -L)',
           '  --token-file <path>     Read Bearer token for --http from a file instead of generating a random one',
           '  --helper <path>         Path to native computah binary',
-          '  --helper-ssh <u@host>   Drive a remote Linux/VM host over SSH stdio (`ssh -T -o BatchMode=yes`)',
+          '  --helper-ssh <u@host>   Drive a remote Linux/VM host over SSH stdio (`ssh -T -o BatchMode=yes --`)',
           '  --remote-bin <path>     Remote computah binary path for --helper-ssh (default: computah)',
           '  --doctor, doctor        Check binary, permissions, displays, and live read',
           '  eval <code> | -f <file> Run a one-shot QuickJS script against the `computer` API',
           '  install <client>        Print MCP config (claude, claude-desktop, codex, cursor, opencode, antigravity); --apply to write',
-          '  uninstall <client>      Remove computah MCP config from a client',
+          '  uninstall <client>      Remove computah-driver MCP config from a client',
           '  --json                  Machine-readable JSON output for doctor/eval',
           '  --print-manifest        Print deterministic MCP manifest JSON',
         ].join('\n') + '\n',
@@ -197,14 +200,17 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
 
   if (helperSsh) {
     helperPath = 'ssh';
-    helperArgs = ['-T', '-o', 'BatchMode=yes', helperSsh, remoteBin];
+    helperArgs = ['-T', '-o', 'BatchMode=yes', '--', helperSsh, remoteBin];
   }
   const allowedApps = allApps ? undefined : hasAppFlag ? apps : parseAppListEnv('COMPUTAH_ALLOWED_APPS');
-  const deniedApps = hasDenyFlag ? denied : parseAppListEnv('COMPUTAH_DENY_APPS');
+  const envDenied = parseAppListEnv('COMPUTAH_DENY_APPS') ?? [];
+  const mergedDenied = [...new Set([...envDenied, ...denied])];
+  const deniedApps = mergedDenied.length > 0 ? mergedDenied : undefined;
   return {
     transport,
     ...(allowedApps !== undefined ? { allowedApps } : {}),
     ...(deniedApps !== undefined ? { deniedApps } : {}),
+    ...(allowHostApp ? { allowHostApp: true } : {}),
     ...(scrubCards ? { scrubCards: true } : {}),
     ...(helperPath !== undefined ? { helperPath } : {}),
     ...(helperArgs !== undefined ? { helperArgs } : {}),
@@ -226,7 +232,7 @@ function formatDoctorHuman(report: Record<string, unknown>, missing: readonly st
   const ok = report.ok === true;
   const mark = (pass: boolean) => (pass ? 'PASS' : 'FAIL');
   const lines: string[] = [
-    `computah doctor (${String(report.platform)}/${String(report.arch)}, Node ${String(report.node)})`,
+    `computah-driver doctor (${String(report.platform)}/${String(report.arch)}, Node ${String(report.node)})`,
     `[${mark(Boolean(report.helperBinary))}] Native driver: ${report.helperBinary ?? 'not found'}`,
   ];
   if (report.platform === 'darwin' && report.helperBinary) {
@@ -234,8 +240,8 @@ function formatDoctorHuman(report: Record<string, unknown>, missing: readonly st
     lines.push(
       `[INFO] macOS TCC attribution: ${
         disclaimed
-          ? 'helper .app bundle (--disclaim active; permissions stay attached across updates)'
-          : 'parent terminal / host app (use a signed Computah.app bundle for persistent standalone permissions)'
+          ? 'helper .app bundle (--disclaim active)'
+          : 'parent terminal / host app (macOS attributes Accessibility & Screen Recording to the launching terminal or IDE)'
       }`,
     );
   }
@@ -336,6 +342,7 @@ async function main() {
     const installOpts = {
       ...(args.allowedApps ? { allowedApps: args.allowedApps } : {}),
       ...(args.deniedApps ? { deniedApps: args.deniedApps } : {}),
+      ...(args.allowHostApp ? { allowHostApp: true } : {}),
       ...(args.scrubCards ? { scrubCards: true } : {}),
     };
     const out = args.applyInstall
@@ -361,6 +368,7 @@ async function main() {
     const server = await createComputerMcpServer({
       ...(args.allowedApps !== undefined ? { allowedApps: args.allowedApps } : {}),
       ...(args.deniedApps !== undefined ? { deniedApps: args.deniedApps } : {}),
+      ...(args.allowHostApp ? { allowHostApp: true } : {}),
       ...(args.scrubCards ? { scrubCards: true } : {}),
       ...(args.helperPath !== undefined ? { helperPath: args.helperPath } : {}),
       ...(args.helperArgs !== undefined ? { helperArgs: args.helperArgs } : {}),
@@ -382,6 +390,7 @@ async function main() {
   const server = await createComputerMcpServer({
     ...(args.allowedApps !== undefined ? { allowedApps: args.allowedApps } : {}),
     ...(args.deniedApps !== undefined ? { deniedApps: args.deniedApps } : {}),
+    ...(args.allowHostApp ? { allowHostApp: true } : {}),
     ...(args.scrubCards ? { scrubCards: true } : {}),
     ...(args.helperPath !== undefined ? { helperPath: args.helperPath } : {}),
     ...(args.helperArgs !== undefined ? { helperArgs: args.helperArgs } : {}),
@@ -393,19 +402,19 @@ async function main() {
     stop();
     void server.close().catch(() => {
       process.exitCode = 1;
-      process.stderr.write('computah mcp: shutdown failed\n');
+      process.stderr.write('computah-driver mcp: shutdown failed\n');
     });
   };
   const onStdoutError = (err: NodeJS.ErrnoException) => {
     if (err.code !== 'EPIPE' && err.code !== 'ERR_STREAM_DESTROYED') {
       process.exitCode = 1;
-      process.stderr.write('computah mcp: stdout failed\n');
+      process.stderr.write('computah-driver mcp: stdout failed\n');
     }
     close();
   };
   const onUnhandledRejection = () => {
     process.exitCode = 1;
-    process.stderr.write('computah mcp: unexpected rejection, shutting down\n');
+    process.stderr.write('computah-driver mcp: unexpected rejection, shutting down\n');
     close();
   };
   process.stdout.on('error', onStdoutError);
@@ -427,7 +436,7 @@ async function main() {
         : args.allowedApps.length === 0
           ? 'none (empty allowlist)'
           : args.allowedApps.join(', ');
-    process.stderr.write(`computah mcp ready (scope: ${scopeLabel})\n`);
+    process.stderr.write(`computah-driver mcp ready (scope: ${scopeLabel}, host-deny: ${server.hostDenySource})\n`);
     if (args.transport === 'stdio') {
       await server.serveStdio({ signal: abort.signal });
       return;
@@ -443,7 +452,10 @@ async function main() {
             ...(args.httpPort !== undefined ? { port: args.httpPort } : {}),
             ...(httpToken !== undefined ? { token: httpToken } : {}),
           });
-          process.stdout.write(`${JSON.stringify({ url: served.url, token: served.token })}\n`);
+          const announcement = args.tokenFile
+            ? { url: served.url, tokenSource: 'file' }
+            : { url: served.url, token: served.token };
+          process.stdout.write(`${JSON.stringify(announcement)}\n`);
           yield* Effect.callback<void>((resume) => {
             if (abort.signal.aborted) return resume(Effect.void);
             abort.signal.addEventListener('abort', () => resume(Effect.void), { once: true });
@@ -475,7 +487,7 @@ function isMainEntrypoint(): boolean {
 
 if (isMainEntrypoint()) {
   main().catch((err) => {
-    process.stderr.write(`computah mcp error: ${err instanceof Error ? err.message : String(err)}\n`);
+    process.stderr.write(`computah-driver error: ${err instanceof Error ? err.message : String(err)}\n`);
     process.exitCode = 1;
   });
 }

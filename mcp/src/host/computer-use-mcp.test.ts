@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, mkdirSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,9 +10,9 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { Effect, Layer } from 'effect';
-import { handle } from '../domain/agent-mcp.ts';
+import { MAX_PREVIEW_STREAMS, PreviewHttpError, handle } from '../domain/agent-mcp.ts';
 import { Driver, DriverError, type AppInfo, type Shot, type Step, type Tree } from '../features/computer-use/driver.ts';
-import { HelperSupervisor } from '../features/computer-use/supervisor.ts';
+import { HelperSupervisor, resolveInstalledHelperPathSync } from '../features/computer-use/supervisor.ts';
 import { findInstalledLinuxApp, findInstalledWindowsApp } from '../features/computer-use/installed.ts';
 import { createComputah } from '../index.ts';
 import { parseCliArgs } from './computer-use-mcp-cli.ts';
@@ -46,7 +46,14 @@ function makeFakeDriver(opts: {
         return opts.tree;
       }),
     act: (app, step) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
+        const targetNode = opts.tree.nodes.find((n) => n.id === step.node);
+        if (targetNode?.secure) {
+          return yield* Effect.fail(new DriverError({ code: 'password_field', message: 'Password field refused by native driver.' }));
+        }
+        if (step.verb === 'press' && step.value === 'ctrl+cmd+q') {
+          return yield* Effect.fail(new DriverError({ code: 'blocked_key_chord', message: 'System lock chord refused by native driver.' }));
+        }
         opts.onAct?.(app, step.verb, step.node ?? '');
         return { effect: 'confirmed' as const, evidence: { kind: 'value_readback' as const, detail: 'fixture' } };
       }),
@@ -77,7 +84,7 @@ test('matchesAllowedApp enforces exact cross-OS app scoping and never matches Wa
 });
 
 test('parseCliArgs parses repeatable --app, --transport, --helper, --print-manifest, --doctor, and COMPUTAH_ALLOWED_APPS', () => {
-  const envKeys = ['COMPUTAH_ALLOWED_APPS', 'COMPUTAH_DENIED_APPS', 'COMPUTAH_HELPER_BIN', 'COMPUTAH_SCRUB_CARDS'];
+  const envKeys = ['COMPUTAH_ALLOWED_APPS', 'COMPUTAH_DENY_APPS', 'COMPUTAH_ALLOW_HOST_APP', 'COMPUTAH_BIN', 'COMPUTAH_SCRUB_CARDS'];
   const saved = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
   for (const k of envKeys) delete process.env[k];
   try {
@@ -1225,7 +1232,7 @@ test('parseCliArgs handles eval, uninstall, --deny-app, --scrub-cards, and creat
   assert.equal(remoteArgs.httpPort, 4318);
   assert.equal(remoteArgs.tokenFile, '/tmp/tok');
   assert.equal(remoteArgs.helperPath, 'ssh');
-  assert.deepEqual(remoteArgs.helperArgs, ['-T', '-o', 'BatchMode=yes', 'user@box', '/opt/computah']);
+  assert.deepEqual(remoteArgs.helperArgs, ['-T', '-o', 'BatchMode=yes', '--', 'user@box', '/opt/computah']);
 
   const cu = await createComputah({
     driver: makeFakeDriver({
@@ -1520,8 +1527,8 @@ test('install client preserves repeatable --deny-app, --scrub-cards, and avoids 
       nodePath: fakeCellarNode,
     });
     const jsonStart = rendered.indexOf('{');
-    const parsed = JSON.parse(rendered.slice(jsonStart)) as { computah: { command: string; args: string[] } };
-    assert.deepEqual(parsed.computah.args, [
+    const parsed = JSON.parse(rendered.slice(jsonStart)) as { 'computah-driver': { command: string; args: string[] } };
+    assert.deepEqual(parsed['computah-driver'].args, [
       '/tmp/computah-cli.js',
       '--app',
       'Calculator',
@@ -1531,7 +1538,7 @@ test('install client preserves repeatable --deny-app, --scrub-cards, and avoids 
       'Mail',
       '--scrub-cards',
     ]);
-    assert.equal(parsed.computah.command, fakeStableNode);
+    assert.equal(parsed['computah-driver'].command, fakeStableNode);
 
     const claudeOut = renderInstallInstructions('claude', {
       entryPath: '/tmp/computah-cli.js',
@@ -1552,9 +1559,9 @@ test('install client preserves repeatable --deny-app, --scrub-cards, and avoids 
       nodePath: fakeCellarNode,
     });
     const cursorCfg = JSON.parse(readFileSync(join(home, '.cursor', 'mcp.json'), 'utf8')) as {
-      mcpServers: { computah: { command: string; args: string[] } };
+      mcpServers: { 'computah-driver': { command: string; args: string[] } };
     };
-    assert.deepEqual(cursorCfg.mcpServers.computah.args, [
+    assert.deepEqual(cursorCfg.mcpServers['computah-driver'].args, [
       '/tmp/computah-cli.js',
       '--app',
       'Calculator',
@@ -1564,7 +1571,7 @@ test('install client preserves repeatable --deny-app, --scrub-cards, and avoids 
       'Mail',
       '--scrub-cards',
     ]);
-    assert.equal(cursorCfg.mcpServers.computah.command, fakeStableNode);
+    assert.equal(cursorCfg.mcpServers['computah-driver'].command, fakeStableNode);
 
     applyInstallConfig('codex', {
       homeDir: home,
@@ -1615,4 +1622,196 @@ test('resolvePortableNodePath normalizes Homebrew Cellar paths without breaking 
     '/opt/homebrew/Cellar/node/26.13.0_2/bin/node',
   );
   assert.equal(resolvePortableNodePath('/usr/bin/node', () => true), '/usr/bin/node');
+  // nvm / fnm / volta / asdf / mise normalization avoids version-pinned paths
+  assert.equal(resolvePortableNodePath('/Users/alice/.nvm/versions/node/v24.18.0/bin/node', () => false), 'node');
+  assert.equal(
+    resolvePortableNodePath(
+      '/Users/alice/.nvm/versions/node/v24.18.0/bin/node',
+      (p) => p === '/Users/alice/.nvm/current/bin/node',
+    ),
+    '/Users/alice/.nvm/current/bin/node',
+  );
+  assert.equal(
+    resolvePortableNodePath(
+      '/Users/alice/.volta/tools/image/node/24.1.0/bin/node',
+      (p) => p === '/Users/alice/.volta/bin/node',
+    ),
+    '/Users/alice/.volta/bin/node',
+  );
+});
+
+test('resolveInstalledHelperPathSync never selects a Node CLI symlink named computah', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'computah-symlink-test-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const jsCli = join(dir, 'cli.js');
+  writeFileSync(jsCli, '#!/usr/bin/env node\nconsole.log("not native");\n', 'utf8');
+  const binDir = join(dir, 'bin');
+  mkdirSync(binDir, { recursive: true });
+  const shim = join(binDir, 'computah');
+  symlinkSync(jsCli, shim);
+
+  const realNative = join(dir, 'repo', 'target', 'release', 'computah');
+  mkdirSync(join(dir, 'repo', 'target', 'release'), { recursive: true });
+  writeFileSync(realNative, Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x00, 0x00]));
+
+  const resolved = resolveInstalledHelperPathSync({
+    homeDir: join(dir, 'home'),
+    execPath: join(dir, 'node'),
+    scriptPath: shim,
+    repoRoot: join(dir, 'repo'),
+    platform: 'darwin',
+  });
+  assert.equal(resolved, realNative);
+});
+
+test('parseCliArgs unions --deny-app with COMPUTAH_DENY_APPS and supports --allow-host-app', () => {
+  const prevDeny = process.env.COMPUTAH_DENY_APPS;
+  const prevAllow = process.env.COMPUTAH_ALLOW_HOST_APP;
+  try {
+    process.env.COMPUTAH_DENY_APPS = 'Safari,Mail';
+    delete process.env.COMPUTAH_ALLOW_HOST_APP;
+    const parsed = parseCliArgs(['--deny-app', 'Notes', '--deny-app', 'Safari']);
+    assert.deepEqual(parsed.deniedApps, ['Safari', 'Mail', 'Notes']);
+    assert.equal(parsed.allowHostApp, undefined);
+
+    const optOut = parseCliArgs(['--allow-host-app']);
+    assert.equal(optOut.allowHostApp, true);
+  } finally {
+    if (prevDeny === undefined) delete process.env.COMPUTAH_DENY_APPS;
+    else process.env.COMPUTAH_DENY_APPS = prevDeny;
+    if (prevAllow === undefined) delete process.env.COMPUTAH_ALLOW_HOST_APP;
+    else process.env.COMPUTAH_ALLOW_HOST_APP = prevAllow;
+  }
+});
+
+test('install codex handles comments, quoted headers, sub-tables, .bak backups, and opencode JSONC', (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'computah-toml-jsonc-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  mkdirSync(join(home, '.codex'), { recursive: true });
+  const codexPath = join(home, '.codex', 'config.toml');
+  writeFileSync(
+    codexPath,
+    [
+      '[mcp_servers.other]',
+      'command = "other"',
+      '',
+      '[mcp_servers."computah-driver"] # existing comment',
+      'command = "old-node"',
+      '[mcp_servers."computah-driver".env]',
+      'FOO = "bar"',
+      '',
+    ].join('\n'),
+  );
+  applyInstallConfig('codex', { homeDir: home, entryPath: '/opt/cli.js', nodePath: '/usr/bin/node' });
+  const afterInstall = readFileSync(codexPath, 'utf8');
+  assert.ok(existsSync(`${codexPath}.bak`), 'backup file should be created before overwrite');
+  assert.equal((afterInstall.match(/\[mcp_servers\.(?:"computah-driver"|computah-driver)\]/g) ?? []).length, 1);
+  assert.doesNotMatch(afterInstall, /old-node/);
+  assert.doesNotMatch(afterInstall, /FOO = "bar"/);
+  assert.match(afterInstall, /\[mcp_servers\.other\]/);
+
+  applyUninstallConfig('codex', { homeDir: home });
+  const afterUninstall = readFileSync(codexPath, 'utf8');
+  assert.doesNotMatch(afterUninstall, /computah-driver/);
+  assert.match(afterUninstall, /\[mcp_servers\.other\]/);
+
+  mkdirSync(join(home, '.config', 'opencode'), { recursive: true });
+  const opencodePath = join(home, '.config', 'opencode', 'opencode.json');
+  writeFileSync(
+    opencodePath,
+    `{\n  // user comment\n  "mcp": {\n    "keep": { "type": "local", /* inline */ },\n  },\n}\n`,
+  );
+  applyInstallConfig('opencode', { homeDir: home, entryPath: '/opt/cli.js', nodePath: '/usr/bin/node' });
+  const opencodeCfg = JSON.parse(readFileSync(opencodePath, 'utf8')) as { mcp: Record<string, unknown> };
+  assert.ok('keep' in opencodeCfg.mcp);
+  assert.ok('computah-driver' in opencodeCfg.mcp);
+});
+
+test('MCP HTTP enforces Origin validation, returns 403 for denied preview, and caps concurrent preview streams', async (t) => {
+  const server = await createComputerMcpServer({ allowedApps: [], allowHostApp: true });
+  t.after(() => server.close());
+
+  let releaseFrames!: () => void;
+  const hold = new Promise<void>((r) => {
+    releaseFrames = r;
+  });
+
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { url, token } = yield* server.serveHttp({
+          previewFrame: async (req) => {
+            if (req.app === 'DeniedApp') throw new PreviewHttpError(403, 'denied');
+            if (!req.ifChangedHash) {
+              return { dataUrl: 'data:image/jpeg;base64,/9j/4AAQ', frameHash: 'h1' };
+            }
+            await hold;
+            return { unchanged: true, frameHash: 'h1' };
+          },
+        });
+        const base = url.replace(/\/mcp$/, '');
+
+        // 1. Cross-origin request is rejected with 403
+        const evilRes = yield* Effect.promise(() =>
+          fetch(url, {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${token}`,
+              origin: 'https://evil.example',
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+          }),
+        );
+        assert.equal(evilRes.status, 403);
+
+        // 2. Loopback Origin succeeds
+        const localRes = yield* Effect.promise(() =>
+          fetch(url, {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${token}`,
+              origin: 'http://127.0.0.1:5173',
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' }),
+          }),
+        );
+        assert.equal(localRes.status, 200);
+
+        // 3. Denied app preview returns 403 JSON (never 200 with 0 bytes)
+        const deniedPrev = yield* Effect.promise(() =>
+          fetch(`${base}/preview/stream?app=DeniedApp`, {
+            headers: { authorization: `Bearer ${token}` },
+          }),
+        );
+        assert.equal(deniedPrev.status, 403);
+
+        // 4. Exceeding MAX_PREVIEW_STREAMS returns 429
+        const controllers: AbortController[] = [];
+        try {
+          for (let i = 0; i < MAX_PREVIEW_STREAMS; i++) {
+            const ac = new AbortController();
+            controllers.push(ac);
+            const res = yield* Effect.promise(() =>
+              fetch(`${base}/preview/stream?app=AllowedApp`, {
+                headers: { authorization: `Bearer ${token}` },
+                signal: ac.signal,
+              }),
+            );
+            assert.equal(res.status, 200);
+          }
+          const overflow = yield* Effect.promise(() =>
+            fetch(`${base}/preview/stream?app=AllowedApp`, {
+              headers: { authorization: `Bearer ${token}` },
+            }),
+          );
+          assert.equal(overflow.status, 429);
+        } finally {
+          releaseFrames();
+          for (const ac of controllers) ac.abort();
+        }
+      }),
+    ),
+  );
 });

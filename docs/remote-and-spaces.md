@@ -17,28 +17,34 @@ await app.setFrame({ displayId: external.id, width: 1200, height: 800 });
 await app.setFrame({ displayId: external.id, x: 40, y: 40, width: 1200, height: 800 });
 ```
 
-On macOS, `listWindows()` distinguishes truly `(minimized)` windows from `(off-space)` windows living on another Space, and multiple parallel `computah` agents tag their synthetic events with a shared marker so sibling agents never interrupt each other or steal user focus.
+On macOS, `listWindows()` returns structured objects including `minimized` and `offSpace` flags (distinguishing minimized windows from windows on another Space), and multiple parallel `computah` agents tag their synthetic events with a shared marker so sibling agents never interrupt each other or steal user focus.
 
 ## Driving Remote Machines & VMs
 
 ### 1. Remote Linux VM / Headless Box over SSH (Zero Daemon)
 
-Because `computah` speaks bounded NDJSON over stdio, you can drive any Linux box or VM directly over SSH:
+Because `computah` speaks bounded NDJSON over stdio, you can drive any Linux box or VM over SSH. Plain `ssh -T` shells do not inherit the desktop session's `DISPLAY` or session D-Bus (`DBUS_SESSION_BUS_ADDRESS` / `AT_SPI_BUS_ADDRESS`), so pass them via `env` in `--remote-bin`:
 
 ```bash
-node mcp/dist/host/computer-use-mcp-cli.js --helper-ssh user@my-linux-vm --remote-bin /usr/local/bin/computah
+node mcp/dist/host/computer-use-mcp-cli.js \
+  --helper-ssh user@my-linux-vm \
+  --remote-bin 'env DISPLAY=:0 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus /usr/local/bin/computah'
 ```
+
+*(Adjust `:0` and UID `1000` to match the target X11/Xvfb display and user session.)*
 
 ### 2. Remote Interactive macOS / Windows Machine (Tailscale Serve or SSH Port Forward)
 
 macOS GUI sessions (WindowServer/TCC) and Windows interactive desktops (`Winsta0\Default`) require running inside the logged-in user's graphical session rather than a plain SSH subshell.
 
-Start `computah` in strictly loopback HTTP MCP mode inside the target machine's GUI session:
+Start `computah-driver` in strictly loopback HTTP MCP mode inside the target machine's GUI session:
 
 ```bash
-# On the remote Mac or Windows PC (binds 127.0.0.1 only, Bearer-authenticated):
+# On the remote Mac or Windows PC (binds 127.0.0.1 only, Bearer-authenticated + Origin-checked):
 node mcp/dist/host/computer-use-mcp-cli.js --http --port 4318 --token-file ~/.computah-token
 ```
+
+*(When `--token-file` is passed, the secret token is never echoed back to stdout.)*
 
 Then expose it privately to your own devices with **Tailscale Serve** (automatic WireGuard + TLS + Tailnet ACLs) or an SSH tunnel:
 
@@ -60,8 +66,9 @@ curl -H "Authorization: Bearer $(cat ~/.computah-token)" \
 ```
 
 - **Zero idle CPU:** no frames are captured unless a client is actively connected. Disconnecting halts polling immediately.
+- **Bounded concurrency:** capped at 4 concurrent preview streams per server (extra streams receive `429 Too Many Requests`), with 2 s app-resolution caching.
 - **Frame-hash deduplication:** the native `preview` RPC returns a 64-bit FNV-1a `frame_hash` and accepts `if_changed_hash`, returning `unchanged: true` with 0 image bytes and adaptive backoff when the screen is static.
-- **Same safety boundary:** strictly `127.0.0.1` + Bearer auth, enforces `--app`/`--deny-app` allowlists, and refuses capture when locked or revoked.
+- **Same safety boundary:** strictly `127.0.0.1`, Bearer auth, loopback `Origin` check (`403` on cross-origin requests), returns `403` JSON for denied/paused apps, and refuses capture when locked or revoked.
 
 ## Isolated Agent Desktops Today
 

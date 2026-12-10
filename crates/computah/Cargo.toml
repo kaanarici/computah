@@ -3,6 +3,7 @@ name = "computah"
 version = "0.1.0"
 description = "The native computer use driver. Fast. Cross-platform. Built in Rust."
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 

@@ -577,8 +577,9 @@ const { computer } = (function (__tools) {
         open(opts) {
           return callTool("computer", mergeOpts({ action: "open", app: appId }, opts));
         },
-        listWindows(opts) {
-          return callTool("computer", mergeOpts({ action: "windows", app: appId }, opts));
+        async listWindows(opts) {
+          const res = await __computerStructured(mergeOpts({ action: "windows", app: appId }, opts));
+          return Array.isArray(res && res.details && res.details.windows) ? res.details.windows : [];
         },
         read(surfaceOrOpts, extraOpts) {
           return callTool("computer", buildReadArgs(appId, surfaceOrOpts, extraOpts));
@@ -682,8 +683,9 @@ const { computer } = (function (__tools) {
         const res = await __computerStructured({ action: "remove_display", displayId: id });
         return Boolean(res && res.details && res.details.removed);
       },
-      listApps() {
-        return callTool("computer", { action: "apps" });
+      async listApps() {
+        const res = await __computerStructured({ action: "apps" });
+        return Array.isArray(res && res.details && res.details.apps) ? res.details.apps : [];
       },
       getApp(appId) {
         return makeAppHandle(appId);
@@ -691,8 +693,9 @@ const { computer } = (function (__tools) {
       open(appId, opts) {
         return callTool("computer", mergeOpts({ action: "open", app: appId }, opts));
       },
-      listWindows(appId, opts) {
-        return callTool("computer", mergeOpts({ action: "windows", app: appId }, opts));
+      async listWindows(appId, opts) {
+        const res = await __computerStructured(mergeOpts({ action: "windows", app: appId }, opts));
+        return Array.isArray(res && res.details && res.details.windows) ? res.details.windows : [];
       },
       read(appId, surfaceOrOpts, extraOpts) {
         return callTool("computer", buildReadArgs(appId, surfaceOrOpts, extraOpts));

@@ -172,47 +172,6 @@ impl NdjsonServer {
         }
     }
 
-    /// Run a bounded NDJSON read/write loop until EOF or `shutdown` (generic writer for tests).
-    pub fn run_stdio<R: BufRead, W: Write>(&self, mut reader: R, mut writer: W) -> io::Result<()> {
-        let result = (|| -> io::Result<()> {
-            loop {
-                match read_bounded_line(&mut reader, MAX_NDJSON_LINE_BYTES)? {
-                    BoundedLine::Eof => break,
-                    BoundedLine::TooLong => {
-                        let line = encode_protocol_error_line(&format!(
-                            "NDJSON line exceeds {MAX_NDJSON_LINE_BYTES}-byte limit"
-                        ));
-                        write_encoded_line(&mut writer, &line)?;
-                    }
-                    BoundedLine::InvalidUtf8 => {
-                        let line = encode_protocol_error_line("NDJSON line is not valid UTF-8");
-                        write_encoded_line(&mut writer, &line)?;
-                    }
-                    BoundedLine::Line(line) => {
-                        if line.trim().is_empty() {
-                            continue;
-                        }
-                        let (encoded, should_exit) = match parse_envelope(&line) {
-                            Ok(env) => self.dispatch_guarded(env),
-                            Err(msg) => (encode_protocol_error_line(&msg), false),
-                        };
-                        write_encoded_line(&mut writer, &encoded)?;
-                        for ev in self.engine.drain_events() {
-                            let ev_line = encode_event_line(&ev);
-                            write_encoded_line(&mut writer, &ev_line)?;
-                        }
-                        if should_exit {
-                            break;
-                        }
-                    }
-                }
-            }
-            Ok(())
-        })();
-        let cleanup = catch_driver_panic(|| self.engine.shutdown_all()).map_err(|err| io::Error::other(err.message));
-        result.and(cleanup)
-    }
-
     fn dispatch_guarded(&self, env: CommandEnvelope) -> (Vec<u8>, bool) {
         let is_act = canonical_command_name(&env.method) == "act";
         match catch_driver_panic(|| self.dispatch_request_to_bytes(&env.request_id, &env.method, env.params)) {
@@ -402,13 +361,25 @@ impl NdjsonServer {
             Ok(None)
         })();
 
-        // Revoke fences before waiting for native unwind, and do not acknowledge cleanup until the
-        // worker stopped. Wake a worker parked behind a full data lane without waiting for stdout.
-        let stop = control.request_stop(StopReason::InputFinished);
+        // On clean stdin EOF (no signal, idle timeout, writer failure, or explicit `shutdown`),
+        // drain already-queued data-plane jobs before tearing down the engine so piped requests
+        // (`echo '...' | computah`) never race EOF against queued work. On explicit shutdown or
+        // external stop, revoke fences immediately without waiting behind a blocked stdout pipe.
         drop(data_tx);
-        output.wake();
-        let cleanup = catch_driver_panic(|| server.engine.shutdown_all());
-        let worker_result = worker_handle.and_then(|handle| worker_done.join(handle, WORKER_JOIN_TIMEOUT, "worker"));
+        let clean_eof = matches!(&input_result, Ok(None)) && !control.shutting_down.load(Ordering::Acquire);
+        let (stop, cleanup, worker_result) = if clean_eof {
+            let worker_result = worker_handle.and_then(|handle| worker_done.join(handle, WORKER_JOIN_TIMEOUT, "worker"));
+            let stop = control.request_stop(StopReason::InputFinished);
+            output.wake();
+            let cleanup = catch_driver_panic(|| server.engine.shutdown_all());
+            (stop, cleanup, worker_result)
+        } else {
+            let stop = control.request_stop(StopReason::InputFinished);
+            output.wake();
+            let cleanup = catch_driver_panic(|| server.engine.shutdown_all());
+            let worker_result = worker_handle.and_then(|handle| worker_done.join(handle, WORKER_JOIN_TIMEOUT, "worker"));
+            (stop, cleanup, worker_result)
+        };
         match &input_result {
             Ok(Some(id)) => {
                 let reply = match (&cleanup, &worker_result) {
@@ -493,17 +464,23 @@ impl NdjsonServer {
         wait_for_signal: Option<Box<dyn FnOnce() + Send>>,
     ) -> io::Result<()> {
         use std::collections::HashSet;
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
         use std::os::unix::net::{UnixListener, UnixStream};
 
-        if socket_path.exists() {
+        if let Ok(meta) = std::fs::symlink_metadata(socket_path) {
+            if !meta.file_type().is_socket() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("refusing to remove non-socket path {}", socket_path.display()),
+                ));
+            }
             if UnixStream::connect(socket_path).is_ok() {
                 return Err(io::Error::new(
                     io::ErrorKind::AddrInUse,
                     format!("computah daemon already listening at {}", socket_path.display()),
                 ));
             }
-            drop(std::fs::remove_file(socket_path));
+            std::fs::remove_file(socket_path)?;
         }
         let listener = UnixListener::bind(socket_path)?;
         drop(std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600)));
@@ -537,6 +514,10 @@ impl NdjsonServer {
         while !stop_flag.load(Ordering::Acquire) {
             match listener.accept() {
                 Ok((stream, _)) => {
+                    if !verify_peer_uid(&stream) {
+                        drop(stream);
+                        continue;
+                    }
                     drop(stream.set_nonblocking(false));
                     server.engine.touch_activity();
                     active_clients.fetch_add(1, Ordering::AcqRel);
@@ -577,7 +558,75 @@ impl NdjsonServer {
                             }
                         }));
 
+                        // Dedicated per-client data-plane worker so control-plane commands (`stop`,
+                        // `end_foreground`, `health`, `status`, `keepalive`, `shutdown`) never queue
+                        // behind a slow `act` or `observe`.
+                        let (data_tx, data_rx) = mpsc::sync_channel::<CommandEnvelope>(MAX_QUEUED_DATA_JOBS);
+                        let worker_srv = Arc::clone(&srv);
+                        let worker_leases = Arc::clone(&owned_leases);
+                        let worker_writer = Arc::clone(&write_lock);
+                        let worker_stop = Arc::clone(&daemon_stop);
+                        let worker_handle =
+                            thread::Builder::new().name("computah-sock-worker".into()).spawn(move || {
+                                while let Ok(env) = data_rx.recv() {
+                                    if worker_stop.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    let method = canonical_command_name(&env.method);
+                                    if matches!(
+                                        method,
+                                        "observe" | "act" | "preview" | "foreground" | "windows"
+                                    ) && let Some(req_lid) = env.params.get("lease_id").and_then(Value::as_str)
+                                        && !worker_leases.lock().ok().is_some_and(|g| g.contains(req_lid))
+                                    {
+                                        let frame = encode_err_frame(
+                                            &env.request_id,
+                                            ProtocolError {
+                                                code: "lease_not_owned".to_string(),
+                                                message: format!(
+                                                    "lease \"{req_lid}\" does not belong to this daemon connection"
+                                                ),
+                                                refusal: Some(crate::receipt::RefusalCode::LeaseRevoked),
+                                            },
+                                        );
+                                        if worker_writer
+                                            .lock()
+                                            .ok()
+                                            .is_none_or(|mut w| write_encoded_line(&mut *w, &frame).is_err())
+                                        {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    let track_start = method == "start";
+                                    let (frame, poisoned) = worker_srv.dispatch_guarded(env);
+                                    if track_start
+                                        && let Ok(parsed) = serde_json::from_slice::<Value>(&frame)
+                                        && parsed.get("ok").and_then(Value::as_bool) == Some(true)
+                                        && let Some(lid) = parsed
+                                            .get("result")
+                                            .and_then(|r| r.get("lease_id"))
+                                            .and_then(Value::as_str)
+                                        && let Ok(mut g) = worker_leases.lock()
+                                    {
+                                        g.insert(lid.to_string());
+                                    }
+                                    if worker_writer
+                                        .lock()
+                                        .ok()
+                                        .is_none_or(|mut w| write_encoded_line(&mut *w, &frame).is_err())
+                                    {
+                                        break;
+                                    }
+                                    if poisoned {
+                                        worker_stop.store(true, Ordering::Release);
+                                        break;
+                                    }
+                                }
+                            });
+
                         let mut reader = BufReader::new(stream);
+                        let mut shutdown_req_id: Option<String> = None;
                         loop {
                             if daemon_stop.load(Ordering::Acquire) {
                                 break;
@@ -628,18 +677,29 @@ impl NdjsonServer {
                             if method == "shutdown" {
                                 release_owned_leases(&srv.engine, &owned_leases);
                                 release_owned_displays(&srv.engine, &owned_displays);
-                                let frame = encode_ok_line(&env.request_id, &ShutdownResponse { ok: true, shutdown: true });
-                                if let Ok(mut w) = write_lock.lock() {
-                                    drop(write_encoded_line(&mut *w, &frame));
-                                }
+                                shutdown_req_id = Some(env.request_id);
                                 break;
                             }
-                            // Enforce per-connection resource isolation on shared Unix socket daemons:
-                            // a client may only operate on leases and virtual displays it owns.
-                            if matches!(
-                                method,
-                                "observe" | "act" | "preview" | "keepalive" | "stop" | "foreground" | "end_foreground" | "windows"
-                            ) && let Some(req_lid) = env.params.get("lease_id").and_then(Value::as_str)
+                            if is_data_plane_method(method) {
+                                if let Err(err) = data_tx.try_send(env) {
+                                    let (env, message) = match err {
+                                        mpsc::TrySendError::Full(e) => (e, "data-plane worker queue full"),
+                                        mpsc::TrySendError::Disconnected(e) => (e, "data-plane worker channel closed"),
+                                    };
+                                    let frame = encode_err_line(&env.request_id, DriverError::new(message));
+                                    if write_lock
+                                        .lock()
+                                        .ok()
+                                        .is_none_or(|mut w| write_encoded_line(&mut *w, &frame).is_err())
+                                    {
+                                        break;
+                                    }
+                                }
+                                continue;
+                            }
+                            // Control-plane path executes immediately on the reader thread.
+                            if matches!(method, "keepalive" | "stop" | "end_foreground")
+                                && let Some(req_lid) = env.params.get("lease_id").and_then(Value::as_str)
                                 && !owned_leases.lock().ok().is_some_and(|g| g.contains(req_lid))
                             {
                                 let frame = encode_err_frame(
@@ -676,7 +736,6 @@ impl NdjsonServer {
                                 }
                                 continue;
                             }
-                            let track_start = method == "start";
                             let track_create_display = method == "create_display";
                             let track_stop_id = (method == "stop")
                                 .then(|| env.params.get("lease_id").and_then(Value::as_str).map(str::to_string))
@@ -690,18 +749,7 @@ impl NdjsonServer {
                                 })
                                 .flatten();
                             let (frame, poisoned) = srv.dispatch_guarded(env);
-                            if track_start
-                                && let Ok(parsed) = serde_json::from_slice::<Value>(&frame)
-                                && parsed.get("ok").and_then(Value::as_bool) == Some(true)
-                                && let Some(lid) = parsed
-                                    .get("result")
-                                    .and_then(|r| r.get("lease_id"))
-                                    .and_then(Value::as_str)
-                            {
-                                if let Ok(mut g) = owned_leases.lock() {
-                                    g.insert(lid.to_string());
-                                }
-                            } else if let Some(lid) = track_stop_id
+                            if let Some(lid) = track_stop_id
                                 && let Ok(mut g) = owned_leases.lock()
                             {
                                 g.remove(&lid);
@@ -714,10 +762,9 @@ impl NdjsonServer {
                                     .and_then(|d| d.get("display_id"))
                                     .and_then(Value::as_u64)
                                     .and_then(|id| u32::try_from(id).ok())
+                                && let Ok(mut g) = owned_displays.lock()
                             {
-                                if let Ok(mut g) = owned_displays.lock() {
-                                    g.insert(did);
-                                }
+                                g.insert(did);
                             } else if let Some(did) = track_remove_display
                                 && let Ok(mut g) = owned_displays.lock()
                             {
@@ -732,6 +779,16 @@ impl NdjsonServer {
                             }
                         }
 
+                        drop(data_tx);
+                        if let Ok(handle) = worker_handle {
+                            drop(handle.join());
+                        }
+                        if let Some(req_id) = shutdown_req_id {
+                            let frame = encode_ok_line(&req_id, &ShutdownResponse { ok: true, shutdown: true });
+                            if let Ok(mut w) = write_lock.lock() {
+                                drop(write_encoded_line(&mut *w, &frame));
+                            }
+                        }
                         srv.engine.remove_event_sink(sink_id);
                         release_owned_leases(&srv.engine, &owned_leases);
                         release_owned_displays(&srv.engine, &owned_displays);
@@ -761,6 +818,42 @@ impl NdjsonServer {
 
         drop(catch_driver_panic(|| server.engine.shutdown_all()));
         Ok(())
+    }
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn verify_peer_uid(stream: &std::os::unix::net::UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `getuid()` is always safe and side-effect-free.
+    let my_uid = unsafe { libc::getuid() };
+    #[cfg(target_os = "macos")]
+    {
+        let mut euid: libc::uid_t = 0;
+        let mut egid: libc::gid_t = 0;
+        // SAFETY: `stream` is a valid connected Unix domain socket fd and output pointers are valid.
+        unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) == 0 && euid == my_uid }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: `stream` is a valid connected Unix socket fd and `cred`/`len` match `SO_PEERCRED`.
+        unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&raw mut cred).cast(),
+                &mut len,
+            ) == 0
+                && cred.uid == my_uid
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (stream, my_uid);
+        true
     }
 }
 
@@ -1764,19 +1857,20 @@ mod tests {
     }
 
     #[test]
-    fn serial_stdio_recovers_from_dispatch_panic() -> Result<(), String> {
+    fn live_stdio_recovers_from_dispatch_panic_and_drains_on_eof() -> Result<(), String> {
         let driver = Arc::new(BlockingActionDriver::new());
         driver.panic_in_apps.store(true, Ordering::Release);
         let input = br#"{"request_id":"panic","method":"apps"}
 {"request_id":"ok","method":"apps"}
 "#;
-        let mut output = Vec::new();
+        let (tx, output) = mpsc::channel();
         NdjsonServer::new(ComputerEngine::with_memory_journal(driver))
-            .run_stdio(&input[..], &mut output)
+            .with_idle_exit_secs(0)
+            .run_stdio_live(&input[..], ChannelLineWriter::new(tx))
             .map_err(|err| err.to_string())?;
-        let lines = output
-            .split_inclusive(|&c| c == b'\n')
-            .map(serde_json::from_slice::<Value>)
+        let lines: Vec<Value> = output
+            .try_iter()
+            .map(|l| serde_json::from_str::<Value>(&l))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|err| err.to_string())?;
         assert_eq!(lines.len(), 2);
@@ -2259,6 +2353,117 @@ mod tests {
         drop(sibling);
         daemon_thread.join().map_err(|_| "daemon panicked".to_string())?.map_err(|e| e.to_string())?;
         assert!(!sock_path.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_daemon_refuses_to_remove_regular_file() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("computah-nonsock-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let regular_file = dir.join("precious.txt");
+        std::fs::write(&regular_file, b"keep me").map_err(|e| e.to_string())?;
+
+        let driver = Arc::new(BlockingActionDriver::new());
+        let server = NdjsonServer::new(ComputerEngine::with_memory_journal(driver)).with_idle_exit_secs(1);
+        let err = server.run_unix_socket_daemon(&regular_file, None).err().ok_or("expected AlreadyExists error")?;
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&regular_file).map_err(|e| e.to_string())?, "keep me");
+
+        drop(std::fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[test]
+    fn piped_stdin_eof_drains_queued_data_jobs_reliably() -> Result<(), String> {
+        for _ in 0..20 {
+            let driver = Arc::new(BlockingActionDriver::new());
+            let (tx, output) = mpsc::channel();
+            let input = br#"{"request_id":"a","method":"apps"}
+{"request_id":"b","method":"apps"}
+"#;
+            NdjsonServer::new(ComputerEngine::with_memory_journal(driver))
+                .with_idle_exit_secs(0)
+                .run_stdio_live(&input[..], ChannelLineWriter::new(tx))
+                .map_err(|e| e.to_string())?;
+            let lines: Vec<Value> = output
+                .try_iter()
+                .map(|l| serde_json::from_str::<Value>(&l))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            assert_eq!(lines.len(), 2);
+            assert_eq!(lines[0]["request_id"], "a");
+            assert_eq!(lines[0]["ok"], true);
+            assert_eq!(lines[1]["request_id"], "b");
+            assert_eq!(lines[1]["ok"], true);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_daemon_control_lane_runs_during_blocked_data_job() -> Result<(), String> {
+        use std::os::unix::net::UnixStream;
+        use std::sync::mpsc;
+
+        let (entered, blocked) = mpsc::channel();
+        let (unblock, gate) = mpsc::channel();
+        let gate = Mutex::new(gate);
+        let driver = BlockingActionDriver {
+            apps_probe: Some(Box::new(move || {
+                let _sent = entered.send(());
+                if let Ok(g) = gate.lock() {
+                    let _released = g.recv_timeout(Duration::from_secs(5));
+                }
+            })),
+            ..BlockingActionDriver::new()
+        };
+        let sock_path = std::env::temp_dir().join(format!("computah-ctrl-lane-{}.sock", std::process::id()));
+        drop(std::fs::remove_file(&sock_path));
+        let daemon_sock = sock_path.clone();
+        let daemon_thread = thread::spawn(move || {
+            NdjsonServer::new(ComputerEngine::with_memory_journal(Arc::new(driver)))
+                .with_idle_exit_secs(1)
+                .run_unix_socket_daemon(&daemon_sock, None)
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut client = loop {
+            if let Ok(s) = UnixStream::connect(&sock_path) {
+                break s;
+            }
+            if Instant::now() >= deadline {
+                return Err("socket daemon failed to bind".to_string());
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        client.set_read_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
+        let mut reader = BufReader::new(client.try_clone().map_err(|e| e.to_string())?);
+
+        // Send blocking data-plane call (`apps`), wait until it enters the driver, then send `health`.
+        writeln!(client, r#"{{"request_id":"slow-apps","method":"apps","params":{{}}}}"#).map_err(|e| e.to_string())?;
+        client.flush().map_err(|e| e.to_string())?;
+        blocked.recv_timeout(Duration::from_secs(2)).map_err(|e| e.to_string())?;
+
+        writeln!(client, r#"{{"request_id":"fast-health","method":"health","params":{{}}}}"#).map_err(|e| e.to_string())?;
+        client.flush().map_err(|e| e.to_string())?;
+
+        // `health` must arrive BEFORE we unblock `apps`!
+        let mut line = String::new();
+        reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        let first: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+        assert_eq!(first["request_id"], "fast-health");
+        assert_eq!(first["ok"], true);
+
+        unblock.send(()).map_err(|e| e.to_string())?;
+        line.clear();
+        reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        let second: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+        assert_eq!(second["request_id"], "slow-apps");
+        assert_eq!(second["ok"], true);
+
+        drop(reader);
+        drop(client);
+        daemon_thread.join().map_err(|_| "daemon panicked".to_string())?.map_err(|e| e.to_string())?;
         Ok(())
     }
 }

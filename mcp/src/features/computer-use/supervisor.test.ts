@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Json } from '../../contracts/json.ts';
-import { parseHelperPushEvent, parseHelperSelfTest, toWirePermission, validateActionReceipt } from './protocol.ts';
+import { parseHelperPushEvent, validateActionReceipt } from './protocol.ts';
 import {
   buildActionKind,
   HEARTBEAT_CHECK_MS,
@@ -30,7 +30,6 @@ import {
   resolveHelperBinaryCandidates,
   resolveInstalledHelperPathSync,
   snapshotWindowCenter,
-  stageHelperBundle,
   type TimerDriver,
   type TimerHandle,
 } from './supervisor.ts';
@@ -204,39 +203,12 @@ rl.on('line', (line) => {
 });
 `;
 
-test('canonical NDJSON schema: structured errors, async push events, --self-test snake_case, boolean permissions, and packaged binary discovery', async (t) => {
-  // 1. --self-test snake_case parser + boolean permission mapping.
-  const selfTest = parseHelperSelfTest(
-    JSON.stringify({
-      ok: true,
-      platform: 'macos',
-      protocol_version: 1,
-      capabilities: { background_ax: true, preview: true },
-      permissions: {
-        accessibility_trusted: true,
-        screen_recording_trusted: false,
-        input_monitoring_trusted: false,
-        screen_locked: false,
-        secure_input_active: false,
-        responsible_self: true,
-      },
-      elapsed_ms: 14,
-    }),
-  );
-  assert.ok(selfTest);
-  assert.equal(selfTest.protocol_version, 1);
-  assert.equal(selfTest.platform, 'macos');
-  assert.equal(selfTest.permissions?.accessibility_trusted, true);
-  assert.equal(selfTest.permissions?.screen_recording_trusted, false);
-  assert.equal(selfTest.elapsed_ms, 14);
-  assert.equal(parseHelperSelfTest('{"ok":false,"protocol_version":1}'), undefined);
-
+test('canonical NDJSON schema: structured errors, async push events, boolean permissions, and packaged binary discovery', async (t) => {
+  // 1. Boolean permission mapping.
   const perms = parseHelperPermissions({
     permissions: { accessibility_trusted: true, screen_recording_trusted: false },
   });
   assert.deepEqual(perms, { accessibility: 'granted', screen: 'missing' });
-  assert.equal(toWirePermission(perms.accessibility), 'granted');
-  assert.equal(toWirePermission(perms.screen), 'denied');
 
   // 2. Push event parser.
   assert.deepEqual(
@@ -285,13 +257,11 @@ test('canonical NDJSON schema: structured errors, async push events, --self-test
   // 4. Live NDJSON helper: structured error, legacy string error, and async push events clear foreground/leases!
   const helperScript = writeHelperScript(dir, 'helper.cjs', STANDARD_HELPER_JS);
   const clock = makeFakeClock();
-  const fgEvents: { active: boolean; targetApp?: string }[] = [];
   const pushEvents: string[] = [];
   const sup = new HelperSupervisor({
     command: process.execPath,
     args: [helperScript],
     timers: clock.driver,
-    onForegroundChange: (st) => fgEvents.push({ active: st.active, targetApp: st.targetApp }),
     onHelperEvent: (ev) => pushEvents.push(ev.event),
   });
   t.after(() => sup.close());
@@ -317,13 +287,11 @@ test('canonical NDJSON schema: structured errors, async push events, --self-test
     targetApp: 'Calculator',
     bundleId: 'com.apple.calculator',
     sessionKey: 's1',
-    runId: 'run-1',
   });
   await sup.beginForeground({
     targetApp: 'Calculator',
     bundleId: 'com.apple.calculator',
     sessionKey: 's1',
-    runId: 'run-1',
   });
   assert.equal(sup.foregroundState?.active, true);
 
@@ -334,7 +302,6 @@ test('canonical NDJSON schema: structured errors, async push events, --self-test
     query: 'emit_push_fg_end',
   });
   assert.equal(sup.foregroundState, null);
-  assert.equal(fgEvents.at(-1)?.active, false);
   assert.ok(pushEvents.includes('foreground_ended'));
 
   // Trigger async `lease_stopped` push event from helper -> immediately drops lease!
@@ -473,153 +440,6 @@ test('O(n) chunked Buffer NDJSON framing handles multi-MiB frames and split mult
   assert.ok(reply.data.endsWith('🎉'));
 });
 
-test(
-  'stageHelperBundle verifies codesign + Team ID BEFORE xattr, guards with exclusive lock, swaps symlink atomically, and surfaces rollback errors',
-  { skip: process.platform === 'win32' },
-  async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'computah-stage-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const sourceBundle = join(dir, 'src.app');
-  mkdirSync(join(sourceBundle, 'Contents', 'MacOS'), { recursive: true });
-  writeFileSync(join(sourceBundle, 'Contents', 'MacOS', 'computah'), '#!/bin/sh\n');
-  const targetPath = join(dir, 'runtime', 'Computah.app');
-
-  // 1. Verify exact command order: ditto -> codesign --verify -> codesign -dv (Team ID) -> xattr -> --self-test.
-  const calls: string[] = [];
-  const makeRunner =
-    (opts: { readonly failCodesign?: boolean; readonly teamId?: string } = {}) =>
-    async (cmd: string, args: readonly string[]) => {
-      calls.push(`${cmd} ${args[0] ?? ''}`);
-      if (cmd === '/usr/bin/ditto') {
-        const dest = args[1]!;
-        mkdirSync(join(dest, 'Contents', 'MacOS'), { recursive: true });
-        writeFileSync(join(dest, 'Contents', 'MacOS', 'computah'), '#!/bin/sh\n');
-        chmodSync(join(dest, 'Contents', 'MacOS', 'computah'), 0o755);
-        return { stdout: '', stderr: '' };
-      }
-      if (cmd === '/usr/bin/codesign' && args[0] === '--verify') {
-        if (opts.failCodesign) throw new Error('code object is not signed at all');
-        return { stdout: '', stderr: '' };
-      }
-      if (cmd === '/usr/bin/codesign' && args[0] === '-dv') {
-        return { stdout: '', stderr: `TeamIdentifier=${opts.teamId ?? 'TEAM12345'}\n` };
-      }
-      if (cmd === '/usr/bin/xattr') return { stdout: '', stderr: '' };
-      return {
-        stdout: JSON.stringify({ ok: true, protocol_version: 1, platform: 'macos' }),
-        stderr: '',
-      };
-    };
-
-  // Failing codesign MUST abort BEFORE xattr is ever invoked!
-  await assert.rejects(
-    stageHelperBundle({
-      sourcePath: sourceBundle,
-      targetPath,
-      nonce: 'fail1',
-      runner: makeRunner({ failCodesign: true }),
-    }),
-    /not signed/,
-  );
-  assert.equal(
-    calls.some((c) => c.startsWith('/usr/bin/xattr')),
-    false,
-    'xattr must NEVER run when codesign fails',
-  );
-
-  // Failing TeamIdentifier MUST abort BEFORE xattr is ever invoked!
-  calls.length = 0;
-  await assert.rejects(
-    stageHelperBundle({
-      sourcePath: sourceBundle,
-      targetPath,
-      nonce: 'fail2',
-      expectedTeamId: 'TEAM12345',
-      runner: makeRunner({ teamId: 'EVIL99999' }),
-    }),
-    /TeamIdentifier mismatch/,
-  );
-  assert.equal(
-    calls.some((c) => c.startsWith('/usr/bin/xattr')),
-    false,
-    'xattr must NEVER run on wrong Team ID',
-  );
-
-  // Happy path: codesign strictly precedes xattr, and targetPath is an atomic symlink!
-  calls.length = 0;
-  const staged1 = await stageHelperBundle({
-    sourcePath: sourceBundle,
-    targetPath,
-    nonce: 'v1',
-    expectedTeamId: 'TEAM12345',
-    designatedRequirement: 'anchor apple generic',
-    runner: makeRunner({ teamId: 'TEAM12345' }),
-  });
-  const verifyIdx = calls.indexOf('/usr/bin/codesign --verify');
-  const teamIdx = calls.indexOf('/usr/bin/codesign -dv');
-  const xattrIdx = calls.indexOf('/usr/bin/xattr -dr');
-  assert.ok(verifyIdx >= 0 && teamIdx > verifyIdx && xattrIdx > teamIdx, `unexpected order: ${calls.join(' -> ')}`);
-  assert.equal(lstatSync(targetPath).isSymbolicLink(), true, 'targetPath must be a symlink');
-  assert.equal(readlinkSync(targetPath), staged1.stagedPath);
-
-  // Second stage performs single atomic symlink rename swap.
-  let renameCount = 0;
-  const staged2 = await stageHelperBundle({
-    sourcePath: sourceBundle,
-    targetPath,
-    nonce: 'v2',
-    runner: makeRunner(),
-    swap: async (from, to) => {
-      renameCount++;
-      const { rename } = await import('node:fs/promises');
-      await rename(from, to);
-    },
-  });
-  assert.equal(renameCount, 1, 'symlink swap must use a single atomic rename');
-  assert.equal(readlinkSync(targetPath), staged2.stagedPath);
-
-  // Exclusive lock file rejects concurrent staging.
-  const lockPath = join(dir, 'runtime', '.staging.lock');
-  writeFileSync(lockPath, '99999\n');
-  await assert.rejects(
-    stageHelperBundle({
-      sourcePath: sourceBundle,
-      targetPath,
-      nonce: 'locked',
-      runner: makeRunner(),
-    }),
-    /already in progress/,
-  );
-  rmSync(lockPath, { force: true });
-
-  // Rollback failure on legacy non-symlink directory is logged AND surfaced in thrown error!
-  const legacyTarget = join(dir, 'legacy', 'Computah.app');
-  mkdirSync(legacyTarget, { recursive: true });
-  const logged: string[] = [];
-  let swapCall = 0;
-  await assert.rejects(
-    stageHelperBundle({
-      sourcePath: sourceBundle,
-      targetPath: legacyTarget,
-      nonce: 'rb',
-      runner: makeRunner(),
-      onErrorLog: (msg) => logged.push(msg),
-      swap: async (from, to) => {
-        swapCall++;
-        if (swapCall === 1) {
-          const { rename } = await import('node:fs/promises');
-          await rename(from, to);
-          return;
-        }
-        if (swapCall === 2) throw new Error('EXDEV swap failed');
-        throw new Error('EACCES rollback failed');
-      },
-    }),
-    /rollback also failed: EACCES rollback failed/,
-  );
-  assert.ok(logged.some((m) => m.includes('rollback failed')));
-});
-
 test('foreground starts a lease before the first observe and sends its ID to the helper', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'computah-foreground-first-'));
   const helper = writeHelperScript(dir, 'helper.cjs', STANDARD_HELPER_JS);
@@ -633,16 +453,12 @@ test('foreground starts a lease before the first observe and sends its ID to the
   const foreground = await sup.beginForeground({
     targetApp: 'Calculator',
     bundleId: 'com.apple.calculator',
-    sessionKey: 'conv:7:com.apple.calculator',
-    conversation: 7,
-    runId: 'turn-1',
+    sessionKey: 'sess:com.apple.calculator',
   });
   assert.equal(foreground.active, true);
   const [lease] = sup.activeLeases();
   assert.equal(lease?.leaseId, 'lease-1');
   assert.equal(lease?.bundleId, 'com.apple.calculator');
-  assert.equal(lease?.conversation, 7);
-  assert.equal(lease?.runId, 'turn-1');
 });
 
 test('window-center scroll uses snapshot pixels rather than the window screen origin', () => {
@@ -723,124 +539,6 @@ test('a late foreground grant is released with its exact reservation and lease I
   assert.equal(sup.activeLeases().length, 1);
 });
 
-test('Rust-style user stops require fresh approval and fence every lease request', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'computah-permission-wire-'));
-  const script = writeHelperScript(
-    dir,
-    'permissions.cjs',
-    `
-    const rl = require('node:readline').createInterface({ input: process.stdin });
-    let seq = 0;
-    const leases = new Map();
-    const stopped = new Set();
-    const traffic = [];
-    rl.on('line', (line) => {
-      const { request_id, method, params } = JSON.parse(line);
-      const write = (value) => process.stdout.write(JSON.stringify(value) + '\\n');
-      const ok = (result) => write({ type: 'result', request_id, ok: true, result });
-      const fail = (message) => write({ type: 'result', request_id, ok: false, error: { code: 'lease_revoked', message } });
-      if (method === 'status') return ok(traffic);
-      traffic.push({ method, params });
-      if (method === 'start') {
-        if (params.reset_user_stop) stopped.delete(params.session_id);
-        if (stopped.has(params.session_id)) return fail('user stopped automated control of Calculator');
-        const lease_id = 'lease-' + ++seq;
-        leases.set(lease_id, params);
-        return ok({ lease_id, generation: seq });
-      }
-      if (method === 'update_permissions') {
-        if (!params.permission_fingerprint) return fail('missing updated fingerprint');
-        if (params.reset_user_stop) stopped.delete(params.session_id);
-        const revoked_leases = [];
-        for (const [id, lease] of leases) {
-          if (lease.permission_fingerprint === params.permission_fingerprint) continue;
-          leases.delete(id);
-          revoked_leases.push(id);
-        }
-        return ok({ revoked_leases });
-      }
-      const lease = leases.get(params.lease_id);
-      if (method === 'stop') {
-        if (lease && params.user_initiated) stopped.add(lease.session_id);
-        leases.delete(params.lease_id);
-        return ok({ stopped: !!lease });
-      }
-      if (method === 'observe' || method === 'keepalive' || method === 'act') {
-        if (!lease || !params.permission_fingerprint || params.permission_fingerprint !== lease.permission_fingerprint)
-          return fail('missing or mismatched permission_fingerprint');
-        if (params.query === 'escape_pressed' || params.query === 'sharing_stopped') {
-          stopped.add(lease.session_id);
-          leases.delete(params.lease_id);
-          write({ type: 'event', event: 'lease_stopped', lease_id: params.lease_id, reason: params.query });
-          return fail('user stopped automated control of Calculator');
-        }
-        return ok(method === 'act' ? { effect: 'unverifiable' } : {});
-      }
-      ok({});
-      if (method === 'shutdown') process.exit(0);
-    });
-  `,
-  );
-  const clock = makeFakeClock();
-  const sup = new HelperSupervisor({
-    command: process.execPath,
-    args: [script],
-    timers: clock.driver,
-    leaseKeepaliveMs: 1,
-  });
-  t.after(async () => {
-    await sup.close();
-    rmSync(dir, { recursive: true, force: true });
-  });
-  const targetApp = 'com.apple.calculator';
-  const sessionKey = 'conv:1:com.apple.calculator';
-  let options = { targetApp, sessionKey, runId: 'run1', permissionFingerprint: 'grant-v1' };
-  const rawStart = () =>
-    sup.request('start', { session_id: sessionKey, app_id: targetApp, permission_fingerprint: 'probe' });
-  await sup.startLease(options);
-  await sup.observe(options);
-  await sup.act({ ...options, params: {} });
-  clock.advance(2);
-  await sup.heartbeatOnce({ waitHealth: true });
-
-  for (const [i, reason] of ['escape_pressed', 'sharing_stopped', 'explicit'].entries()) {
-    if (reason === 'explicit') await sup.markUserStopped('*', targetApp);
-    else await assert.rejects(sup.observe({ ...options, query: reason }), /user stopped automated control/);
-    assert.deepEqual(sup.activeLeases(), []);
-    await assert.rejects(rawStart(), /user stopped automated control/);
-    await assert.rejects(sup.startLease({ ...options, runId: 'another-run' }), /fresh app grant|User stopped/);
-    options = { ...options, permissionFingerprint: 'grant-v' + (i + 2) };
-    await sup.clearUserStop(undefined, targetApp, options);
-    const lease = await sup.startLease(options);
-    assert.equal(lease.permissionFingerprint, options.permissionFingerprint);
-    await sup.observe(options);
-  }
-  // If the push was missed, the typed start refusal still makes fresh approval possible.
-  const current = sup.activeLeases()[0]!;
-  await sup.request('stop', { lease_id: current.leaseId, user_initiated: true });
-  await assert.rejects(sup.startLease(options), { code: 'user_stopped' });
-  assert.equal(sup.nativeStop(sessionKey).stopped, true);
-  await sup.clearUserStop(undefined, targetApp, options);
-  await sup.observe({ ...options, ensureLease: true });
-  const traffic = (await sup.request('status', {})) as { method: string; params: Record<string, Json> }[];
-  assert.equal(traffic.find(({ method }) => method === 'keepalive')?.params.permission_fingerprint, 'grant-v1');
-  assert.equal(traffic.find(({ method }) => method === 'stop')?.params.user_initiated, true);
-  assert.deepEqual(
-    traffic.filter(({ method }) => method === 'update_permissions').map(({ params }) => params),
-    ['grant-v2', 'grant-v3', 'grant-v4', 'grant-v4'].map((permission_fingerprint) => ({
-      session_id: sessionKey,
-      permission_fingerprint,
-      reset_user_stop: true,
-    })),
-  );
-  assert.deepEqual(
-    traffic
-      .filter(({ method, params }) => method === 'start' && params.reset_user_stop === true)
-      .map(({ params }) => params.permission_fingerprint),
-    ['grant-v2', 'grant-v3', 'grant-v4', 'grant-v4'],
-  );
-});
-
 test('crash-resume: wildcard stop lookup, keepalives do not reset idle timer, shutdown stops leases, SIGKILL respawns cleanly', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'computah-helper-lifecycle-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -858,23 +556,11 @@ test('crash-resume: wildcard stop lookup, keepalives do not reset idle timer, sh
   });
   t.after(() => sup.close());
 
-  // 1. Wildcard markUserStopped('*', 'Calculator') matches any runId and case-insensitive app ID.
-  await sup.markUserStopped('*', 'Calculator');
-  assert.equal(sup.isUserStopped('run-42', 'calculator'), true);
-  assert.equal(sup.isUserStopped('run-99', 'Calculator'), true);
-  await assert.rejects(
-    sup.startLease({ targetApp: 'Calculator', sessionKey: 's1', runId: 'run-42' }),
-    /User stopped computer use/,
-  );
-  await sup.clearUserStop(undefined, 'Calculator');
-  assert.equal(sup.isUserStopped('run-42', 'Calculator'), false);
-
-  // 2. Start a lease, verify SIGKILL crash tears down in-flight call & respawns a brand-new PID on next RPC.
+  // 1. Start a lease, verify SIGKILL crash tears down in-flight call & respawns a brand-new PID on next RPC.
   const lease1 = await sup.startLease({
     targetApp: 'Calculator',
     bundleId: 'com.apple.calculator',
     sessionKey: 's1',
-    runId: 'run-42',
   });
   assert.ok(lease1.leaseId);
   const pidBefore = sup.pid!;
@@ -888,12 +574,11 @@ test('crash-resume: wildcard stop lookup, keepalives do not reset idle timer, sh
   const afterCrash = (await sup.request('health', {})) as { pid: number };
   assert.notEqual(afterCrash.pid, pidBefore, 'must respawn with a fresh PID after SIGKILL');
 
-  // 3. Keepalives must NOT reset the idle-shutdown timer!
+  // 2. Keepalives must NOT reset the idle-shutdown timer!
   await sup.startLease({
     targetApp: 'Calculator',
     bundleId: 'com.apple.calculator',
     sessionKey: 's1',
-    runId: 'run-42',
   });
   // Advance in 240s keepalive steps (keep response alive via health/keepalive) up to IDLE_AFTER_USE_MS.
   for (let elapsed = 0; elapsed < IDLE_AFTER_USE_MS; elapsed += LEASE_KEEPALIVE_MS) {
@@ -1026,9 +711,7 @@ test('Rust computah wire contract: apps, start, observe elements, JPEG data_url 
   });
   t.after(() => sup.close());
   const layer = makeHelperDriver(sup);
-  const meta = {
-    conversationId: 7,
-    runId: 'run-rust-wire',
+  const meta = {    runId: 'run-rust-wire',
     sessionKey: 'ws:test-workspace:conv:7:com.apple.finder',
   };
 
@@ -1072,300 +755,6 @@ test('Rust computah wire contract: apps, start, observe elements, JPEG data_url 
   assert.deepEqual(
     sup.activeLeases().map((lease) => lease.sessionKey),
     [meta.sessionKey],
-  );
-});
-
-test('wire parity: clearedBefore forces one disable_diffing resync then resumes diffing, ActionKind::Paste, and optional capture_backend', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'computah-trackc-wire-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const wireHelper = writeHelperScript(
-    dir,
-    'trackc-wire-helper.cjs',
-    `
-      const readline = require('node:readline');
-      const rl = readline.createInterface({ input: process.stdin });
-      const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
-      const observedDiffFlags = [];
-      let pastedPayload = null;
-      rl.on('line', (line) => {
-        const req = JSON.parse(line);
-        const { request_id, method, params = {} } = req;
-        if (method === 'start') {
-          return send({ type: 'result', request_id, ok: true, result: { lease_id: 'lease-c1', generation: 2 } });
-        }
-        if (method === 'observe') {
-          observedDiffFlags.push(params.disable_diffing === true);
-          return send({
-            type: 'result',
-            request_id,
-            ok: true,
-            result: {
-              snapshot_id: 'snap-c-' + observedDiffFlags.length,
-              lease_id: params.lease_id,
-              generation: 2,
-              title: 'Editor',
-              capture_backend: 'skylight',
-              ...(params.include_screenshot ? { screenshot: {
-                data_url: 'data:image/jpeg;base64,/9j/4AAQ', width: 1280, height: 720, capture_backend: 'screen_capture_kit',
-              } } : {}),
-              elements: [{ element_id: 9, element_token: 'el-9-paste', role: 'AXTextArea', label: 'Body', secure: false }],
-              observed_diff_flags: observedDiffFlags,
-            },
-          });
-        }
-        if (method === 'act') {
-          if (params.kind?.action !== 'paste' || typeof params.kind?.text !== 'string') {
-            return send({ type: 'result', request_id, ok: false, error: { code: 'invalid_params', message: 'expected paste kind: ' + JSON.stringify(params) } });
-          }
-          pastedPayload = params.kind;
-          return send({
-            type: 'result',
-            request_id,
-            ok: true,
-            result: {
-              effect: 'confirmed',
-              evidence: [{ kind: 'value_readback', detail: pastedPayload.text }],
-              snapshot_id: params.snapshot_id,
-            },
-          });
-        }
-        if (method === 'stop' || method === 'shutdown') {
-          send({ type: 'result', request_id, ok: true, result: { ok: true } });
-          if (method === 'shutdown') process.exit(0);
-          return;
-        }
-        send({ type: 'result', request_id, ok: true, result: {} });
-      });
-    `,
-  );
-
-  // 1. Direct buildActionKind mapping for ActionKind::Paste and SelectOption.
-  assert.deepEqual(
-    buildActionKind(
-      { verb: 'paste', node: '9', value: 'clean-room text' },
-      { elementId: 9, elementToken: 'el-9-paste' },
-    ),
-    {
-      action: 'paste',
-      text: 'clean-room text',
-      target: { element_id: 9, element_token: 'el-9-paste' },
-    },
-  );
-  assert.deepEqual(
-    buildActionKind(
-      { verb: 'select', node: '12', value: 'High', nodeFlags: [], nodeSecondaryActions: ['AXShowMenu'] },
-      { elementId: 12, elementToken: 'el-12-popup' },
-    ),
-    {
-      action: 'select_option',
-      target: { element_id: 12, element_token: 'el-12-popup' },
-      value: 'High',
-    },
-  );
-  assert.deepEqual(
-    buildActionKind(
-      { verb: 'select', node: '12', value: 'High', nodeFlags: ['settable'] },
-      { elementId: 12, elementToken: 'el-12-combo' },
-    ),
-    {
-      action: 'set_value',
-      target: { element_id: 12, element_token: 'el-12-combo' },
-      value: 'High',
-    },
-  );
-
-  const clock = makeFakeClock(10_000);
-  const sup = new HelperSupervisor({
-    command: process.execPath,
-    args: [wireHelper],
-    timers: clock.driver,
-  });
-  t.after(() => sup.close());
-  const layer = makeHelperDriver(sup);
-
-  // 2. Observe #1 (t=10_000, no clearedBefore) -> disable_diffing omitted; capture_backend parsed on Tree.
-  const t1 = await Effect.runPromise(
-    Effect.gen(function* () {
-      const d = yield* Driver;
-      return yield* d.read('com.example.editor', 'window', { conversationId: 5, runId: 'r1' });
-    }).pipe(Effect.provide(layer)),
-  );
-  assert.equal(t1.captureBackend, 'skylight');
-
-  // 3. Observe #2 (t=11_000, no compaction yet) -> diffing stays enabled.
-  clock.advance(1_000);
-  const raw2 = (await sup.observe({
-    targetApp: 'com.example.editor',
-    sessionKey: 'conv:5:com.example.editor',
-    conversationId: 5,
-    ensureLease: true,
-  })) as { observed_diff_flags: boolean[] };
-  assert.deepEqual(raw2.observed_diff_flags, [false, false]);
-
-  // 4. Compaction advances clearedBefore to 12_500 -> Observe #3 (t=13_000) MUST send disable_diffing: true!
-  clock.advance(2_000);
-  const raw3 = (await sup.observe({
-    targetApp: 'com.example.editor',
-    sessionKey: 'conv:5:com.example.editor',
-    conversationId: 5,
-    clearedBefore: 12_500,
-    ensureLease: true,
-  })) as { observed_diff_flags: boolean[] };
-  assert.deepEqual(raw3.observed_diff_flags, [false, false, true]);
-
-  // 5. Observe #4 (t=14_000, same clearedBefore=12_500) -> resumes diffing (disable_diffing omitted)!
-  clock.advance(1_000);
-  const raw4 = (await sup.observe({
-    targetApp: 'com.example.editor',
-    sessionKey: 'conv:5:com.example.editor',
-    conversationId: 5,
-    clearedBefore: 12_500,
-    ensureLease: true,
-  })) as { observed_diff_flags: boolean[] };
-  assert.deepEqual(raw4.observed_diff_flags, [false, false, true, false]);
-
-  // 6. ActionKind::Paste works both via supervisor.paste() and via Driver.act({ verb: 'paste' }).
-  const pasteReceipt = await sup.paste({
-    targetApp: 'com.example.editor',
-    sessionKey: 'conv:5:com.example.editor',
-    text: 'pasted via helper',
-    nodeId: '9',
-  });
-  assert.equal(pasteReceipt.effect, 'confirmed');
-  if (pasteReceipt.effect === 'confirmed') {
-    assert.equal(pasteReceipt.evidence.detail, 'pasted via helper');
-  }
-
-  const driverPaste = await Effect.runPromise(
-    Effect.gen(function* () {
-      const d = yield* Driver;
-      return yield* d.act(
-        'com.example.editor',
-        { verb: 'paste', node: '9', value: 'pasted via driver', pin: t1.nodes[0]!.pin! },
-        { conversationId: 5, runId: 'r1' },
-      );
-    }).pipe(Effect.provide(layer)),
-  );
-  assert.equal(driverPaste.effect, 'confirmed');
-  if (driverPaste.effect === 'confirmed') assert.match(driverPaste.evidence.detail, /pasted via driver/);
-
-  // 7. Screenshot parses optional capture_backend cleanly.
-  const shot = await Effect.runPromise(
-    Effect.gen(function* () {
-      return yield* (yield* Driver).screenshot('com.example.editor', {
-        conversationId: 5,
-        runId: 'r1',
-      });
-    }).pipe(Effect.provide(layer)),
-  );
-  assert.equal(shot.captureBackend, 'screen_capture_kit');
-  assert.equal(shot.width, 1280);
-  assert.equal(shot.height, 720);
-});
-
-test('wire parity: only full observes reset the compaction baseline, a stale paste target throws, and typed codes survive', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'computah-trackc-parity-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const helper = writeHelperScript(
-    dir,
-    'trackc-parity-helper.cjs',
-    `
-      const readline = require('node:readline');
-      const rl = readline.createInterface({ input: process.stdin });
-      const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
-      const flags = [];
-      rl.on('line', (line) => {
-        const { request_id, method, params = {} } = JSON.parse(line);
-        if (method === 'start') return send({ type: 'result', request_id, ok: true, result: { lease_id: 'lease-p', generation: 1 } });
-        if (method === 'observe') {
-          flags.push(params.disable_diffing === true);
-          return send({ type: 'result', request_id, ok: true, result: {
-            snapshot_id: 'snap-' + flags.length, title: 'Mail', flags, skip: params.skip_diff_baseline === true,
-            elements: [{ element_id: 9, element_token: 'el-9', role: 'AXButton', label: 'Send', secure: false }],
-          } });
-        }
-        if (method === 'act') {
-          return send({ type: 'result', request_id, ok: true, result: { effect: 'refused', reason: 'The window moved.', code: 'window_moved' } });
-        }
-        if (method === 'apps') {
-          return send({ type: 'result', request_id, ok: false, error: { code: 'permission_denied', message: 'No accessibility access.' } });
-        }
-        if (method === 'shutdown') { send({ type: 'result', request_id, ok: true, result: {} }); process.exit(0); }
-        send({ type: 'result', request_id, ok: true, result: {} });
-      });
-    `,
-  );
-  const clock = makeFakeClock(10_000);
-  const sup = new HelperSupervisor({
-    command: process.execPath,
-    args: [helper],
-    timers: clock.driver,
-  });
-  t.after(() => sup.close());
-  const base = {
-    targetApp: 'com.apple.mail',
-    sessionKey: 'conv:6:com.apple.mail',
-    conversationId: 6,
-    ensureLease: true,
-  };
-  const observe = async (extra: Omit<Parameters<typeof sup.observe>[0], keyof typeof base> = {}) =>
-    ((await sup.observe({ ...base, ...extra })) as { flags: boolean[] }).flags;
-
-  // 1. First full observe (t=10_000).
-  assert.deepEqual(await observe(), [false]);
-  // 2. Compaction at 12_500, then a query projection: resync asked, but a projection is not a full tree.
-  clock.advance(3_000);
-  assert.deepEqual(await observe({ clearedBefore: 12_500, query: 'Send' }), [false, true]);
-  // Neither a window query nor a full menubar read resyncs the window baseline.
-  clock.advance(1_000);
-  assert.deepEqual(await observe({ clearedBefore: 12_500, surface: 'menubar' }), [false, true, true]);
-  assert.deepEqual(await observe({ clearedBefore: 12_500 }), [false, true, true, true]);
-  assert.deepEqual(await observe({ clearedBefore: 12_500 }), [false, true, true, true, false]);
-  const probe = (await sup.observe({ ...base, recordBaseline: false })) as { skip: boolean };
-  assert.equal(probe.skip, true, 'invisible samples must not advance the helper baseline');
-
-  // A paste aimed at an element the last read does not have throws instead of pasting into whatever has focus.
-  await assert.rejects(
-    sup.paste({
-      targetApp: 'com.apple.mail',
-      sessionKey: 'conv:6:com.apple.mail',
-      text: 'secret body',
-      nodeId: '404',
-    }),
-    (error: unknown) => error instanceof DriverError && error.code === 'stale_element',
-  );
-
-  // A refused receipt and an RPC error keep their typed codes on the DriverError; unpinned acts fail closed.
-  const layer = makeHelperDriver(sup);
-  const unpinned = await Effect.runPromise(
-    Effect.flip(
-      Effect.gen(function* () {
-        return yield* (yield* Driver).act('com.apple.mail', { verb: 'click', node: '9' }, { conversationId: 6 });
-      }),
-    ).pipe(Effect.provide(layer)),
-  );
-  assert.equal(unpinned.code, 'stale_snapshot');
-
-  const refused = await Effect.runPromise(
-    Effect.flip(
-      Effect.gen(function* () {
-        return yield* (yield* Driver).act(
-          'com.apple.mail',
-          {
-            verb: 'click',
-            node: '9',
-            pin: { leaseId: 'lease-p', snapshotId: 'snap-4', generation: 1, elementId: 9, elementToken: 'el-9' },
-          },
-          { conversationId: 6 },
-        );
-      }),
-    ).pipe(Effect.provide(layer)),
-  );
-  assert.equal(refused.code, 'window_moved');
-  assert.equal(refused.message, 'The window moved.');
-  await assert.rejects(
-    sup.request('apps', {}),
-    (error: unknown) => error instanceof DriverError && error.code === 'permission_denied',
   );
 });
 
@@ -1424,7 +813,7 @@ test('open on a closed app: the helper is asked to launch it, else macOS opens i
     Effect.runPromise(
       Effect.gen(function* () {
         const d = yield* Driver;
-        yield* d.open(app, { conversationId: 4, runId: 'run-4' });
+        yield* d.open(app, { sessionKey: `s:${app}` });
       }).pipe(Effect.provide(driver)),
     );
 
@@ -1457,7 +846,7 @@ test('open on a closed app: the helper is asked to launch it, else macOS opens i
   const failed = await Effect.runPromise(
     Effect.gen(function* () {
       const d = yield* Driver;
-      return yield* Effect.flip(d.open('com.example.never', { conversationId: 4 }));
+      return yield* Effect.flip(d.open('com.example.never', { sessionKey: 's:never' }));
     }).pipe(Effect.provide(stuck)),
   );
   assert.ok(failed instanceof DriverError);
@@ -1513,11 +902,11 @@ test('open on a closed app never swallows structured refusals, user Stop, or inv
     },
     sleep: async () => {},
   });
-  const flipOpen = (app: string, runId = 'run-r') =>
+  const flipOpen = (app: string) =>
     Effect.runPromise(
       Effect.gen(function* () {
         const d = yield* Driver;
-        return yield* Effect.flip(d.open(app, { conversationId: 9, runId }));
+        return yield* Effect.flip(d.open(app, { sessionKey: `s:${app}` }));
       }).pipe(Effect.provide(driver)),
     );
 
@@ -1530,12 +919,6 @@ test('open on a closed app never swallows structured refusals, user Stop, or inv
   const badId = await flipOpen('-n');
   assert.equal(badId.code, 'invalid_action');
   assert.deepEqual(launches, [], 'invalid bundle id must never invoke /usr/bin/open');
-
-  // 3. User-stopped app must be refused immediately without invoking `/usr/bin/open`.
-  sup.markUserStopped('run-stop', 'com.example.notes');
-  const stopped = await flipOpen('com.example.notes', 'run-stop');
-  assert.equal(stopped.code, 'lease_revoked');
-  assert.deepEqual(launches, [], 'user Stop must prevent /usr/bin/open');
 });
 
 test('canonical Rust ObserveResponse elements[] parsing and stale-ref snapshot pinning in makeHelperDriver', async (t) => {
@@ -1614,7 +997,7 @@ test('canonical Rust ObserveResponse elements[] parsing and stale-ref snapshot p
   const tree1 = await Effect.runPromise(
     Effect.gen(function* () {
       const d = yield* Driver;
-      return yield* d.read('com.apple.Notes', 'window', { conversationId: 1 });
+      return yield* d.read('com.apple.Notes', 'window', { sessionKey: 's1' });
     }).pipe(Effect.provide(driver)),
   );
   assert.equal(tree1.snapshotId, 'snap-rust-1');
@@ -1629,7 +1012,7 @@ test('canonical Rust ObserveResponse elements[] parsing and stale-ref snapshot p
   const tree2 = await Effect.runPromise(
     Effect.gen(function* () {
       const d = yield* Driver;
-      return yield* d.read('com.apple.Notes', 'window', { conversationId: 1 });
+      return yield* d.read('com.apple.Notes', 'window', { sessionKey: 's1' });
     }).pipe(Effect.provide(driver)),
   );
   assert.equal(tree2.snapshotId, 'snap-rust-2');
@@ -1647,7 +1030,7 @@ test('canonical Rust ObserveResponse elements[] parsing and stale-ref snapshot p
           actionName: 'AXShowMenu',
           pin: tree1.nodes[0]!.pin!,
         },
-        { conversationId: 1 },
+        { sessionKey: 's1' },
       );
     }).pipe(Effect.provide(driver)),
   );
@@ -1676,7 +1059,7 @@ test('canonical Rust ObserveResponse elements[] parsing and stale-ref snapshot p
             toPin: tree1.nodes[0]!.pin!,
             snapshotPin: { leaseId: tree2.leaseId!, snapshotId: tree2.snapshotId!, generation: tree2.generation },
           },
-          { conversationId: 1 },
+          { sessionKey: 's1' },
         );
       }),
     ).pipe(Effect.provide(driver)),
@@ -1690,13 +1073,13 @@ test('canonical Rust ObserveResponse elements[] parsing and stale-ref snapshot p
       yield* d.act(
         'com.apple.Notes',
         { verb: 'check', node: '1', value: 'on', pin: tree1.nodes[0]!.pin! },
-        { conversationId: 1 },
+        { sessionKey: 's1' },
       );
-      yield* d.act('com.apple.Notes', { verb: 'expand', node: '1', pin: tree1.nodes[0]!.pin! }, { conversationId: 1 });
+      yield* d.act('com.apple.Notes', { verb: 'expand', node: '1', pin: tree1.nodes[0]!.pin! }, { sessionKey: 's1' });
       yield* d.act(
         'com.apple.Notes',
         { verb: 'collapse', node: '1', pin: tree1.nodes[0]!.pin! },
-        { conversationId: 1 },
+        { sessionKey: 's1' },
       );
     }).pipe(Effect.provide(driver)),
   );
@@ -1789,8 +1172,7 @@ test('supervisor forwards whole on observe, parses image dims, and hands off sam
     Effect.gen(function* () {
       const d = yield* Driver;
       return yield* d.read('org.example.calc', 'window', {
-        conversationId: 1,
-        sessionKey: 'ws:a:conv:1:org.example.calc',
+        sessionKey: 'sess:org.example.calc',
         whole: true,
       });
     }).pipe(Effect.provide(driverLayer)),
@@ -1802,16 +1184,12 @@ test('supervisor forwards whole on observe, parses image dims, and hands off sam
   await supervisor.beginForeground({
     targetApp: 'Calc',
     bundleId: 'org.example.calc',
-    workspace: 'ws:a',
-    conversation: 1,
-    sessionKey: 'ws:a:conv:1:org.example.calc',
+    sessionKey: 'sess:org.example.calc',
   });
   await supervisor.beginForeground({
     targetApp: 'Calendar',
     bundleId: 'org.example.cal',
-    workspace: 'ws:a',
-    conversation: 1,
-    sessionKey: 'ws:a:conv:1:org.example.cal',
+    sessionKey: 'sess:org.example.cal',
   });
   const health = (await supervisor.request('health', {})) as {
     seen: { method: string; params: Record<string, Json> }[];

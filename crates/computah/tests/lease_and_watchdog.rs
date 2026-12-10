@@ -10,13 +10,13 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use computah::lease::{AtomicFileJournal, MemoryJournal, NonReplayableJournal};
+use computah::{AtomicFileJournal, MemoryJournal, NonReplayableJournal};
 use computah::platform::planner::{
     LinuxDispatchPlan, LinuxEnvSnapshot, LinuxSurfaceIdentity, WindowsDispatchPlan, WindowsTargetMeta,
     classify_linux_backend, plan_linux_action, plan_windows_action, should_yield_to_human,
 };
 use computah::policy::{blocked_app_info_reason, blocked_app_reason};
-use computah::tree::format_node_line;
+use computah::format_node_line;
 use computah::{
     ActRequest, ActionContext, ActionEffect, ActionKind, ActionTarget, AppInfo, AsyncEvent, AxFlags, AxNode, AxTree,
     CapturedImage, ComputerEngine, DeliveryMode, DriverError, ElementTarget, ForegroundRequest, HealthReport,
@@ -502,8 +502,23 @@ fn regression_bounded_stdin_rejects_4mib_line_and_recovers() -> Result<(), Strin
     payload.extend_from_slice(br#"{"request_id":"req-after","method":"health","params":{}}"#);
     payload.push(b'\n');
 
-    let mut out = Vec::new();
-    server.run_stdio(Cursor::new(payload), &mut out).map_err(|e| e.to_string())?;
+    let out_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    struct SharedVec(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for SharedVec {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().map_err(|_| std::io::Error::other("poisoned"))?.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    server
+        .with_idle_exit_secs(0)
+        .run_stdio_live(Cursor::new(payload), SharedVec(Arc::clone(&out_buf)))
+        .map_err(|e| e.to_string())?;
+    let out = out_buf.lock().map_err(|_| "poisoned".to_string())?.clone();
     let text = String::from_utf8(out).map_err(|e| e.to_string())?;
     let lines: Vec<ServerMessage> = text
         .lines()

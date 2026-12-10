@@ -137,11 +137,7 @@ export type Step = {
   readonly nodeSecondaryActions?: readonly string[];
 };
 export type CallMeta = {
-  readonly conversationId?: number;
   readonly sessionKey?: string;
-  readonly runId?: string;
-  readonly permissionFingerprint?: string;
-  readonly clearedBefore?: number;
   readonly recordBaseline?: boolean;
   readonly query?: string;
   readonly actionId?: string;

@@ -196,7 +196,6 @@ impl WindowElementIdTable {
     }
 
     #[cfg(test)]
-    #[allow(dead_code, reason = "used by portable integration tests in tests/windows_driver.rs")]
     pub(crate) fn len(&self) -> usize {
         self.by_runtime_id.len()
     }

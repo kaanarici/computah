@@ -411,14 +411,10 @@ async function openClosedApp(
   supervisor: HelperSupervisor,
   targetApp: string,
   lease: LeaseOptions,
-  meta: CallMeta | undefined,
   launch: Launcher | undefined,
   sleep: (ms: number) => Promise<void>,
   now: () => number,
 ): Promise<void> {
-  if (supervisor.isUserStopped(meta?.runId, targetApp)) {
-    throw new DriverError({ code: 'lease_revoked', message: `User stopped automated control of ${targetApp}; launch refused.` });
-  }
   const helperPid = supervisor.pid;
   const assertHelperAlive = () => {
     if (!supervisor.running || (helperPid !== undefined && supervisor.pid !== helperPid)) {
@@ -455,7 +451,6 @@ async function openClosedApp(
         ...(helperPid !== undefined ? { expectedPid: helperPid } : {}),
       });
     } catch (err) {
-      if (supervisor.isUserStopped(meta?.runId, targetApp)) throw err;
       assertHelperAlive();
       if (!(err instanceof DriverError) || (err.code !== undefined && err.code !== 'driver_error')) throw err;
     }
@@ -474,9 +469,6 @@ async function openClosedApp(
     }
   }
   assertHelperAlive();
-  if (supervisor.isUserStopped(meta?.runId, targetApp)) {
-    throw new DriverError({ code: 'lease_revoked', message: `User stopped automated control of ${targetApp}; launch refused.` });
-  }
   if (!launch) throw new DriverError({ message: `${targetApp} is not running` });
   if (!isLaunchableBundleId(targetApp)) {
     throw new DriverError({ code: 'invalid_action', message: `"${targetApp}" is not a valid bundle identifier for background launch` });
@@ -484,9 +476,6 @@ async function openClosedApp(
   await launch('/usr/bin/open', ['-g', '-b', targetApp], remainingMs());
   let waited = 0;
   while (!(await checkRunning())) {
-    if (supervisor.isUserStopped(meta?.runId, targetApp)) {
-      throw new DriverError({ code: 'lease_revoked', message: `User stopped automated control of ${targetApp}; launch aborted.` });
-    }
     const remaining = Math.min(deadline - now(), LAUNCH_WAIT_MS - waited);
     if (remaining <= 0) throw launchTimeout();
     const step = Math.min(LAUNCH_POLL_MS, remaining);
@@ -494,9 +483,6 @@ async function openClosedApp(
     waited += step;
   }
   assertHelperAlive();
-  if (supervisor.isUserStopped(meta?.runId, targetApp)) {
-    throw new DriverError({ code: 'lease_revoked', message: `User stopped automated control of ${targetApp}; lease refused.` });
-  }
   await supervisor.startLease({ ...lease, deadlineMs: deadline, ...(helperPid !== undefined ? { expectedPid: helperPid } : {}) });
 }
 
@@ -537,8 +523,7 @@ export function makeHelperDriver(supervisor: HelperSupervisor, options: HelperDr
       try: work,
       catch: (err) => (err instanceof DriverError ? err : new DriverError({ message: err instanceof Error ? err.message : String(err) })),
     });
-  const sessionFor = (targetApp: string, meta?: CallMeta) =>
-    meta?.sessionKey ?? (meta?.conversationId !== undefined ? `conv:${meta.conversationId}:${normalizeAppId(targetApp)}` : targetApp);
+  const sessionFor = (targetApp: string, meta?: CallMeta) => meta?.sessionKey ?? targetApp;
 
   return Layer.succeed(Driver, {
     kind: 'helper',
@@ -573,9 +558,6 @@ export function makeHelperDriver(supervisor: HelperSupervisor, options: HelperDr
         supervisor.windows({
           targetApp,
           sessionKey: sessionFor(targetApp, meta),
-          ...(meta.conversationId !== undefined ? { conversation: meta.conversationId } : {}),
-          ...(meta.runId !== undefined ? { runId: meta.runId } : {}),
-          ...(meta.permissionFingerprint !== undefined ? { permissionFingerprint: meta.permissionFingerprint } : {}),
         }),
       ),
     open: (targetApp, meta) =>
@@ -584,9 +566,6 @@ export function makeHelperDriver(supervisor: HelperSupervisor, options: HelperDr
           targetApp,
           bundleId: targetApp,
           sessionKey: sessionFor(targetApp, meta),
-          ...(meta?.conversationId !== undefined ? { conversation: meta.conversationId } : {}),
-          ...(meta?.runId !== undefined ? { runId: meta.runId } : {}),
-          ...(meta?.permissionFingerprint !== undefined ? { permissionFingerprint: meta.permissionFingerprint } : {}),
         };
         const running = async () =>
           parseHelperApps(await supervisor.request('apps', {})).some(
@@ -596,7 +575,7 @@ export function makeHelperDriver(supervisor: HelperSupervisor, options: HelperDr
           await supervisor.startLease(lease);
           return;
         }
-        await openClosedApp(supervisor, targetApp, lease, meta, launch, sleep, now);
+        await openClosedApp(supervisor, targetApp, lease, launch, sleep, now);
       }),
     read: (targetApp, surface: Surface, meta) =>
       toEffect(async () =>
@@ -608,10 +587,6 @@ export function makeHelperDriver(supervisor: HelperSupervisor, options: HelperDr
             ...(meta?.query !== undefined ? { query: meta.query } : {}),
             sessionKey: sessionFor(targetApp, meta),
             ensureLease: true,
-            ...(meta?.conversationId !== undefined ? { conversationId: meta.conversationId } : {}),
-            ...(meta?.runId !== undefined ? { runId: meta.runId } : {}),
-            ...(meta?.permissionFingerprint !== undefined ? { permissionFingerprint: meta.permissionFingerprint } : {}),
-            ...(meta?.clearedBefore !== undefined ? { clearedBefore: meta.clearedBefore } : {}),
             ...(meta?.disableDiffing !== undefined ? { disableDiffing: meta.disableDiffing } : {}),
             ...(meta?.whole !== undefined ? { whole: meta.whole } : {}),
             ...(meta?.recordBaseline !== undefined ? { recordBaseline: meta.recordBaseline } : {}),
@@ -623,8 +598,6 @@ export function makeHelperDriver(supervisor: HelperSupervisor, options: HelperDr
         const receipt = await supervisor.act({
           targetApp,
           sessionKey: sessionFor(targetApp, meta),
-          ...(meta?.runId !== undefined ? { runId: meta.runId } : {}),
-          ...(meta?.permissionFingerprint !== undefined ? { permissionFingerprint: meta.permissionFingerprint } : {}),
           params: { ...pinnedActParams(step), ...(meta?.actionId ? { tool_call_id: meta.actionId } : {}) },
         });
         if (receipt.effect === 'refused') {
@@ -641,9 +614,6 @@ export function makeHelperDriver(supervisor: HelperSupervisor, options: HelperDr
           includeScreenshot: true,
           disableDiffing: true,
           ...(meta?.windowId !== undefined ? { windowId: meta.windowId } : {}),
-          ...(meta?.conversationId !== undefined ? { conversationId: meta.conversationId } : {}),
-          ...(meta?.runId !== undefined ? { runId: meta.runId } : {}),
-          ...(meta?.permissionFingerprint !== undefined ? { permissionFingerprint: meta.permissionFingerprint } : {}),
         });
         const shot = parseHelperShot(asJsonObject(reply)?.screenshot);
         return { ...shot, tree: { ...parseHelperTree(reply), imageWidth: shot.width, imageHeight: shot.height } };

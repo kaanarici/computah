@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 #[cfg(target_os = "macos")]
 use computah::MemoryJournal;
 use computah::policy::{blocked_menu_item_reason, blocked_menu_item_reason_in_mode};
-use computah::tree::{AxFlags, AxNode, format_node_line, summarize_elements};
+use computah::{AxFlags, AxNode, format_node_line, summarize_elements};
 use computah::{
     ActRequest, ActionContext, ActionEffect, ActionKind, ActionTarget, AppInfo, AxTree, CapturedImage, ComputerEngine,
     DeliveryMode, DriverError, ElementTarget, ForegroundRequest, MouseButton, ObserveRequest, ObserveSurface,

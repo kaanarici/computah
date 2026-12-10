@@ -1,19 +1,12 @@
-import { execFile } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { constants, existsSync } from 'node:fs';
-import { lstat, mkdir, open, readlink, rename, rm, symlink, unlink } from 'node:fs/promises';
+import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { childEnv } from '../../domain/child-env.ts';
-import { log } from '../../domain/log.ts';
-import { DriverError } from './driver.ts';
-import { parseHelperSelfTest } from './protocol.ts';
 
-const DEFAULT_RUNTIME_HELPER_DIR = () => join(homedir(), '.computah', 'runtime');
 const DEFAULT_RUNTIME_HELPER_APP = 'Computah.app';
 const DEFAULT_HELPER_BINARY_NAME = 'computah';
-const STAGE_COMMAND_TIMEOUT_MS = 15_000;
+const NON_NATIVE_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.json']);
 
 const LINUX_DESKTOP_ENV_VARS = [
   'DISPLAY',
@@ -64,7 +57,7 @@ export function helperEnv(
   return childEnv(extra);
 }
 
-/** True on macOS when launching a signed `.app` bundle (or explicitly requested) so TCC attributes permissions to the helper itself. */
+/** True on macOS when launching a `.app` bundle (or explicitly requested) so TCC attributes permissions to the helper itself. */
 export function shouldDisclaimHelper(
   command: string,
   platform: NodeJS.Platform = process.platform,
@@ -77,207 +70,6 @@ export function shouldDisclaimHelper(
   return command.includes('.app/Contents/MacOS/');
 }
 
-type CommandResult = { readonly stdout: string; readonly stderr: string };
-type CommandRunner = (command: string, args: readonly string[]) => Promise<CommandResult>;
-
-function defaultCommandRunner(command: string, args: readonly string[]): Promise<CommandResult> {
-  return new Promise((resolve, reject) => {
-    execFile(
-      command,
-      [...args],
-      { env: childEnv(), encoding: 'utf8', timeout: STAGE_COMMAND_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 },
-      (err, stdout, stderr) => {
-        if (err) {
-          reject(new DriverError({ message: `${command} failed: ${stderr.trim() || err.message}` }));
-          return;
-        }
-        resolve({ stdout, stderr });
-      },
-    );
-  });
-}
-
-async function statOrUndefined(target: string) {
-  try {
-    return await lstat(target);
-  } catch {
-    return undefined;
-  }
-}
-
-export type StageHelperOptions = {
-  readonly sourcePath: string;
-  readonly targetPath?: string;
-  readonly binaryRelativePath?: string;
-  readonly runner?: CommandRunner;
-  readonly nonce?: string;
-  readonly expectedTeamId?: string;
-  readonly designatedRequirement?: string;
-  readonly swap?: (from: string, to: string) => Promise<void>;
-  readonly onErrorLog?: (message: string) => void;
-};
-
-export type StageHelperResult = {
-  readonly targetPath: string;
-  readonly stagedPath: string;
-  readonly probePath: string;
-  readonly protocolVersion: number;
-  readonly swappedExisting: boolean;
-};
-
-function parseCodesignTeamId(output: string): string | undefined {
-  const match = /^TeamIdentifier=(.+)$/m.exec(output);
-  const raw = match?.[1]?.trim();
-  if (!raw || raw.toLowerCase() === 'not set') return undefined;
-  return raw;
-}
-
-async function verifyBundleSignature(
-  runner: CommandRunner,
-  stagedPath: string,
-  expectedTeamId: string | undefined,
-  designatedRequirement: string | undefined,
-): Promise<void> {
-  const verifyArgs = designatedRequirement
-    ? ['--verify', '--deep', '--strict', '-R', designatedRequirement, stagedPath]
-    : ['--verify', '--deep', '--strict', stagedPath];
-  await runner('/usr/bin/codesign', verifyArgs);
-  if (expectedTeamId) {
-    const info = await runner('/usr/bin/codesign', ['-dv', '--verbose=4', stagedPath]);
-    const teamId = parseCodesignTeamId(`${info.stderr}\n${info.stdout}`);
-    if (teamId !== expectedTeamId) {
-      throw new DriverError({
-        message: `Helper bundle TeamIdentifier mismatch: expected "${expectedTeamId}", got "${teamId ?? 'none'}".`,
-      });
-    }
-  }
-}
-
-async function acquireStagingLock(lockPath: string): Promise<() => Promise<void>> {
-  let handle;
-  try {
-    handle = await open(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
-    await handle.writeFile(`${process.pid}\n`, 'utf8');
-  } catch (err) {
-    const code = err instanceof Error && 'code' in err ? String(err.code) : '';
-    if (code === 'EEXIST') throw new DriverError({ message: 'Helper bundle staging is already in progress.' });
-    throw new DriverError({
-      message: `Could not acquire helper staging lock: ${err instanceof Error ? err.message : String(err)}`,
-    });
-  } finally {
-    await handle?.close().catch(() => undefined);
-  }
-  return async () => {
-    await unlink(lockPath).catch(() => undefined);
-  };
-}
-
-/**
- * Stages a signed helper `.app` bundle at a fixed path so macOS TCC permissions survive updates:
- * lock -> copy -> codesign verify (+ Team ID) -> strip quarantine -> `--self-test` -> atomic symlink swap.
- */
-export async function stageHelperBundle(options: StageHelperOptions): Promise<StageHelperResult> {
-  const targetPath = options.targetPath ?? join(DEFAULT_RUNTIME_HELPER_DIR(), DEFAULT_RUNTIME_HELPER_APP);
-  const runner = options.runner ?? defaultCommandRunner;
-  const doRename = options.swap ?? rename;
-  const reportError = options.onErrorLog ?? log;
-  const nonce = options.nonce ?? randomBytes(6).toString('hex');
-  const parent = dirname(targetPath);
-  const versionsDir = join(parent, '.versions');
-  const stagedPath = join(versionsDir, `${basename(targetPath)}-${nonce}`);
-  const tempLink = `${targetPath}.next-${nonce}`;
-  const backupPath = `${targetPath}.backup-${nonce}`;
-  const lockPath = join(parent, '.staging.lock');
-  const binaryRel = options.binaryRelativePath ?? join('Contents', 'MacOS', DEFAULT_HELPER_BINARY_NAME);
-  const stagedProbePath = binaryRel ? join(stagedPath, binaryRel) : stagedPath;
-  const finalProbePath = binaryRel ? join(targetPath, binaryRel) : targetPath;
-
-  await mkdir(parent, { recursive: true, mode: 0o700 });
-  const releaseLock = await acquireStagingLock(lockPath);
-  let swapped = false;
-  try {
-    await mkdir(versionsDir, { recursive: true, mode: 0o700 });
-    await runner('/usr/bin/ditto', [options.sourcePath, stagedPath]);
-    await verifyBundleSignature(
-      runner,
-      stagedPath,
-      options.expectedTeamId ?? process.env.COMPUTAH_HELPER_TEAM_ID,
-      options.designatedRequirement,
-    );
-    await runner('/usr/bin/xattr', ['-dr', 'com.apple.quarantine', stagedPath]);
-    const selfTest = await runner(stagedProbePath, ['--self-test']);
-    const parsed = parseHelperSelfTest(selfTest.stdout);
-    if (!parsed) {
-      throw new DriverError({ message: 'Helper --self-test probe did not return valid protocol_version JSON.' });
-    }
-
-    const existingStat = await statOrUndefined(targetPath);
-    const previousTarget = existingStat?.isSymbolicLink()
-      ? await readlink(targetPath).catch(() => undefined)
-      : undefined;
-    const hadExisting = existingStat !== undefined;
-    let movedLegacyDir = false;
-
-    await symlink(stagedPath, tempLink);
-    try {
-      if (existingStat && !existingStat.isSymbolicLink()) {
-        await doRename(targetPath, backupPath);
-        movedLegacyDir = true;
-      }
-      await doRename(tempLink, targetPath);
-      swapped = true;
-    } catch (swapError) {
-      await rm(tempLink, { force: true }).catch((cleanErr) => {
-        reportError(
-          `computer-use staging cleanup failed for ${tempLink}: ${cleanErr instanceof Error ? cleanErr.message : String(cleanErr)}`,
-        );
-      });
-      let rollbackNote = '';
-      if (movedLegacyDir) {
-        try {
-          await doRename(backupPath, targetPath);
-        } catch (rollbackError) {
-          const rollbackMsg = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
-          reportError(`computer-use staging rollback failed (${backupPath} -> ${targetPath}): ${rollbackMsg}`);
-          rollbackNote = `; rollback also failed: ${rollbackMsg}`;
-        }
-      }
-      const baseMsg = swapError instanceof Error ? swapError.message : String(swapError);
-      throw new DriverError({ message: `Atomic helper swap failed: ${baseMsg}${rollbackNote}` });
-    }
-
-    if (movedLegacyDir) {
-      await rm(backupPath, { recursive: true, force: true }).catch((cleanErr) => {
-        reportError(
-          `computer-use staging backup cleanup failed (${backupPath}): ${cleanErr instanceof Error ? cleanErr.message : String(cleanErr)}`,
-        );
-      });
-    } else if (previousTarget && previousTarget !== stagedPath && previousTarget.startsWith(versionsDir)) {
-      await rm(previousTarget, { recursive: true, force: true }).catch((cleanErr) => {
-        reportError(
-          `computer-use previous version cleanup failed (${previousTarget}): ${cleanErr instanceof Error ? cleanErr.message : String(cleanErr)}`,
-        );
-      });
-    }
-
-    return {
-      targetPath,
-      stagedPath,
-      probePath: finalProbePath,
-      protocolVersion: parsed.protocol_version,
-      swappedExisting: hadExisting,
-    };
-  } catch (error) {
-    if (!swapped) {
-      await rm(tempLink, { force: true }).catch(() => undefined);
-      await rm(stagedPath, { recursive: true, force: true }).catch(() => undefined);
-    }
-    throw error;
-  } finally {
-    await releaseLock();
-  }
-}
-
 export type HelperDiscoveryOptions = {
   readonly homeDir?: string;
   readonly execPath?: string;
@@ -288,11 +80,11 @@ export type HelperDiscoveryOptions = {
 };
 
 /**
- * Resolves candidate paths for `computah` in strict precedence order:
+ * Resolves candidate paths for the native `computah` binary in strict precedence order:
  * 1. Explicit override (`--helper` / `COMPUTAH_BIN`)
  * 2. Bundled beside the package/entrypoint (`bin/`, `scriptDir`, `execDir`)
  * 3. Workspace release build (`target/release-quick`, `target/release`)
- * 4. Fixed installed `.app` bundle (`/Applications/Computah.app`, `~/.computah/runtime/...`)
+ * 4. Fixed installed runtime location (`~/.computah/runtime/...`)
  */
 export function resolveHelperBinaryCandidates(options: HelperDiscoveryOptions = {}): readonly string[] {
   const platform = options.platform ?? process.platform;
@@ -330,7 +122,7 @@ export function resolveHelperBinaryCandidates(options: HelperDiscoveryOptions = 
   pushUnique(join(repoRoot, 'target', 'release-quick', binName));
   pushUnique(join(repoRoot, 'target', 'release', binName));
 
-  // 3. Fixed TCC-preserving installed runtime bundle (never shadows a freshly built workspace binary).
+  // 3. Fixed installed runtime path (never shadows a freshly built workspace binary).
   const runtimeDir = join(home, '.computah', 'runtime');
   if (platform === 'darwin') {
     pushUnique(join('/Applications', DEFAULT_RUNTIME_HELPER_APP, 'Contents', 'MacOS', binName));
@@ -341,7 +133,65 @@ export function resolveHelperBinaryCandidates(options: HelperDiscoveryOptions = 
   return candidates;
 }
 
-/** Synchronously resolves the first existing `computah` helper binary on disk. */
+function safeRealpath(target: string | undefined): string | undefined {
+  if (!target) return undefined;
+  try {
+    return realpathSync(target);
+  } catch {
+    return undefined;
+  }
+}
+
+function isNodeScriptShim(target: string): boolean {
+  const ext = extname(target).toLowerCase();
+  if (NON_NATIVE_EXTENSIONS.has(ext)) return true;
+  let fd: number | undefined;
+  try {
+    fd = openSync(target, 'r');
+    const buf = Buffer.alloc(64);
+    const n = readSync(fd, buf, 0, buf.length, 0);
+    if (n >= 2 && buf[0] === 0x23 && buf[1] === 0x21) {
+      const firstLine = buf.subarray(0, n).toString('utf8').split('\n')[0] ?? '';
+      if (/\bnode\b/i.test(firstLine)) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function isUsableNativeHelper(candidate: string, selfRealpaths: ReadonlySet<string>): boolean {
+  if (!existsSync(candidate)) return false;
+  try {
+    if (!statSync(candidate).isFile()) return false;
+  } catch {
+    return false;
+  }
+  const resolved = safeRealpath(candidate);
+  if (resolved && selfRealpaths.has(resolved)) return false;
+  if (isNodeScriptShim(resolved ?? candidate)) return false;
+  return true;
+}
+
+/** Synchronously resolves the first existing native `computah` binary on disk, skipping any Node CLI shim. */
 export function resolveInstalledHelperPathSync(options: HelperDiscoveryOptions = {}): string | undefined {
-  return resolveHelperBinaryCandidates(options).find((candidate) => existsSync(candidate));
+  const selfRealpaths = new Set<string>();
+  for (const p of [
+    options.scriptPath,
+    process.argv[1],
+    fileURLToPath(new URL('../../host/computer-use-mcp-cli.js', import.meta.url)),
+    fileURLToPath(new URL('../../host/computer-use-mcp-cli.ts', import.meta.url)),
+  ]) {
+    const rp = safeRealpath(p);
+    if (rp) selfRealpaths.add(rp);
+  }
+  return resolveHelperBinaryCandidates(options).find((candidate) => isUsableNativeHelper(candidate, selfRealpaths));
 }

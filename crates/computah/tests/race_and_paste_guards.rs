@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use computah::platform::planner::clipboard_restore_allowed;
-use computah::tree::{AxFlags, AxNode, format_node_line, summarize_elements};
+use computah::{AxFlags, AxNode, format_node_line, summarize_elements};
 use computah::{
     ActRequest, ActionContext, ActionEffect, ActionKind, ActionTarget, AppInfo, AxTree, CapturedImage, ComputerEngine,
     DeliveryMode, DriverError, ForegroundRequest, ObserveRequest, ObserveSurface, PermissionStatus,
@@ -576,12 +576,12 @@ fn p0_4_observe_surface_deserializes_forwards_and_isolates_diff_baselines() -> R
 #[cfg(target_os = "macos")]
 #[test]
 fn p1_1_macos_background_paste_refused_in_preflight_before_touching_clipboard() {
-    use computah::driver::RevocationFence;
-    use computah::lease::{LeaseRecord, SnapshotRecord};
+    use computah::RevocationFence;
+    use computah::{LeaseRecord, SnapshotRecord};
     use computah::platform::macos::paste::pasteboard_change_count;
     use computah::platform::{StartupEnv, create_native_driver};
-    use computah::protocol::ElementTarget;
-    use computah::tree::RenderedTree;
+    use computah::ElementTarget;
+    use computah::RenderedTree;
 
     let driver = create_native_driver(&StartupEnv::capture());
     let before_count = pasteboard_change_count();

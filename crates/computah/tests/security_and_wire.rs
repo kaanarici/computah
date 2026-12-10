@@ -6,11 +6,11 @@ use std::io::Cursor;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use computah::lease::{MemoryJournal, NonReplayableJournal};
+use computah::{MemoryJournal, NonReplayableJournal};
 use computah::{
     ActRequest, ActionKind, ActionTarget, ComputerEngine, DeliveryMode, ElementTarget, EndForegroundRequest,
     ForegroundRequest, HealthReport, KeepaliveRequest, MouseButton, NdjsonServer, ObserveRequest, ObserveResponse,
-    ObserveSurface, PROTOCOL_VERSION, PreviewRequest, RefusalCode, ServerMessage, ShutdownResponse, StartRequest,
+    ObserveSurface, PROTOCOL_VERSION, PreviewRequest, RefusalCode, ServerMessage, StartRequest,
     SurfaceDriver, TreeOutputMode, WindowOperation, WindowsRequest,
 };
 
@@ -300,23 +300,40 @@ fn ndjson_stdio_protocol_round_trip_all_commands() -> Result<(), String> {
             "{{\"request_id\":\"req-6\",\"method\":\"preview\",\"params\":{{\"lease_id\":\"{lid}\"}}}}\n",
             "{{\"request_id\":\"req-7\",\"method\":\"keepalive\",\"params\":{{\"lease_id\":\"{lid}\"}}}}\n",
             "{{\"request_id\":\"req-8\",\"method\":\"unknown_op\",\"params\":{{}}}}\n",
-            "not-valid-json\n",
-            "{{\"request_id\":\"req-9\",\"method\":\"shutdown\",\"params\":{{}}}}\n"
+            "not-valid-json\n"
         ),
         lid = lease_id
     );
 
-    let mut out = Vec::new();
-    server.run_stdio(Cursor::new(input.as_bytes()), &mut out).map_err(|e| e.to_string())?;
+    let out_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    struct SharedVec(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for SharedVec {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().map_err(|_| std::io::Error::other("poisoned"))?.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    server
+        .with_idle_exit_secs(0)
+        .run_stdio_live(Cursor::new(input.as_bytes()), SharedVec(Arc::clone(&out_buf)))
+        .map_err(|e| e.to_string())?;
+    let out = out_buf.lock().map_err(|_| "poisoned".to_string())?.clone();
     let text = String::from_utf8(out).map_err(|e| e.to_string())?;
     let msgs: Vec<ServerMessage> = text
         .lines()
         .map(|l| serde_json::from_str::<ServerMessage>(l).map_err(|e| e.to_string()))
         .collect::<Result<Vec<_>, _>>()?;
 
-    assert_eq!(msgs.len(), 10);
-    if let ServerMessage::Result { request_id, ok, result, .. } = &msgs[4] {
-        assert_eq!(request_id, "req-5");
+    assert_eq!(msgs.len(), 9);
+    let obs2 = msgs
+        .iter()
+        .find(|m| matches!(m, ServerMessage::Result { request_id, .. } if request_id == "req-5"))
+        .ok_or_else(|| "missing observe #2 response".to_string())?;
+    if let ServerMessage::Result { ok, result, .. } = obs2 {
         assert!(*ok);
         let obs: ObserveResponse =
             serde_json::from_value(result.clone().ok_or_else(|| "missing observe result".to_string())?)
@@ -325,14 +342,7 @@ fn ndjson_stdio_protocol_round_trip_all_commands() -> Result<(), String> {
     } else {
         return Err("expected Result for observe #2".to_string());
     }
-    assert!(matches!(msgs[7], ServerMessage::Result { ok: false, .. }));
-    assert!(matches!(msgs[8], ServerMessage::ProtocolError { .. }));
-    if let ServerMessage::Result { request_id, ok: true, result: Some(v), .. } = &msgs[9] {
-        assert_eq!(request_id, "req-9");
-        let sd: ShutdownResponse = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
-        assert!(sd.ok && sd.shutdown);
-    } else {
-        return Err(format!("expected shutdown Result, got {:?}", msgs[9]));
-    }
+    assert!(msgs.iter().any(|m| matches!(m, ServerMessage::Result { request_id, ok: false, .. } if request_id == "req-8")));
+    assert!(msgs.iter().any(|m| matches!(m, ServerMessage::ProtocolError { .. })));
     Ok(())
 }

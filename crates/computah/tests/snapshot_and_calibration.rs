@@ -11,7 +11,7 @@ mod common;
 use std::sync::Arc;
 
 use computah::policy::is_sensitive_field_label;
-use computah::tree::summarize_elements;
+use computah::summarize_elements;
 use computah::{
     ActRequest, ActionKind, ActionTarget, AxFlags, AxNode, AxTree, ComputerEngine, DeliveryMode, ElementTarget,
     ForegroundRequest, MouseButton, ObserveRequest, Rect, RefusalCode, RootKind, StopRequest, SurfaceDriver,
@@ -157,7 +157,7 @@ fn snapshot_ring_evicts_after_four_and_stop_releases_all_remaining_handles() -> 
     let (lease_id, generation, snap1, target) = start_and_observe(&engine)?;
 
     let mut snaps = vec![snap1];
-    let ring = computah::lease::MAX_RETAINED_SNAPSHOTS_PER_WINDOW;
+    let ring = computah::MAX_RETAINED_SNAPSHOTS_PER_WINDOW;
     for _ in 0..(ring + 1) {
         let obs = engine
             .observe(&ObserveRequest {

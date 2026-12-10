@@ -13,15 +13,13 @@
     }
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22.19.0"
   },
   "bin": {
-    "computah": "dist/host/computer-use-mcp-cli.js",
-    "computah-mcp": "dist/host/computer-use-mcp-cli.js"
+    "computah-driver": "dist/host/computer-use-mcp-cli.js"
   },
   "files": [
-    "dist",
-    "bin"
+    "dist"
   ],
   "scripts": {
     "build": "node -e \"const fs=require('fs');fs.rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json && node -e \"const fs=require('fs');fs.mkdirSync('dist/runtime',{recursive:true});fs.copyFileSync('src/runtime/code-mode-prelude.js','dist/runtime/code-mode-prelude.js');fs.mkdirSync('dist/features/computer-use/prompts/tools',{recursive:true});fs.copyFileSync('src/features/computer-use/prompts/tools/computer.md','dist/features/computer-use/prompts/tools/computer.md');if(process.platform!=='win32')fs.chmodSync('dist/host/computer-use-mcp-cli.js',0o755)\"",

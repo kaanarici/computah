@@ -10,7 +10,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use computah::lease::{AtomicFileJournal, NonReplayableJournal};
+use computah::{AtomicFileJournal, NonReplayableJournal};
 use computah::platform::{StartupEnv, create_native_driver};
 use computah::{ComputerEngine, DEFAULT_IDLE_EXIT_SECS, NdjsonServer, ServerMessage};
 
@@ -33,7 +33,7 @@ fn main() -> ExitCode {
     if matches!(filtered.first().copied(), Some("--help" | "-h")) {
         drop(writeln!(
             io::stdout(),
-            "computah {} — The native computer use driver.\n\nUsage:\n  computah                             Run NDJSON stdio driver daemon\n  computah --serve-socket <path>       Run shared multi-client Unix socket daemon\n  computah --no-shared-daemon          Disable macOS shared-daemon auto-bridge\n  computah --self-test                 Print OS capabilities and permissions JSON\n  computah <method> [--json <obj>]     Run one RPC method and exit\n  computah --disclaim [args...]        macOS TCC self-disclaim re-exec\n\nMethods: health, self_test, displays, apps, windows, start, observe, screenshot, act, foreground, release_foreground, stop, shutdown",
+            "computah {} — The native computer use driver.\n\nUsage:\n  computah                             Run NDJSON stdio driver daemon\n  computah --serve-socket <path>       Run shared multi-client Unix socket daemon\n  computah --no-shared-daemon          Disable macOS shared-daemon auto-bridge\n  computah --self-test                 Print OS capabilities and permissions JSON\n  computah <method> [--json <obj>]     Run one RPC method and exit\n  computah --disclaim [args...]        macOS TCC self-disclaim re-exec\n\nMethods: health, status, displays, create_display, remove_display, apps, windows, start, observe, act, preview, foreground, end_foreground, keepalive, stop, update_permissions, shutdown",
             env!("CARGO_PKG_VERSION")
         ));
         return ExitCode::SUCCESS;
@@ -185,6 +185,7 @@ fn should_use_macos_shared_daemon(env: &StartupEnv) -> bool {
 fn connect_or_spawn_macos_shared_daemon() -> Option<std::os::unix::net::UnixStream> {
     use std::fs::OpenOptions;
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::FileTypeExt;
     use std::os::unix::net::UnixStream;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -199,13 +200,16 @@ fn connect_or_spawn_macos_shared_daemon() -> Option<std::os::unix::net::UnixStre
     // SAFETY: `getuid()` is always safe and side-effect-free.
     let uid = unsafe { libc::getuid() };
     let resp_pid = computah::platform::macos::current_responsible_pid();
-    let sock_path = std::env::temp_dir().join(format!("computah-daemon-{uid}-{resp_pid}-{mtime_secs}.sock"));
+    let temp_dir = std::env::temp_dir();
+    let sock_path = temp_dir.join(format!("computah-daemon-{uid}-{resp_pid}-{mtime_secs}.sock"));
 
     if let Ok(stream) = UnixStream::connect(&sock_path) {
         return Some(stream);
     }
 
-    let lock_path = std::env::temp_dir().join(format!("computah-daemon-{uid}-{resp_pid}-{mtime_secs}.lock"));
+    cleanup_stale_shared_daemon_files(&temp_dir, uid, &sock_path);
+
+    let lock_path = temp_dir.join(format!("computah-daemon-{uid}-{resp_pid}-{mtime_secs}.lock"));
     let lock_file = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&lock_path).ok()?;
     // SAFETY: `lock_file` is an open file descriptor owned by this function.
     if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) } != 0 {
@@ -214,7 +218,9 @@ fn connect_or_spawn_macos_shared_daemon() -> Option<std::os::unix::net::UnixStre
     if let Ok(stream) = UnixStream::connect(&sock_path) {
         return Some(stream);
     }
-    drop(std::fs::remove_file(&sock_path));
+    if std::fs::symlink_metadata(&sock_path).ok().is_some_and(|m| m.file_type().is_socket()) {
+        drop(std::fs::remove_file(&sock_path));
+    }
 
     let mut cmd = Command::new(&exe);
     cmd.arg("--serve-socket")
@@ -234,6 +240,54 @@ fn connect_or_spawn_macos_shared_daemon() -> Option<std::os::unix::net::UnixStre
         std::thread::sleep(Duration::from_millis(20));
     }
     None
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn cleanup_stale_shared_daemon_files(temp_dir: &std::path::Path, uid: libc::uid_t, active_sock: &std::path::Path) {
+    use std::fs::OpenOptions;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::net::UnixStream;
+
+    let prefix = format!("computah-daemon-{uid}-");
+    let Ok(entries) = std::fs::read_dir(temp_dir) else {
+        return;
+    };
+    let mut locks = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == active_sock {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with(&prefix) {
+            continue;
+        }
+        if name.ends_with(".sock") {
+            if std::fs::symlink_metadata(&path).ok().is_some_and(|m| m.file_type().is_socket())
+                && UnixStream::connect(&path).is_err()
+            {
+                drop(std::fs::remove_file(&path));
+            }
+        } else if name.ends_with(".lock") {
+            locks.push(path);
+        }
+    }
+    for lock_path in locks {
+        let sock_for_lock = lock_path.with_extension("sock");
+        if sock_for_lock == active_sock || sock_for_lock.exists() {
+            continue;
+        }
+        if let Ok(f) = OpenOptions::new().read(true).write(true).open(&lock_path) {
+            // SAFETY: `f` is an open file descriptor owned by this block.
+            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                drop(std::fs::remove_file(&lock_path));
+            }
+        }
+    }
 }
 
 // A detached, blocked writer must not hold Rust's shared stdout lock when main returns.

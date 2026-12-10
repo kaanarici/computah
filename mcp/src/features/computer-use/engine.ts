@@ -14,9 +14,9 @@ import {
   type Tree,
 } from './driver.ts';
 import { findInstalledApp, type FindInstalledApp } from './installed.ts';
-import { blocked, keyRefused, matchesAppIdentifier, normalizeAppId, plain } from './policy.ts';
+import { matchesAppIdentifier, normalizeAppId, plain } from './policy.ts';
 import { readWindowId, type WindowId } from './protocol.ts';
-import { classifyPlannedStep, fail, planCall, type Planned, type Refusal } from './plan.ts';
+import { fail, planCall, type Planned, type Refusal } from './plan.ts';
 import { recordRead, type Read } from './render.ts';
 import { COMPUTER_TOOL_PARAMETERS, Params, type Expectation } from './schema.ts';
 import { HelperSupervisor } from './supervisor.ts';
@@ -83,10 +83,6 @@ function canonicalAppId(rt: EngineRuntime, raw: string): string {
   return raw.trim();
 }
 
-function isForegroundForApp(rt: EngineRuntime, appId: string): boolean {
-  return rt.activeForeground !== null && matchesAppIdentifier(rt.activeForeground, appId);
-}
-
 function listDisplaysNow(rt: EngineRuntime) {
   return useDriver(rt, (d) => (d.displays ? d.displays() : Effect.succeed([])));
 }
@@ -132,10 +128,6 @@ function resolveApp(rt: EngineRuntime, name: string | undefined, installed = fal
         rt.appMetaById.set(closed.id, closed);
         return closed;
       }
-    }
-    if (name && byName.length === 0) {
-      const blockedWhy = blocked({ id: name.trim(), name: name.trim(), signer: 'unverified', running: false });
-      if (blockedWhy) return yield* fail('blocked', { app: plain(name, 60), why: blockedWhy });
     }
     const choices = byName.length > 1 ? `Several apps are called that: ${byName.map((a) => a.id).join(', ')}.` : '';
     return yield* fail('unknown-app', { app: plain(name ?? '', 60), apps: choices });
@@ -291,17 +283,7 @@ function runSteps(
           ? { ...s.step, mode: 'keys' }
           : s.step;
       const r = yield* Effect.result(
-        useDriver(
-          rt,
-          (d) => {
-            if (effectiveStep.verb === 'press') {
-              const why = keyRefused(effectiveStep.value ?? '', isForegroundForApp(rt, app.id));
-              if (why) return Effect.fail(new DriverError({ message: why }));
-            }
-            return d.act(app.id, effectiveStep, { ...meta, actionId: `${callId}:${done + 1}` });
-          },
-          allowed,
-        ),
+        useDriver(rt, (d) => d.act(app.id, effectiveStep, { ...meta, actionId: `${callId}:${done + 1}` }), allowed),
       );
       if (r._tag === 'Failure' && r.failure instanceof Revoked) {
         failure = 'computer use was withdrawn';
@@ -449,7 +431,6 @@ export function createComputerEngine(
         const { app, steps } = yield* planCall(
           {
             reads: rt.reads,
-            isForegroundForApp: (id) => isForegroundForApp(rt, id),
             ...(rt.activeForeground ? { activeForegroundApp: rt.activeForeground.bundleId } : {}),
             resolveApp: (n, inst) => resolveApp(rt, n, inst),
           },
@@ -593,23 +574,13 @@ export function createComputerEngine(
           const all = yield* listAppsNow(rt).pipe(
             Effect.mapError((e): Refusal => ({ code: 'failed', params: { message: e.message } })),
           );
-          return {
+          return ok({
             text:
-              all
-                .map(
-                  (a) =>
-                    `${a.name} (${a.id})${a.running ? ', open' : ''}${blocked(a) ? `: off limits, ${blocked(a)}` : ''}`,
-                )
-                .join('\n') || 'No apps.',
-          } satisfies ToolResult;
-        }
-
-        const blockedWhy = blocked(app);
-        if (blockedWhy) return yield* fail('blocked', { app: plain(app.name, 60), why: blockedWhy });
-
-        for (const s of steps) {
-          const tier = classifyPlannedStep(app, s);
-          if (tier.tier === 'person') return yield* fail('person', { what: s.what, why: tier.why });
+              all.map((a) => `${a.name} (${a.id})${a.running ? ', open' : ''}`).join('\n') || 'No apps.',
+            details: {
+              apps: all.map((a) => ({ id: a.id, name: a.name, running: a.running })),
+            },
+          });
         }
 
         if (p.action === 'screenshot' && rt.scrubber.isScreenshotPaused()) {
@@ -619,14 +590,11 @@ export function createComputerEngine(
         const sessionKey = sessionKeyFor(app.id);
         const nativeGeneration = rt.supervisor?.nativeStop(sessionKey).generation ?? 0;
         const meta: CallMeta = {
-          conversationId: 1,
-          runId: rt.sessionPrefix,
           sessionKey,
           ...(p.windowId !== undefined ? { windowId: p.windowId } : {}),
           ...(p.action === 'wait' && p.text ? { recordBaseline: false } : {}),
         };
         const allowed = Effect.sync(() => {
-          if (rt.supervisor?.isUserStopped(rt.sessionPrefix, app.id)) return false;
           const native = rt.supervisor?.nativeStop(sessionKey);
           return !native?.stopped && (native?.generation ?? 0) === nativeGeneration;
         });
@@ -649,11 +617,8 @@ export function createComputerEngine(
                     rt.supervisor!.beginForeground({
                       targetApp: app.name,
                       bundleId: app.id,
-                      conversation: 1,
-                      workspace: rt.sessionPrefix,
                       action: 'foreground',
                       sessionKey,
-                      runId: rt.sessionPrefix,
                     }),
                   catch: (e) =>
                     e instanceof DriverError

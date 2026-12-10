@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 3-agent parallel "Jarvis" stress benchmark on macOS:
+ * 3-agent parallel stress benchmark on macOS:
  *   - Agent A: TextEdit window #1 (background type + readback + screenshot)
  *   - Agent B: TextEdit window #2 (SAME app, concurrent background type + readback + screenshot)
  *   - Agent C: Calculator (concurrent background arithmetic + screenshot)
@@ -19,11 +19,11 @@ import { createComputah } from '../mcp/dist/index.js';
 import { startMacWitness } from './lib.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const BIN = process.env.COMPUTAH_HELPER_BIN || resolve(ROOT, 'target/release/computah');
-const ROUNDS = Number(process.env.JARVIS_ROUNDS || 5);
+const BIN = process.env.COMPUTAH_BIN || resolve(ROOT, 'target/release/computah');
+const ROUNDS = Number(process.env.PARALLEL_ROUNDS || 5);
 
 if (process.platform !== 'darwin') {
-  console.log('jarvis-parallel.mjs currently targets macOS multi-monitor TextEdit + Calculator.');
+  console.log('parallel-stress.mjs currently targets macOS multi-monitor TextEdit + Calculator.');
   process.exit(0);
 }
 if (!existsSync(BIN)) {
@@ -115,7 +115,7 @@ try {
     const stepMs = [];
     const ssMs = [];
     for (let i = 0; i < ROUNDS; i++) {
-      const marker = `JARVIS-${tag}-ROUND-${i}`;
+      const marker = `PARALLEL-${tag}-ROUND-${i}`;
       const t0 = performance.now();
       const res = await client.eval(`
         const te = computer.getApp("com.apple.TextEdit");
@@ -190,7 +190,7 @@ try {
   const cursorMoved = Boolean(watched.cursorMoved);
   const strictCursor = process.env.BENCH_STRICT_CURSOR === '1';
   const report = {
-    suite: 'jarvis-parallel-3-agents',
+    suite: 'parallel-stress-3-agents',
     displaysUsed: [d0, d1, d2],
     totalMs,
     focusStole,

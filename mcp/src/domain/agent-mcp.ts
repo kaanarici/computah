@@ -7,6 +7,16 @@ import { normalizeToolSchema, type Json, type JsonSchema } from '../contracts/js
 const PROTOCOL_VERSION = '2025-06-18';
 const MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
 const MAX_STDIO_IN_FLIGHT = 64;
+const MAX_HTTP_SESSIONS = 256;
+export const MAX_PREVIEW_STREAMS = 4;
+
+export class PreviewHttpError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
 
 export type ToolImage = { readonly data: string; readonly mimeType: string };
 
@@ -106,7 +116,7 @@ export const handle = (
           protocolVersion: PROTOCOL_VERSION,
           capabilities: { tools: {} },
           serverInfo: {
-            name: target.serverName ?? 'computah',
+            name: target.serverName ?? 'computah-driver',
             version: target.serverVersion ?? '0.1.0',
           },
           instructions: target.instructions,
@@ -200,6 +210,19 @@ const authorized = (req: IncomingMessage, token: string) => {
   return given.length === want.length && timingSafeEqual(given, want);
 };
 
+export function isAllowedLoopbackOrigin(origin: string | undefined): boolean {
+  if (origin === undefined) return true;
+  const trimmed = origin.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    return parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
 export type PreviewFrameRequest = {
   readonly app: string;
   readonly windowId?: number;
@@ -230,11 +253,13 @@ async function streamMjpegPreview(
   res: ServerResponse,
   previewFrame: (req: PreviewFrameRequest) => Promise<PreviewFrameResult>,
   isClosing: () => boolean,
+  onFinished: () => void,
 ): Promise<void> {
   const url = new URL(req.url ?? '/preview/stream', 'http://127.0.0.1');
   const app = url.searchParams.get('app')?.trim();
   if (!app) {
     res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'missing ?app=<app>' }));
+    onFinished();
     return;
   }
   const rawWin = url.searchParams.get('windowId');
@@ -251,6 +276,34 @@ async function streamMjpegPreview(
   req.on('close', onClose);
   res.on('close', onClose);
 
+  // Preflight the first frame BEFORE writing 200 headers so denied/paused apps return 403 JSON
+  // instead of a 200 response with 0 bytes.
+  let firstFrame: PreviewFrameResult;
+  try {
+    firstFrame = await previewFrame({
+      app,
+      ...(windowId !== undefined ? { windowId } : {}),
+      maxSide,
+    });
+  } catch (err) {
+    req.off('close', onClose);
+    res.off('close', onClose);
+    const status = err instanceof PreviewHttpError ? err.status : 502;
+    const message = err instanceof Error ? err.message : String(err);
+    if (!res.writableEnded && !res.destroyed) {
+      res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify({ error: message }));
+    }
+    onFinished();
+    return;
+  }
+
+  if (closed || isClosing() || res.writableEnded || res.destroyed) {
+    req.off('close', onClose);
+    res.off('close', onClose);
+    onFinished();
+    return;
+  }
+
   const boundary = 'computah-frame';
   res.writeHead(200, {
     'content-type': `multipart/x-mixed-replace; boundary=${boundary}`,
@@ -262,19 +315,25 @@ async function streamMjpegPreview(
   const baseDelayMs = Math.round(1000 / fps);
   let lastHash: string | undefined;
   let idleStreak = 0;
+  let pendingFrame: PreviewFrameResult | undefined = firstFrame;
 
   try {
     while (!closed && !isClosing() && !res.writableEnded && !res.destroyed) {
       let frame: PreviewFrameResult;
-      try {
-        frame = await previewFrame({
-          app,
-          ...(windowId !== undefined ? { windowId } : {}),
-          maxSide,
-          ...(lastHash !== undefined ? { ifChangedHash: lastHash } : {}),
-        });
-      } catch {
-        break;
+      if (pendingFrame !== undefined) {
+        frame = pendingFrame;
+        pendingFrame = undefined;
+      } else {
+        try {
+          frame = await previewFrame({
+            app,
+            ...(windowId !== undefined ? { windowId } : {}),
+            maxSide,
+            ...(lastHash !== undefined ? { ifChangedHash: lastHash } : {}),
+          });
+        } catch {
+          break;
+        }
       }
       if (closed || isClosing() || res.writableEnded || res.destroyed) break;
       if (frame.frameHash) lastHash = frame.frameHash;
@@ -319,6 +378,7 @@ async function streamMjpegPreview(
     req.off('close', onClose);
     res.off('close', onClose);
     if (!res.writableEnded && !res.destroyed) res.end();
+    onFinished();
   }
 }
 
@@ -327,10 +387,18 @@ export const serveHttp = (target: Target, options: HttpOptions = {}) =>
     const token = options.token?.trim() || randomBytes(24).toString('base64url');
     const port = options.port ?? 0;
     const sessions = new Set<string>();
+    let activePreviewStreams = 0;
     let closing = false;
     const server = yield* Effect.acquireRelease(
       Effect.callback<Server, ListenError>((resume) => {
         const s = createServer((req, res) => {
+          const originHeader = Array.isArray(req.headers.origin) ? req.headers.origin[0] : req.headers.origin;
+          if (!isAllowedLoopbackOrigin(originHeader)) {
+            res.writeHead(403, { 'content-type': 'application/json' }).end(
+              JSON.stringify({ error: 'forbidden origin' }),
+            );
+            return;
+          }
           if (req.method === 'GET' && (req.url ?? '').startsWith('/preview/stream')) {
             if (!authorized(req, token)) {
               res.writeHead(401).end();
@@ -342,12 +410,31 @@ export const serveHttp = (target: Target, options: HttpOptions = {}) =>
               );
               return;
             }
-            void streamMjpegPreview(req, res, options.previewFrame, () => closing);
+            if (activePreviewStreams >= MAX_PREVIEW_STREAMS) {
+              res.writeHead(429, { 'content-type': 'application/json' }).end(
+                JSON.stringify({ error: `too many concurrent preview streams (max ${MAX_PREVIEW_STREAMS})` }),
+              );
+              return;
+            }
+            activePreviewStreams++;
+            let released = false;
+            const release = () => {
+              if (!released) {
+                released = true;
+                activePreviewStreams = Math.max(0, activePreviewStreams - 1);
+              }
+            };
+            void streamMjpegPreview(req, res, options.previewFrame, () => closing, release);
             return;
           }
           void Effect.runPromise(
             Effect.gen(function* () {
               if (!authorized(req, token)) return yield* reply(res, 401);
+              if (req.method === 'DELETE') {
+                const session = req.headers['mcp-session-id'];
+                if (typeof session === 'string') sessions.delete(session);
+                return yield* reply(res, 204);
+              }
               if (req.method !== 'POST') return yield* reply(res, 405);
               const session = req.headers['mcp-session-id'];
               if (session !== undefined && (typeof session !== 'string' || !sessions.has(session))) {
@@ -360,6 +447,10 @@ export const serveHttp = (target: Target, options: HttpOptions = {}) =>
               if (msg.id === undefined) return yield* reply(res, 202);
               if (msg.method === 'initialize') {
                 const id = randomBytes(16).toString('hex');
+                if (sessions.size >= MAX_HTTP_SESSIONS) {
+                  const oldest = sessions.values().next().value;
+                  if (oldest !== undefined) sessions.delete(oldest);
+                }
                 sessions.add(id);
                 res.setHeader('Mcp-Session-Id', id);
               }

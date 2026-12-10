@@ -11,13 +11,13 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use common::HarnessDriver;
-use computah::diff::{diff_trees, format_changed_line, format_id_ranges};
+use computah::{diff_trees, format_changed_line, format_id_ranges};
 use computah::policy::{
     blocked_app_reason, is_clipboard_key_chord_for_platform, normalize_key_chord, plain_label, refused_key_chord,
     refused_key_chord_in_mode,
 };
-use computah::protocol::{DeliveryMode, Rect, RootKind, TreeOutputMode};
-use computah::tree::{AxFlags, AxNode, AxTree, render_tree, summarize_elements};
+use computah::{DeliveryMode, Rect, RootKind, TreeOutputMode};
+use computah::{AxFlags, AxNode, AxTree, render_tree, summarize_elements};
 use computah::{
     ActRequest, ActionKind, ActionTarget, ComputerEngine, ElementTarget, EndForegroundRequest, ForegroundRequest,
     MouseButton, ObserveRequest, RefusalCode, StartRequest, StopRequest, SurfaceDriver,
@@ -176,7 +176,10 @@ fn fuzz_key_chord_normalization_idempotence_and_bypass_resistance() {
         };
         let cmd_chord = format!("{extra}{cmd_alias}+{key}");
         assert!(is_clipboard_key_chord_for_platform(&cmd_chord, true), "macOS missed {cmd_chord:?}");
-        assert!(is_clipboard_key_chord_for_platform(&cmd_chord, false), "win/linux missed {cmd_chord:?}");
+        assert!(
+            !is_clipboard_key_chord_for_platform(&cmd_chord, false),
+            "win/linux should not treat {cmd_chord:?} as clipboard"
+        );
 
         let ctrl_chord = format!("{extra}{ctrl_alias}+{key}");
         assert!(is_clipboard_key_chord_for_platform(&ctrl_chord, false), "win/linux missed {ctrl_chord:?}");

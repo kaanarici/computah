@@ -1,6 +1,6 @@
 import { Effect } from 'effect';
-import type { AppInfo, Node, Point, SnapshotPin, Step } from './driver.ts';
-import { classify, combineKeyChord, keyRefused, normalizeAppId, plain } from './policy.ts';
+import type { AppInfo, Node, SnapshotPin, Step } from './driver.ts';
+import { combineKeyChord, normalizeAppId, plain } from './policy.ts';
 import { readWindowId, type WindowId } from './protocol.ts';
 import {
   describeNode,
@@ -31,31 +31,11 @@ export type Planned = {
 
 export type PlanContext = {
   readonly reads: ReadonlyMap<string, Read>;
-  readonly isForegroundForApp: (appId: string) => boolean;
   readonly activeForegroundApp?: string;
   readonly resolveApp: (name: string | undefined, installed: boolean) => Effect.Effect<AppInfo, Refusal>;
 };
 
 const POINT_VERBS = new Set(['click', 'hover', 'scroll', 'drag']);
-const CONTAINER_ROLES = new Set([
-  'window',
-  'group',
-  'scroll_area',
-  'split_group',
-  'sheet',
-  'dialog',
-  'toolbar',
-  'tab_group',
-  'web_area',
-  'pane',
-  'application',
-  'frame',
-  'document',
-  'outline',
-  'table',
-  'list',
-  'layout_area',
-]);
 
 function verbLine(s: StepArgs, app: AppInfo, n?: Node, toN?: Node): string {
   const target = describeTarget(n, s.point, app);
@@ -92,48 +72,7 @@ const stepValue = (s: StepArgs) =>
             ? (s.direction ?? 'down')
             : undefined;
 
-function hitTestPoint(app: AppInfo, read: Read | undefined, pt: Point, verb: Step['verb']) {
-  const geometry = windowGeometry(read);
-  if (!read || !geometry) return { tier: 'free' as const, why: '' };
-  const screenX = geometry.bounds.x + pt.x / geometry.scaleX;
-  const screenY = geometry.bounds.y + pt.y / geometry.scaleY;
-  const hits: { readonly node: Node; readonly area: number; readonly container: boolean }[] = [];
-  for (const node of read.nodes.values()) {
-    const b = node.bounds;
-    if (!b || b.width <= 0 || b.height <= 0) continue;
-    if (screenX >= b.x && screenX <= b.x + b.width && screenY >= b.y && screenY <= b.y + b.height) {
-      hits.push({ node, area: b.width * b.height, container: CONTAINER_ROLES.has(node.role) });
-    }
-  }
-  hits.sort((a, b) => Number(a.container) - Number(b.container) || b.node.depth - a.node.depth || a.area - b.area);
-  for (const { node } of hits) {
-    const tier = classify(app, node, verb);
-    if (tier.tier === 'person') return tier;
-  }
-  return { tier: 'free' as const, why: '' };
-}
-
-export function classifyPlannedStep(app: AppInfo, s: Planned) {
-  if (s.node) {
-    const tier = classify(app, s.node, s.step.verb);
-    if (tier.tier === 'person') return tier;
-  }
-  if (s.toNode) {
-    const tier = classify(app, s.toNode, s.step.verb);
-    if (tier.tier === 'person') return tier;
-  }
-  if (!s.node && s.step.point) {
-    const tier = hitTestPoint(app, s.read, s.step.point, s.step.verb);
-    if (tier.tier === 'person') return tier;
-  }
-  if (s.step.verb === 'drag' && !s.toNode && s.step.toPoint) {
-    const tier = hitTestPoint(app, s.read, s.step.toPoint, s.step.verb);
-    if (tier.tier === 'person') return tier;
-  }
-  return { tier: 'free' as const, why: '' };
-}
-
-function validateStepFields(ctx: PlanContext, s: StepArgs, app: AppInfo, node?: Node): Refusal | undefined {
+function validateStepFields(s: StepArgs, node?: Node): Refusal | undefined {
   if (node) {
     const allowed =
       node.verbs.includes(s.action) ||
@@ -170,9 +109,8 @@ function validateStepFields(ctx: PlanContext, s: StepArgs, app: AppInfo, node?: 
       };
     }
   }
-  if (s.action === 'press') {
-    const why = keyRefused(combineKeyChord(s.key ?? '', s.modifiers), ctx.isForegroundForApp(app.id));
-    if (why) return { code: 'key', params: { why } };
+  if (s.action === 'press' && !(s.key ?? '').trim()) {
+    return { code: 'invalid', params: { message: 'press needs a key chord' } };
   }
   return undefined;
 }
@@ -330,7 +268,7 @@ function planSingleStep(
       }
     }
 
-    const fieldErr = validateStepFields(ctx, s, app, node);
+    const fieldErr = validateStepFields(s, node);
     if (fieldErr) return yield* Effect.fail(fieldErr);
     const step = buildStepObject(centeredScroll ? { ...s, point } : s, node, toNode, read?.snapshotPin);
     return {

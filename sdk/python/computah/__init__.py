@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 EXPECTED_PROTOCOL_VERSION = 1
+MAX_RETAINED_EVENTS = 256
 
 
 class ComputahError(RuntimeError):
@@ -58,7 +59,7 @@ def resolve_binary(explicit: str | os.PathLike[str] | None = None) -> str:
 
 
 class ComputahClient:
-    """Thread-safe persistent stdio NDJSON client with automatic respawn and protocol check."""
+    """Thread-safe persistent stdio NDJSON client with protocol verification and explicit restart."""
 
     def __init__(
         self,
@@ -74,8 +75,10 @@ class ComputahClient:
         self._stdout_queue: queue.Queue[str | None] = queue.Queue()
         self._lock = threading.Lock()
         self._req_seq = 0
-        self._events: list[dict[str, Any]] = []
+        self._events: collections.deque[dict[str, Any]] = collections.deque(maxlen=MAX_RETAINED_EVENTS)
         self._protocol_verified = False
+        self._ever_started = False
+        self._needs_restart = False
 
     def __enter__(self) -> "ComputahClient":
         self._ensure_started()
@@ -86,12 +89,32 @@ class ComputahClient:
 
     @property
     def events(self) -> list[dict[str, Any]]:
-        """Async push events received from the driver (e.g., lease_stopped, foreground_ended)."""
+        """Recent async push events received from the driver (bounded to the latest 256 events)."""
         return list(self._events)
+
+    def restart(self) -> None:
+        """Explicitly stop any running helper and start a fresh helper process (invalidates prior leases)."""
+        with self._lock:
+            self._kill_locked()
+            self._needs_restart = False
+            self._ever_started = False
+            self._ensure_started()
 
     def _ensure_started(self) -> subprocess.Popen[str]:
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
+        if self._needs_restart or (self._ever_started and self._proc is None):
+            raise ComputahError(
+                "computah helper exited or timed out (previous leases are invalid); call restart() to launch a new helper",
+                code="helper_exited",
+            )
+        if self._ever_started and self._proc is not None and self._proc.poll() is not None:
+            self._kill_locked()
+            self._needs_restart = True
+            raise ComputahError(
+                "computah helper exited unexpectedly (previous leases are invalid); call restart() to launch a new helper",
+                code="helper_exited",
+            )
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         proc = subprocess.Popen(
             [self._binary],
@@ -104,6 +127,8 @@ class ComputahClient:
             creationflags=creationflags,
         )
         self._proc = proc
+        self._ever_started = True
+        self._needs_restart = False
         q: queue.Queue[str | None] = queue.Queue()
         self._stdout_queue = q
         self._stderr_chunks: collections.deque[str] = collections.deque()
@@ -175,6 +200,7 @@ class ComputahClient:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 self._kill_locked()
+                self._needs_restart = True
                 raise ComputahError(
                     f"computah RPC {method!r} timed out after {self._timeout}s",
                     code="timeout",
@@ -183,6 +209,7 @@ class ComputahClient:
                 raw = self._stdout_queue.get(timeout=remaining)
             except queue.Empty:
                 self._kill_locked()
+                self._needs_restart = True
                 raise ComputahError(
                     f"computah RPC {method!r} timed out after {self._timeout}s",
                     code="timeout",
@@ -191,6 +218,7 @@ class ComputahClient:
                 with self._stderr_lock:
                     stderr_tail = "".join(self._stderr_chunks)[-4096:].strip()
                 self._kill_locked()
+                self._needs_restart = True
                 msg = f"computah helper closed stdout during {method}"
                 if stderr_tail:
                     msg += f": {stderr_tail}"

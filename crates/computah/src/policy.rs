@@ -1,4 +1,4 @@
-//! Clean-room security and guardrail policy for native desktop control.
+//! Security and guardrail policy for native desktop control.
 //!
 //! Apps are matched by canonical bundle ID or executable identity rather than display name,
 //! preventing look-alike window titles from inheriting permissions.
@@ -22,6 +22,10 @@ const BLOCKED_PREFIXES: &[(&str, &str)] = &[
     ("me.proton.pass.", "password manager"),
     ("com.nordpass.", "password manager"),
     ("com.mcguill.strongbox.", "password manager"),
+    ("com.keepersecurity.", "password manager"),
+    ("com.siber.roboform", "password manager"),
+    ("com.hicknhacksoftware.macpass", "password manager"),
+    ("in.sinew.enpass.", "password manager"),
 ];
 
 const BLOCKED_EXACT: &[(&str, &str)] = &[
@@ -40,6 +44,7 @@ const BLOCKED_EXACT: &[(&str, &str)] = &[
     ("keychainaccess", "password manager"),
     ("passwords", "password manager"),
     ("computah", "Computah itself cannot be controlled by the agent"),
+    ("computah-driver", "Computah itself cannot be controlled by the agent"),
     // Cross-OS password managers & OS auth/security prompts (macOS / Windows / Linux)
     ("org.keepassxc.keepassxc", "password manager"),
     ("keepassxc", "password manager"),
@@ -49,6 +54,12 @@ const BLOCKED_EXACT: &[(&str, &str)] = &[
     ("bitwarden", "password manager"),
     ("lastpass", "password manager"),
     ("dashlane", "password manager"),
+    ("keeper", "password manager"),
+    ("keeperpasswordmanager", "password manager"),
+    ("keeper-desktop", "password manager"),
+    ("roboform", "password manager"),
+    ("macpass", "password manager"),
+    ("enpass", "password manager"),
     ("in.sinew.enpass-desktop", "password manager"),
     ("consent", "system UAC elevation prompt"),
     ("credentialuibroker", "system authentication prompt"),
@@ -56,13 +67,25 @@ const BLOCKED_EXACT: &[(&str, &str)] = &[
     ("lockapp", "system lock screen"),
     ("polkit-gnome-authentication-agent-1", "system authentication prompt"),
     ("polkit-kde-authentication-agent-1", "system authentication prompt"),
+    ("polkit-mate-authentication-agent-1", "system authentication prompt"),
+    ("lxpolkit", "system authentication prompt"),
+    ("xfce-polkit", "system authentication prompt"),
+    ("hyprpolkitagent", "system authentication prompt"),
     ("gnome-keyring", "password manager"),
     ("seahorse", "password manager"),
+    ("org.kde.kwalletmanager", "password manager"),
+    ("kwalletmanager", "password manager"),
     ("kwalletmanager5", "password manager"),
+    ("kwalletmanager6", "password manager"),
 ];
 
 const SENSITIVE_FIELD_PATTERNS: &[&str] = &[
     "password",
+    "passwort",
+    "mot de passe",
+    "contraseña",
+    "contrasena",
+    "senha",
     "passcode",
     "pin code",
     "pin number",
@@ -93,9 +116,43 @@ const SENSITIVE_FIELD_PATTERNS: &[&str] = &[
     "secret key",
     "api key",
     "recovery key",
+    "recovery phrase",
+    "seed phrase",
+    "mnemonic",
+    "private key",
 ];
 
-const BLOCKED_CHORDS: &[&str] = &[
+/// Operating system selector for per-OS key-chord policy checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlatformOs {
+    MacOs,
+    Windows,
+    Linux,
+}
+
+impl PlatformOs {
+    #[must_use]
+    pub const fn current() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacOs
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Self::Linux
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            Self::Linux
+        }
+    }
+}
+
+const BLOCKED_CHORDS_MACOS: &[&str] = &[
     "ctrl+cmd+q",
     "shift+cmd+q",
     "alt+shift+cmd+q",
@@ -111,6 +168,41 @@ const BLOCKED_CHORDS: &[&str] = &[
     "alt+shift+cmd+delete",
     "alt+cmd+backspace",
     "alt+cmd+delete",
+];
+
+const BLOCKED_CHORDS_WINDOWS: &[&str] = &[
+    // `cmd` is the canonical modifier name for the Windows (`win` / `super` / `meta`) key.
+    "cmd+l",
+    "cmd+r",
+    "cmd+d",
+    "cmd+x",
+    "cmd+tab",
+    "cmd+space",
+    "alt+tab",
+    "alt+escape",
+    "ctrl+shift+escape",
+    "ctrl+escape",
+    "ctrl+alt+delete",
+    "ctrl+cmd+q",
+    "shift+cmd+q",
+    "alt+shift+cmd+q",
+    "ctrl+cmd+power",
+];
+
+const BLOCKED_CHORDS_LINUX: &[&str] = &[
+    // `cmd` is the canonical modifier name for `Super` / `Meta`.
+    "cmd+l",
+    "cmd+d",
+    "cmd+tab",
+    "cmd+space",
+    "alt+tab",
+    "ctrl+alt+delete",
+    "ctrl+alt+backspace",
+    "ctrl+alt+l",
+    "ctrl+cmd+q",
+    "shift+cmd+q",
+    "alt+shift+cmd+q",
+    "ctrl+cmd+power",
 ];
 
 const MODIFIER_ORDER: &[&str] = &["ctrl", "alt", "shift", "cmd"];
@@ -201,17 +293,44 @@ pub fn is_sensitive_input_field(role: &str, label: &str, settable: bool) -> bool
     (settable || is_text_input_role(role)) && is_sensitive_field_label(label)
 }
 
+fn fold_confusable_char(ch: char) -> char {
+    match ch {
+        // Common Cyrillic/Greek look-alikes for ASCII Latin letters.
+        'а' | 'А' | 'α' | 'Α' => 'a',
+        'в' | 'В' | 'β' | 'Β' => 'b',
+        'с' | 'С' => 'c',
+        'е' | 'Е' | 'ε' | 'Ε' => 'e',
+        'н' | 'Н' | 'η' | 'Η' => 'h',
+        'і' | 'І' | 'ι' | 'Ι' => 'i',
+        'ј' | 'Ј' => 'j',
+        'к' | 'К' | 'κ' | 'Κ' => 'k',
+        'м' | 'М' | 'μ' | 'Μ' => 'm',
+        'о' | 'О' | 'ο' | 'Ο' => 'o',
+        'р' | 'Р' | 'ρ' | 'Ρ' => 'p',
+        'ѕ' | 'Ѕ' => 's',
+        'т' | 'Т' | 'τ' | 'Τ' => 't',
+        'у' | 'У' | 'υ' | 'Υ' => 'y',
+        'х' | 'Х' | 'χ' | 'Χ' => 'x',
+        other => other,
+    }
+}
+
 /// Returns true if a label looks like a payment, OTP, or secret credential field.
 /// Matches explicit secret-PIN phrases (e.g. "PIN code", "Enter PIN", "Card PIN", "4-digit PIN")
 /// without over-blocking benign UI labels such as "Pin", "Map Pin", "Pin message", or "Pin to top".
 #[must_use]
 pub fn is_sensitive_field_label(label: &str) -> bool {
-    let lower = label.to_ascii_lowercase();
-    if SENSITIVE_FIELD_PATTERNS.iter().any(|p| lower.contains(p)) {
+    let normalized: String = label
+        .chars()
+        .filter(|&ch| !is_stripped_char(ch))
+        .map(fold_confusable_char)
+        .flat_map(char::to_lowercase)
+        .collect();
+    if SENSITIVE_FIELD_PATTERNS.iter().any(|p| normalized.contains(p)) {
         return true;
     }
     // Whole-word check for unambiguous payment/OTP acronyms.
-    lower
+    normalized
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|tok| tok == "cvv" || tok == "cvc" || tok == "otp")
 }
@@ -429,7 +548,7 @@ fn normalize_key_name(key: &str) -> Option<(String, bool)> {
     Some((mapped.to_string(), needs_shift))
 }
 
-/// Returns true if `raw` is a platform clipboard chord (`cmd+c/x/v` on all OSes, plus `ctrl+c/x/v`
+/// Returns true if `raw` is a platform clipboard chord (`cmd+c/x/v` on macOS; `ctrl+c/x/v`
 /// on Windows and Linux so background shortcuts never disturb the user's clipboard).
 #[must_use]
 pub fn is_clipboard_key_chord(raw: &str) -> bool {
@@ -447,39 +566,56 @@ pub fn is_clipboard_key_chord_for_platform(raw: &str, is_macos: bool) -> bool {
     {
         let has_cmd = mods.split('+').any(|m| m == "cmd");
         let has_ctrl = mods.split('+').any(|m| m == "ctrl");
-        if has_cmd || (!is_macos && has_ctrl) {
+        if (is_macos && has_cmd) || (!is_macos && has_ctrl) {
             return true;
         }
     }
     false
 }
 
-/// Returns the refusal reason if a key chord is disallowed globally or invalid.
+/// Returns the refusal reason if a key chord is disallowed globally or invalid on the given OS.
 #[must_use]
-pub fn refused_key_chord(raw: &str) -> Option<String> {
+pub fn refused_key_chord_for_platform(raw: &str, os: PlatformOs) -> Option<String> {
     let normalized = match normalize_key_chord(raw) {
         Ok(v) => v,
         Err(err) => return Some(err),
     };
-    if BLOCKED_CHORDS.contains(&normalized.as_str()) {
+    let blocked = match os {
+        PlatformOs::MacOs => BLOCKED_CHORDS_MACOS,
+        PlatformOs::Windows => BLOCKED_CHORDS_WINDOWS,
+        PlatformOs::Linux => BLOCKED_CHORDS_LINUX,
+    };
+    if blocked.contains(&normalized.as_str()) {
         return Some(format!("system key chord \"{raw}\" ({normalized}) is refused during automated control"));
     }
     None
 }
 
-/// Mode-aware key chord refusal: blocks destructive OS/session chords globally and refuses
-/// clipboard chords (`cmd+c/x/v`) in `DeliveryMode::Background` so the user's clipboard stays untouched.
+/// Returns the refusal reason if a key chord is disallowed globally or invalid on the current OS.
 #[must_use]
-pub fn refused_key_chord_in_mode(raw: &str, mode: DeliveryMode) -> Option<String> {
-    if let Some(reason) = refused_key_chord(raw) {
+pub fn refused_key_chord(raw: &str) -> Option<String> {
+    refused_key_chord_for_platform(raw, PlatformOs::current())
+}
+
+/// Mode- and OS-aware key chord refusal.
+#[must_use]
+pub fn refused_key_chord_in_mode_for_platform(raw: &str, mode: DeliveryMode, os: PlatformOs) -> Option<String> {
+    if let Some(reason) = refused_key_chord_for_platform(raw, os) {
         return Some(reason);
     }
-    if mode == DeliveryMode::Background && is_clipboard_key_chord(raw) {
+    if mode == DeliveryMode::Background && is_clipboard_key_chord_for_platform(raw, os == PlatformOs::MacOs) {
         return Some(format!(
             "clipboard key chord \"{raw}\" is refused in background mode to preserve the user's clipboard; acquire foreground lock first"
         ));
     }
     None
+}
+
+/// Mode-aware key chord refusal on the current OS: blocks destructive OS/session chords globally and
+/// refuses platform clipboard chords in `DeliveryMode::Background`.
+#[must_use]
+pub fn refused_key_chord_in_mode(raw: &str, mode: DeliveryMode) -> Option<String> {
+    refused_key_chord_in_mode_for_platform(raw, mode, PlatformOs::current())
 }
 
 /// Strip BiDi overrides, zero-width spoofing marks, and control characters from UI labels.

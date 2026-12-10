@@ -3,6 +3,7 @@ import { Effect, Layer, Schema } from 'effect';
 import type { Json, JsonSchema } from '../contracts/json.ts';
 import {
   McpToolError,
+  PreviewHttpError,
   serveHttp,
   serveStdio,
   type HttpOptions,
@@ -23,8 +24,11 @@ import {
   resolveInstalledHelperPathSync,
 } from '../features/computer-use/supervisor.ts';
 import { createCodeModeSandbox } from '../runtime/codemode-standalone.ts';
+import { detectHostAppDenyList } from './host-app-deny.ts';
 
 const REPL_TOOL_NAME = 'repl';
+export const MAX_REPL_RESULT_CHARS = 128 * 1024;
+const PREVIEW_APPS_CACHE_TTL_MS = 2_000;
 
 type JsonArgs = { readonly [key: string]: Json };
 
@@ -44,8 +48,8 @@ const MCP_COMPUTER_TOOL_DESCRIPTION = [
 ].join('\n');
 
 const REPL_TOOL_DESCRIPTION = [
-  'Run JavaScript in a sandboxed QuickJS VM whose only API is `computer`. Top-level `await`, `console.log`, and `store(k, v)`/`load(k)` (persists across calls) are available.',
-  'Discovery: `computer.listDisplays()`, `computer.listApps()`, `computer.getApp(app)` -> `open()`, `listWindows()`, `read(surface?, opts?)`, `readNodes(surface?, opts?)`, `find(matcher, surface?, opts?)`, `screenshot(opts?)` (attaches image + AX tree).',
+  'Run JavaScript in a sandboxed QuickJS VM whose only API is `computer` (256 MB memory, 100k interrupt budget, 300 s timeout, 1 MB store). Top-level `await`, `console.log`, and `store(k, v)`/`load(k)` (persists across calls) are available.',
+  'Discovery (structured arrays/objects): `computer.listDisplays()` -> array, `computer.listApps()` -> array of `{ id, name, running }`, `computer.getApp(app)` -> `open()` (tree string), `listWindows()` -> array of `{ id, title, focused, minimized, bounds? }`, `read(surface?, opts?)` (AX tree string), `readNodes(surface?, opts?)` -> `{ text, nodes, title, windowId }`, `find(matcher, surface?, opts?)` -> array of nodes, `screenshot(opts?)` (attaches image + AX tree).',
   'Actions on `app` (accept element ref, node from `find()`, or `{ x, y }` screenshot coordinates for pointer verbs): `click`, `hover`, `drag`, `type` (`{ mode: "keys" }` if AXSetValue reverts), `paste`, `press`, `select`, `selectText`, `check`, `scroll`, `secondaryAction`, `expand`, `collapse`, `setFrame`, `batch`, `wait`, `foreground`, `endForeground`, `stop`.',
   'Options: `windowId`, `query`, `disableDiffing`, `whole`, `readback` (`"none"` default on clean actions; `"full"` to return updated tree), `expect`, `mode`, `modifiers`, `button`, `clicks`.',
 ].join(' ');
@@ -207,6 +211,12 @@ function formatReplValue(value: Json): string {
   return typeof value === 'string' ? value : (JSON.stringify(value, null, 2) ?? String(value));
 }
 
+function capReplText(text: string): string {
+  if (text.length <= MAX_REPL_RESULT_CHARS) return text;
+  const omitted = text.length - MAX_REPL_RESULT_CHARS;
+  return `${text.slice(0, MAX_REPL_RESULT_CHARS)}\n...[truncated ${omitted} chars; return narrower data or use { query }]`;
+}
+
 function createReplRunner(engine: ComputerEngine) {
   const replStore = new Map<string, Json>();
   let sandboxPromise: ReturnType<typeof createCodeModeSandbox> | undefined;
@@ -304,8 +314,18 @@ function createReplRunner(engine: ComputerEngine) {
       }
       if (!res.ok) {
         const errLine = res.error.name ? `${res.error.name}: ${res.error.message}` : res.error.message;
+        // Recycle the WASM QuickJS instance after an OOM so linear memory is released back to the host.
+        if (/out of memory/i.test(errLine)) {
+          const old = sandboxPromise;
+          sandboxPromise = undefined;
+          old?.then((sb) => sb.close()).catch(() => undefined);
+        }
         textParts.push(errLine);
-        return { text: textParts.join('\n'), isError: true, ...(collectedImages.length > 0 ? { images: collectedImages } : {}) };
+        return {
+          text: capReplText(textParts.join('\n')),
+          isError: true,
+          ...(collectedImages.length > 0 ? { images: collectedImages } : {}),
+        };
       }
 
       const nextSet = decodeJsonArgs(res.storeWrites.set);
@@ -323,7 +343,11 @@ function createReplRunner(engine: ComputerEngine) {
           const name = typeof envelope.name === 'string' && envelope.name ? envelope.name : undefined;
           const msg = typeof envelope.message === 'string' ? envelope.message : String(envelope.message ?? '');
           textParts.push(name ? `${name}: ${msg}` : msg);
-          return { text: textParts.join('\n'), isError: true, ...(collectedImages.length > 0 ? { images: collectedImages } : {}) };
+          return {
+            text: capReplText(textParts.join('\n')),
+            isError: true,
+            ...(collectedImages.length > 0 ? { images: collectedImages } : {}),
+          };
         }
         if (envelope.value !== undefined) {
           returnValue = envelope.value;
@@ -337,7 +361,7 @@ function createReplRunner(engine: ComputerEngine) {
       if (hasReturnValue && returnValue !== undefined) textParts.push(formatReplValue(returnValue));
       else if (textParts.length === 0 && fallbackObserveText) textParts.push(fallbackObserveText);
       return {
-        text: textParts.join('\n') || 'ok',
+        text: capReplText(textParts.join('\n') || 'ok'),
         isError: false,
         ...(collectedImages.length > 0 ? { images: collectedImages } : {}),
       };
@@ -367,6 +391,7 @@ export type ComputerMcpOptions = {
   readonly helperArgs?: readonly string[];
   readonly allowedApps?: readonly string[];
   readonly deniedApps?: readonly string[];
+  readonly allowHostApp?: boolean;
   readonly scrubCards?: boolean;
   readonly findInstalled?: FindInstalledApp;
   readonly now?: () => number;
@@ -375,6 +400,8 @@ export type ComputerMcpOptions = {
 export type ComputerMcpServer = {
   readonly target: Target;
   readonly allowedApps: readonly string[] | undefined;
+  readonly deniedApps: readonly string[] | undefined;
+  readonly hostDenySource: 'parent-chain' | 'fallback' | 'disabled';
   readonly manifest: () => Promise<{
     readonly instructions: string;
     readonly tools: readonly {
@@ -394,8 +421,14 @@ export type ComputerMcpServer = {
 export async function createComputerMcpServer(options: ComputerMcpOptions = {}): Promise<ComputerMcpServer> {
   const allowedApps =
     options.allowedApps !== undefined ? options.allowedApps.map((s) => s.trim()).filter(Boolean) : undefined;
-  const deniedApps =
-    options.deniedApps !== undefined ? options.deniedApps.map((s) => s.trim()).filter(Boolean) : undefined;
+  const hostDeny = detectHostAppDenyList({ allowHostApp: options.allowHostApp === true });
+  const mergedDenied = [
+    ...(options.deniedApps ?? []).map((s) => s.trim()).filter(Boolean),
+    ...hostDeny.apps,
+  ];
+  const deniedApps = mergedDenied.length > 0 ? [...new Set(mergedDenied)] : undefined;
+  const now = options.now ?? Date.now;
+  let previewAppsCache: { readonly at: number; readonly list: readonly Record<string, unknown>[] } | undefined;
 
   let ownedSupervisor = options.supervisor;
   let baseDriver: Layer.Layer<Driver>;
@@ -449,6 +482,8 @@ export async function createComputerMcpServer(options: ComputerMcpOptions = {}):
   return {
     target,
     allowedApps,
+    deniedApps,
+    hostDenySource: hostDeny.source,
     manifest: async () => ({
       instructions: COMPUTER_MCP_INSTRUCTIONS,
       tools: toolSpecs.map((t) => ({ name: t.name, description: t.description, inputSchema: t.parameters })),
@@ -463,22 +498,30 @@ export async function createComputerMcpServer(options: ComputerMcpOptions = {}):
             ? {
                 previewFrame: async (req) => {
                   if (engine.isScreenshotPaused()) {
-                    throw new Error('Screenshots are paused because a payment card number was recently observed.');
+                    throw new PreviewHttpError(
+                      403,
+                      'Screenshots are paused because a payment card number was recently observed.',
+                    );
                   }
-                  const apps = await ownedSupervisor!.request('apps');
-                  const list = Array.isArray(apps) ? apps : [];
-                  const match = list.find((a) => {
-                    if (!a || typeof a !== 'object') return false;
-                    const rec = a as Record<string, unknown>;
+                  let list: readonly Record<string, unknown>[];
+                  if (previewAppsCache && now() - previewAppsCache.at < PREVIEW_APPS_CACHE_TTL_MS) {
+                    list = previewAppsCache.list;
+                  } else {
+                    const apps = await ownedSupervisor!.request('apps');
+                    const items: readonly unknown[] = Array.isArray(apps) ? apps : [];
+                    list = items.filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'));
+                    previewAppsCache = { at: now(), list };
+                  }
+                  const match = list.find((rec) => {
                     const id = String(rec.app_id ?? '');
                     const name = String(rec.name ?? '');
                     return matchesAllowedApp({ id, name }, [req.app]);
-                  }) as Record<string, unknown> | undefined;
+                  });
                   const resolved = match
                     ? { id: String(match.app_id ?? req.app), name: String(match.name ?? req.app) }
                     : { id: req.app, name: req.app };
                   if (!isAppPermitted(resolved, allowedApps, deniedApps)) {
-                    throw new Error(`App "${req.app}" is not allowed for preview.`);
+                    throw new PreviewHttpError(403, `App "${req.app}" is not allowed for preview.`);
                   }
                   return ownedSupervisor!.previewFrame(`preview:${resolved.id}`, resolved.id, {
                     ...(req.windowId !== undefined ? { windowId: req.windowId } : {}),

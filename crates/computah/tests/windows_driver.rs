@@ -8,7 +8,10 @@ use computah::{
     ActionEffect, ActionKind, ActionTarget, DeliveryMode, MAX_NDJSON_LINE_BYTES, MouseButton, ReadbackEvidence, Rect,
     RefusalCode, RevocationFence,
 };
-use computah::{policy, receipt};
+use computah::policy;
+mod receipt {
+    pub use computah::{ActionEffect, ReadbackEvidence, RefusalCode};
+}
 
 #[path = "../src/platform/windows/contract.rs"]
 mod contract;

@@ -79,6 +79,37 @@ class TestComputahPythonSdk(unittest.TestCase):
                 res = chatty.status()
                 self.assertTrue(res["ok"])
 
+            # Verify no silent respawn after timeout and explicit restart() works.
+            flaky = ComputahClient(slow_stub, timeout=0.2, verify_protocol=False)
+            with self.assertRaises(ComputahError) as ctx1:
+                flaky.status()
+            self.assertEqual(ctx1.exception.code, "timeout")
+            with self.assertRaises(ComputahError) as ctx2:
+                flaky.status()
+            self.assertEqual(ctx2.exception.code, "helper_exited")
+
+            # Verify events deque stays bounded at MAX_RETAINED_EVENTS (256).
+            event_stub = Path(td) / "event_stub.py"
+            event_stub.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                "for line in sys.stdin:\n"
+                "    req = json.loads(line)\n"
+                "    if req['method'] == 'shutdown':\n"
+                "        print(json.dumps({'type':'result','request_id':req['request_id'],'ok':True,'result':{'ok':True,'shutdown':True}}), flush=True)\n"
+                "        break\n"
+                "    for i in range(400):\n"
+                "        print(json.dumps({'type':'event','event':'lease_stopped','lease_id':f'l-{i}'}), flush=True)\n"
+                "    print(json.dumps({'type':'result','request_id':req['request_id'],'ok':True,'result':{'ok':True,'protocol_version':1}}), flush=True)\n"
+            )
+            event_stub.chmod(event_stub.stat().st_mode | stat.S_IXUSR)
+            with ComputahClient(event_stub, timeout=2.0, verify_protocol=False) as ev_client:
+                ev_client.status()
+                self.assertEqual(len(ev_client.events), 256)
+                self.assertEqual(ev_client.events[-1]["lease_id"], "l-399")
+                ev_client.restart()
+                self.assertTrue(ev_client.status()["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,4 @@
-//! Clean-room macOS lazy clipboard paste (`NSPasteboardItemDataProvider`) with capped snapshot /
+//! macOS lazy clipboard paste (`NSPasteboardItemDataProvider`) with capped snapshot /
 //! change-count-guarded restore armed only from `clearContents`' own count, all fallible setup done
 //! before the clipboard is touched, a pre-Cmd+V ownership check, transient+concealed item marking,
 //! 1.0 s provider pull confirmation, <= 3.0 s `AXValue` read-back, a 500 ms minimum post-pull hold

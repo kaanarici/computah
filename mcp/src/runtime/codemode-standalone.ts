@@ -5,26 +5,28 @@ type ExecuteOptions = Parameters<Sandbox['execute']>[1];
 export async function createCodeModeSandbox(
   { namespaces: _namespaces, ...options }: SandboxOptions & { readonly namespaces?: readonly 'computer'[] },
 ): Promise<Sandbox> {
-  const [{ loadQuickJSWasm }, { InlineCodemodeSandbox }, { CODE_MODE_MEMORY_LIMIT_BYTES, prepareCodeModeScript }] =
-    await Promise.all([
-      import('@earendil-works/pi-codemode'),
-      import('@earendil-works/pi-codemode/portable'),
-      import('./code-mode-helpers.ts'),
-    ]);
+  const [
+    { loadQuickJSWasm },
+    { InlineCodemodeSandbox },
+    { CODE_MODE_INTERRUPT_BUDGET, CODE_MODE_MEMORY_LIMIT_BYTES, prepareCodeModeScript },
+  ] = await Promise.all([
+    import('@earendil-works/pi-codemode'),
+    import('@earendil-works/pi-codemode/portable'),
+    import('./code-mode-helpers.ts'),
+  ]);
 
   const wasm = loadQuickJSWasm();
 
   class StandaloneSandbox extends InlineCodemodeSandbox {
     override execute(code: string, executeOptions?: ExecuteOptions): ReturnType<Sandbox['execute']> {
-      const prepared = prepareCodeModeScript(code);
-      return super.execute(prepared.code, executeOptions);
+      return super.execute(prepareCodeModeScript(code), executeOptions);
     }
   }
 
   return new StandaloneSandbox({
     wasm,
     memoryLimitBytes: CODE_MODE_MEMORY_LIMIT_BYTES,
-    interruptBudget: 50_000,
+    interruptBudget: CODE_MODE_INTERRUPT_BUDGET,
     ...options,
   }) as unknown as Sandbox;
 }

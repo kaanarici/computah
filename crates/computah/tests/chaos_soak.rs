@@ -11,11 +11,11 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use computah::diff::diff_trees;
-use computah::driver::{ActionContext, DriverError};
-use computah::lease::{AtomicFileJournal, MAX_RETAINED_SNAPSHOTS_PER_WINDOW};
-use computah::protocol::{AsyncEvent, ProtocolError, SelfTestReport};
-use computah::tree::{MAX_LABEL_CHARS, MAX_VALUE_CHARS, project_query, render_tree, summarize_elements};
+use computah::diff_trees;
+use computah::{ActionContext, DriverError};
+use computah::{AtomicFileJournal, MAX_RETAINED_SNAPSHOTS_PER_WINDOW};
+use computah::{AsyncEvent, ProtocolError, SelfTestReport};
+use computah::{MAX_LABEL_CHARS, MAX_VALUE_CHARS, project_query, render_tree, summarize_elements};
 use computah::{
     ActionEffect, AppInfo, AxFlags, AxNode, AxTree, CapturedImage, ComputerEngine, NdjsonServer, ObserveSurface,
     PermissionStatus, PlatformCapabilities, Rect, RefusalCode, RootKind, ServerMessage, SurfaceDriver, WindowInfo,
@@ -919,7 +919,7 @@ fn oversized_multibyte_fields_do_not_overrun_minimum_byte_budget() {
     let mut huge = node(1, "AXTextField", &"🦀".repeat(256 * 1024));
     huge.value = Some("🧪".repeat(256 * 1024));
     let input = tree(vec![huge]);
-    let budget = computah::tree::resolve_char_budget(false, Some(1));
+    let budget = computah::resolve_char_budget(false, Some(1));
     let full = render_tree(&input, budget);
     let projected = project_query(&input, "textfield", budget);
     let diff = diff_trees(&render_tree(&tree(vec![]), budget), &full);

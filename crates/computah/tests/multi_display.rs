@@ -469,7 +469,7 @@ fn move_window_across_mixed_scale_and_negative_coord_displays_then_read_click_an
                     element_token: editor.element_token.clone(),
                 }),
                 text: "!".to_string(),
-                newline_mode: computah::protocol::NewlineMode::Enter,
+                newline_mode: computah::NewlineMode::Enter,
             },
         });
         assert_eq!(r_type.effect.refusal_code(), None, "{label}: type_text failed");

@@ -3,8 +3,8 @@
 
 use std::time::Instant;
 
-use computah::diff::{DIFF_CONTEXT_CHARS, NO_CHANGES_NOTICE, diff_trees, format_id_ranges};
-use computah::tree::{
+use computah::{DIFF_CONTEXT_CHARS, NO_CHANGES_NOTICE, diff_trees, format_id_ranges};
+use computah::{
     EMPTY_TREE_NOTICE, MAX_QUERY_DESCENDANTS, TREE_INCOMPLETE_NOTICE, project_query, render_tree,
 };
 use computah::{AxFlags, AxNode, AxTree, Rect, RootKind, TreeOutputMode};

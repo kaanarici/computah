@@ -10,30 +10,14 @@ try {
   const t0 = performance.now();
   const watched = await witness.watch(async () => {
     const res = await mcp.repl(`
-      const parseWins = (text) => {
-        const out = [];
-        for (const line of String(text || "").split("\\n")) {
-          const m = /^(\\d+):\\s+"((?:\\\\.|[^"\\\\])*)"\\s+\\[(-?\\d+),\\s*(-?\\d+),\\s*(\\d+)[×x](\\d+)\\](.*)$/.exec(line.trim());
-          if (!m) continue;
-          out.push({
-            id: Number(m[1]),
-            title: JSON.parse('"' + m[2] + '"'),
-            bounds: { x: Number(m[3]), y: Number(m[4]), width: Number(m[5]), height: Number(m[6]) },
-            minimized: /\\(minimized\\)/.test(m[7] || ""),
-            offSpace: /\\(off-space\\)/.test(m[7] || ""),
-          });
-        }
-        return out;
-      };
-
       const displays = await computer.listDisplays();
       if (displays.length < 2) {
         return JSON.stringify({ skipped: true, reason: "need >=2 displays", displays });
       }
       const te = computer.getApp("TextEdit");
-      const beforeIds = new Set(parseWins(await te.listWindows().catch(() => "")).map((w) => w.id));
+      const beforeIds = new Set((await te.listWindows().catch(() => [])).map((w) => w.id));
       await te.open();
-      let wins = parseWins(await te.listWindows());
+      let wins = await te.listWindows();
       let docWin = wins.find((w) => !beforeIds.has(w.id) && w.title !== "Open");
       if (!docWin) {
         const openWin = wins.find((w) => w.title === "Open");
@@ -47,7 +31,7 @@ try {
           if (newItem) await te.click(newItem);
         }
         for (let i = 0; i < 15; i++) {
-          wins = parseWins(await te.listWindows());
+          wins = await te.listWindows();
           docWin = wins.find((w) => !beforeIds.has(w.id) && w.title !== "Open");
           if (docWin) break;
           await computer.wait(100);
@@ -86,7 +70,7 @@ try {
         for (const stop of stops) {
           await te.readNodes({ windowId: docWin.id });
           await te.setFrame(stop.frame, { windowId: docWin.id });
-          const landed = parseWins(await te.listWindows()).find((w) => w.id === docWin.id);
+          const landed = (await te.listWindows()).find((w) => w.id === docWin.id);
           if (!landed) throw new Error("Window disappeared after move to display " + stop.displayId);
           const dx = Math.abs(landed.bounds.x - stop.frame.x);
           const dy = Math.abs(landed.bounds.y - stop.frame.y);

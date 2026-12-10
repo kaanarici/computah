@@ -1,9 +1,12 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export type InstallClient = 'claude' | 'claude-desktop' | 'codex' | 'cursor' | 'opencode' | 'antigravity';
+
+export const MCP_SERVER_KEY = 'computah-driver';
 
 const VALID_CLIENTS = new Set<InstallClient>([
   'claude',
@@ -21,6 +24,7 @@ export function isInstallClient(raw: string): raw is InstallClient {
 export type InstallOptions = {
   readonly allowedApps?: readonly string[];
   readonly deniedApps?: readonly string[];
+  readonly allowHostApp?: boolean;
   readonly scrubCards?: boolean;
   readonly entryPath?: string;
   readonly nodePath?: string;
@@ -35,8 +39,8 @@ function defaultCliEntrypoint(): string {
 }
 
 /**
- * Normalize versioned Homebrew Cellar Node paths (e.g. `/opt/homebrew/Cellar/node/26.13.0_2/bin/node`)
- * to their stable prefix or opt symlink so generated client configs survive `brew upgrade node`.
+ * Normalize version-pinned Node paths (Homebrew Cellar, nvm, fnm, volta, asdf, mise)
+ * to a stable symlink or bare `node` so client configs survive Node upgrades.
  */
 export function resolvePortableNodePath(
   execPath: string = process.execPath,
@@ -52,6 +56,47 @@ export function resolvePortableNodePath(
     const optStable = `${prefix}/opt/${formula}/bin/${bin}`;
     if (exists(optStable)) return optStable;
   }
+
+  const nvmMatch = /^(.*\/\.nvm)\/versions\/node\/[^/]+\/bin\/(node(?:\.exe)?)$/.exec(execPath);
+  if (nvmMatch) {
+    const [, nvmDir, bin] = nvmMatch;
+    const current = `${nvmDir}/current/bin/${bin}`;
+    if (exists(current)) return current;
+    return bin!;
+  }
+
+  const fnmMatch = /^(.*\/fnm)\/node-versions\/[^/]+\/installation\/bin\/(node(?:\.exe)?)$/.exec(execPath);
+  if (fnmMatch) {
+    const [, fnmDir, bin] = fnmMatch;
+    const aliasDefault = `${fnmDir}/aliases/default/bin/${bin}`;
+    if (exists(aliasDefault)) return aliasDefault;
+    return bin!;
+  }
+
+  const voltaMatch = /^(.*\/\.volta)\/tools\/image\/node\/[^/]+\/bin\/(node(?:\.exe)?)$/.exec(execPath);
+  if (voltaMatch) {
+    const [, voltaDir, bin] = voltaMatch;
+    const shim = `${voltaDir}/bin/${bin}`;
+    if (exists(shim)) return shim;
+    return bin!;
+  }
+
+  const asdfMatch = /^(.*\/\.asdf)\/installs\/nodejs\/[^/]+\/bin\/(node(?:\.exe)?)$/.exec(execPath);
+  if (asdfMatch) {
+    const [, asdfDir, bin] = asdfMatch;
+    const shim = `${asdfDir}/shims/${bin}`;
+    if (exists(shim)) return shim;
+    return bin!;
+  }
+
+  const miseMatch = /^(.*\/mise)\/installs\/node\/[^/]+\/bin\/(node(?:\.exe)?)$/.exec(execPath);
+  if (miseMatch) {
+    const [, miseDir, bin] = miseMatch;
+    const shim = `${miseDir}/shims/${bin}`;
+    if (exists(shim)) return shim;
+    return bin!;
+  }
+
   return execPath;
 }
 
@@ -62,6 +107,9 @@ function serverArgs(entry: string, options: InstallOptions = {}): string[] {
   }
   if (options.deniedApps && options.deniedApps.length > 0) {
     for (const app of options.deniedApps) args.push('--deny-app', app);
+  }
+  if (options.allowHostApp) {
+    args.push('--allow-host-app');
   }
   if (options.scrubCards) {
     args.push('--scrub-cards');
@@ -84,6 +132,179 @@ function antigravityConfigPath(home: string): string {
   return join(home, '.gemini', 'antigravity', 'mcp_config.json');
 }
 
+/** Strip JSONC comments (`//`, `/* ... *\/`) and trailing commas outside string literals. */
+export function stripJsonc(raw: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    const next = raw[i + 1];
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      while (i < raw.length && raw[i] !== '\n') i++;
+      if (i < raw.length) out += '\n';
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < raw.length && !(raw[i] === '*' && raw[i + 1] === '/')) {
+        if (raw[i] === '\n') out += '\n';
+        i++;
+      }
+      i++;
+      continue;
+    }
+    out += ch;
+  }
+  // Remove trailing commas before `}` or `]` outside strings.
+  let cleaned = '';
+  inString = false;
+  escaped = false;
+  for (let i = 0; i < out.length; i++) {
+    const ch = out[i]!;
+    if (inString) {
+      cleaned += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      cleaned += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < out.length && /\s/.test(out[j]!)) j++;
+      if (out[j] === '}' || out[j] === ']') continue;
+    }
+    cleaned += ch;
+  }
+  return cleaned;
+}
+
+function writeFileAtomicWithBackup(targetPath: string, content: string): void {
+  mkdirSync(dirname(targetPath), { recursive: true });
+  if (existsSync(targetPath)) {
+    copyFileSync(targetPath, `${targetPath}.bak`);
+  }
+  const tmpPath = `${targetPath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
+  writeFileSync(tmpPath, content, 'utf8');
+  renameSync(tmpPath, targetPath);
+}
+
+/** Parse a TOML `[a.b."c"]` table header line into unquoted path segments, stripping trailing `# comments`. */
+function parseTomlTableHeader(line: string): readonly string[] | undefined {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('[') || trimmed.startsWith('[[')) return undefined;
+  let inQuote: '"' | "'" | null = null;
+  let escaped = false;
+  let closeIdx = -1;
+  for (let i = 1; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (inQuote) {
+      if (inQuote === '"' && escaped) {
+        escaped = false;
+      } else if (inQuote === '"' && ch === '\\') {
+        escaped = true;
+      } else if (ch === inQuote) {
+        inQuote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+    } else if (ch === ']') {
+      closeIdx = i;
+      break;
+    }
+  }
+  if (closeIdx < 0) return undefined;
+  const trailing = trimmed.slice(closeIdx + 1).trim();
+  if (trailing && !trailing.startsWith('#')) return undefined;
+  const inner = trimmed.slice(1, closeIdx);
+  const segments: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  escaped = false;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i]!;
+    if (quote) {
+      if (quote === '"' && escaped) {
+        cur += ch;
+        escaped = false;
+      } else if (quote === '"' && ch === '\\') {
+        escaped = true;
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '.') {
+      segments.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  segments.push(cur.trim());
+  return segments.every((s) => s.length > 0) ? segments : undefined;
+}
+
+/**
+ * Remove a TOML table and all of its sub-tables (e.g. `[mcp_servers."computah-driver"]` and
+ * `[mcp_servers."computah-driver".env]`), tolerating comments, whitespace, and quoted keys.
+ */
+function removeTomlTableTree(
+  content: string,
+  targetPrefix: readonly string[],
+): { readonly changed: boolean; readonly text: string } {
+  const lines = content.split('\n');
+  const out: string[] = [];
+  let skipping = false;
+  let changed = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const header = parseTomlTableHeader(trimmed);
+    if (header) {
+      const matchesTarget =
+        header.length >= targetPrefix.length && targetPrefix.every((seg, idx) => header[idx] === seg);
+      if (matchesTarget) {
+        skipping = true;
+        changed = true;
+        continue;
+      }
+      skipping = false;
+    } else if (skipping && trimmed.startsWith('[[')) {
+      skipping = false;
+    }
+    if (!skipping) out.push(line);
+  }
+  const cleaned = out.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd();
+  return { changed, text: cleaned ? `${cleaned}\n` : '' };
+}
+
 export function renderInstallInstructions(client: InstallClient, options: InstallOptions = {}): string {
   const entry = options.entryPath ?? defaultCliEntrypoint();
   const args = serverArgs(entry, options);
@@ -93,8 +314,8 @@ export function renderInstallInstructions(client: InstallClient, options: Instal
     const quoteArg = (a: string) => (/\s/.test(a) ? JSON.stringify(a) : a);
     const quoted = args.map(quoteArg).join(' ');
     return [
-      '# Register computah with Claude Code:',
-      `claude mcp add computah -- ${quoteArg(cmd)} ${quoted}`,
+      `# Register ${MCP_SERVER_KEY} with Claude Code:`,
+      `claude mcp add ${MCP_SERVER_KEY} -- ${quoteArg(cmd)} ${quoted}`,
       '',
       '# Then verify permissions and displays:',
       `${quoteArg(cmd)} ${quoteArg(entry)} doctor`,
@@ -104,14 +325,14 @@ export function renderInstallInstructions(client: InstallClient, options: Instal
   if (client === 'claude-desktop') {
     return [
       `# Add to ${claudeDesktopConfigPath('~')} (inside "mcpServers"):`,
-      JSON.stringify({ computah: { command: cmd, args } }, null, 2),
+      JSON.stringify({ [MCP_SERVER_KEY]: { command: cmd, args } }, null, 2),
     ].join('\n');
   }
 
   if (client === 'codex') {
     return [
       '# Add to ~/.codex/config.toml:',
-      '[mcp_servers.computah]',
+      `[mcp_servers.${MCP_SERVER_KEY}]`,
       `command = ${JSON.stringify(cmd)}`,
       `args = ${JSON.stringify(args)}`,
     ].join('\n');
@@ -120,20 +341,20 @@ export function renderInstallInstructions(client: InstallClient, options: Instal
   if (client === 'cursor') {
     return [
       '# Add to ~/.cursor/mcp.json (inside "mcpServers"):',
-      JSON.stringify({ computah: { command: cmd, args } }, null, 2),
+      JSON.stringify({ [MCP_SERVER_KEY]: { command: cmd, args } }, null, 2),
     ].join('\n');
   }
 
   if (client === 'antigravity') {
     return [
       '# Add to ~/.gemini/antigravity/mcp_config.json (inside "mcpServers"):',
-      JSON.stringify({ computah: { command: cmd, args } }, null, 2),
+      JSON.stringify({ [MCP_SERVER_KEY]: { command: cmd, args } }, null, 2),
     ].join('\n');
   }
 
   return [
     '# Add to ~/.config/opencode/opencode.json (inside "mcp"):',
-    JSON.stringify({ computah: { type: 'local', command: [cmd, ...args], enabled: true } }, null, 2),
+    JSON.stringify({ [MCP_SERVER_KEY]: { type: 'local', command: [cmd, ...args], enabled: true } }, null, 2),
   ].join('\n');
 }
 
@@ -142,51 +363,29 @@ function upsertJsonServer(
   sectionKey: 'mcpServers' | 'mcp',
   serverValue: Record<string, unknown>,
 ): string {
-  const current = existsSync(configPath) ? JSON.parse(readFileSync(configPath, 'utf8')) : {};
+  const current = existsSync(configPath) ? JSON.parse(stripJsonc(readFileSync(configPath, 'utf8'))) : {};
   const next = {
     ...current,
     [sectionKey]: {
       ...(current[sectionKey] ?? {}),
-      computah: serverValue,
+      [MCP_SERVER_KEY]: serverValue,
     },
   };
-  mkdirSync(dirname(configPath), { recursive: true });
-  writeFileSync(configPath, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+  writeFileAtomicWithBackup(configPath, `${JSON.stringify(next, null, 2)}\n`);
   return `Updated ${configPath}`;
 }
 
 function removeJsonServer(configPath: string, sectionKey: 'mcpServers' | 'mcp'): string {
   if (!existsSync(configPath)) return `${configPath} does not exist; nothing to remove.`;
-  const current = JSON.parse(readFileSync(configPath, 'utf8'));
-  if (!current || typeof current !== 'object' || !current[sectionKey] || !('computah' in current[sectionKey])) {
-    return `No computah entry found in ${configPath}.`;
+  const current = JSON.parse(stripJsonc(readFileSync(configPath, 'utf8')));
+  if (!current || typeof current !== 'object' || !current[sectionKey] || !(MCP_SERVER_KEY in current[sectionKey])) {
+    return `No ${MCP_SERVER_KEY} entry found in ${configPath}.`;
   }
   const rest = { ...current[sectionKey] };
-  delete rest.computah;
+  delete rest[MCP_SERVER_KEY];
   const next = { ...current, [sectionKey]: rest };
-  writeFileSync(configPath, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
-  return `Removed computah from ${configPath}`;
-}
-
-function removeTomlSection(content: string, header: string): { readonly changed: boolean; readonly text: string } {
-  const lines = content.split('\n');
-  const out: string[] = [];
-  let skipping = false;
-  let changed = false;
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (trimmed === header) {
-      skipping = true;
-      changed = true;
-      continue;
-    }
-    if (skipping && trimmed.startsWith('[')) {
-      skipping = false;
-    }
-    if (!skipping) out.push(line);
-  }
-  const cleaned = out.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd();
-  return { changed, text: cleaned ? `${cleaned}\n` : '' };
+  writeFileAtomicWithBackup(configPath, `${JSON.stringify(next, null, 2)}\n`);
+  return `Removed ${MCP_SERVER_KEY} from ${configPath}`;
 }
 
 export function applyInstallConfig(client: InstallClient, options: ApplyInstallOptions = {}): string {
@@ -214,12 +413,11 @@ export function applyInstallConfig(client: InstallClient, options: ApplyInstallO
   if (client === 'codex') {
     const configPath = join(home, '.codex', 'config.toml');
     const current = existsSync(configPath) ? readFileSync(configPath, 'utf8') : '';
-    const stripped = removeTomlSection(current, '[mcp_servers.computah]');
-    const block = `[mcp_servers.computah]\ncommand = ${JSON.stringify(cmd)}\nargs = ${JSON.stringify(args)}\n`;
-    mkdirSync(dirname(configPath), { recursive: true });
+    const stripped = removeTomlTableTree(current, ['mcp_servers', MCP_SERVER_KEY]);
+    const block = `[mcp_servers.${MCP_SERVER_KEY}]\ncommand = ${JSON.stringify(cmd)}\nargs = ${JSON.stringify(args)}\n`;
     const prefix = stripped.text.trimEnd();
-    writeFileSync(configPath, prefix ? `${prefix}\n\n${block}` : block, 'utf8');
-    return `${stripped.changed ? 'Updated' : 'Appended'} [mcp_servers.computah] in ${configPath}`;
+    writeFileAtomicWithBackup(configPath, prefix ? `${prefix}\n\n${block}` : block);
+    return `${stripped.changed ? 'Updated' : 'Appended'} [mcp_servers.${MCP_SERVER_KEY}] in ${configPath}`;
   }
 
   return `Run the printed command directly:\n${renderInstallInstructions(client, options)}`;
@@ -232,7 +430,7 @@ export function applyUninstallConfig(
   const home = options.homeDir ?? homedir();
 
   if (client === 'claude') {
-    return 'Run: claude mcp remove computah';
+    return `Run: claude mcp remove ${MCP_SERVER_KEY}`;
   }
   if (client === 'cursor') {
     return removeJsonServer(join(home, '.cursor', 'mcp.json'), 'mcpServers');
@@ -249,8 +447,8 @@ export function applyUninstallConfig(
   const configPath = join(home, '.codex', 'config.toml');
   if (!existsSync(configPath)) return `${configPath} does not exist; nothing to remove.`;
   const current = readFileSync(configPath, 'utf8');
-  const stripped = removeTomlSection(current, '[mcp_servers.computah]');
-  if (!stripped.changed) return `No [mcp_servers.computah] block found in ${configPath}.`;
-  writeFileSync(configPath, stripped.text, 'utf8');
-  return `Removed [mcp_servers.computah] from ${configPath}`;
+  const stripped = removeTomlTableTree(current, ['mcp_servers', MCP_SERVER_KEY]);
+  if (!stripped.changed) return `No [mcp_servers.${MCP_SERVER_KEY}] block found in ${configPath}.`;
+  writeFileAtomicWithBackup(configPath, stripped.text);
+  return `Removed [mcp_servers.${MCP_SERVER_KEY}] from ${configPath}`;
 }
