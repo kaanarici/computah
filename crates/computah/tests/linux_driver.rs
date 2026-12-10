@@ -919,17 +919,26 @@ Gtk.main()
         assert!(eff.is_confirmed(), "set_expanded must confirm via the live EXPANDED state: {eff:?}");
         app.wait_for("expand", |l| l == "EXPANDED True")?;
 
-        // 6. External/shared Xvfb refuses background XTest pointer input honestly (`BackgroundUnavailable`),
-        //    while foreground mode allows verified XTest click, modifier click, scroll, and drag.
+        // 6. On a shared Xvfb a background coordinate click uses the AT-SPI2 action under the point and is
+        //    refused where nothing has one; foreground mode allows XTest click, modifier click, scroll, drag.
         let obs = s.observe(true)?;
         let button = element(&obs, "push button", "Press Me")?.clone();
         let bc = button.bounds.ok_or("button has no bounds")?.center();
-        let bg_xtest = s.act_on(&obs, DeliveryMode::Background, click(shot_point(&obs, bc), MouseButton::Left, vec![]));
+        let bg = s.act_on(&obs, DeliveryMode::Background, click(shot_point(&obs, bc), MouseButton::Left, vec![]));
+        assert!(bg.refusal_code().is_none(), "background point click must use the AT-SPI2 action: {bg:?}");
+        app.wait_for("background point click", |l| l == "CLICKED")?;
+        let area = element(&obs, "drawing area", "")?.bounds.ok_or("drawing area has no bounds")?;
+        let bg_xtest = s.act_on(
+            &obs,
+            DeliveryMode::Background,
+            click(shot_point(&obs, (area.x + 60.0, area.y + area.height / 2.0)), MouseButton::Left, vec![]),
+        );
         assert_eq!(
             bg_xtest.refusal_code(),
             Some(RefusalCode::BackgroundUnavailable),
             "external Xvfb must refuse background XTest pointer input: {bg_xtest:?}"
         );
+        assert!(!app.quiet_for(Duration::from_millis(300)).iter().any(|l| l.starts_with("BUTTON")));
 
         let fg_ptr = s
             .engine

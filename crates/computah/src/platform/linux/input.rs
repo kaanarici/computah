@@ -910,33 +910,6 @@ fn has_specific_clickable_action(conn: &Connection, o: &Obj) -> bool {
     })
 }
 
-/// True when `node` lies inside a `document web` / `document frame` ancestor below `win`
-/// (bounded to 128 hops so deep React/Electron DOM trees succeed while cycles never loop).
-fn has_web_document_ancestor(conn: &Connection, node: &Obj, win: &Obj) -> bool {
-    let mut cur = node.clone();
-    let mut seen = HashSet::new();
-    for _ in 0..128 {
-        if cur == *win || cur.bus != win.bus || !seen.insert((cur.bus.clone(), cur.path.clone())) {
-            return false;
-        }
-        let Some(parent) = atspi::parent(conn, &cur) else {
-            return false;
-        };
-        if parent.bus != win.bus {
-            return false;
-        }
-        let role = atspi::role_name(conn, &parent);
-        if is_web_document_role(&role) {
-            return true;
-        }
-        if matches!(role.as_str(), "frame" | "dialog" | "window" | "application" | "desktop frame") {
-            return false;
-        }
-        cur = parent;
-    }
-    false
-}
-
 /// Bounded BFS below `win` locating `document web` / `document frame` roots (used when Electron's
 /// outer Views panels stop `win.GetAccessibleAtPoint` before reaching the Chromium web document).
 fn find_web_documents_in_window(conn: &Connection, win: &Obj, max_docs: usize) -> Vec<Obj> {
@@ -975,12 +948,10 @@ fn find_web_documents_in_window(conn: &Connection, win: &Obj, max_docs: usize) -
     docs
 }
 
-/// Resolve an in-window `(px, py)` coordinate click inside a web document (`document web` /
-/// `document frame`, e.g. Chromium/Electron/Gecko/WebKit) in background mode to a verified
-/// same-PID actionable AT-SPI2 target (via live `Component.GetAccessibleAtPoint` on both the
-/// window and its `document web`/`document frame` roots, plus snapshot-bounds fallback),
-/// enforcing password and background popup-focus-steal guards.
-/// Native non-web windows return `Ok(None)` so external/shared Xvfb pointer-input refusals stay intact.
+/// Resolve an in-window `(px, py)` coordinate click in background mode to the nearest same-PID
+/// AT-SPI2 node with a click action (native GTK/Qt widgets and web documents alike, via live
+/// `Component.GetAccessibleAtPoint` on the window and its web-document roots, plus snapshot-bounds
+/// fallback), enforcing password and popup-focus-steal guards. `Ok(None)` means nothing there has an action.
 pub(super) fn resolve_background_point_target(
     conn: &Connection,
     win: &Obj,
@@ -1045,9 +1016,6 @@ pub(super) fn resolve_background_point_target(
     }
 
     for seed in seeds {
-        if !has_web_document_ancestor(conn, &seed, win) {
-            continue;
-        }
         let mut cur = seed;
         let mut seen = HashSet::new();
         let mut generic_fallback: Option<(Obj, String)> = None;
@@ -1117,6 +1085,35 @@ pub(super) fn resolve_background_point_target(
         }
     }
     Ok(None)
+}
+
+/// Upgrade an `Unverifiable` coordinate-click `DoAction` to `Confirmed` when the target's accessible
+/// name changes within a short window (e.g. a counter button relabelling itself).
+pub(super) fn confirm_by_name_change(
+    conn: &Connection,
+    o: &Obj,
+    before: Option<String>,
+    element_id: u32,
+    eff: ActionEffect,
+) -> ActionEffect {
+    if !matches!(eff, ActionEffect::Unverifiable { .. }) || before.is_none() {
+        return eff;
+    }
+    let deadline = Instant::now() + Duration::from_millis(400);
+    loop {
+        let now = atspi::name(conn, o);
+        if let Some(observed_value) = now.filter(|n| Some(n) != before.as_ref()) {
+            return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                element_id,
+                observed_value,
+                expected_value: None,
+            });
+        }
+        if Instant::now() >= deadline {
+            return eff;
+        }
+        thread::sleep(STATE_POLL);
+    }
 }
 
 /// Default (`None`) or named AT-SPI2 action; checkable targets are confirmed by a live state flip.
