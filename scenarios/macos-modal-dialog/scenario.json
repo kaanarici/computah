@@ -3,7 +3,7 @@
   "class": "modal dialog over its parent",
   "os": "darwin",
   "fixture": "modal",
-  "status": "known-failing",
+  "status": "pass",
   "expected": "a click on a modal-blocked parent is refused or takes effect, never a silent no-op; the dialog's button closes it in the background",
   "strictWitness": true,
   "recorded": {
@@ -17,27 +17,29 @@
       ]
     },
     "witness": {
-      "cursorMoved": true,
-      "samples": 73,
+      "cursorMoved": false,
+      "samples": 30,
       "focusStole": false,
       "frontPids": [
-        3019
+        381
       ],
       "frontBefore": {
-        "pid": 3019,
-        "x": -491.7,
-        "y": -1404.6
+        "pid": 381,
+        "bundleId": "com.apple.finder",
+        "x": 10,
+        "y": 10
       },
       "frontAfter": {
-        "pid": 3019,
-        "x": -356.4,
-        "y": -118
+        "pid": 381,
+        "bundleId": "com.apple.finder",
+        "x": 10,
+        "y": 10
       }
     },
-    "ms": 3173,
-    "build": "aff9a08fc61e",
+    "ms": 1419,
+    "build": "26658de3e899",
     "dirty": false,
-    "os": "darwin 27.0.0",
-    "at": "2026-12-10T20:52:11.335Z"
+    "os": "darwin 25.6.0",
+    "at": "2026-12-10T21:13:18.289Z"
   }
 }

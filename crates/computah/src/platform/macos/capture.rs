@@ -42,7 +42,7 @@ use crate::receipt::RefusalCode;
 
 use super::cf_helpers::{
     cf_bool, cf_dict_get, cf_number_f64, cf_number_from_f64, cf_number_i64, cf_string, cf_string_to_rust,
-    optional_spis, process_path,
+    optional_spis, process_path, window_is_ordered_out,
 };
 use super::ffi::{
     CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex, CFDataCreate, CFDataCreateMutable, CFDataGetBytePtr,
@@ -324,6 +324,9 @@ pub(super) fn list_windows(filter_pid: Option<u32>) -> Result<Vec<WindowInfo>, D
                     if is_backdrop {
                         continue;
                     }
+                }
+                if !win.on_screen && window_is_ordered_out(win.window_id) {
+                    continue;
                 }
                 out.push(win);
             }
