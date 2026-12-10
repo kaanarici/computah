@@ -109,7 +109,7 @@ function validateStepFields(s: StepArgs, node?: Node): Refusal | undefined {
       };
     }
   }
-  if (s.action === 'press' && !(s.key ?? '').trim()) {
+  if (s.action === 'press' && s.key !== ' ' && !(s.key ?? '').trim()) {
     return { code: 'invalid', params: { message: 'press needs a key chord' } };
   }
   return undefined;
