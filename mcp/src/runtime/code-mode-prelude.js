@@ -183,8 +183,8 @@ const { computer } = (function (__tools) {
     if (typeof matcher === "object") {
       if (matcher.role !== undefined && !matchesField(node.role, matcher.role)) return false;
       if (matcher.label !== undefined && !matchesField(node.label, matcher.label)) return false;
-      if (matcher.title !== undefined && !matchesField(node.label, matcher.title)) return false;
-      if (matcher.name !== undefined && !matchesField(node.label, matcher.name)) return false;
+      if (matcher.title !== undefined && !matchesField(node.label, matcher.title) && !matchesField(node.value, matcher.title)) return false;
+      if (matcher.name !== undefined && !matchesField(node.label, matcher.name) && !matchesField(node.value, matcher.name)) return false;
       if (matcher.value !== undefined && !matchesField(node.value, matcher.value)) return false;
       if (matcher.ref !== undefined && !matchesField(node.ref, matcher.ref)) return false;
       if (matcher.text !== undefined) {

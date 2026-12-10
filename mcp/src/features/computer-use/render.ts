@@ -190,10 +190,10 @@ function formatCompactRefIndex(id: string, nodes: ReadonlyMap<string, Node>, scr
       n.secure || n.sensitive
         ? ' (secret, hidden)'
         : n.value !== undefined && n.value !== ''
-          ? ` = ${JSON.stringify(scrub(plain(n.value, 200)))}`
+          ? ` = ${JSON.stringify(scrub(plain(n.value, 1200)))}`
           : '';
     const flagPart = n.flags && n.flags.length > 0 ? ` (${n.flags.join(', ')})` : '';
-    const line = `[@${id}:${e}] ${n.role} “${scrub(plain(n.label, 60))}”${valPart}${flagPart}`;
+    const line = `[@${id}:${e}] ${n.role} “${scrub(plain(n.label, 240))}”${valPart}${flagPart}`;
     if (entries.length >= 300 || (entries.length > 0 && chars + line.length > 12_000)) break;
     entries.push(line);
     chars += line.length + 1;
@@ -203,7 +203,7 @@ function formatCompactRefIndex(id: string, nodes: ReadonlyMap<string, Node>, scr
 
 function formatReadNodeLine(id: string, e: string, n: Node, scrub: (s: string) => string): string {
   const indent = '  '.repeat(Math.min(n.depth, 16));
-  const cleanLabel = scrub(plain(n.label, 60));
+  const cleanLabel = scrub(plain(n.label, 240));
   const isStaticTextOnlyValue =
     !n.secure &&
     !n.sensitive &&
@@ -211,12 +211,12 @@ function formatReadNodeLine(id: string, e: string, n: Node, scrub: (s: string) =
     n.value !== undefined &&
     n.value !== '' &&
     (n.role === 'AXStaticText' || n.role === 'static_text');
-  const displayLabel = isStaticTextOnlyValue ? scrub(plain(n.value!, 200)) : cleanLabel;
+  const displayLabel = isStaticTextOnlyValue ? scrub(plain(n.value!, 1200)) : cleanLabel;
   const valPart =
     n.secure || n.sensitive
       ? ' (secret, hidden)'
       : !isStaticTextOnlyValue && n.value !== undefined && n.value !== ''
-        ? ` = ${JSON.stringify(scrub(plain(n.value, 200)))}`
+        ? ` = ${JSON.stringify(scrub(plain(n.value, 1200)))}`
         : '';
   const flagPart = n.flags && n.flags.length > 0 ? ` (${n.flags.join(', ')})` : '';
   const scPart = n.shortcut ? ` [${plain(n.shortcut, 24)}]` : '';
@@ -347,12 +347,12 @@ export function recordRead(
     return {
       ref: `@${id}:${e}`,
       role: n.role,
-      label: scrub(plain(n.label, 120)),
+      label: scrub(plain(n.label, 240)),
       depth: n.depth,
       ...(n.secure || n.sensitive
         ? { value: '[redacted]', secure: true }
         : n.value !== undefined
-          ? { value: scrub(plain(n.value, 240)) }
+          ? { value: scrub(plain(n.value, 1200)) }
           : {}),
       ...(n.flags && n.flags.length > 0 ? { flags: [...n.flags] } : {}),
       verbs: [...n.verbs],

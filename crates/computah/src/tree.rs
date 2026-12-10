@@ -6,7 +6,7 @@ use crate::policy::{blocked_menu_item_reason, is_password_node, is_sensitive_inp
 use crate::protocol::{DEFAULT_TREE_CHAR_BUDGET, ElementSummary, Rect, RootKind, WHOLE_TREE_CHAR_BUDGET};
 
 pub const MAX_QUERY_DESCENDANTS: usize = 8;
-pub const MAX_LABEL_CHARS: usize = 120;
+pub const MAX_LABEL_CHARS: usize = 240;
 pub const MAX_VALUE_CHARS: usize = 2_000;
 pub const MAX_ROLE_CHARS: usize = 48;
 pub const MAX_ACTION_NAME_CHARS: usize = 48;
