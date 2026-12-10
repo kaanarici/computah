@@ -524,6 +524,8 @@ pub(super) fn post_key_chord(
     };
     let mod_strings: Vec<String> = mods.iter().map(|s| (*s).to_string()).collect();
     let flags = modifiers_to_cg_flags(&mod_strings);
+    let unicode_unit = chord_unicode_unit(key, flags);
+    let unicode_slice = unicode_unit.as_ref().map(std::slice::from_ref);
     let _target = match acquire_keyboard_target(
         pid,
         window_id,
@@ -537,13 +539,65 @@ pub(super) fn post_key_chord(
         Ok(t) => t,
         Err(eff) => return eff,
     };
-    if let Err(eff) = post_key_pair(pid, window_id, mode, keycode, flags, None) {
+    if let Err(eff) = post_key_pair(pid, window_id, mode, keycode, flags, unicode_slice) {
         return eff;
     }
     if let Ok(mut guard) = last_self_input.lock() {
         *guard = Some(Instant::now());
     }
     ActionEffect::unverifiable(format!("key chord \"{normalized}\" delivered"))
+}
+
+/// Return the UTF-16 character to stamp onto a plain or Shift-only printable `press()` chord so
+/// non-Cocoa toolkits (GTK3/Quartz, SDL, custom canvases) that inspect `NSEvent.characters`
+/// receive the character alongside the ANSI virtual keycode. Command/Control/Option shortcuts keep
+/// `None` so native shortcut dispatch is unchanged.
+fn chord_unicode_unit(key: &str, flags: u64) -> Option<u16> {
+    let non_shift = K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_ALTERNATE;
+    if (flags & non_shift) != 0 {
+        return None;
+    }
+    let shift = (flags & K_CG_EVENT_FLAG_MASK_SHIFT) != 0;
+    let ch = match key {
+        "space" => ' ',
+        s if s.len() == 1 => {
+            let c = s.chars().next()?;
+            if !c.is_ascii_graphic() {
+                return None;
+            }
+            if shift {
+                match c {
+                    'a'..='z' => c.to_ascii_uppercase(),
+                    '1' => '!',
+                    '2' => '@',
+                    '3' => '#',
+                    '4' => '$',
+                    '5' => '%',
+                    '6' => '^',
+                    '7' => '&',
+                    '8' => '*',
+                    '9' => '(',
+                    '0' => ')',
+                    '-' => '_',
+                    '=' => '+',
+                    '[' => '{',
+                    ']' => '}',
+                    '\\' => '|',
+                    ';' => ':',
+                    '\'' => '"',
+                    ',' => '<',
+                    '.' => '>',
+                    '/' => '?',
+                    '`' => '~',
+                    other => other,
+                }
+            } else {
+                c
+            }
+        }
+        _ => return None,
+    };
+    Some(ch as u16)
 }
 
 #[must_use]
@@ -744,5 +798,17 @@ mod tests {
         assert!(!super::should_pin_chunk_target(false, 20));
         assert!(!super::should_pin_chunk_target(true, 0));
         assert!(!super::should_pin_chunk_target(true, 20));
+    }
+
+    #[test]
+    fn printable_chords_stamp_unicode_while_shortcuts_and_control_keys_stay_none() {
+        assert_eq!(super::chord_unicode_unit("space", 0), Some(' ' as u16));
+        assert_eq!(super::chord_unicode_unit("y", 0), Some('y' as u16));
+        assert_eq!(super::chord_unicode_unit("y", K_CG_EVENT_FLAG_MASK_SHIFT), Some('Y' as u16));
+        assert_eq!(super::chord_unicode_unit("1", K_CG_EVENT_FLAG_MASK_SHIFT), Some('!' as u16));
+        assert_eq!(super::chord_unicode_unit("c", super::K_CG_EVENT_FLAG_MASK_COMMAND), None);
+        assert_eq!(super::chord_unicode_unit("a", super::K_CG_EVENT_FLAG_MASK_CONTROL), None);
+        assert_eq!(super::chord_unicode_unit("return", 0), None);
+        assert_eq!(super::chord_unicode_unit("escape", 0), None);
     }
 }

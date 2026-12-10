@@ -471,11 +471,28 @@ pub(super) fn walk_surface(
         web_area_populated: false,
         include_menu_shortcuts,
         include_geometry: whole,
+        menubar_top_level_only: false,
         window_bounds: root.bounds,
         batch_keys,
     };
 
     walker.visit(&root.element, None, 0, false);
+
+    // Append the app's top-level native AXMenuBar (plus any currently open dropdown menu) to
+    // standard window reads so all apps — including bare GTK3/Quartz/Canvas windows — expose
+    // native menu items inline (~8 nodes, <1 ms when closed).
+    if surface == ObserveSurface::Window
+        && !walker.exhausted
+        && walker.nodes.len() + 24 < walker.max_nodes
+        && walker.estimated_chars + 512 < walker.max_chars
+        && apply_deadline_timeout(app_el.as_ptr(), deadline)
+        && let Some(bar) = copy_ax_ui_element(app_el.as_ptr(), "AXMenuBar")
+        && ax_element_pid_checked(bar.as_ptr()) == Ok(pid)
+    {
+        walker.menubar_top_level_only = true;
+        walker.visit(&bar, None, 0, false);
+        walker.menubar_top_level_only = false;
+    }
 
     // If this is a Chromium/Electron window whose AX bridge was just toggled on (or is still
     // initializing its renderer accessibility tree) and no populated `AXWebArea` appeared yet,
@@ -543,6 +560,28 @@ pub(super) fn attached_sheet_window_ids(pid: u32, window_id: u64) -> Vec<u64> {
         .collect()
 }
 
+fn is_modal_or_dialog_window(win: AXUIElementRef, info: &crate::protocol::WindowInfo, deadline: Instant) -> bool {
+    if info.layer > 0 {
+        return true;
+    }
+    if !apply_deadline_timeout(win, deadline) {
+        return false;
+    }
+    if copy_ax_bool_or_int(win, "AXModal") == Some(true) {
+        return true;
+    }
+    if !apply_deadline_timeout(win, deadline) {
+        return false;
+    }
+    if copy_ax_string(win, "AXRole").as_deref() == Some("AXSheet") {
+        return true;
+    }
+    matches!(
+        copy_ax_string(win, "AXSubrole").as_deref(),
+        Some("AXDialog" | "AXSystemDialog" | "AXSheet" | "AXFloatingWindow")
+    )
+}
+
 fn select_target_window(
     pid: u32,
     app_el: AXUIElementRef,
@@ -555,6 +594,21 @@ fn select_target_window(
         return Err(DriverError::new("observe deadline exceeded before inspecting windows"));
     }
     if let Some(target_wid) = requested_wid {
+        // When the caller did not explicitly pin a windowId, automatically surface a newly opened
+        // on-screen modal/dialog/sheet that currently holds the app's AXFocusedWindow (e.g. Save,
+        // Confirm, Reconcile dialogs) rather than staying stuck on the obscured main window.
+        if !explicit_window
+            && let Some(focused) = copy_ax_ui_element(app_el, "AXFocusedWindow")
+            && apply_deadline_timeout(focused.as_ptr(), deadline)
+            && !is_sharing_indicator(focused.as_ptr(), Some(deadline))
+            && let Some(fwid) = ax_window_id(focused.as_ptr())
+            && fwid != target_wid
+            && let Ok(Some(info)) = find_nonnegative_layer_window_by_id(pid, fwid)
+            && info.on_screen
+            && is_modal_or_dialog_window(focused.as_ptr(), &info, deadline)
+        {
+            return Ok((focused, fwid, Some(info)));
+        }
         for attempt in 0..2 {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_millis(60));
@@ -746,6 +800,7 @@ struct AxWalker<'a> {
     web_area_populated: bool,
     include_menu_shortcuts: bool,
     include_geometry: bool,
+    menubar_top_level_only: bool,
     window_bounds: Rect,
     batch_keys: CfRef,
 }
@@ -1149,6 +1204,10 @@ impl AxWalker<'_> {
                 let below_limit = via_predicate.len() < limit as usize;
                 (via_predicate, below_limit)
             }
+        } else if self.menubar_top_level_only
+            && ((role == "AXMenuBarItem" && !selected) || (role == "AXMenuItem" && depth >= 3))
+        {
+            (Vec::new(), true)
         } else {
             extract_batch_children(el.as_ptr(), &batch, &role)
         };
@@ -1635,6 +1694,7 @@ mod tests {
             web_area_populated: false,
             include_menu_shortcuts: false,
             include_geometry: false,
+            menubar_top_level_only: false,
             window_bounds: Rect::default(),
             batch_keys: build_batch_attr_array(false, false).ok_or("batch attr array")?,
         };
