@@ -146,6 +146,7 @@ pub(super) fn recognize_text_in_cg_image_region(
         let Some(sel_release) = objc_sel("release") else { return Vec::new() };
         let Some(sel_set_level) = objc_sel("setRecognitionLevel:") else { return Vec::new() };
         let Some(sel_set_corr) = objc_sel("setUsesLanguageCorrection:") else { return Vec::new() };
+        let Some(sel_set_cpu) = objc_sel("setUsesCPUOnly:") else { return Vec::new() };
         let Some(sel_dict) = objc_sel("dictionary") else { return Vec::new() };
         let Some(sel_init_cg) = objc_sel("initWithCGImage:options:") else { return Vec::new() };
         let Some(sel_arr_obj) = objc_sel("arrayWithObject:") else { return Vec::new() };
@@ -185,10 +186,12 @@ pub(super) fn recognize_text_in_cg_image_region(
         if req.is_null() {
             return Vec::new();
         }
-        // VNRequestTextRecognitionLevelFast = 1 (~84 ms cold, ~5 ms warm vs 24 s cold for Accurate);
-        // disable language correction so numbers, currency amounts, and IDs stay verbatim.
-        send_i64(req, sel_set_level, 1);
+        // VNRequestTextRecognitionLevelAccurate = 0 with CPU-only execution (~40 ms cold, ~38 ms
+        // warm, zero ANE model-compilation stall in VMs, exact on 11pt table/ledger fonts);
+        // disable language correction so dates, currency amounts, and IDs stay verbatim.
+        send_i64(req, sel_set_level, 0);
         send_bool_arg(req, sel_set_corr, 0);
+        send_bool_arg(req, sel_set_cpu, 1);
 
         let empty_dict = send0(cls_dict, sel_dict);
         let handler_alloc = send0(cls_handler, sel_alloc);
@@ -328,7 +331,7 @@ mod tests {
         let h = 140usize;
         let mut buf = vec![255u8; w * h * 4];
         let font_name = cf_string("Helvetica").ok_or("font_name")?;
-        let text = cf_string("Reconcile GNC-514 1,714.10").ok_or("text")?;
+        let text = cf_string("10/09/2026 GNC-519 Harbor Rack Supply 392.40 73.10 -2,971.00").ok_or("text")?;
         // SAFETY: All CoreGraphics/CoreText/CoreFoundation handles are owned by `CfRef` and
         // `buf` outlives the bitmap context used to draw the line and snapshot the `CGImage`.
         let img = unsafe {
@@ -343,7 +346,7 @@ mod tests {
                 K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
             ))
             .ok_or("bitmap context")?;
-            let font = CfRef::from_owned(CTFontCreateWithName(font_name.as_ptr(), 36.0, ptr::null())).ok_or("CTFont")?;
+            let font = CfRef::from_owned(CTFontCreateWithName(font_name.as_ptr(), 11.0, ptr::null())).ok_or("CTFont")?;
             let keys = [kCTFontAttributeName];
             let vals = [font.as_ptr()];
             let attrs = CfRef::from_owned(CFDictionaryCreate(
@@ -366,9 +369,11 @@ mod tests {
         };
         let boxes = recognize_text_in_cg_image(img.as_ptr().cast_mut(), w as u32, h as u32);
         let joined = boxes.iter().map(|b| b.text.as_str()).collect::<Vec<_>>().join(" ");
-        assert!(joined.contains("Reconcile"), "expected Reconcile in OCR output: {joined:?}");
-        assert!(joined.contains("GNC-514"), "expected GNC-514 in OCR output: {joined:?}");
-        assert!(joined.contains("1,714.10"), "expected 1,714.10 in OCR output: {joined:?}");
+        assert!(joined.contains("10/09/2026"), "expected exact date in 11pt OCR output: {joined:?}");
+        assert!(joined.contains("GNC-519"), "expected GNC-519 in 11pt OCR output: {joined:?}");
+        assert!(joined.contains("392.40"), "expected 392.40 in 11pt OCR output: {joined:?}");
+        assert!(joined.contains("73.10"), "expected 73.10 in 11pt OCR output: {joined:?}");
+        assert!(joined.contains("-2,971.00"), "expected -2,971.00 in 11pt OCR output: {joined:?}");
         Ok(())
     }
 }

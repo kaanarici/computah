@@ -695,10 +695,13 @@ fn select_target_window(
     if let Some(found) = discover_default_window() {
         return Ok(found);
     }
-    if Instant::now() + Duration::from_millis(120) < deadline {
-        // Retry once after a brief settle so transient GTK3/AppKit modal-dialog swaps do not
-        // misreport the app as off-space while the replacement window is still mapping.
-        std::thread::sleep(Duration::from_millis(80));
+    for wait_ms in [80_u64, 120, 150] {
+        if Instant::now() + Duration::from_millis(wait_ms + 40) >= deadline {
+            break;
+        }
+        // Retry across brief settles so transient LibreOffice/GTK3/AppKit modal-dialog closes or
+        // swaps do not misreport the app as off-space while the replacement window is mapping.
+        std::thread::sleep(Duration::from_millis(wait_ms));
         if let Some(found) = discover_default_window() {
             return Ok(found);
         }

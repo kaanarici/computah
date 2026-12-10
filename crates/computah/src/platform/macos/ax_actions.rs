@@ -1103,21 +1103,20 @@ pub(super) fn perform_select_option(
         return eff;
     }
     let want = value.trim();
-    if want.is_empty() {
-        return ActionEffect::refused(RefusalCode::InvalidAction, "select_option requires a non-empty option value");
-    }
     let before_val = copy_ax_string(el, "AXValue").or_else(|| copy_ax_string(el, "AXTitle"));
-    if let Some(current) = &before_val
-        && current.trim() == want
-    {
-        return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
-            element_id,
-            observed_value: current.clone(),
-            expected_value: Some(value.to_string()),
-        });
-    }
-    if is_attr_settable(el, "AXValue") {
-        return perform_ax_set_value(el, element_id, value, mode);
+    if !want.is_empty() {
+        if let Some(current) = &before_val
+            && current.trim() == want
+        {
+            return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                element_id,
+                observed_value: current.clone(),
+                expected_value: Some(value.to_string()),
+            });
+        }
+        if is_attr_settable(el, "AXValue") {
+            return perform_ax_set_value(el, element_id, value, mode);
+        }
     }
 
     let scope = match background_scope(mode, pid, window_id, false) {
@@ -1190,6 +1189,18 @@ pub(super) fn perform_select_option(
         return ActionEffect::refused(
             RefusalCode::BackgroundUnavailable,
             format!("element [{element_id}] exposed no selectable popup options"),
+        );
+    }
+
+    if want.is_empty() {
+        cancel_open_popup(menu_el.as_ref(), el);
+        let available: Vec<String> = items.iter().take(20).map(|(_, l)| plain_label(l, 48)).collect();
+        return ActionEffect::refused(
+            RefusalCode::InvalidAction,
+            format!(
+                "select_option requires an option value; available on element [{element_id}]: {}",
+                available.join(", ")
+            ),
         );
     }
 

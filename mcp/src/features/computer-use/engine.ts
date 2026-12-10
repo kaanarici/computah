@@ -56,6 +56,7 @@ type EngineRuntime = {
   readonly reads: Map<string, Read>;
   readonly appMetaById: Map<string, AppInfo>;
   readonly windowTitles: Map<string, string>;
+  readonly bareWindows: Set<string>;
   readonly sessionPrefix: string;
   appsCache?: { readonly at: number; readonly apps: readonly AppInfo[] };
   lastSelectedText?: { readonly appId: string; readonly nodeId: string };
@@ -302,6 +303,27 @@ function rememberWindowTitle(rt: EngineRuntime, appId: string, wid: WindowId | u
   }
 }
 
+function evictStaleWindowReads(rt: EngineRuntime, appId: string, wid: WindowId | undefined): void {
+  if (wid === undefined) return;
+  const appNorm = normalizeAppId(appId);
+  for (const [id, read] of rt.reads) {
+    if (normalizeAppId(read.app.id) === appNorm && sameWindowId(read.windowId, wid)) {
+      rt.reads.delete(id);
+    }
+  }
+  rt.bareWindows.delete(windowTitleKey(appId, wid));
+}
+
+function rememberBareWindow(rt: EngineRuntime, appId: string, tree: Tree): void {
+  if (tree.windowId === undefined) return;
+  const key = windowTitleKey(appId, tree.windowId);
+  if (isBareWindowTree(tree)) {
+    rt.bareWindows.add(key);
+  } else {
+    rt.bareWindows.delete(key);
+  }
+}
+
 function isWindowMissingError(err: DriverError | Revoked): boolean {
   if (err instanceof Revoked) return false;
   return (
@@ -392,6 +414,7 @@ function attachBareWindowScreenshot(
 ) {
   return Effect.gen(function* () {
     rememberWindowTitle(rt, app.id, tree.windowId, tree.title);
+    rememberBareWindow(rt, app.id, tree);
     const fallbackRecord = () =>
       recordRead(rt.reads, () => String(++rt.readSeq), app, 'window', tree, (s) => rt.scrubber.scrub(s));
     if (!isBareWindowTree(tree) || rt.scrubber.isScreenshotPaused()) {
@@ -645,6 +668,9 @@ function runSteps(
         break;
       }
       if (r._tag === 'Failure') {
+        if (isWindowMissingError(r.failure)) {
+          evictStaleWindowReads(rt, app.id, attemptedWindow);
+        }
         failure = `step ${done + 1} (${s.what}) failed: ${r.failure.message}`;
         break;
       }
@@ -789,6 +815,7 @@ export function createComputerEngine(
     reads: new Map(),
     appMetaById: new Map(),
     windowTitles: new Map(),
+    bareWindows: new Set(),
     sessionPrefix: `standalone:${randomBytes(4).toString('hex')}`,
     activeForeground: null,
     readSeq: 0,
@@ -1047,14 +1074,19 @@ export function createComputerEngine(
         }
 
         if (p.action === 'screenshot') {
+          const targetRead = latestWindowReadForApp(rt.reads, app.id, p.windowId);
+          const knownBare =
+            targetRead?.windowId !== undefined &&
+            rt.bareWindows.has(windowTitleKey(app.id, targetRead.windowId));
           let shotMeta: CallMeta = {
             ...meta,
-            ...(p.ocr ? { includeOcr: true } : {}),
+            ...(p.ocr === true || (p.ocr !== false && knownBare) ? { includeOcr: true } : {}),
             ...(p.region ? { region: p.region } : {}),
           };
           let reboundNote = '';
           let shotRes = yield* Effect.result(useDriver(rt, (d) => d.screenshot(app.id, shotMeta), allowed));
           if (shotRes._tag === 'Failure' && isWindowMissingError(shotRes.failure) && p.windowId !== undefined) {
+            evictStaleWindowReads(rt, app.id, p.windowId);
             const reboundWid = yield* rebindRecreatedWindowId(rt, app, p.windowId, meta, allowed);
             if (reboundWid !== undefined) {
               shotMeta = { ...shotMeta, windowId: reboundWid };
@@ -1064,7 +1096,10 @@ export function createComputerEngine(
           }
           if (shotRes._tag === 'Failure') return yield* Effect.fail(failed(shotRes.failure));
           const shot = shotRes.success;
-          if (shot.tree) rememberWindowTitle(rt, app.id, shot.tree.windowId, shot.tree.title);
+          if (shot.tree) {
+            rememberWindowTitle(rt, app.id, shot.tree.windowId, shot.tree.title);
+            rememberBareWindow(rt, app.id, shot.tree);
+          }
           if (rt.scrubber.isScreenshotPaused()) return yield* fail('sensitive-screen', { app: app.name });
           const observed = shot.tree
             ? recordRead(rt.reads, () => String(++rt.readSeq), app, 'window', shot.tree, (s) => rt.scrubber.scrub(s))
@@ -1126,6 +1161,7 @@ export function createComputerEngine(
           let reboundNote = '';
           let ocrTreeRes = yield* Effect.result(runOcr(ocrMeta));
           if (ocrTreeRes._tag === 'Failure' && isWindowMissingError(ocrTreeRes.failure) && p.windowId !== undefined) {
+            evictStaleWindowReads(rt, app.id, p.windowId);
             const reboundWid = yield* rebindRecreatedWindowId(rt, app, p.windowId, meta, allowed);
             if (reboundWid !== undefined) {
               ocrMeta = { ...ocrMeta, windowId: reboundWid };
@@ -1239,6 +1275,7 @@ export function createComputerEngine(
             isWindowMissingError(treeRes.failure) &&
             p.windowId !== undefined
           ) {
+            evictStaleWindowReads(rt, app.id, p.windowId);
             const reboundWid = yield* rebindRecreatedWindowId(rt, app, p.windowId, meta, allowed);
             if (reboundWid !== undefined) {
               readMeta = { ...readMeta, windowId: reboundWid };

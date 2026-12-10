@@ -397,7 +397,7 @@ export function buildActionKind(step: Step, element?: CachedElementRef, secondar
       return { action: 'select_option', target: elRef, value: step.value };
     }
     if (step.nodeSecondaryActions?.includes('AXShowMenu')) {
-      return { action: 'secondary_action', target: elRef, action_name: 'AXShowMenu' };
+      return { action: 'select_option', target: elRef, value: '' };
     }
   }
   return {
