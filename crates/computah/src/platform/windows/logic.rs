@@ -19,6 +19,14 @@ pub(crate) const WIN_WS_DLGFRAME: u32 = 0x0040_0000;
 pub(crate) const WIN_WS_POPUP: u32 = 0x8000_0000;
 pub(crate) const WIN_WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 pub(crate) const WIN_WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+#[allow(dead_code, reason = "consumed by windows/uia.rs on target_os = windows and tested cross-platform")]
+pub(crate) const WIN_ES_PASSWORD: u32 = 0x0020;
+#[allow(dead_code, reason = "consumed by windows/uia.rs on target_os = windows and tested cross-platform")]
+pub(crate) const WIN_ES_READONLY: u32 = 0x0800;
+
+/// Win11 invisible DWM shadow border & fractional-DPI rounding tolerance (physical pixels).
+#[allow(dead_code, reason = "consumed by windows/uia.rs on target_os = windows and tested cross-platform")]
+pub(crate) const DWM_BORDER_TOLERANCE_PX: f64 = 4.0;
 
 /// Sentinel BGRA pattern written into a fresh DIB before `PrintWindow` so unpainted corner pixels
 /// can be distinguished from intentionally painted black pixels during overlay compositing.
@@ -1147,4 +1155,395 @@ pub(crate) fn background_type_text_next_value(
         return Some(text.to_string());
     }
     None
+}
+
+// ---------------------------------------------------------------------------
+// 7. Background Win32 / non-UWP delivery, DWM edge tolerance & UIA rebind
+// ---------------------------------------------------------------------------
+
+/// Convert a floating-point screen coordinate inside `bounds` (or within `tolerance_px` of its
+/// edge due to Win11 invisible DWM shadow borders / fractional DPI rounding) into an exact
+/// interior physical pixel inside `bounds`. Points further than `tolerance_px` outside fail closed.
+#[allow(dead_code, reason = "consumed by windows/uia.rs on target_os = windows and tested cross-platform")]
+pub(crate) fn point_to_screen_pixel_with_dwm_tolerance(
+    point: (f64, f64),
+    bounds: Rect,
+    tolerance_px: f64,
+) -> Option<(i32, i32)> {
+    if let Some(exact) = point_to_screen_pixel(point, bounds) {
+        return Some(exact);
+    }
+    if tolerance_px <= 0.0
+        || bounds.width < 1.0
+        || bounds.height < 1.0
+        || !point_in_rect_with_tolerance(point, bounds, tolerance_px)
+    {
+        return None;
+    }
+    let min_x = bounds.x.ceil();
+    let min_y = bounds.y.ceil();
+    let max_x = (bounds.x + bounds.width).floor() - 1.0;
+    let max_y = (bounds.y + bounds.height).floor() - 1.0;
+    if min_x > max_x || min_y > max_y {
+        return None;
+    }
+    let px = point.0.round().clamp(min_x, max_x);
+    let py = point.1.round().clamp(min_y, max_y);
+    if ![px, py].into_iter().all(|n| (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&n)) {
+        return None;
+    }
+    Some((px as i32, py as i32))
+}
+
+/// Pick an integer screen pixel inside `window_bounds` for `element_bounds`, allowing up to
+/// `tolerance_px` (1–4 px) of Win11 DWM border / DPI overhang while strictly rejecting elements
+/// scrolled outside the window.
+#[allow(dead_code, reason = "consumed by windows/uia.rs on target_os = windows and tested cross-platform")]
+pub(crate) fn visible_point_in_window_with_tolerance(
+    element_bounds: Rect,
+    window_bounds: Rect,
+    tolerance_px: f64,
+) -> Option<(i32, i32)> {
+    if let Some(exact) = visible_point_in_window(element_bounds, window_bounds) {
+        return Some(exact);
+    }
+    if tolerance_px <= 0.0 || element_bounds.width <= 0.0 || element_bounds.height <= 0.0 {
+        return None;
+    }
+    let expanded = Rect {
+        x: window_bounds.x - tolerance_px,
+        y: window_bounds.y - tolerance_px,
+        width: window_bounds.width + 2.0 * tolerance_px,
+        height: window_bounds.height + 2.0 * tolerance_px,
+    };
+    let visible = rect_intersection(element_bounds, expanded)?;
+    point_to_screen_pixel_with_dwm_tolerance(visible.center(), window_bounds, tolerance_px)
+}
+
+/// True when a live UIA element should attempt `ScrollItemPattern::ScrollIntoView()` before
+/// computing bounds or invoking: either UIA reports it offscreen, its bounding rect is missing,
+/// or its bounding rect does not intersect `window_bounds`.
+#[allow(dead_code, reason = "consumed by windows/uia.rs on target_os = windows and tested cross-platform")]
+pub(crate) fn element_needs_scroll_into_view(
+    is_offscreen: bool,
+    element_bounds: Option<Rect>,
+    window_bounds: Rect,
+) -> bool {
+    is_offscreen || element_bounds.is_none_or(|b| rect_intersection(b, window_bounds).is_none())
+}
+
+/// True when a Win32 window class belongs to UWP, WinUI 3, or a XAML island host whose input
+/// pipeline does not accept classic Win32 `PostMessageW` mouse/key messages safely.
+#[allow(dead_code, reason = "consumed by windows/input.rs and mod.rs on target_os = windows")]
+pub(crate) fn is_xaml_island_class(class_name: &str) -> bool {
+    let c = class_name.trim().to_ascii_lowercase();
+    if c.is_empty() {
+        return false;
+    }
+    matches!(
+        c.as_str(),
+        "applicationframewindow"
+            | "windows.ui.core.corewindow"
+            | "winuidesktopwin32windowclass"
+            | "desktopwindowxamlsource"
+            | "windows.ui.input.inputsite.windowclass"
+            | "microsoft.ui.content.desktopchildsitebridge"
+            | "windows.ui.composition.desktopwindowcontentbridge"
+    ) || c.starts_with("windows.ui.composition.")
+        || c.starts_with("microsoft.ui.content.")
+        || c.starts_with("windows.ui.input.")
+        || c.contains("xaml")
+}
+
+/// True when the top-level window, its UIA framework ID, or its resolved child HWND indicates
+/// UWP / WinUI 3 / XAML island hosting (refusing `PostMessageW` background delivery).
+/// Non-UWP frameworks (Win32, Chrome/Electron, LibreOffice `SALFRAME`, GnuCash/GTK, Qt,
+/// WinForms, WPF, wxWidgets) return `false`.
+#[allow(dead_code, reason = "consumed by windows/input.rs and mod.rs on target_os = windows")]
+pub(crate) fn is_uwp_or_winui3_target(
+    window_class: &str,
+    framework_id: Option<&str>,
+    child_class: Option<&str>,
+) -> bool {
+    if is_xaml_island_class(window_class) || child_class.is_some_and(is_xaml_island_class) {
+        return true;
+    }
+    framework_id.is_some_and(|fw| matches!(fw.trim().to_ascii_lowercase().as_str(), "xaml" | "winui" | "directui" | "uwp"))
+}
+
+/// Pure eligibility predicate for background `PostMessageW` mouse click delivery.
+#[allow(dead_code, reason = "consumed by windows/input.rs on target_os = windows and tested cross-platform")]
+#[allow(clippy::too_many_arguments, reason = "explicit Win32/security background click gates")]
+pub(crate) fn can_background_post_click(
+    is_uwp_or_winui3: bool,
+    is_visible: bool,
+    is_minimized: bool,
+    is_enabled: bool,
+    is_password_or_sensitive: bool,
+    is_left_button: bool,
+    click_count: u8,
+    modifiers_empty: bool,
+) -> bool {
+    !is_uwp_or_winui3
+        && is_visible
+        && !is_minimized
+        && is_enabled
+        && !is_password_or_sensitive
+        && is_left_button
+        && (click_count == 1 || click_count == 2)
+        && modifiers_empty
+}
+
+/// True when `class_name` is a native Win32/WinForms ComboBox that supports `CB_FINDSTRINGEXACT`,
+/// `CB_SETCURSEL`, and `WM_COMMAND(CBN_SELCHANGE)` without opening a focus-stealing `ComboLBox`.
+#[allow(dead_code, reason = "consumed by windows/uia.rs on target_os = windows and tested cross-platform")]
+pub(crate) fn is_native_win32_combobox_class(class_name: &str) -> bool {
+    let c = class_name.trim().to_ascii_lowercase();
+    c == "combobox" || c == "comboboxex32" || c.starts_with("windowsforms10.combobox.")
+}
+
+/// True when `class_name` is a native Win32/WinForms Edit control supporting `WM_SETTEXT`
+/// without UIA `EditProxy::SetValue` focus steal.
+#[allow(dead_code, reason = "consumed by windows/uia.rs on target_os = windows and tested cross-platform")]
+pub(crate) fn is_native_win32_edit_class(class_name: &str) -> bool {
+    let c = class_name.trim().to_ascii_lowercase();
+    c == "edit" || c.starts_with("windowsforms10.edit.")
+}
+
+/// True when a native Win32 Edit control's `GWL_STYLE` is neither `ES_READONLY` nor `ES_PASSWORD`.
+#[allow(dead_code, reason = "consumed by windows/uia.rs on target_os = windows and tested cross-platform")]
+pub(crate) fn is_win32_edit_writable_non_password(style: u32) -> bool {
+    (style & WIN_ES_READONLY) == 0 && (style & WIN_ES_PASSWORD) == 0
+}
+
+fn is_win32_button_class(class_name: &str) -> bool {
+    let c = class_name.trim().to_ascii_lowercase();
+    c == "button" || c.starts_with("windowsforms10.button.")
+}
+
+/// True when `(class_name, style)` is a native Win32/WinForms pushbutton (`BS_PUSHBUTTON`,
+/// `BS_DEFPUSHBUTTON`, `BS_OWNERDRAW`, `BS_COMMANDLINK`, `BS_DEFCOMMANDLINK`).
+#[allow(dead_code, reason = "consumed by windows/uia.rs on target_os = windows and tested cross-platform")]
+pub(crate) fn is_native_win32_pushbutton(class_name: &str, style: u32) -> bool {
+    is_win32_button_class(class_name) && matches!(style & 0x0f, 0x00 | 0x01 | 0x0b | 0x0e | 0x0f)
+}
+
+/// True when `(class_name, style)` is a native Win32/WinForms checkbox (`BS_CHECKBOX`,
+/// `BS_AUTOCHECKBOX`, `BS_3STATE`, `BS_AUTO3STATE`).
+#[allow(dead_code, reason = "consumed by windows/uia.rs on target_os = windows and tested cross-platform")]
+pub(crate) fn is_native_win32_checkbox(class_name: &str, style: u32) -> bool {
+    is_win32_button_class(class_name) && matches!(style & 0x0f, 0x02 | 0x03 | 0x05 | 0x06)
+}
+
+/// True when `(class_name, style)` is a native Win32/WinForms radio button (`BS_RADIOBUTTON`,
+/// `BS_AUTORADIOBUTTON`).
+#[allow(dead_code, reason = "consumed by windows/uia.rs on target_os = windows and tested cross-platform")]
+pub(crate) fn is_native_win32_radiobutton(class_name: &str, style: u32) -> bool {
+    is_win32_button_class(class_name) && matches!(style & 0x0f, 0x04 | 0x09)
+}
+
+/// Decide whether a background action stole foreground focus from `prior_fg` and needs restoration.
+/// Never triggers in foreground mode, when `prior_fg` already owns foreground, when `prior_fg`
+/// belonged to the target process, or when `now_fg` belongs to an unrelated third process.
+#[allow(dead_code, reason = "consumed by windows/mod.rs on target_os = windows and tested cross-platform")]
+pub(crate) fn should_restore_background_focus(
+    is_background: bool,
+    prior_fg: Option<(u64, u32)>,
+    now_fg: Option<(u64, u32)>,
+    target_pid: u32,
+    target_core_pid: Option<u32>,
+    prior_valid_visible_not_iconic: bool,
+) -> bool {
+    if !is_background || !prior_valid_visible_not_iconic {
+        return false;
+    }
+    let (Some((prior_hwnd, prior_pid)), Some((now_hwnd, now_pid))) = (prior_fg, now_fg) else {
+        return false;
+    };
+    if prior_hwnd == 0 || now_hwnd == 0 || prior_hwnd == now_hwnd {
+        return false;
+    }
+    let prior_is_target = prior_pid == target_pid || target_core_pid == Some(prior_pid);
+    let now_is_target = now_pid == target_pid || target_core_pid == Some(now_pid);
+    !prior_is_target && now_is_target
+}
+
+/// Look up cached UIA metadata for `element_id` first in the exact `snapshot_id`, then across
+/// other currently retained snapshots for the exact same `(pid, window_id)` when `matches_summary`
+/// confirms the identity (protecting multi-read / partial-walk sessions against spurious eviction).
+#[allow(dead_code, reason = "consumed by windows/mod.rs on target_os = windows and tested cross-platform")]
+pub(crate) fn lookup_retained_element_meta<'a, T>(
+    exact_snapshot: Option<&'a HashMap<u32, T>>,
+    same_window_snapshots: impl IntoIterator<Item = &'a HashMap<u32, T>>,
+    element_id: u32,
+    matches_summary: impl Fn(&T) -> bool,
+) -> Option<&'a T> {
+    if let Some(found) = exact_snapshot.and_then(|map| map.get(&element_id)) {
+        return Some(found);
+    }
+    same_window_snapshots
+        .into_iter()
+        .find_map(|map| map.get(&element_id).filter(|entry| matches_summary(entry)))
+}
+
+/// Classification of a pre-mutation live UIA element check failure for one-shot rebind routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code, reason = "consumed by windows/uia.rs and mod.rs on target_os = windows")]
+pub(crate) enum LiveCheckFailure {
+    /// Security policy refusal (`PasswordField`, `SensitiveField`, `BlockedKeyChord`, `LeaseRevoked`): NEVER rebind.
+    SecurityRefusal,
+    /// Stale or detached COM/UIA handle (`UIA_E_ELEMENTNOTAVAILABLE`, `E_FAIL`, detached parent): safe to rebind once before mutation.
+    StaleOrDetached,
+    /// Verified foreign-window / mismatched target element: NEVER rebind.
+    WindowMismatch,
+    /// Other non-stale refusal.
+    OtherRefusal,
+}
+
+/// True iff a pre-mutation live UIA verification error should trigger one-shot `rebind_target`.
+#[allow(dead_code, reason = "consumed by windows/mod.rs on target_os = windows and tested cross-platform")]
+pub(crate) fn should_retry_rebind_after_check(failure: LiveCheckFailure, already_mutated: bool) -> bool {
+    !already_mutated && failure == LiveCheckFailure::StaleOrDetached
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use crate::protocol::Rect;
+
+    use super::{
+        DWM_BORDER_TOLERANCE_PX, LiveCheckFailure, WIN_ES_PASSWORD, WIN_ES_READONLY, can_background_post_click,
+        element_needs_scroll_into_view, is_native_win32_checkbox, is_native_win32_combobox_class,
+        is_native_win32_edit_class, is_native_win32_pushbutton, is_native_win32_radiobutton, is_uwp_or_winui3_target,
+        is_win32_edit_writable_non_password, is_xaml_island_class, lookup_retained_element_meta,
+        point_to_screen_pixel_with_dwm_tolerance, should_restore_background_focus, should_retry_rebind_after_check,
+        visible_point_in_window_with_tolerance,
+    };
+
+    #[test]
+    fn background_click_classification_rejects_uwp_and_allows_win32_chrome_salframe_gtk_qt() {
+        // UWP / WinUI 3 / XAML islands must always be classified as UWP/WinUI3.
+        assert!(is_uwp_or_winui3_target("ApplicationFrameWindow", Some("Win32"), None));
+        assert!(is_uwp_or_winui3_target("Windows.UI.Core.CoreWindow", None, None));
+        assert!(is_uwp_or_winui3_target("WinUIDesktopWin32WindowClass", Some("Win32"), None));
+        assert!(is_uwp_or_winui3_target("MyHostWindow", Some("XAML"), None));
+        assert!(is_uwp_or_winui3_target("MyHostWindow", Some("WinUI"), None));
+        assert!(is_uwp_or_winui3_target("MyHostWindow", Some("Win32"), Some("DesktopWindowXamlSource")));
+        assert!(is_xaml_island_class("Windows.UI.Input.InputSite.WindowClass"));
+        assert!(is_xaml_island_class("Microsoft.UI.Content.DesktopChildSiteBridge"));
+
+        // Non-UWP desktop frameworks are allowed for background PostMessage click delivery.
+        for (cls, fw, child) in [
+            ("Notepad", Some("Win32"), Some("Edit")),
+            ("Chrome_WidgetWin_1", Some("Chrome"), Some("Chrome_RenderWidgetHostHWND")),
+            ("SALFRAME", Some("Win32"), Some("SALSUBFRAME")),
+            ("SALFRAME", None, None),
+            ("gdkWindowToplevel", Some(""), Some("gdkWindowChild")),
+            ("Qt6QWindowIcon", Some("Qt"), None),
+            ("WindowsForms10.Window.8.app.0.141b42a", Some("WinForm"), None),
+            ("wxWindowNR", Some("Win32"), None),
+        ] {
+            assert!(!is_uwp_or_winui3_target(cls, fw, child), "unexpected UWP classification for {cls}/{fw:?}");
+        }
+
+        // Eligibility enforces non-UWP, visible, non-minimized, enabled, non-password, left 1-2 clicks, no modifiers.
+        assert!(can_background_post_click(false, true, false, true, false, true, 1, true));
+        assert!(can_background_post_click(false, true, false, true, false, true, 2, true));
+        assert!(!can_background_post_click(true, true, false, true, false, true, 1, true));
+        assert!(!can_background_post_click(false, false, false, true, false, true, 1, true));
+        assert!(!can_background_post_click(false, true, true, true, false, true, 1, true));
+        assert!(!can_background_post_click(false, true, false, false, false, true, 1, true));
+        assert!(!can_background_post_click(false, true, false, true, true, true, 1, true));
+        assert!(!can_background_post_click(false, true, false, true, false, false, 1, true));
+        assert!(!can_background_post_click(false, true, false, true, false, true, 3, true));
+        assert!(!can_background_post_click(false, true, false, true, false, true, 1, false));
+    }
+
+    #[test]
+    fn dwm_border_tolerance_clamps_small_edge_overhang_and_rejects_outside_elements() {
+        let win = Rect { x: 100.0, y: 100.0, width: 800.0, height: 600.0 };
+        // 3 px outside left edge due to Win11 invisible DWM shadow clamps cleanly to left edge.
+        assert_eq!(point_to_screen_pixel_with_dwm_tolerance((97.0, 200.0), win, DWM_BORDER_TOLERANCE_PX), Some((100, 200)));
+        // 3 px past right edge clamps to 899.
+        assert_eq!(point_to_screen_pixel_with_dwm_tolerance((903.0, 200.0), win, DWM_BORDER_TOLERANCE_PX), Some((899, 200)));
+        // 10 px outside fails closed.
+        assert_eq!(point_to_screen_pixel_with_dwm_tolerance((90.0, 200.0), win, DWM_BORDER_TOLERANCE_PX), None);
+
+        // Edge strip overhanging left border by 3 px is clamped inside `win`.
+        let edge_strip = Rect { x: 97.0, y: 150.0, width: 3.0, height: 24.0 };
+        assert_eq!(visible_point_in_window_with_tolerance(edge_strip, win, DWM_BORDER_TOLERANCE_PX), Some((100, 162)));
+        // Element scrolled well below viewport returns None and triggers ScrollIntoView.
+        let scrolled_below = Rect { x: 150.0, y: 820.0, width: 120.0, height: 30.0 };
+        assert_eq!(visible_point_in_window_with_tolerance(scrolled_below, win, DWM_BORDER_TOLERANCE_PX), None);
+        assert!(element_needs_scroll_into_view(false, Some(scrolled_below), win));
+        assert!(element_needs_scroll_into_view(true, Some(Rect { x: 200.0, y: 200.0, width: 40.0, height: 20.0 }), win));
+        assert!(element_needs_scroll_into_view(false, None, win));
+        assert!(!element_needs_scroll_into_view(false, Some(Rect { x: 200.0, y: 200.0, width: 40.0, height: 20.0 }), win));
+    }
+
+    #[test]
+    fn native_win32_control_classifiers_match_expected_classes_and_styles() {
+        assert!(is_native_win32_combobox_class("ComboBox"));
+        assert!(is_native_win32_combobox_class("ComboBoxEx32"));
+        assert!(is_native_win32_combobox_class("WindowsForms10.COMBOBOX.app.0.378734a"));
+        assert!(!is_native_win32_combobox_class("Chrome_WidgetWin_1"));
+
+        assert!(is_native_win32_edit_class("Edit"));
+        assert!(is_native_win32_edit_class("WindowsForms10.EDIT.app.0.378734a"));
+        assert!(!is_native_win32_edit_class("RICHEDIT50W"));
+        assert!(is_win32_edit_writable_non_password(0x5001_0000));
+        assert!(!is_win32_edit_writable_non_password(0x5001_0000 | WIN_ES_READONLY));
+        assert!(!is_win32_edit_writable_non_password(0x5001_0000 | WIN_ES_PASSWORD));
+
+        assert!(is_native_win32_pushbutton("Button", 0x5001_0000)); // BS_PUSHBUTTON
+        assert!(is_native_win32_pushbutton("Button", 0x5001_0001)); // BS_DEFPUSHBUTTON
+        assert!(is_native_win32_pushbutton("WindowsForms10.BUTTON.app.0.1", 0x5001_000b)); // BS_OWNERDRAW
+        assert!(!is_native_win32_pushbutton("Button", 0x5001_0003)); // BS_AUTOCHECKBOX
+        assert!(is_native_win32_checkbox("Button", 0x5001_0003));
+        assert!(!is_native_win32_checkbox("Button", 0x5001_0000));
+        assert!(is_native_win32_radiobutton("Button", 0x5001_0009));
+        assert!(!is_native_win32_radiobutton("Button", 0x5001_0000));
+    }
+
+    #[test]
+    fn background_focus_restore_only_fires_when_target_stole_from_another_process() {
+        // Stolen by target PID -> restore.
+        assert!(should_restore_background_focus(true, Some((10, 100)), Some((20, 200)), 200, None, true));
+        // Stolen by UWP hosted core PID -> restore.
+        assert!(should_restore_background_focus(true, Some((10, 100)), Some((20, 201)), 200, Some(201), true));
+        // Foreground mode -> never restore.
+        assert!(!should_restore_background_focus(false, Some((10, 100)), Some((20, 200)), 200, None, true));
+        // Prior is already foreground -> no-op.
+        assert!(!should_restore_background_focus(true, Some((10, 100)), Some((10, 100)), 200, None, true));
+        // Prior belonged to target -> no-op.
+        assert!(!should_restore_background_focus(true, Some((10, 200)), Some((20, 200)), 200, None, true));
+        // Unrelated third app took foreground -> never steal from user's third app.
+        assert!(!should_restore_background_focus(true, Some((10, 100)), Some((30, 300)), 200, None, true));
+        // Prior window invalid/minimized -> do not restore.
+        assert!(!should_restore_background_focus(true, Some((10, 100)), Some((20, 200)), 200, None, false));
+    }
+
+    #[test]
+    fn retained_snapshot_lookup_uses_exact_first_then_matching_same_window_fallback() {
+        let mut exact = HashMap::new();
+        exact.insert(1u32, "Submit");
+        let mut older = HashMap::new();
+        older.insert(2u32, "Controls");
+        older.insert(3u32, "Other");
+
+        assert_eq!(lookup_retained_element_meta(Some(&exact), [&older], 1, |_| false), Some(&"Submit"));
+        assert_eq!(lookup_retained_element_meta(Some(&exact), [&older], 2, |&name| name == "Controls"), Some(&"Controls"));
+        assert_eq!(lookup_retained_element_meta(Some(&exact), [&older], 2, |&name| name == "Wrong"), None);
+        assert_eq!(lookup_retained_element_meta(None, [&older], 99, |_| true), None);
+    }
+
+    #[test]
+    fn rebind_retry_policy_only_allows_pre_mutation_stale_checks() {
+        assert!(should_retry_rebind_after_check(LiveCheckFailure::StaleOrDetached, false));
+        assert!(!should_retry_rebind_after_check(LiveCheckFailure::StaleOrDetached, true));
+        assert!(!should_retry_rebind_after_check(LiveCheckFailure::SecurityRefusal, false));
+        assert!(!should_retry_rebind_after_check(LiveCheckFailure::WindowMismatch, false));
+        assert!(!should_retry_rebind_after_check(LiveCheckFailure::OtherRefusal, false));
+    }
 }

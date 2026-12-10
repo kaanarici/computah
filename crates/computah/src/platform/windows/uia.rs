@@ -2,14 +2,18 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, POINT, S_FALSE, S_OK};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, S_FALSE, S_OK, WPARAM};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::*;
-use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor};
-use windows::core::{BSTR, Interface};
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowExW, GA_ROOT, GetAncestor, GetDlgCtrlID, GetParent, PostMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+    SendMessageTimeoutW, WM_COMMAND, WM_SETTEXT,
+};
+use windows::core::{BSTR, Interface, w};
 
 use crate::driver::{DriverError, RevocationFence};
 use crate::platform::planner::WINDOWS_UIA_CACHE_SPEC;
@@ -19,19 +23,23 @@ use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode};
 use crate::tree::{AxFlags, AxNode};
 
 use super::contract::{
-    BinaryState, CycleGuard, WindowElementIdTable, is_disconnected_hresult, refused_windows_chord, set_binary_state,
+    BinaryState, CycleGuard, WindowElementIdTable, is_disconnected_hresult, is_stale_uia_hresult,
+    refused_windows_chord, set_binary_state,
 };
 use super::logic::{
-    RebindCandidate, RebindTarget, WindowRootParentKind, background_type_text_next_value,
-    can_accept_container_ancestor_hit, can_dispatch_semantic_click,
-    can_fallback_semantic_click_for_chrome_obstruction, evaluate_value_pattern_readback, hwnd_matches_target,
-    normalize_uia_name, option_label_matches, point_in_rect_with_tolerance, point_to_screen_pixel,
-    select_rebind_candidate, splice_text_pattern_selection, visible_point_in_window, window_root_identity_valid,
+    DWM_BORDER_TOLERANCE_PX, LiveCheckFailure, RebindCandidate, RebindTarget, WindowRootParentKind,
+    background_type_text_next_value, can_accept_container_ancestor_hit, can_dispatch_semantic_click,
+    can_fallback_semantic_click_for_chrome_obstruction, element_needs_scroll_into_view,
+    evaluate_value_pattern_readback, hwnd_matches_target, is_native_win32_checkbox, is_native_win32_combobox_class,
+    is_native_win32_edit_class, is_native_win32_pushbutton, is_native_win32_radiobutton,
+    is_win32_edit_writable_non_password, normalize_uia_name, option_label_matches, point_in_rect_with_tolerance,
+    point_to_screen_pixel_with_dwm_tolerance, select_rebind_candidate, splice_text_pattern_selection,
+    visible_point_in_window_with_tolerance, window_root_identity_valid,
 };
 use super::runtime_id;
 use super::window::{
-    find_same_pid_combo_lbox, owned_by, owned_by_frame_or_core, owns_popup, pid_matches, rect_from_raw,
-    uwp_core_window_pid,
+    bounds as window_bounds, class_name, find_same_pid_combo_lbox, owned_by, owned_by_frame_or_core, owns_popup,
+    pid_matches, rect_from_raw, uwp_core_window_pid, window_styles,
 };
 
 struct Apartment {
@@ -245,6 +253,10 @@ impl CachedWinElement {
     pub(super) fn is_combo_box(&self) -> bool {
         self.control_type == UIA_ComboBoxControlTypeId
     }
+
+    pub(super) fn cached_name(&self) -> &str {
+        &self.name
+    }
 }
 
 const ANCESTOR_LIMIT: usize = 256;
@@ -370,6 +382,17 @@ pub(super) fn verify_window_root(
 
 /// Resolve the nearest non-null same-PID native HWND hosting `el` (for example `Chrome_RenderWidgetHostHWND`
 /// or the top-level window HWND).
+pub(super) fn element_nearest_hwnd_for(
+    uia: &IUIAutomation,
+    el: &IUIAutomationElement,
+    pid: u32,
+    core_pid: Option<u32>,
+) -> Option<HWND> {
+    // SAFETY: Read-only raw walker creation on the live UIA instance.
+    let walker = unsafe { uia.RawViewWalker() }.ok()?;
+    element_nearest_hwnd(&walker, el, pid, core_pid)
+}
+
 fn element_nearest_hwnd(
     walker: &IUIAutomationTreeWalker,
     el: &IUIAutomationElement,
@@ -505,35 +528,101 @@ impl<'a> WindowRoot<'a> {
                 "UIA destination is outside the verified window or target",
             )
         };
+        let stale_or_outside = |err: windows::core::Error, stale_msg: &'static str| {
+            if is_disconnected_error(&err) {
+                invalidate_uia();
+            }
+            if is_stale_uia_hresult(err.code().0) {
+                ActionEffect::refused(RefusalCode::StaleElement, stale_msg)
+            } else {
+                outside()
+            }
+        };
         // SAFETY: Walks read-only COM interfaces. A missing or unverifiable ancestor rejects the destination.
         unsafe {
             let mut current = el.clone();
             let mut matched = expected.is_none();
             for _ in 0..=ANCESTOR_LIMIT {
-                let cur_pid = u32::try_from(current.CurrentProcessId().map_err(|_| outside())?).map_err(|_| outside())?;
+                let raw_pid = current
+                    .CurrentProcessId()
+                    .map_err(|err| stale_or_outside(err, "live UIA element became unavailable"))?;
+                let cur_pid = u32::try_from(raw_pid).map_err(|_| outside())?;
                 if !pid_matches(cur_pid, self.pid, self.core_pid) {
                     return Err(outside());
                 }
                 safe_control(&current, mode)?;
                 if !matched && let Some(expected) = expected {
-                    matched = self.uia.CompareElements(expected, &current).map_err(|_| outside())?.as_bool();
+                    matched = self
+                        .uia
+                        .CompareElements(expected, &current)
+                        .map_err(|err| stale_or_outside(err, "live UIA target comparison became unavailable"))?
+                        .as_bool();
                 }
-                if self.uia.CompareElements(&self.root, &current).map_err(|_| outside())?.as_bool()
+                if self
+                    .uia
+                    .CompareElements(&self.root, &current)
+                    .map_err(|err| stale_or_outside(err, "live UIA root comparison became unavailable"))?
+                    .as_bool()
                     || current.CurrentNativeWindowHandle().ok() == Some(self.hwnd)
                 {
                     return if matched { Ok(()) } else { Err(outside()) };
                 }
-                if let Ok(native) = current.CurrentNativeWindowHandle()
+                let verified_child_hwnd = if let Ok(native) = current.CurrentNativeWindowHandle()
                     && !native.0.is_null()
-                    && GetAncestor(native, GA_ROOT) == native
-                    && owns_popup(self.hwnd, native, self.pid)
+                    && owned_by_frame_or_core(native, self.pid, self.core_pid)
                 {
-                    return if matched { Ok(()) } else { Err(outside()) };
+                    let ga = GetAncestor(native, GA_ROOT);
+                    if ga == native && owns_popup(self.hwnd, native, self.pid) {
+                        return if matched { Ok(()) } else { Err(outside()) };
+                    }
+                    ga == self.hwnd || owns_popup(self.hwnd, ga, self.pid)
+                } else {
+                    false
+                };
+                match self.walker.GetParentElement(&current) {
+                    Ok(parent) => current = parent,
+                    Err(err) => {
+                        if verified_child_hwnd && matched {
+                            safe_control(&self.root, mode)?;
+                            return Ok(());
+                        }
+                        return Err(stale_or_outside(err, "UIA element detached from live tree"));
+                    }
                 }
-                current = self.walker.GetParentElement(&current).map_err(|_| outside())?;
             }
         }
         Err(outside())
+    }
+
+    /// Occlusion-independent check for whether `point` (physical screen pixels) falls inside any
+    /// live UIA password field under `self.root`. Used by occluded background coordinate clicks
+    /// instead of global `ElementFromPoint`.
+    pub(super) fn point_hits_password_control(&self, point: POINT) -> Result<bool, ActionEffect> {
+        let pt = (f64::from(point.x), f64::from(point.y));
+        // SAFETY: Read-only subtree query for `IsPassword == true` elements within `self.root`.
+        unsafe {
+            let cond = self
+                .uia
+                .CreatePropertyCondition(UIA_IsPasswordPropertyId, &VARIANT::from(true))
+                .map_err(|_| refuse("could not query live UIA password controls"))?;
+            let Ok(matches) = self.root.FindAll(TreeScope_Subtree, &cond) else {
+                return Ok(false);
+            };
+            let count = matches.Length().unwrap_or(0).min(256);
+            for i in 0..count {
+                let Ok(el) = matches.GetElement(i) else { continue };
+                if el.CurrentIsOffscreen().is_ok_and(|b| b.as_bool()) {
+                    continue;
+                }
+                if let Ok(raw) = el.CurrentBoundingRectangle() {
+                    let rect = rect_from_raw(raw);
+                    if point_in_rect_with_tolerance(pt, rect, 2.0) {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        }
     }
 
     /// Verify a pointer hit-test element `hit` at `point` against optional `expected` target:
@@ -645,6 +734,35 @@ fn input_role(role: UIA_CONTROLTYPE_ID) -> bool {
     role == UIA_EditControlTypeId || role == UIA_ComboBoxControlTypeId || role == UIA_SpinnerControlTypeId
 }
 
+pub(super) fn classify_check_error(effect: &ActionEffect) -> LiveCheckFailure {
+    match effect.refusal_code() {
+        Some(
+            RefusalCode::PasswordField
+            | RefusalCode::SensitiveField
+            | RefusalCode::BlockedKeyChord
+            | RefusalCode::LeaseRevoked
+            | RefusalCode::ScreenLocked
+            | RefusalCode::PermissionDenied
+            | RefusalCode::UserActive
+            | RefusalCode::WindowMoved,
+        ) => LiveCheckFailure::SecurityRefusal,
+        Some(RefusalCode::StaleElement) => LiveCheckFailure::StaleOrDetached,
+        Some(RefusalCode::CoveredTarget) => LiveCheckFailure::WindowMismatch,
+        _ => LiveCheckFailure::OtherRefusal,
+    }
+}
+
+fn stale_or_refuse(err: windows::core::Error, fallback_msg: &'static str) -> ActionEffect {
+    if is_disconnected_error(&err) {
+        invalidate_uia();
+    }
+    if is_stale_uia_hresult(err.code().0) {
+        ActionEffect::refused(RefusalCode::StaleElement, fallback_msg)
+    } else {
+        refuse(fallback_msg)
+    }
+}
+
 fn safe_control(el: &IUIAutomationElement, mode: DeliveryMode) -> Result<(), ActionEffect> {
     // SAFETY: Reads live security properties immediately before the associated mutation.
     unsafe {
@@ -653,11 +771,16 @@ fn safe_control(el: &IUIAutomationElement, mode: DeliveryMode) -> Result<(), Act
             Ok(_) => {
                 return Err(ActionEffect::refused(RefusalCode::PasswordField, "live UIA target is a password field"));
             }
-            Err(_) => return Err(refuse("could not read live UIA IsPassword")),
+            Err(err) => return Err(stale_or_refuse(err, "could not read live UIA IsPassword")),
         }
-        let raw = el.CurrentName().map_err(|_| refuse("could not read live UIA name"))?.to_string();
+        let raw = el
+            .CurrentName()
+            .map_err(|err| stale_or_refuse(err, "could not read live UIA name"))?
+            .to_string();
         let name = plain_label(&raw, usize::MAX);
-        let role = el.CurrentControlType().map_err(|_| refuse("could not verify live UIA role"))?;
+        let role = el
+            .CurrentControlType()
+            .map_err(|err| stale_or_refuse(err, "could not verify live UIA role"))?;
         if is_sensitive_field_label(&name)
             && (input_role(role)
                 || el
@@ -667,8 +790,10 @@ fn safe_control(el: &IUIAutomationElement, mode: DeliveryMode) -> Result<(), Act
             return Err(ActionEffect::refused(RefusalCode::SensitiveField, "live UIA target is a sensitive field"));
         }
         if role == UIA_MenuItemControlTypeId {
-            let shortcut =
-                el.CurrentAcceleratorKey().map_err(|_| refuse("could not verify live UIA accelerator"))?.to_string();
+            let shortcut = el
+                .CurrentAcceleratorKey()
+                .map_err(|err| stale_or_refuse(err, "could not verify live UIA accelerator"))?
+                .to_string();
             if let Some(reason) = refused_windows_chord(&shortcut, mode).or_else(|| {
                 blocked_menu_item_reason_in_mode("menu_item", &name.replace('&', ""), Some(&shortcut), mode)
                     .map(str::to_string)
@@ -724,12 +849,20 @@ fn verify_resolved_element(
 ) -> bool {
     // SAFETY: Verifies live identity properties match the pinned snapshot metadata.
     let props_match = unsafe {
-        el.CurrentControlType().ok() == Some(cached.control_type)
-            && el.CurrentAutomationId().is_ok_and(|id| id == cached.automation_id.as_str())
+        let ct_ok = el.CurrentControlType().ok() == Some(cached.control_type);
+        let live_auto = el.CurrentAutomationId().ok().map(|id| id.to_string()).unwrap_or_default();
+        let auto_ok = cached.automation_id.is_empty() || live_auto == cached.automation_id;
+        let name_ok = if cached.runtime_id.is_empty() {
+            let want = normalize_uia_name(&cached.name);
+            want.is_empty()
+                || el.CurrentName().ok().is_some_and(|n| normalize_uia_name(&n.to_string()) == want)
+        } else {
+            true
+        };
+        ct_ok && auto_ok && name_ok
     };
-    props_match
-        && runtime_id::live(el).as_deref() == Some(cached.runtime_id.as_slice())
-        && element_in_verified_window(uia, verified_root, el, hwnd, pid)
+    let rid_ok = cached.runtime_id.is_empty() || runtime_id::live(el).as_deref() == Some(cached.runtime_id.as_slice());
+    props_match && rid_ok && element_in_verified_window(uia, verified_root, el, hwnd, pid)
 }
 
 const FALLBACK_MAX_QUEUED_NODES: usize = 2_048;
@@ -1023,15 +1156,19 @@ fn find_by_runtime_id_or_rebind_bounded_walk(
     verify_rebound_element(uia, verified_root, &el, hwnd, pid, cached, mode).then_some(el)
 }
 
-pub(super) fn resolve_target(
+fn resolve_target_inner(
     uia: &IUIAutomation,
     hwnd: HWND,
     pid: u32,
     cached: Option<&CachedWinElement>,
     mode: DeliveryMode,
+    allow_fast_path: bool,
 ) -> Result<IUIAutomationElement, ActionEffect> {
     let stale = || ActionEffect::refused(RefusalCode::StaleElement, "UIA target changed since observe");
     let cached = cached.ok_or_else(stale)?;
+    if cached.is_password {
+        return Err(ActionEffect::refused(RefusalCode::PasswordField, "UIA target is a password field"));
+    }
     // SAFETY: Read-only UIA root lookup for the verified HWND.
     let root = unsafe { uia.ElementFromHandle(hwnd) }.map_err(|err| {
         if is_disconnected_error(&err) {
@@ -1043,24 +1180,32 @@ pub(super) fn resolve_target(
         return Err(stale());
     }
 
-    // Fast path: follow the recorded ControlView child-index path.
-    // SAFETY: Resolves the recorded path with the same filter as the cached walk.
-    let path_match = unsafe {
-        (|| -> Option<IUIAutomationElement> {
-            let mut el = root.clone();
-            let walker = uia.ControlViewWalker().ok()?;
-            for &child in &cached.path {
-                let mut current = walker.GetFirstChildElement(&el).ok()?;
-                for _ in 0..child {
-                    current = walker.GetNextSiblingElement(&current).ok()?;
+    if allow_fast_path {
+        // Fast path: follow the recorded ControlView child-index path.
+        // SAFETY: Resolves the recorded path with the same filter as the cached walk.
+        let path_match = unsafe {
+            (|| -> Option<IUIAutomationElement> {
+                let mut el = root.clone();
+                let walker = uia.ControlViewWalker().ok()?;
+                for &child in &cached.path {
+                    let mut current = walker.GetFirstChildElement(&el).ok()?;
+                    for _ in 0..child {
+                        current = walker.GetNextSiblingElement(&current).ok()?;
+                    }
+                    el = current;
                 }
-                el = current;
+                verify_resolved_element(uia, &root, &el, hwnd, pid, cached).then_some(el)
+            })()
+        };
+        if let Some(el) = path_match {
+            match safe_control(&el, mode) {
+                Ok(()) => return Ok(el),
+                Err(err) if classify_check_error(&err) == LiveCheckFailure::SecurityRefusal => return Err(err),
+                Err(_) => {
+                    // Live handle went stale right after path traversal; fall through to rebind.
+                }
             }
-            verify_resolved_element(uia, &root, &el, hwnd, pid, cached).then_some(el)
-        })()
-    };
-    if let Some(el) = path_match {
-        return Ok(el);
+        }
     }
 
     // Fallback 1: single-RPC native UIA subtree lookup by exact ControlType to relocate exact
@@ -1075,6 +1220,28 @@ pub(super) fn resolve_target(
         return Ok(el);
     }
     Err(stale())
+}
+
+pub(super) fn resolve_target(
+    uia: &IUIAutomation,
+    hwnd: HWND,
+    pid: u32,
+    cached: Option<&CachedWinElement>,
+    mode: DeliveryMode,
+) -> Result<IUIAutomationElement, ActionEffect> {
+    resolve_target_inner(uia, hwnd, pid, cached, mode, true)
+}
+
+/// Force a fresh subtree/BFS rebind for a cached element whose live COM handle went stale
+/// (`UIA_E_ELEMENTNOTAVAILABLE` / `E_FAIL` / detached parent) before any mutation was dispatched.
+pub(super) fn rebind_target(
+    uia: &IUIAutomation,
+    hwnd: HWND,
+    pid: u32,
+    cached: Option<&CachedWinElement>,
+    mode: DeliveryMode,
+) -> Result<IUIAutomationElement, ActionEffect> {
+    resolve_target_inner(uia, hwnd, pid, cached, mode, false)
 }
 
 fn toggle_state(state: ToggleState) -> Option<bool> {
@@ -1149,6 +1316,56 @@ fn fenced_mutate(
 }
 
 const STATE_SYSTEM_READONLY: u32 = 0x0000_0040;
+const WIN32_MSG_TIMEOUT_MS: u32 = 500;
+const CB_GETCOUNT: u32 = 0x0146;
+const CB_GETCURSEL: u32 = 0x0147;
+const CB_GETLBTEXT: u32 = 0x0148;
+const CB_GETLBTEXTLEN: u32 = 0x0149;
+const CB_SETCURSEL: u32 = 0x014E;
+const CB_FINDSTRINGEXACT: u32 = 0x0158;
+const CBN_SELCHANGE: u16 = 1;
+const BM_SETCHECK: u32 = 0x00F1;
+const BN_CLICKED: u16 = 0;
+
+fn send_msg_timeout(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<usize> {
+    let mut result = 0usize;
+    // SAFETY: Bounded synchronous Win32 message dispatch with SMTO_ABORTIFHUNG preventing deadlock.
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            msg,
+            wparam,
+            lparam,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            WIN32_MSG_TIMEOUT_MS,
+            Some(&mut result),
+        )
+    };
+    (ok.0 != 0).then_some(result)
+}
+
+/// Resolve and verify `el`'s direct native Win32 control HWND when it belongs to `root`'s PID,
+/// is enabled, and lives under `root.hwnd` or an owned popup.
+fn verified_native_control_hwnd(root: &WindowRoot<'_>, el: &IUIAutomationElement) -> Option<HWND> {
+    // SAFETY: Read-only UIA/Win32 queries verifying native control ownership and enabled state.
+    unsafe {
+        let native = el.CurrentNativeWindowHandle().ok()?;
+        if native.0.is_null()
+            || !owned_by_frame_or_core(native, root.pid, root.core_pid)
+            || !IsWindowEnabled(native).as_bool()
+        {
+            return None;
+        }
+        let ga = GetAncestor(native, GA_ROOT);
+        (ga == root.hwnd || owns_popup(root.hwnd, ga, root.pid)).then_some(native)
+    }
+}
+
+fn verified_parent_hwnd(root: &WindowRoot<'_>, child: HWND) -> Option<HWND> {
+    // SAFETY: Read-only parent query on a verified same-PID child control HWND.
+    let parent = unsafe { GetParent(child) }.ok()?;
+    (!parent.0.is_null() && owned_by_frame_or_core(parent, root.pid, root.core_pid)).then_some(parent)
+}
 
 fn current_editable_value(el: &IUIAutomationElement) -> Option<String> {
     // SAFETY: Read-only UIA queries on a verified element.
@@ -1168,6 +1385,61 @@ fn current_editable_value(el: &IUIAutomationElement) -> Option<String> {
     }
 }
 
+/// In background mode, update native Win32/WinForms `Edit` controls via `WM_SETTEXT` so
+/// `UIAutomationCore`'s `EditProxy::SetValue` never calls `SetFocus()` or steals foreground.
+/// Falls back to UIA `ValuePattern::SetValue` if read-back does not confirm the new value.
+fn try_native_win32_edit_set_value(
+    root: &WindowRoot<'_>,
+    el: &IUIAutomationElement,
+    element_id: u32,
+    value: &str,
+    mode: DeliveryMode,
+    fence: &RevocationFence,
+) -> Result<Option<ActionEffect>, ActionEffect> {
+    if mode != DeliveryMode::Background {
+        return Ok(None);
+    }
+    let Some(edit_hwnd) = verified_native_control_hwnd(root, el) else {
+        return Ok(None);
+    };
+    let cls = class_name(edit_hwnd);
+    if !is_native_win32_edit_class(&cls) {
+        return Ok(None);
+    }
+    let (style, _) = window_styles(edit_hwnd);
+    if !is_win32_edit_writable_non_password(style) {
+        return Ok(None);
+    }
+    // SAFETY: Read-only writability check against UIA before sending WM_SETTEXT.
+    let uia_readonly = unsafe {
+        if let Ok(pattern) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+            pattern.CurrentIsReadOnly().is_ok_and(|ro| ro.as_bool())
+        } else if let Ok(legacy) =
+            el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
+        {
+            legacy.CurrentState().is_ok_and(|st| (st & STATE_SYSTEM_READONLY) != 0)
+        } else {
+            false
+        }
+    };
+    if uia_readonly {
+        return Err(refuse("UIA value is read-only or writability could not be verified"));
+    }
+    root.check(el, None, mode)?;
+    super::desktop::require_unlocked().map_err(super::as_effect)?;
+    fence.check()?;
+    let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+    if send_msg_timeout(edit_hwnd, WM_SETTEXT, WPARAM(0), LPARAM(wide.as_ptr() as isize)).is_none() {
+        return Ok(None);
+    }
+    if root.check(el, None, mode).is_err() {
+        return Ok(Some(ActionEffect::unverifiable("live UIA security state changed after WM_SETTEXT")));
+    }
+    let observed = current_editable_value(el);
+    let effect = evaluate_value_pattern_readback(element_id, value, observed.as_deref(), None);
+    if effect.is_confirmed() { Ok(Some(effect)) } else { Ok(None) }
+}
+
 fn set_value_with_readback(
     root: &WindowRoot<'_>,
     el: &IUIAutomationElement,
@@ -1176,6 +1448,9 @@ fn set_value_with_readback(
     mode: DeliveryMode,
     fence: &RevocationFence,
 ) -> Result<ActionEffect, ActionEffect> {
+    if let Some(effect) = try_native_win32_edit_set_value(root, el, element_id, value, mode, fence)? {
+        return Ok(effect);
+    }
     // SAFETY: Reads live ValuePattern (or LegacyIAccessiblePattern) writability and invokes SetValue with fenced read-back.
     unsafe {
         if let Ok(pattern) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
@@ -1260,14 +1535,16 @@ pub(super) fn live_element_point(
         let mut clickable = POINT::default();
         if el.GetClickablePoint(&mut clickable).is_ok_and(|ok| ok.as_bool()) {
             let pt = (f64::from(clickable.x), f64::from(clickable.y));
-            if let Some((px, py)) = point_to_screen_pixel(pt, target_bounds)
-                && live_rect.is_none_or(|r| point_in_rect_with_tolerance((f64::from(px), f64::from(py)), r, 1.0))
+            if let Some((px, py)) = point_to_screen_pixel_with_dwm_tolerance(pt, target_bounds, DWM_BORDER_TOLERANCE_PX)
+                && live_rect.is_none_or(|r| {
+                    point_in_rect_with_tolerance((f64::from(px), f64::from(py)), r, DWM_BORDER_TOLERANCE_PX)
+                })
             {
                 return Some(POINT { x: px, y: py });
             }
         }
         live_rect
-            .and_then(|r| visible_point_in_window(r, target_bounds))
+            .and_then(|r| visible_point_in_window_with_tolerance(r, target_bounds, DWM_BORDER_TOLERANCE_PX))
             .map(|(x, y)| POINT { x, y })
     }
 }
@@ -1561,6 +1838,125 @@ impl Drop for CollapseOnDrop<'_> {
     }
 }
 
+/// Select an option directly on a native Win32/WinForms `ComboBox` or `ComboBoxEx32` HWND via
+/// `CB_FINDSTRINGEXACT` + `CB_SETCURSEL` + `WM_COMMAND(CBN_SELCHANGE)` with ZERO dropdown popup
+/// and ZERO foreground focus steal.
+///
+/// Returns `Ok((Some(effect), true))` when selection was executed and verified,
+/// `Ok((None, true))` when the native combo exposed items none of which matched `wanted`, or
+/// `Ok((None, false))` when the element is not a native Win32 ComboBox (so UIA fallback proceeds).
+fn try_native_win32_combobox_select(
+    root: &WindowRoot<'_>,
+    el: &IUIAutomationElement,
+    element_id: u32,
+    wanted: &str,
+    mode: DeliveryMode,
+    fence: &RevocationFence,
+) -> Result<(Option<ActionEffect>, bool), ActionEffect> {
+    let Some(cb_hwnd) = verified_native_control_hwnd(root, el) else {
+        return Ok((None, false));
+    };
+    let cls = class_name(cb_hwnd);
+    if !is_native_win32_combobox_class(&cls) {
+        return Ok((None, false));
+    }
+    // For ComboBoxEx32, operate on the inner standard ComboBox child HWND when available.
+    let inner_cb = if cls.eq_ignore_ascii_case("ComboBoxEx32") {
+        // SAFETY: Read-only direct child lookup on the verified ComboBoxEx32 HWND.
+        unsafe { FindWindowExW(Some(cb_hwnd), None, w!("ComboBox"), None) }
+            .ok()
+            .filter(|h| !h.0.is_null() && owned_by_frame_or_core(*h, root.pid, root.core_pid))
+            .unwrap_or(cb_hwnd)
+    } else {
+        cb_hwnd
+    };
+    let count = send_msg_timeout(inner_cb, CB_GETCOUNT, WPARAM(0), LPARAM(0))
+        .map(|raw| raw as isize)
+        .unwrap_or(-1);
+    if count <= 0 {
+        return Ok((None, false));
+    }
+
+    let trimmed = wanted.trim();
+    let wide: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut found_idx = send_msg_timeout(
+        inner_cb,
+        CB_FINDSTRINGEXACT,
+        WPARAM(usize::MAX),
+        LPARAM(wide.as_ptr() as isize),
+    )
+    .map(|raw| raw as isize)
+    .filter(|&idx| idx >= 0 && idx < count);
+
+    if found_idx.is_none() {
+        let limit = count.min(2048);
+        for idx in 0..limit {
+            let Some(len) = send_msg_timeout(inner_cb, CB_GETLBTEXTLEN, WPARAM(idx as usize), LPARAM(0))
+                .map(|raw| raw as isize)
+                .filter(|&n| (0..=4096).contains(&n))
+            else {
+                continue;
+            };
+            let mut buf = vec![0u16; len as usize + 1];
+            let Some(copied) = send_msg_timeout(
+                inner_cb,
+                CB_GETLBTEXT,
+                WPARAM(idx as usize),
+                LPARAM(buf.as_mut_ptr() as isize),
+            )
+            .map(|raw| raw as isize)
+            .filter(|&n| n >= 0) else {
+                continue;
+            };
+            let text = String::from_utf16_lossy(&buf[..(copied as usize).min(buf.len())]);
+            if option_label_matches(&text, wanted) {
+                found_idx = Some(idx);
+                break;
+            }
+        }
+    }
+
+    let Some(idx) = found_idx else {
+        return Ok((None, true));
+    };
+
+    root.check(el, None, mode)?;
+    super::desktop::require_unlocked().map_err(super::as_effect)?;
+    fence.check()?;
+
+    let Some(set_res) = send_msg_timeout(inner_cb, CB_SETCURSEL, WPARAM(idx as usize), LPARAM(0)) else {
+        return Ok((None, false));
+    };
+    if (set_res as isize) < 0 {
+        return Ok((None, false));
+    }
+
+    // Notify the combo's parent via WM_COMMAND(MAKEWPARAM(ctrl_id, CBN_SELCHANGE), cb_hwnd).
+    let notify_control = |target: HWND| {
+        if let Some(parent) = verified_parent_hwnd(root, target) {
+            // SAFETY: Read-only control ID query on a verified same-PID child HWND.
+            let ctrl_id = unsafe { GetDlgCtrlID(target) } as u16;
+            let wparam = WPARAM((usize::from(CBN_SELCHANGE) << 16) | usize::from(ctrl_id));
+            let _ = send_msg_timeout(parent, WM_COMMAND, wparam, LPARAM(target.0 as isize));
+        }
+    };
+    notify_control(inner_cb);
+    if inner_cb != cb_hwnd {
+        notify_control(cb_hwnd);
+    }
+
+    let cur_sel = send_msg_timeout(inner_cb, CB_GETCURSEL, WPARAM(0), LPARAM(0)).map(|raw| raw as isize);
+    let uia_matches = combo_selection_matches(el, wanted);
+    let effect = if cur_sel == Some(idx) || uia_matches == Some(true) {
+        readback(element_id, wanted)
+    } else if uia_matches == Some(false) {
+        ActionEffect::suspected_noop("Win32 combo box selection did not stick after CB_SETCURSEL")
+    } else {
+        ActionEffect::unverifiable("Win32 combo box CB_SETCURSEL dispatched without read-back confirmation")
+    };
+    Ok((Some(effect), true))
+}
+
 fn select_option_dispatch(
     root: &WindowRoot<'_>,
     el: &IUIAutomationElement,
@@ -1574,6 +1970,29 @@ fn select_option_dispatch(
     }
     if combo_selection_matches(el, wanted) == Some(true) {
         return Ok(readback(element_id, wanted));
+    }
+
+    // Fast path: native Win32/WinForms ComboBox selection without expanding a focus-stealing ComboLBox.
+    let (native_effect, saw_native_options) =
+        try_native_win32_combobox_select(root, el, element_id, wanted, mode, fence)?;
+    if let Some(effect) = native_effect {
+        return Ok(effect);
+    }
+    if saw_native_options {
+        // Native ComboBox already enumerated every list item and `wanted` wasn't among them.
+        // Only fall back to writable ValuePattern (editable combobox); never expand a popup!
+        // SAFETY: Read-only writability check on ValuePattern.
+        let writable_value = unsafe { el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+            .ok()
+            .and_then(|p| unsafe { p.CurrentIsReadOnly().ok() })
+            .is_some_and(|ro| !ro.as_bool());
+        if writable_value {
+            return set_value_with_readback(root, el, element_id, wanted, mode, fence);
+        }
+        return Err(ActionEffect::refused(
+            RefusalCode::InvalidAction,
+            format!("option {:?} was not found in combo box", plain_label(wanted, 80)),
+        ));
     }
 
     // SAFETY: Queries live ExpandCollapsePattern and same-PID list items on the verified combo.
@@ -1737,7 +2156,7 @@ pub(super) fn dispatch(
     if let Err(effect) = fence.check().and_then(|()| root.check(el, None, mode)) {
         return effect;
     }
-    // Best-effort scroll into view for offscreen semantic controls without requiring onscreen bounds.
+    // Best-effort scroll into view for offscreen or out-of-viewport semantic controls.
     if matches!(
         op,
         UiaOp::Invoke
@@ -1747,12 +2166,29 @@ pub(super) fn dispatch(
             | UiaOp::Expand(_)
             | UiaOp::ExpandToggle
     ) {
-        // SAFETY: Read-only offscreen query on the verified element before optional ScrollIntoView.
-        let is_offscreen = unsafe { el.CurrentIsOffscreen().is_ok_and(|b| b.as_bool()) };
-        if is_offscreen
-            && let Err(effect) = try_scroll_into_view(root, el, mode, fence)
-        {
-            return effect;
+        // SAFETY: Read-only offscreen and bounding-rect queries on the verified element.
+        let (is_offscreen, el_bounds) = unsafe {
+            let off = el.CurrentIsOffscreen().is_ok_and(|b| b.as_bool());
+            let rect = el
+                .CurrentBoundingRectangle()
+                .ok()
+                .map(rect_from_raw)
+                .filter(|r| r.width > 0.0 && r.height > 0.0);
+            (off, rect)
+        };
+        let needs_scroll = window_bounds(root.hwnd)
+            .map_or(is_offscreen, |wb| element_needs_scroll_into_view(is_offscreen, el_bounds, wb));
+        if needs_scroll {
+            match try_scroll_into_view(root, el, mode, fence) {
+                Ok(true) => {
+                    // Brief settle so Chromium/Electron updates layout after ScrollIntoView.
+                    std::thread::sleep(Duration::from_millis(20));
+                    // SAFETY: Read-only post-scroll bounding rectangle refresh on the verified element.
+                    drop(unsafe { el.CurrentBoundingRectangle() });
+                }
+                Ok(false) => {}
+                Err(effect) => return effect,
+            }
         }
     }
     // SAFETY: Patterns are obtained from the resolved element; every mutating pattern checks the fence.
@@ -1760,6 +2196,24 @@ pub(super) fn dispatch(
         (|| -> Result<ActionEffect, ActionEffect> {
             match op {
                 UiaOp::Invoke => {
+                    // In background mode, UIA InvokePattern on native Win32/WinForms pushbuttons
+                    // sends BM_CLICK, which MSDN documents fails on inactive dialogs and calls
+                    // SetFocus/SetCapture. Post WM_COMMAND(BN_CLICKED) directly to the parent HWND.
+                    if mode == DeliveryMode::Background
+                        && el.CurrentControlType().ok() == Some(UIA_ButtonControlTypeId)
+                        && let Some(btn_hwnd) = verified_native_control_hwnd(root, el)
+                        && is_native_win32_pushbutton(&class_name(btn_hwnd), window_styles(btn_hwnd).0)
+                        && let Some(parent_hwnd) = verified_parent_hwnd(root, btn_hwnd)
+                    {
+                        let ctrl_id = GetDlgCtrlID(btn_hwnd) as u16;
+                        let wparam = WPARAM((usize::from(BN_CLICKED) << 16) | usize::from(ctrl_id));
+                        mutate("Win32.WM_COMMAND(BN_CLICKED)", &|| {
+                            PostMessageW(Some(parent_hwnd), WM_COMMAND, wparam, LPARAM(btn_hwnd.0 as isize))
+                        })?;
+                        return Ok(ActionEffect::unverifiable(
+                            "Win32 WM_COMMAND(BN_CLICKED) posted in background without effect read-back",
+                        ));
+                    }
                     if let Ok(pattern) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
                         mutate("Invoke", &|| pattern.Invoke())?;
                         Ok(ActionEffect::unverifiable("UIA Invoke dispatched without effect read-back"))
@@ -1782,7 +2236,20 @@ pub(super) fn dispatch(
                         return Ok(readback(element_id, "selected"));
                     }
                     mutate("Select", &|| pattern.Select())?;
-                    Ok(match pattern.CurrentIsSelected() {
+                    let mut selected_now = pattern.CurrentIsSelected();
+                    if mode == DeliveryMode::Background
+                        && selected_now.as_ref().is_ok_and(|v| !v.as_bool())
+                        && let Some(btn_hwnd) = verified_native_control_hwnd(root, el)
+                        && is_native_win32_radiobutton(&class_name(btn_hwnd), window_styles(btn_hwnd).0)
+                        && let Some(parent_hwnd) = verified_parent_hwnd(root, btn_hwnd)
+                    {
+                        let ctrl_id = GetDlgCtrlID(btn_hwnd) as u16;
+                        let wparam = WPARAM((usize::from(BN_CLICKED) << 16) | usize::from(ctrl_id));
+                        let _ = send_msg_timeout(btn_hwnd, BM_SETCHECK, WPARAM(1), LPARAM(0));
+                        drop(PostMessageW(Some(parent_hwnd), WM_COMMAND, wparam, LPARAM(btn_hwnd.0 as isize)));
+                        selected_now = pattern.CurrentIsSelected();
+                    }
+                    Ok(match selected_now {
                         Ok(v) if v.as_bool() => readback(element_id, "selected"),
                         Ok(_) => ActionEffect::suspected_noop("UIA item did not become selected"),
                         Err(_) => ActionEffect::unverifiable("UIA selection read-back unavailable"),
@@ -1794,14 +2261,39 @@ pub(super) fn dispatch(
                         .map_err(|_| refuse("live UIA target does not support TogglePattern"))?;
                     let read = || pattern.CurrentToggleState().ok().and_then(toggle_state);
                     let before = read();
+                    let fallback_native_checkbox = |desired: bool| -> Option<bool> {
+                        if mode != DeliveryMode::Background {
+                            return read();
+                        }
+                        let btn_hwnd = verified_native_control_hwnd(root, el)?;
+                        if !is_native_win32_checkbox(&class_name(btn_hwnd), window_styles(btn_hwnd).0) {
+                            return read();
+                        }
+                        let parent_hwnd = verified_parent_hwnd(root, btn_hwnd)?;
+                        let ctrl_id = GetDlgCtrlID(btn_hwnd) as u16;
+                        let wparam = WPARAM((usize::from(BN_CLICKED) << 16) | usize::from(ctrl_id));
+                        let _ = send_msg_timeout(btn_hwnd, BM_SETCHECK, WPARAM(usize::from(desired)), LPARAM(0));
+                        drop(PostMessageW(Some(parent_hwnd), WM_COMMAND, wparam, LPARAM(btn_hwnd.0 as isize)));
+                        read()
+                    };
                     if let UiaOp::Check(desired) = op {
                         return Ok(set_binary_state(element_id, BinaryState::Checked, before, desired, || {
                             mutate("Toggle", &|| pattern.Toggle())?;
-                            Ok(read())
+                            let after = read();
+                            if after != Some(desired) {
+                                return Ok(fallback_native_checkbox(desired));
+                            }
+                            Ok(after)
                         }));
                     }
                     mutate("Toggle", &|| pattern.Toggle())?;
-                    Ok(match (before, read()) {
+                    let mut after = read();
+                    if let (Some(b), Some(a)) = (before, after)
+                        && b == a
+                    {
+                        after = fallback_native_checkbox(!b);
+                    }
+                    Ok(match (before, after) {
                         (Some(before), Some(after)) if before != after => {
                             ActionEffect::confirmed_one(ReadbackEvidence::CheckedFlipped { element_id, before, after })
                         }
@@ -2158,35 +2650,34 @@ impl<'a> TreeWalk<'a> {
             } else {
                 let id = self.id_table.id_for(cached_rid.as_deref(), &mut self.used_ids);
                 let index = self.nodes.len();
-                let pinned = (!protected).then(|| cached_rid.zip(el.CachedAutomationId().ok())).flatten();
+                let runtime_id = cached_rid.unwrap_or_default();
+                let automation_id = el.CachedAutomationId().ok().map(|s| s.to_string()).unwrap_or_default();
                 let secondary_actions = [("invoke", invoke || supports_legacy_action), ("select", select.is_some())]
                     .into_iter()
-                    .filter(|&(_, supported)| supported && pinned.is_some())
+                    .filter(|&(_, supported)| supported && !protected)
                     .map(|(name, _)| name.to_string())
                     .collect();
-                if let Some((runtime_id, automation_id)) = pinned {
-                    let full_name = name.as_deref().map_or_else(String::new, |s| plain_label(s, 256));
-                    self.metas.insert(
-                        id,
-                        CachedWinElement {
-                            is_password: secure,
-                            supports_invoke: invoke,
-                            supports_value: settable,
-                            supports_toggle: toggle.is_some(),
-                            supports_scroll: scroll,
-                            supports_select: select.is_some(),
-                            supports_expand: expand.is_some(),
-                            supports_legacy_action,
-                            supports_legacy_value,
-                            runtime_id,
-                            control_type,
-                            automation_id: automation_id.to_string(),
-                            name: full_name,
-                            bounds,
-                            path: path.clone(),
-                        },
-                    );
-                }
+                let full_name = name.as_deref().map_or_else(String::new, |s| plain_label(s, 256));
+                self.metas.insert(
+                    id,
+                    CachedWinElement {
+                        is_password: secure,
+                        supports_invoke: !protected && invoke,
+                        supports_value: !protected && settable,
+                        supports_toggle: !protected && toggle.is_some(),
+                        supports_scroll: !protected && scroll,
+                        supports_select: !protected && select.is_some(),
+                        supports_expand: !protected && expand.is_some(),
+                        supports_legacy_action: !protected && supports_legacy_action,
+                        supports_legacy_value: !protected && supports_legacy_value,
+                        runtime_id,
+                        control_type,
+                        automation_id,
+                        name: full_name,
+                        bounds,
+                        path: path.clone(),
+                    },
+                );
                 self.nodes.push(AxNode {
                     id,
                     parent_id,

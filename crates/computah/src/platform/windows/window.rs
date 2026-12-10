@@ -5,14 +5,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, FindWindowExW, GA_ROOT, GUITHREADINFO, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
-    GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, SW_HIDE, SW_RESTORE,
-    SW_SHOWMINNOACTIVE,
-    SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow,
-    ShowWindowAsync, WindowFromPoint,
+    BringWindowToTop, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, EnumWindows,
+    FindWindowExW, GA_ROOT, GUITHREADINFO, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect,
+    GetForegroundWindow, GetGUIThreadInfo, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, HWND_BOTTOM, IsHungAppWindow, IsIconic, IsWindowVisible, SW_HIDE, SW_RESTORE,
+    SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, WindowFromPoint,
 };
 use windows::core::{BOOL, HRESULT, w};
 
@@ -271,6 +273,141 @@ pub(super) fn bounds(hwnd: HWND) -> Option<Rect> {
     unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
     let rect = rect_from_raw(r);
     (rect.width > 0.0 && rect.height > 0.0).then_some(rect)
+}
+
+/// True when `hwnd` (or an optional resolved child HWND / UIA framework ID) belongs to UWP,
+/// WinUI 3, or a XAML island where raw `PostMessageW` delivery must be refused.
+pub(super) fn is_uwp_or_winui3_window(hwnd: HWND, framework_id: Option<&str>, child_hwnd: Option<HWND>) -> bool {
+    if uwp_core_window_pid(hwnd).is_some() {
+        return true;
+    }
+    let win_cls = class_name(hwnd);
+    let child_cls = child_hwnd.map(class_name);
+    logic::is_uwp_or_winui3_target(&win_cls, framework_id, child_cls.as_deref())
+}
+
+/// Walk down from `root_hwnd` to the deepest visible, enabled, same-PID child HWND covering
+/// `screen_pt`, returning `(target_hwnd, client_pt)` even when `root_hwnd` is occluded by another
+/// application's window. Fails closed (`None`) if `screen_pt` lies outside `root_hwnd`'s client
+/// rect or hits a foreign-PID embedded child window.
+pub(super) fn resolve_child_hwnd_at_point(
+    root_hwnd: HWND,
+    pid: u32,
+    core_pid: Option<u32>,
+    screen_pt: POINT,
+) -> Option<(HWND, POINT)> {
+    let mut client = screen_pt;
+    let mut rect = RECT::default();
+    // SAFETY: Read-only client coordinate and rect queries on the verified root HWND.
+    unsafe {
+        if !ScreenToClient(root_hwnd, &mut client).as_bool()
+            || GetClientRect(root_hwnd, &mut rect).is_err()
+            || !(rect.left..rect.right).contains(&client.x)
+            || !(rect.top..rect.bottom).contains(&client.y)
+        {
+            return None;
+        }
+    }
+    let mut current = root_hwnd;
+    let mut current_client = client;
+    let flags = CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT;
+    for _ in 0..32 {
+        // SAFETY: Read-only child hit-test scoped strictly inside `current` (unaffected by occlusion).
+        let child = unsafe { ChildWindowFromPointEx(current, current_client, flags) };
+        if child.0.is_null() || child == current {
+            break;
+        }
+        if !owned_by_frame_or_core(child, pid, core_pid) {
+            return None;
+        }
+        // SAFETY: Read-only state and coordinate queries on the verified same-PID child HWND.
+        let (ok, child_client) = unsafe {
+            if !IsWindowVisible(child).as_bool() || !IsWindowEnabled(child).as_bool() {
+                (false, POINT::default())
+            } else {
+                let mut pt = screen_pt;
+                let mut cr = RECT::default();
+                let in_rect = ScreenToClient(child, &mut pt).as_bool()
+                    && GetClientRect(child, &mut cr).is_ok()
+                    && (cr.left..cr.right).contains(&pt.x)
+                    && (cr.top..cr.bottom).contains(&pt.y);
+                (in_rect, pt)
+            }
+        };
+        if !ok {
+            break;
+        }
+        current = child;
+        current_client = child_client;
+    }
+    Some((current, current_client))
+}
+
+/// Return the currently focused child HWND inside `root_hwnd`'s GUI thread (works even while
+/// `root_hwnd` is in the background), strictly verifying same-PID and same-root ownership.
+pub(super) fn focused_child_hwnd_in_window(root_hwnd: HWND, pid: u32, core_pid: Option<u32>) -> Option<HWND> {
+    // SAFETY: Read-only thread and GUI focus queries on the verified window.
+    unsafe {
+        let tid = GetWindowThreadProcessId(root_hwnd, None);
+        if tid == 0 {
+            return None;
+        }
+        let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        if GetGUIThreadInfo(tid, &mut info).is_err() || info.hwndFocus.0.is_null() {
+            return None;
+        }
+        let focus = info.hwndFocus;
+        if !owned_by_frame_or_core(focus, pid, core_pid)
+            || !IsWindowVisible(focus).as_bool()
+            || !IsWindowEnabled(focus).as_bool()
+        {
+            return None;
+        }
+        let ga = GetAncestor(focus, GA_ROOT);
+        (ga == root_hwnd || owns_popup(root_hwnd, ga, pid)).then_some(focus)
+    }
+}
+
+struct ThreadInputAttachGuard {
+    attach: u32,
+    to: u32,
+    active: bool,
+}
+
+impl Drop for ThreadInputAttachGuard {
+    fn drop(&mut self) {
+        if self.active {
+            // SAFETY: Balances the matching `AttachThreadInput(..., true)` on the same thread pair.
+            let _detached = unsafe { AttachThreadInput(self.attach, self.to, false) };
+        }
+    }
+}
+
+/// Demote a background window `stolen_fg` that unexpectedly took foreground and restore `prior_hwnd`
+/// without leaving `stolen_fg` raised above `prior_hwnd`.
+pub(super) fn restore_background_foreground(stolen_fg: HWND, prior_hwnd: HWND) {
+    // SAFETY: Both HWNDs were verified by the caller (`stolen_fg` belongs to the background target
+    // PID and `prior_hwnd` is still valid, visible, and non-iconic).
+    unsafe {
+        // Push the focus-stealing background window to the bottom without activating it.
+        let _demoted =
+            SetWindowPos(stolen_fg, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        let _restored = SetForegroundWindow(prior_hwnd);
+        if GetForegroundWindow() == prior_hwnd {
+            return;
+        }
+        // Under Windows 11's foreground lock, a background helper cannot always restore another
+        // process's window unless briefly attached to the stealing foreground thread.
+        if IsHungAppWindow(stolen_fg).as_bool() || IsHungAppWindow(prior_hwnd).as_bool() {
+            return;
+        }
+        let fg_tid = GetWindowThreadProcessId(stolen_fg, None);
+        let cur_tid = GetCurrentThreadId();
+        if fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool() {
+            let _guard = ThreadInputAttachGuard { attach: cur_tid, to: fg_tid, active: true };
+            let _restored = SetForegroundWindow(prior_hwnd);
+        }
+    }
 }
 
 pub(super) fn hit_is_in_window(hwnd: HWND, pid: u32, point: POINT) -> bool {

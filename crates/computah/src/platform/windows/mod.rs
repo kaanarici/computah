@@ -767,8 +767,13 @@ impl SurfaceDriver for WindowsDriver {
                         "Windows type_text without a target element is foreground-only; pass an element ref or use set_value",
                     ));
                 }
-                ActionKind::PressKey { .. }
-                | ActionKind::Drag { .. }
+                ActionKind::PressKey { chord, .. } if !contract::is_background_postable_key(chord) => {
+                    return Err(DriverError::refused(
+                        RefusalCode::BackgroundUnavailable,
+                        "action requires Windows foreground delivery",
+                    ));
+                }
+                ActionKind::Drag { .. }
                 | ActionKind::Hover { .. }
                 | ActionKind::WindowOp { operation: WindowOperation::Raise | WindowOperation::Restore } => {
                     return Err(DriverError::refused(
@@ -798,6 +803,9 @@ impl SurfaceDriver for WindowsDriver {
             }
         }
         let target_pid = ctx.lease.app.pid;
+        let target_core_pid = window::verified_hwnd(ctx.snapshot.window_id, target_pid)
+            .ok()
+            .and_then(window::uwp_core_window_pid);
         let prior_fg = (ctx.delivery_mode == DeliveryMode::Background)
             .then(|| {
                 // SAFETY: Read-only Win32 query of current foreground window and its owning PID.
@@ -806,9 +814,12 @@ impl SurfaceDriver for WindowsDriver {
                     if fg.0.is_null() {
                         return None;
                     }
+                    let fg_id = fg.0 as usize as u64;
                     let mut fg_pid = 0u32;
-                    (GetWindowThreadProcessId(fg, Some(&mut fg_pid)) != 0 && fg_pid != target_pid)
-                        .then_some((fg.0 as usize as u64, fg_pid))
+                    (fg_id != ctx.snapshot.window_id
+                        && GetWindowThreadProcessId(fg, Some(&mut fg_pid)) != 0
+                        && !window::pid_matches(fg_pid, target_pid, target_core_pid))
+                    .then_some((fg_id, fg_pid))
                 }
             })
             .flatten();
@@ -816,19 +827,41 @@ impl SurfaceDriver for WindowsDriver {
         if ctx.delivery_mode == DeliveryMode::Background
             && let Some((prior_id, prior_pid)) = prior_fg
         {
-            // SAFETY: Restores prior foreground window only if our background target stole focus.
-            unsafe {
-                let now_fg = GetForegroundWindow();
-                let mut now_pid = 0u32;
-                if !now_fg.0.is_null()
-                    && GetWindowThreadProcessId(now_fg, Some(&mut now_pid)) != 0
-                    && now_pid == target_pid
-                    && let Ok(prior_hwnd) = window::verified_hwnd(prior_id, prior_pid)
-                    && IsWindowVisible(prior_hwnd).as_bool()
-                    && !IsIconic(prior_hwnd).as_bool()
-                {
-                    let _restored = SetForegroundWindow(prior_hwnd);
+            let check_and_restore = || -> bool {
+                // SAFETY: Queries live foreground window and restores `prior_hwnd` only if our
+                // background target stole foreground from `prior_fg`.
+                unsafe {
+                    let now_fg = GetForegroundWindow();
+                    let now = if now_fg.0.is_null() {
+                        None
+                    } else {
+                        let mut now_pid = 0u32;
+                        (GetWindowThreadProcessId(now_fg, Some(&mut now_pid)) != 0)
+                            .then_some((now_fg.0 as usize as u64, now_pid))
+                    };
+                    let prior_hwnd = window::verified_hwnd(prior_id, prior_pid).ok();
+                    let prior_valid = prior_hwnd
+                        .is_some_and(|h| IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool());
+                    if logic::should_restore_background_focus(
+                        true,
+                        Some((prior_id, prior_pid)),
+                        now,
+                        target_pid,
+                        target_core_pid,
+                        prior_valid,
+                    ) && let Some(prior_hwnd) = prior_hwnd
+                    {
+                        window::restore_background_foreground(now_fg, prior_hwnd);
+                        return true;
+                    }
+                    false
                 }
+            };
+            if !check_and_restore() && effect.refusal_code().is_none() {
+                // Async dialog dismissals or posted WM_COMMAND/UIA invokes can trigger
+                // SetForegroundWindow(owner_hwnd) a few milliseconds after returning.
+                thread::sleep(std::time::Duration::from_millis(25));
+                let _ = check_and_restore();
             }
         }
         effect
@@ -1012,11 +1045,19 @@ impl WindowsDriver {
         }
         let cache = |summary: Option<&ElementSummary>| -> Result<Option<CachedWinElement>, ActionEffect> {
             let Some(summary) = summary else { return Ok(None) };
+            let want_label = logic::normalize_uia_name(&summary.label);
             let result = self.element_metas.lock().ok().and_then(|metas| {
-                metas
-                    .get(&ctx.snapshot.snapshot_id)
-                    .and_then(|snapshot| snapshot.elements.get(&summary.element_id))
-                    .cloned()
+                let exact = metas.get(&ctx.snapshot.snapshot_id).map(|snap| &snap.elements);
+                let same_window = metas
+                    .iter()
+                    .filter(|(slot, snap)| {
+                        slot.as_str() != ctx.snapshot.snapshot_id.as_str() && snap.pid == pid && snap.window_id == id
+                    })
+                    .map(|(_, snap)| &snap.elements);
+                logic::lookup_retained_element_meta(exact, same_window, summary.element_id, |entry| {
+                    want_label.is_empty() || logic::normalize_uia_name(entry.cached_name()) == want_label
+                })
+                .cloned()
             });
             result.map(Some).ok_or_else(|| {
                 ActionEffect::refused(
@@ -1037,7 +1078,13 @@ impl WindowsDriver {
         let dispatch = |op: UiaOp<'_>, element_id: u32| -> Result<ActionEffect, ActionEffect> {
             let element = uia::resolve_target(uia, hwnd, pid, primary.as_ref(), ctx.delivery_mode)?;
             let root = uia::WindowRoot::new(uia, hwnd, pid)?;
-            Ok(uia::dispatch(&root, &element, element_id, op, ctx.delivery_mode, ctx.fence))
+            let first = uia::dispatch(&root, &element, element_id, op, ctx.delivery_mode, ctx.fence);
+            if logic::should_retry_rebind_after_check(uia::classify_check_error(&first), false)
+                && let Ok(rebound) = uia::rebind_target(uia, hwnd, pid, primary.as_ref(), ctx.delivery_mode)
+            {
+                return Ok(uia::dispatch(&root, &rebound, element_id, op, ctx.delivery_mode, ctx.fence));
+            }
+            Ok(first)
         };
 
         // Stateful or explicitly named semantic actions do not map to keyboard/mouse input.
@@ -1147,31 +1194,59 @@ impl WindowsDriver {
         let mut planned = plan(&meta);
         if matches!(planned, WindowsDispatchPlan::Refuse { code: RefusalCode::BackgroundUnavailable, .. })
             && ctx.delivery_mode == DeliveryMode::Background
-            && matches!(ctx.kind, ActionKind::Click {
-                button: MouseButton::Left, click_count: 1, modifiers, ..
-            } if modifiers.is_empty())
         {
-            let legacy_point = match input::screen_point(ctx.resolved_point, ctx.snapshot.window_bounds) {
-                Ok(pt) => Some(pt),
-                Err(_) => primary.as_ref().and_then(|cached| {
-                    let el = uia::resolve_target(uia, hwnd, pid, Some(cached), ctx.delivery_mode).ok()?;
-                    let root = uia::WindowRoot::new(uia, hwnd, pid).ok()?;
-                    uia::resolve_live_element_point(&root, &el, ctx.snapshot.window_bounds, ctx.delivery_mode, ctx.fence)
-                        .ok()
-                        .flatten()
-                }),
-            };
-            if let Some(point) = legacy_point
-                && input::legacy_click_target(hwnd, ctx, uia, point)
-            {
-                meta.is_occluded = false;
-                meta.is_uwp_or_winui3 = false;
-                planned = plan_windows_action(
-                    &meta,
-                    ctx.delivery_mode,
-                    ctx.kind,
-                    Some((f64::from(point.x), f64::from(point.y))),
-                );
+            match ctx.kind {
+                ActionKind::Click { button: MouseButton::Left, click_count: click_count @ (1 | 2), modifiers, .. }
+                    if modifiers.is_empty() =>
+                {
+                    let resolved_el = primary
+                        .as_ref()
+                        .and_then(|cached| uia::resolve_target(uia, hwnd, pid, Some(cached), ctx.delivery_mode).ok());
+                    let click_point = match resolved_el.as_ref() {
+                        Some(el) => uia::WindowRoot::new(uia, hwnd, pid)
+                            .ok()
+                            .and_then(|root| {
+                                uia::resolve_live_element_point(
+                                    &root,
+                                    el,
+                                    ctx.snapshot.window_bounds,
+                                    ctx.delivery_mode,
+                                    ctx.fence,
+                                )
+                                .ok()
+                                .flatten()
+                            })
+                            .or_else(|| input::screen_point(ctx.resolved_point, ctx.snapshot.window_bounds).ok()),
+                        None => input::screen_point(ctx.resolved_point, ctx.snapshot.window_bounds).ok(),
+                    };
+                    if let Some(point) = click_point
+                        && input::background_click_eligible(
+                            hwnd,
+                            ctx,
+                            uia,
+                            point,
+                            resolved_el.as_ref(),
+                            *click_count,
+                        )
+                    {
+                        meta.is_occluded = false;
+                        meta.is_uwp_or_winui3 = false;
+                        planned = plan_windows_action(
+                            &meta,
+                            ctx.delivery_mode,
+                            ctx.kind,
+                            Some((f64::from(point.x), f64::from(point.y))),
+                        );
+                    }
+                }
+                ActionKind::PressKey { chord, .. }
+                    if input::background_key_eligible(hwnd, ctx, uia, chord) =>
+                {
+                    meta.is_occluded = false;
+                    meta.is_uwp_or_winui3 = false;
+                    planned = plan_windows_action(&meta, ctx.delivery_mode, ctx.kind, ctx.resolved_point);
+                }
+                _ => {}
             }
         }
         let resolve = |cached: Option<&CachedWinElement>| {
@@ -1197,11 +1272,30 @@ impl WindowsDriver {
             )),
             WindowsDispatchPlan::BackgroundWin32PostMessage {
                 button: MouseButton::Left,
-                click_count: 1,
+                click_count: click_count @ (1 | 2),
                 modifiers,
                 ..
             } if modifiers.is_empty() => {
-                Ok(input::background_click(hwnd, ctx, uia, resolve(primary.as_ref())?.as_ref()))
+                let target_el = resolve(primary.as_ref())?;
+                let first = input::background_click(hwnd, ctx, uia, target_el.as_ref(), click_count);
+                if primary.is_some()
+                    && logic::should_retry_rebind_after_check(uia::classify_check_error(&first), false)
+                    && let Ok(rebound) = uia::rebind_target(uia, hwnd, pid, primary.as_ref(), ctx.delivery_mode)
+                {
+                    return Ok(input::background_click(hwnd, ctx, uia, Some(&rebound), click_count));
+                }
+                Ok(first)
+            }
+            WindowsDispatchPlan::BackgroundWin32PostKey { chord, .. } => {
+                let target_el = resolve(primary.as_ref())?;
+                let first = input::background_press_key(hwnd, ctx, uia, target_el.as_ref(), &chord);
+                if primary.is_some()
+                    && logic::should_retry_rebind_after_check(uia::classify_check_error(&first), false)
+                    && let Ok(rebound) = uia::rebind_target(uia, hwnd, pid, primary.as_ref(), ctx.delivery_mode)
+                {
+                    return Ok(input::background_press_key(hwnd, ctx, uia, Some(&rebound), &chord));
+                }
+                Ok(first)
             }
             _ => Err(ActionEffect::refused(RefusalCode::InvalidAction, "unexpected Windows input routing plan")),
         }

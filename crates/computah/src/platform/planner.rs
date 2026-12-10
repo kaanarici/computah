@@ -286,6 +286,10 @@ pub enum WindowsDispatchPlan {
         click_count: u8,
         modifiers: Vec<String>,
     },
+    BackgroundWin32PostKey {
+        hwnd: u64,
+        chord: String,
+    },
     ForegroundSendInput {
         hwnd: u64,
         button: Option<MouseButton>,
@@ -319,6 +323,35 @@ fn insertion_refusal() -> (RefusalCode, String) {
         "background paste/type_text would replace the whole field here; use set_value for whole-field replacement \
          or request foreground mode"
             .to_string(),
+    )
+}
+
+/// True when `raw` is a plain, modifier-free navigation or submit key that Windows can safely
+/// queue in background mode via `PostMessageW(WM_KEYDOWN/WM_CHAR/WM_KEYUP)` on non-UWP windows.
+#[must_use]
+pub fn is_windows_background_postable_key(raw: &str) -> bool {
+    let Ok(normalized) = crate::policy::normalize_key_chord(raw) else {
+        return false;
+    };
+    if normalized.contains('+') {
+        return false;
+    }
+    matches!(
+        normalized.as_str(),
+        "return"
+            | "tab"
+            | "escape"
+            | "space"
+            | "backspace"
+            | "delete"
+            | "left"
+            | "right"
+            | "up"
+            | "down"
+            | "home"
+            | "end"
+            | "pageup"
+            | "pagedown"
     )
 }
 
@@ -367,10 +400,12 @@ pub fn plan_windows_action(
                     return WindowsDispatchPlan::BackgroundUiaInvoke { hwnd: meta.hwnd, element_id: el_id };
                 }
             }
-            // Plain Win32 non-occluded fallback via PostMessageW (never on WinUI3/UWP, never dropping modifiers).
+            // Non-UWP fallback via PostMessageW (never on WinUI3/UWP, never dropping modifiers).
             if !meta.is_uwp_or_winui3
                 && !meta.is_occluded
                 && modifiers.is_empty()
+                && *button == MouseButton::Left
+                && (*click_count == 1 || *click_count == 2)
                 && let Some((x, y)) = resolved_point
             {
                 return WindowsDispatchPlan::BackgroundWin32PostMessage {
@@ -420,7 +455,17 @@ pub fn plan_windows_action(
                     .to_string(),
             }
         }
-        ActionKind::Drag { .. } | ActionKind::PressKey { .. } | ActionKind::Hover { .. } => {
+        ActionKind::PressKey { chord, .. } => {
+            if !meta.is_uwp_or_winui3 && !meta.is_occluded && is_windows_background_postable_key(chord) {
+                WindowsDispatchPlan::BackgroundWin32PostKey { hwnd: meta.hwnd, chord: chord.clone() }
+            } else {
+                WindowsDispatchPlan::Refuse {
+                    code: RefusalCode::BackgroundUnavailable,
+                    reason: "action requires explicit Windows foreground SendInput mode".to_string(),
+                }
+            }
+        }
+        ActionKind::Drag { .. } | ActionKind::Hover { .. } => {
             WindowsDispatchPlan::Refuse {
                 code: RefusalCode::BackgroundUnavailable,
                 reason: "action requires explicit Windows foreground SendInput mode".to_string(),
@@ -798,5 +843,87 @@ pub fn plan_linux_capture(
             }
         }
         LinuxDisplayBackend::Unavailable => Err(RefusalCode::UnsupportedPlatform),
+    }
+}
+
+#[cfg(test)]
+mod windows_planner_tests {
+    use super::{
+        WindowsDispatchPlan, WindowsTargetMeta, is_windows_background_postable_key, plan_windows_action,
+    };
+    use crate::protocol::{ActionKind, ActionTarget, DeliveryMode, MouseButton, Rect};
+    use crate::receipt::RefusalCode;
+
+    fn sample_meta() -> WindowsTargetMeta {
+        WindowsTargetMeta {
+            pid: 42,
+            hwnd: 0x1234,
+            window_bounds: Rect { x: 100.0, y: 100.0, width: 800.0, height: 600.0 },
+            is_minimized: false,
+            is_occluded: false,
+            is_uwp_or_winui3: false,
+            is_password: false,
+            element_id: None,
+            supports_invoke: false,
+            supports_value: false,
+            supports_toggle: false,
+            supports_scroll: false,
+        }
+    }
+
+    #[test]
+    fn windows_planner_routes_background_keys_and_double_clicks_safely() {
+        let mut meta = sample_meta();
+        let enter = ActionKind::PressKey { chord: "Enter".to_string(), target: None };
+        assert_eq!(
+            plan_windows_action(&meta, DeliveryMode::Background, &enter, None),
+            WindowsDispatchPlan::BackgroundWin32PostKey { hwnd: 0x1234, chord: "Enter".to_string() }
+        );
+        assert!(is_windows_background_postable_key("Return"));
+        assert!(is_windows_background_postable_key("PageDown"));
+        assert!(!is_windows_background_postable_key("ctrl+c"));
+        assert!(!is_windows_background_postable_key("shift+enter"));
+
+        // Modifiers stay foreground-only.
+        let ctrl_s = ActionKind::PressKey { chord: "ctrl+s".to_string(), target: None };
+        assert!(matches!(
+            plan_windows_action(&meta, DeliveryMode::Background, &ctrl_s, None),
+            WindowsDispatchPlan::Refuse { code: RefusalCode::BackgroundUnavailable, .. }
+        ));
+
+        // UWP/WinUI3 stays refused for background PostKey.
+        meta.is_uwp_or_winui3 = true;
+        assert!(matches!(
+            plan_windows_action(&meta, DeliveryMode::Background, &enter, None),
+            WindowsDispatchPlan::Refuse { code: RefusalCode::BackgroundUnavailable, .. }
+        ));
+        meta.is_uwp_or_winui3 = false;
+
+        // Password fields stay refused even for plain Enter.
+        meta.is_password = true;
+        assert!(matches!(
+            plan_windows_action(&meta, DeliveryMode::Background, &enter, None),
+            WindowsDispatchPlan::Refuse { code: RefusalCode::PasswordField, .. }
+        ));
+        meta.is_password = false;
+
+        // Double-click left without modifiers routes to BackgroundWin32PostMessage on non-UWP.
+        let dbl_click = ActionKind::Click {
+            target: ActionTarget::Point { x: 200.0, y: 250.0 },
+            button: MouseButton::Left,
+            click_count: 2,
+            modifiers: Vec::new(),
+        };
+        assert_eq!(
+            plan_windows_action(&meta, DeliveryMode::Background, &dbl_click, Some((200.0, 250.0))),
+            WindowsDispatchPlan::BackgroundWin32PostMessage {
+                hwnd: 0x1234,
+                client_x: 100,
+                client_y: 150,
+                button: MouseButton::Left,
+                click_count: 2,
+                modifiers: Vec::new(),
+            }
+        );
     }
 }

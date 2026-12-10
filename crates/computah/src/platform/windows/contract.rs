@@ -86,6 +86,18 @@ pub(crate) fn is_disconnected_hresult(code: i32) -> bool {
     )
 }
 
+/// Returns true when a COM/UIA HRESULT indicates a stale, detached, or transient UIA element
+/// (such as a re-rendered Electron/Chromium DOM node) that may safely trigger one-shot rebind
+/// before any mutation has been dispatched.
+#[allow(dead_code, reason = "consumed by windows/uia.rs on target_os = windows and tested cross-platform")]
+pub(crate) fn is_stale_uia_hresult(code: i32) -> bool {
+    const UIA_E_ELEMENTNOTAVAILABLE: i32 = 0x8004_0201_u32 as i32;
+    const E_FAIL: i32 = 0x8000_4005_u32 as i32;
+    const UIA_E_INVALIDOPERATION: i32 = 0x8013_1509_u32 as i32;
+    is_disconnected_hresult(code)
+        || matches!(code, UIA_E_ELEMENTNOTAVAILABLE | E_FAIL | UIA_E_INVALIDOPERATION)
+}
+
 /// Cycle detector keyed by UIA `runtime_id` preventing infinite loops on malformed/cyclic UIA trees.
 #[derive(Debug, Default)]
 pub(crate) struct CycleGuard {
@@ -280,6 +292,63 @@ pub(crate) fn chord_to_vk(raw: &str) -> Result<Vec<u16>, String> {
         .collect()
 }
 
+/// Specification for a plain navigation/submit key that can be posted safely in background mode
+/// via `PostMessageW(WM_KEYDOWN / WM_CHAR / WM_KEYUP)` without modifiers or focus steal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code, reason = "consumed by windows/input.rs on target_os = windows and tested cross-platform")]
+pub(crate) struct BackgroundKeySpec {
+    pub(crate) vk: u16,
+    pub(crate) char_code: Option<u16>,
+    pub(crate) extended: bool,
+}
+
+/// Map a plain modifier-free navigation/submit key chord to its Win32 `PostMessageW` key spec.
+/// Returns `None` for any modifier chord, printable typing key, function key, or unknown key.
+#[allow(dead_code, reason = "consumed by windows/input.rs and mod.rs on target_os = windows")]
+pub(crate) fn background_key_spec(raw: &str) -> Option<BackgroundKeySpec> {
+    let chord = normalize_windows_chord(raw).ok()?;
+    if chord.contains('+') {
+        return None;
+    }
+    Some(match chord.as_str() {
+        "return" => BackgroundKeySpec { vk: 0x0d, char_code: Some(0x0d), extended: false },
+        "tab" => BackgroundKeySpec { vk: 0x09, char_code: Some(0x09), extended: false },
+        "escape" => BackgroundKeySpec { vk: 0x1b, char_code: Some(0x1b), extended: false },
+        "space" => BackgroundKeySpec { vk: 0x20, char_code: Some(0x20), extended: false },
+        "backspace" => BackgroundKeySpec { vk: 0x08, char_code: Some(0x08), extended: false },
+        "delete" => BackgroundKeySpec { vk: 0x2e, char_code: None, extended: true },
+        "left" => BackgroundKeySpec { vk: 0x25, char_code: None, extended: true },
+        "up" => BackgroundKeySpec { vk: 0x26, char_code: None, extended: true },
+        "right" => BackgroundKeySpec { vk: 0x27, char_code: None, extended: true },
+        "down" => BackgroundKeySpec { vk: 0x28, char_code: None, extended: true },
+        "home" => BackgroundKeySpec { vk: 0x24, char_code: None, extended: true },
+        "end" => BackgroundKeySpec { vk: 0x23, char_code: None, extended: true },
+        "pageup" => BackgroundKeySpec { vk: 0x21, char_code: None, extended: true },
+        "pagedown" => BackgroundKeySpec { vk: 0x22, char_code: None, extended: true },
+        _ => return None,
+    })
+}
+
+/// True when `raw` is a plain navigation/submit key deliverable via background `PostMessageW`.
+#[allow(dead_code, reason = "consumed by windows/mod.rs and input.rs on target_os = windows")]
+pub(crate) fn is_background_postable_key(raw: &str) -> bool {
+    background_key_spec(raw).is_some()
+}
+
+/// Construct the standard Win32 `lParam` bitfield for `WM_KEYDOWN` / `WM_CHAR` / `WM_KEYUP`.
+#[allow(dead_code, reason = "consumed by windows/input.rs on target_os = windows and tested cross-platform")]
+pub(crate) fn win32_key_lparam(scan_code: u8, extended: bool, is_up: bool) -> isize {
+    let mut bits: u32 = 1; // repeat count = 1
+    bits |= u32::from(scan_code) << 16;
+    if extended {
+        bits |= 1 << 24;
+    }
+    if is_up {
+        bits |= (1 << 30) | (1 << 31);
+    }
+    bits as usize as isize
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum BinaryState {
     Checked,
@@ -336,7 +405,9 @@ pub(crate) fn set_binary_state(
 
 #[cfg(test)]
 mod tests {
-    use super::WindowElementIdTable;
+    use super::{
+        WindowElementIdTable, background_key_spec, is_background_postable_key, is_stale_uia_hresult, win32_key_lparam,
+    };
     use std::collections::HashSet;
 
     #[test]
@@ -348,5 +419,50 @@ mod tests {
         used.clear();
         assert_eq!(table.id_for(Some(&[1, 2]), &mut used), first);
         assert_eq!(table.len(), 1);
+    }
+
+    #[test]
+    fn background_key_spec_accepts_plain_navigation_keys_and_rejects_modifiers_and_text() {
+        for (raw, vk, char_code, extended) in [
+            ("Enter", 0x0d, Some(0x0d), false),
+            ("Return", 0x0d, Some(0x0d), false),
+            ("Tab", 0x09, Some(0x09), false),
+            ("Escape", 0x1b, Some(0x1b), false),
+            ("Space", 0x20, Some(0x20), false),
+            ("Backspace", 0x08, Some(0x08), false),
+            ("Delete", 0x2e, None, true),
+            ("Left", 0x25, None, true),
+            ("ArrowRight", 0x27, None, true),
+            ("Up", 0x26, None, true),
+            ("Down", 0x28, None, true),
+            ("Home", 0x24, None, true),
+            ("End", 0x23, None, true),
+            ("PageUp", 0x21, None, true),
+            ("PageDown", 0x22, None, true),
+        ] {
+            assert!(is_background_postable_key(raw), "expected {raw} to be background-postable");
+            let Some(spec) = background_key_spec(raw) else { panic!("missing spec for {raw}") };
+            assert_eq!((spec.vk, spec.char_code, spec.extended), (vk, char_code, extended), "{raw}");
+        }
+        for rejected in ["ctrl+c", "ctrl+v", "ctrl+a", "alt+tab", "shift+enter", "shift+tab", "a", "1", "f5", ""] {
+            assert!(!is_background_postable_key(rejected), "expected {rejected} to stay foreground-only");
+        }
+        let down = win32_key_lparam(0x1c, false, false);
+        let up = win32_key_lparam(0x1c, false, true);
+        let ext_down = win32_key_lparam(0x4d, true, false);
+        assert_eq!(down, 0x001c_0001);
+        assert_eq!(up, 0xc01c_0001_u32 as usize as isize);
+        assert_eq!(ext_down, 0x014d_0001);
+    }
+
+    #[test]
+    fn stale_uia_hresult_detects_detached_and_disconnected_only() {
+        assert!(is_stale_uia_hresult(0x8004_0201_u32 as i32)); // UIA_E_ELEMENTNOTAVAILABLE
+        assert!(is_stale_uia_hresult(0x8000_4005_u32 as i32)); // E_FAIL
+        assert!(is_stale_uia_hresult(0x8013_1509_u32 as i32)); // UIA_E_INVALIDOPERATION
+        assert!(is_stale_uia_hresult(0x8001_0108_u32 as i32)); // RPC_E_DISCONNECTED
+        assert!(!is_stale_uia_hresult(0)); // S_OK
+        assert!(!is_stale_uia_hresult(0x8007_0005_u32 as i32)); // E_ACCESSDENIED
+        assert!(!is_stale_uia_hresult(0x8004_0200_u32 as i32)); // UIA_E_ELEMENTNOTENABLED
     }
 }
