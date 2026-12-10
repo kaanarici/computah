@@ -1,0 +1,196 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { Effect, Layer } from 'effect';
+import { handle } from '../../domain/agent-mcp.ts';
+import { createComputerMcpServer } from '../../host/computer-use-mcp.ts';
+import { Driver, DriverError, type ActionOutcome, type AppInfo, type AppWindow, type Node, type Tree } from './driver.ts';
+import { createComputerEngine } from './engine.ts';
+import { recordRead, resolveReadRef, type Read } from './render.ts';
+import type { HelperSupervisor } from './supervisor.ts';
+
+const CARD = /4111[\s-]?1111[\s-]?1111[\s-]?1111/;
+const app: AppInfo = { id: 'com.test.editor#42', name: 'Editor', signer: '', running: true };
+
+const button = (id: string, label: string): Node => ({ id, role: 'AXButton', label, depth: 0, verbs: ['click'] });
+
+function fakeDriver(opts: {
+  readonly nodes?: readonly Node[];
+  readonly windows?: readonly AppWindow[];
+  readonly act?: () => Effect.Effect<ActionOutcome, DriverError>;
+}) {
+  const tree: Tree = { title: 'Checkout', windowId: 1, traversalComplete: true, nodes: opts.nodes ?? [] };
+  return Layer.succeed(Driver, {
+    kind: 'memory',
+    permissions: () => Effect.succeed({ accessibility: 'granted', screen: 'granted' }),
+    apps: () => Effect.succeed([app]),
+    windows: () => Effect.succeed(opts.windows ?? []),
+    open: () => Effect.void,
+    read: () => Effect.succeed(tree),
+    act: () => opts.act?.() ?? Effect.succeed({ effect: 'confirmed', evidence: { kind: 'value_readback', detail: 'ok' } }),
+    screenshot: () => Effect.succeed({ data: 'AA==', mimeType: 'image/png', width: 10, height: 10, tree }),
+  });
+}
+
+test('action summaries, failures and pauses never echo a card number from a label (TEAR-01)', async () => {
+  const outcomes: (() => Effect.Effect<ActionOutcome, DriverError>)[] = [
+    () => Effect.succeed({ effect: 'confirmed', evidence: { kind: 'value_readback', detail: 'ok' } }),
+    () => Effect.succeed({ effect: 'suspected_noop' }),
+    () => Effect.fail(new DriverError({ message: 'helper broke' })),
+  ];
+  for (const act of outcomes) {
+    const engine = createComputerEngine(fakeDriver({ nodes: [button('1', 'Pay 4111 1111 1111 1111')], act }), {
+      scrubCards: true,
+      findInstalled: async () => undefined,
+    });
+    await engine.execute({ action: 'read', app: 'Editor' }, 'r');
+    for (const readback of ['none', 'full'] as const) {
+      const res = await engine.execute({ action: 'click', app: 'Editor', ref: 'e1', readback }, 'c');
+      assert.doesNotMatch(res.text, CARD, res.text);
+    }
+    await engine.close();
+  }
+});
+
+test('a card number in a sibling window title blocks the screenshot it was found during (TEAR-02)', async () => {
+  const engine = createComputerEngine(
+    fakeDriver({
+      windows: [
+        { id: 1, title: 'Checkout', focused: true, minimized: false },
+        { id: 2, title: 'Card 4111 1111 1111 1111', focused: false, minimized: false },
+      ],
+    }),
+    { scrubCards: true, findInstalled: async () => undefined },
+  );
+  const res = await engine.execute({ action: 'screenshot', app: 'Editor', ocr: true }, 's');
+  assert.equal(res.images, undefined);
+  assert.equal(res.isError, true);
+  assert.equal(res.code, 'sensitive-screen');
+  assert.doesNotMatch(res.text, CARD);
+});
+
+test('stop({ app }) with a PID-stripped alias drops that app’s cached reads (TEAR-12)', async () => {
+  const engine = createComputerEngine(fakeDriver({ nodes: [button('1', 'OK')] }), { findInstalled: async () => undefined });
+  await engine.execute({ action: 'read', app: 'Editor' }, 'r');
+  await engine.execute({ action: 'stop', app: 'com.test.editor' }, 's');
+  const res = await engine.execute({ action: 'click', app: 'Editor', ref: 'e1', readback: 'none' }, 'c');
+  assert.equal(res.code, 'unknown-ref', res.text);
+});
+
+test('native refusals carry their block and code; uncertain or no-op single steps are errors', async () => {
+  const cases: [ActionOutcome | DriverError, string | undefined, string | undefined, RegExp][] = [
+    [new DriverError({ code: 'password_field', message: 'secret field' }), 'person', 'password_field', /ask the user/],
+    [new DriverError({ code: 'blocked_key_chord', message: 'lock chord' }), 'key', 'blocked_key_chord', /shortcut/],
+    [new DriverError({ code: 'blocked_app', message: 'off limits' }), 'blocked', 'blocked_app', /off limits/],
+    [new DriverError({ code: 'human_cancelled', message: 'cancelled' }), 'stopped', 'human_cancelled', /stopped/],
+    [new DriverError({ code: 'stale_element', message: 'gone' }), 'failed', 'stale_element', /before retrying/],
+    [{ effect: 'suspected_noop' }, 'suspected_noop', undefined, /Paused/],
+    [{ effect: 'unverifiable', deliveryUncertain: true }, 'delivery_uncertain', undefined, /Paused/],
+  ];
+  for (const [outcome, code, refusal, text] of cases) {
+    const engine = createComputerEngine(
+      fakeDriver({
+        nodes: [button('1', 'Submit')],
+        act: () => (outcome instanceof DriverError ? Effect.fail(outcome) : Effect.succeed(outcome)),
+      }),
+      { findInstalled: async () => undefined },
+    );
+    await engine.execute({ action: 'read', app: 'Editor' }, 'r');
+    const res = await engine.execute({ action: 'click', app: 'Editor', ref: 'e1', readback: 'none' }, 'c');
+    assert.equal(res.isError, true, res.text);
+    assert.equal(res.code, code, res.text);
+    assert.equal(res.refusal, refusal, res.text);
+    assert.match(res.text, text);
+  }
+  const clean = createComputerEngine(
+    fakeDriver({ nodes: [button('1', 'Submit')], act: () => Effect.succeed({ effect: 'unverifiable' }) }),
+    { findInstalled: async () => undefined },
+  );
+  await clean.execute({ action: 'read', app: 'Editor' }, 'r');
+  const res = await clean.execute({ action: 'click', app: 'Editor', ref: 'e1', readback: 'none' }, 'c');
+  assert.equal(res.isError, undefined, 'a clean dispatch without readback stays a success');
+});
+
+test('repl scripts stop on a suspected no-op, read e.code, and never leave foreground on after a throw', async (t) => {
+  let ends = 0;
+  let acts = 0;
+  const supervisor = {
+    nativeStop: () => ({ generation: 0, stopped: false }),
+    activeLeases: () => [],
+    beginForeground: async () => ({ active: true, targetApp: 'Editor' }),
+    endForeground: async () => {
+      ends += 1;
+    },
+    stopLease: async () => undefined,
+    shutdown: async () => undefined,
+  } as unknown as HelperSupervisor;
+  const server = await createComputerMcpServer({
+    supervisor,
+    findInstalled: async () => undefined,
+    driver: fakeDriver({
+      nodes: [button('1', 'Submit'), button('2', 'Confirm')],
+      act: () => {
+        acts += 1;
+        return Effect.succeed({ effect: 'suspected_noop' });
+      },
+    }),
+  });
+  t.after(() => server.close());
+  let id = 0;
+  const repl = async (code: string) => {
+    const reply = (await Effect.runPromise(
+      handle(server.target, 'engine-test', 'tools/call', { name: 'repl', arguments: { code } }, ++id),
+    )) as { content?: { text?: string }[]; isError?: boolean };
+    return { text: reply.content?.[0]?.text ?? '', isError: reply.isError === true };
+  };
+  await Effect.runPromise(handle(server.target, 'engine-test', 'initialize', {}, ++id));
+
+  const caught = await repl(`
+    const app = computer.getApp("Editor");
+    await app.read();
+    try {
+      await app.click("e1");
+      await app.click("e2");
+      return "submitted twice";
+    } catch (e) {
+      return e.code + "|" + (e.message.startsWith("computah-error") ? "raw" : "clean");
+    }
+  `);
+  assert.equal(caught.text, 'suspected_noop|clean');
+  assert.equal(acts, 1, 'the second click never runs');
+
+  const kept = await repl('await computer.getApp("Editor").foreground(); return "ok";');
+  assert.equal(kept.isError, false, kept.text);
+  assert.equal(ends, 0, 'a successful script may keep foreground');
+
+  const thrown = await repl('await computer.getApp("Editor").foreground(); throw new Error("boom");');
+  assert.equal(thrown.isError, true);
+  assert.equal(ends, 1, 'a failed script releases the foreground it entered');
+});
+
+test('bare refs stay ambiguous after a query read, and calibration never inherits stale scale or drift (TEAR-11, TEAR-13)', () => {
+  const reads = new Map<string, Read>();
+  let seq = 0;
+  const record = (t: Partial<Tree>) =>
+    recordRead(reads, () => String(++seq), app, 'window', { title: 'w', nodes: [], ...t }, (s) => s);
+  const latest = () => [...reads.values()].at(-1)!;
+
+  record({ windowId: 1, nodes: [button('1', 'Cancel'), button('2', 'OK')] });
+  record({ windowId: 1, outputMode: 'query_projection', nodes: [button('2', 'OK')] });
+  record({ windowId: 2, nodes: [button('3', 'Back'), button('4', 'Next')] });
+  assert.equal(resolveReadRef(reads, 'e2', 'Editor'), undefined);
+
+  const bounds = { x: 0, y: 0, width: 400, height: 300 };
+  record({ windowId: 9, bounds, imageWidth: 800, imageHeight: 600, scaleX: 0.5, scaleY: 0.5 });
+  record({ windowId: 9, bounds });
+  assert.equal(latest().nativeScaleX, 0.5, 'a scale-less read keeps the native scale it inherits');
+  record({ windowId: 9, bounds, scaleX: 1, scaleY: 1 });
+  assert.equal(latest().scaleX, 1, 'a fresh 1x read never takes the stale 2x calibration');
+  assert.equal(latest().imageWidth, undefined);
+
+  record({ windowId: 10, bounds, imageWidth: 800, imageHeight: 600, scaleX: 0.5, scaleY: 0.5 });
+  record({ windowId: 10, bounds: { ...bounds, width: 400.9 } });
+  assert.equal(latest().imageWidth, 800);
+  record({ windowId: 10, bounds: { ...bounds, width: 401.8 } });
+  assert.equal(latest().imageWidth, undefined, 'drift is measured from the calibrated screenshot, not chained');
+});
+

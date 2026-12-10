@@ -1,0 +1,123 @@
+name: Release Binaries
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-native:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            bin: computah
+            asset: computah-darwin-arm64.tar.gz
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            bin: computah
+            asset: computah-darwin-x64.tar.gz
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            bin: computah
+            asset: computah-linux-x64.tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            bin: computah
+            asset: computah-linux-arm64.tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: computah.exe
+            asset: computah-win32-x64.zip
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            bin: computah.exe
+            asset: computah-win32-arm64.zip
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }} --bin computah
+      - name: Smoke-test native binary
+        shell: bash
+        run: |
+          BIN="./target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
+            file "$BIN" | grep -q "x86_64"
+            OUT="$(COMPUTAH_SHARED_DAEMON=0 arch -x86_64 "$BIN" --self-test || true)"
+            echo "$OUT" | grep -q '"protocol_version"'
+            DISP="$(COMPUTAH_SHARED_DAEMON=0 arch -x86_64 "$BIN" displays)"
+            echo "$DISP" | grep -q '"ok":true'
+          elif [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
+            OUT="$(COMPUTAH_SHARED_DAEMON=0 "$BIN" --self-test || true)"
+            echo "$OUT" | grep -q '"protocol_version"'
+            DISP="$(COMPUTAH_SHARED_DAEMON=0 "$BIN" displays)"
+            echo "$DISP" | grep -q '"ok":true'
+          else
+            OUT="$("$BIN" --self-test || true)"
+            echo "$OUT" | grep -q '"protocol_version"'
+          fi
+      - name: Package Unix archive
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p dist-assets
+          tar -czf dist-assets/${{ matrix.asset }} -C target/${{ matrix.target }}/release ${{ matrix.bin }}
+          (
+            cd dist-assets
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
+            else
+              shasum -a 256 "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
+            fi
+          )
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-assets | Out-Null
+          Compress-Archive -Path target/${{ matrix.target }}/release/${{ matrix.bin }} -DestinationPath dist-assets/${{ matrix.asset }} -Force
+          $hash = (Get-FileHash dist-assets/${{ matrix.asset }} -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  ${{ matrix.asset }}" | Set-Content -NoNewline -Path dist-assets/${{ matrix.asset }}.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist-assets/*
+
+  publish-release:
+    needs: build-native
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate combined SHA256SUMS.txt
+        run: |
+          (
+            cd artifacts
+            sha256sum computah-*.tar.gz computah-*.zip > SHA256SUMS.txt
+          )
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: 'artifacts/computah-*.tar.gz,artifacts/computah-*.zip'
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

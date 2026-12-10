@@ -1,0 +1,4 @@
+disallowed-methods = [
+  { path = "std::env::var", reason = "read the environment once at startup and pass configuration down" },
+  { path = "std::env::var_os", reason = "read the environment once at startup and pass configuration down" },
+]

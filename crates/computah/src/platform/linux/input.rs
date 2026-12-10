@@ -1,0 +1,3386 @@
+//! Action dispatch: AT-SPI2 semantic actions with live state read-back, and XTest pointer/keyboard
+//! injection whose pressed buttons, modifiers, and temporary keymap entries are always released by RAII.
+
+use std::collections::{HashSet, VecDeque};
+use std::ffi::c_ulong;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use zbus::blocking::Connection;
+use zbus::zvariant::OwnedObjectPath;
+
+use super::atspi::{self, AtSpiRef, Obj, StateSet, call, state};
+use super::x11::{SelectionEvent, XConn, new_wake_pipe, signal_wake_pipe};
+use crate::driver::RevocationFence;
+use crate::platform::planner::{drag_duration_secs, smootherstep};
+use crate::policy::{is_password_node, is_sensitive_field_label, normalize_key_chord, plain_label};
+use crate::protocol::{ActionKind, MouseButton, Rect, ScrollDirection, TextSelectionMode};
+use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode};
+
+const XK_SHIFT_L: u64 = 0xffe1;
+const XK_SHIFT_R: u64 = 0xffe2;
+const XK_CONTROL_L: u64 = 0xffe3;
+const XK_ESCAPE: u64 = 0xff1b;
+const CLICK_GAP: Duration = Duration::from_millis(40);
+const KEY_GAP: Duration = Duration::from_millis(3);
+const REMAP_SETTLE: Duration = Duration::from_millis(15);
+const STATE_POLL: Duration = Duration::from_millis(40);
+const STATE_DEADLINE: Duration = Duration::from_millis(1200);
+const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_millis(300);
+const CLIPBOARD_SERVE_TIMEOUT: Duration = Duration::from_millis(600);
+const CLIPBOARD_POST_TRANSFER_GRACE: Duration = Duration::from_millis(60);
+const MAX_CLIPBOARD_BACKUP_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CLIPBOARD_TARGETS_BYTES: usize = 256 * 1024;
+const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
+const SYNTHETIC_ESCAPE_WINDOW_MS: u64 = 250;
+const ACTION_IFACE: &str = "org.a11y.atspi.Action";
+const TEXT_READBACK_DEADLINE: Duration = Duration::from_millis(120);
+const TEXT_READBACK_POLL: Duration = Duration::from_millis(30);
+const REBIND_DEADLINE: Duration = Duration::from_millis(350);
+const REBIND_MAX_NODES: usize = 600;
+const REBIND_MAX_DEPTH: usize = 24;
+const REBIND_MAX_DISTANCE_LABELED_PX: f64 = 120.0;
+const REBIND_MAX_DISTANCE_UNLABELED_PX: f64 = 24.0;
+
+/// Coordinates self-originated synthetic `PressKey("escape")` injection with the non-grabbing
+/// Escape abort monitor so synthetic Escape never self-aborts while physical/other-client Escape
+/// triggers immediate foreground revocation.
+pub(super) struct SelfEscapeGate {
+    epoch: Instant,
+    active_count: AtomicU32,
+    expected_synthetic: AtomicU32,
+    last_synthetic_ms: AtomicU64,
+}
+
+impl Default for SelfEscapeGate {
+    fn default() -> Self {
+        Self {
+            epoch: Instant::now(),
+            active_count: AtomicU32::new(0),
+            expected_synthetic: AtomicU32::new(0),
+            last_synthetic_ms: AtomicU64::new(0),
+        }
+    }
+}
+
+pub(super) struct SyntheticEscapeGuard<'a> {
+    gate: &'a SelfEscapeGate,
+}
+
+impl Drop for SyntheticEscapeGuard<'_> {
+    fn drop(&mut self) {
+        self.gate.last_synthetic_ms.store(self.gate.now_ms(), Ordering::Release);
+        self.gate.active_count.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl SelfEscapeGate {
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX).max(1)
+    }
+
+    pub(super) fn begin_synthetic_escape(&self) -> SyntheticEscapeGuard<'_> {
+        self.active_count.fetch_add(1, Ordering::AcqRel);
+        self.last_synthetic_ms.store(self.now_ms(), Ordering::Release);
+        self.expected_synthetic.fetch_add(1, Ordering::AcqRel);
+        SyntheticEscapeGuard { gate: self }
+    }
+
+    /// Consume one expected synthetic Escape press observed via `XI_RawKeyPress`.
+    /// Returns `true` if the press matches our own in-flight synthetic Escape (suppress abort),
+    /// or `false` if it originated from a user or external client (trigger abort!).
+    pub(super) fn consume_raw_escape(&self) -> bool {
+        let active = self.active_count.load(Ordering::Acquire) > 0;
+        let last = self.last_synthetic_ms.load(Ordering::Acquire);
+        let age_ok = last != 0 && self.now_ms().saturating_sub(last) <= SYNTHETIC_ESCAPE_WINDOW_MS;
+        if !active && !age_ok {
+            self.expected_synthetic.store(0, Ordering::Release);
+            return false;
+        }
+        let mut cur = self.expected_synthetic.load(Ordering::Acquire);
+        while cur > 0 {
+            match self.expected_synthetic.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return true,
+                Err(next) => cur = next,
+            }
+        }
+        active
+    }
+
+    /// Suppression check for the `XQueryKeymap` polling fallback when XInput2 is unavailable.
+    pub(super) fn is_poll_suppressed(&self) -> bool {
+        if self.active_count.load(Ordering::Acquire) > 0 {
+            return true;
+        }
+        let last = self.last_synthetic_ms.load(Ordering::Acquire);
+        last != 0 && self.now_ms().saturating_sub(last) <= 100
+    }
+}
+
+/// Which AT-SPI2 state `set_checked` / `set_expanded` drives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stateful {
+    Checked,
+    Expanded,
+}
+
+fn refused(code: RefusalCode, reason: impl Into<String>) -> ActionEffect {
+    ActionEffect::refused(code, reason)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Keysym mapping
+// ---------------------------------------------------------------------------------------------
+
+/// X11 keysym of a canonical policy modifier (`ctrl`, `alt`, `shift`, `cmd`).
+#[must_use]
+pub fn modifier_keysym(canonical: &str) -> Option<u64> {
+    match canonical {
+        "ctrl" => Some(0xffe3),
+        "alt" => Some(0xffe9),
+        "shift" => Some(XK_SHIFT_L),
+        "cmd" => Some(0xffeb),
+        _ => None,
+    }
+}
+
+/// X11 keysym of a normalized policy key name (letters, digits, ANSI punctuation, navigation, editing, F1-F12).
+#[must_use]
+pub fn key_keysym(key: &str) -> Option<u64> {
+    if let [b] = key.as_bytes()
+        && (b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'=' | b'[' | b']' | b'\\' | b';' | b'\'' | b',' | b'.' | b'/' | b'`'))
+    {
+        return Some(u64::from(b.to_ascii_lowercase()));
+    }
+    let sym = match key {
+        "return" => 0xff0d,
+        "tab" => 0xff09,
+        "escape" => 0xff1b,
+        "space" => 0x20,
+        "backspace" => 0xff08,
+        "delete" => 0xffff,
+        "left" => 0xff51,
+        "up" => 0xff52,
+        "right" => 0xff53,
+        "down" => 0xff54,
+        "home" => 0xff50,
+        "end" => 0xff57,
+        "pageup" => 0xff55,
+        "pagedown" => 0xff56,
+        f => {
+            let n: u64 = f.strip_prefix('f')?.parse().ok()?;
+            if !(1..=12).contains(&n) {
+                return None;
+            }
+            0xffbe + n - 1
+        }
+    };
+    Some(sym)
+}
+
+/// Normalize `chord` through policy and map it to `(modifier keysyms, key keysym)`.
+pub fn chord_keysyms(chord: &str) -> Result<(Vec<u64>, u64), String> {
+    let normalized = normalize_key_chord(chord)?;
+    let mut parts: Vec<&str> = normalized.split('+').collect();
+    let key = parts.pop().ok_or("empty key chord")?;
+    let mods = parts
+        .iter()
+        .map(|m| modifier_keysym(m).ok_or_else(|| format!("modifier \"{m}\" has no X11 keysym")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let sym = key_keysym(key).ok_or_else(|| format!("key \"{key}\" is not dispatchable on X11"))?;
+    Ok((mods, sym))
+}
+
+/// Compute the full list of modifier keycodes for a chord, automatically including `shift_code`
+/// when the base key requires Shift on the active keyboard layout (without duplicating Shift).
+pub fn resolve_chord_modifiers(mod_codes: &[u8], shift_code: u8, needs_shift: bool) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(mod_codes.len() + usize::from(needs_shift));
+    for &code in mod_codes {
+        if !out.contains(&code) {
+            out.push(code);
+        }
+    }
+    if needs_shift {
+        if shift_code == 0 {
+            return Err("keyboard has no Shift keycode for shifted chord".to_string());
+        }
+        if !out.contains(&shift_code) {
+            out.push(shift_code);
+        }
+    }
+    Ok(out)
+}
+
+/// Resolve whether `sym` matches `active_group`'s unshifted (`Some(false)`) or shifted (`Some(true)`)
+/// level inside a flat `XGetKeyboardMapping` keysym slice (`[g0_l0, g0_l1, g1_l0, g1_l1, ...]`).
+#[must_use]
+pub fn resolve_keysym_in_levels(sym: u64, active_group: u8, syms: &[u64]) -> Option<bool> {
+    let base = usize::from(active_group) * 2;
+    let l0 = syms.get(base).copied().unwrap_or(0);
+    let l1 = syms.get(base + 1).copied().unwrap_or(0);
+    if l0 == sym {
+        return Some(false);
+    }
+    if l1 == sym {
+        return Some(true);
+    }
+    if (u64::from(b'A')..=u64::from(b'Z')).contains(&sym) && l0 == sym + 32 && l1 == 0 {
+        // Standard X11 implicit-case mapping: a single lowercase ASCII keysym shifts to uppercase.
+        return Some(true);
+    }
+    // If the active group slot is unpopulated (`0, 0`), X11 falls back to group 0.
+    if active_group != 0 && l0 == 0 && l1 == 0 {
+        return resolve_keysym_in_levels(sym, 0, syms);
+    }
+    None
+}
+
+/// True when every advertised X11 `CLIPBOARD` target is plain text or standard selection metadata,
+/// meaning we can snapshot and losslessly restore the user's clipboard after foreground paste.
+/// Any rich/binary format (images, HTML, file URI lists, custom MIME types) fails closed (`false`).
+#[must_use]
+pub fn is_restorable_clipboard_targets(target_names: &[&str]) -> bool {
+    if target_names.is_empty() {
+        return false;
+    }
+    let mut has_text = false;
+    for &name in target_names {
+        let lower = name.trim().to_ascii_lowercase();
+        let is_meta =
+            matches!(lower.as_str(), "targets" | "timestamp" | "multiple" | "save_targets" | "delete" | "atom");
+        let is_text = matches!(
+            lower.as_str(),
+            "utf8_string"
+                | "string"
+                | "text"
+                | "compound_text"
+                | "text/plain"
+                | "text/plain;charset=utf-8"
+                | "text/plain;charset=utf8"
+                | "text/plain;charset=us-ascii"
+                | "text/plain;charset=iso-8859-1"
+        );
+        if is_text {
+            has_text = true;
+        } else if !is_meta {
+            return false;
+        }
+    }
+    has_text
+}
+
+/// Keysym for one typed character: Latin-1 keysyms equal their code point; everything else uses the
+/// X11 Unicode keysym range `0x01000000 | codepoint`.
+#[must_use]
+pub fn char_keysym(c: char) -> u64 {
+    match c {
+        '\n' | '\r' => 0xff0d,
+        '\t' => 0xff09,
+        ' '..='~' | '\u{a0}'..='\u{ff}' => u64::from(u32::from(c)),
+        _ => 0x0100_0000 | u64::from(u32::from(c)),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// AT-SPI2 semantic dispatch
+// ---------------------------------------------------------------------------------------------
+
+/// True when an AT-SPI2 node's live state set permits editable text writes (`STATE_EDITABLE`
+/// present and `STATE_READ_ONLY` absent). Gecko, GTK3, and Qt expose `EditableText` on read-only
+/// or static nodes that silently return `true` while mutating nothing.
+#[must_use]
+pub fn editable_state_allows_write(st: StateSet) -> bool {
+    st.has(state::EDITABLE) && !st.has(state::READ_ONLY)
+}
+
+/// True when a live AT-SPI2 role is compatible with an expected cached role during stale-element rebind.
+#[must_use]
+pub fn roles_compatible_for_rebind(expected: &str, live: &str) -> bool {
+    let a = expected.trim().to_ascii_lowercase();
+    let b = live.trim().to_ascii_lowercase();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    a == b || matches!((a.as_str(), b.as_str()), ("entry", "text") | ("text", "entry"))
+}
+
+/// Euclidean distance in logical pixels between two valid positive-area rectangles' centers.
+#[must_use]
+pub fn rebind_bounds_distance(expected: Rect, candidate: Rect) -> Option<f64> {
+    if expected.width <= 0.0
+        || expected.height <= 0.0
+        || candidate.width <= 0.0
+        || candidate.height <= 0.0
+    {
+        return None;
+    }
+    let (ex, ey) = expected.center();
+    let (cx, cy) = candidate.center();
+    if !ex.is_finite() || !ey.is_finite() || !cx.is_finite() || !cy.is_finite() {
+        return None;
+    }
+    Some((ex - cx).hypot(ey - cy))
+}
+
+/// Pure candidate metadata used to select a unique safe stale-element rebind match.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RebindCandidate {
+    pub role: String,
+    pub label: String,
+    pub bounds: Option<Rect>,
+}
+
+/// Select the unique best candidate matching `(expected_role, expected_label, expected_bounds)`.
+/// Fails closed (`None`) on role mismatch, excessive distance, or ambiguous ties.
+#[must_use]
+pub fn pick_best_rebind_candidate(
+    expected_role: &str,
+    expected_label: &str,
+    expected_bounds: Option<Rect>,
+    candidates: &[RebindCandidate],
+) -> Option<usize> {
+    let want_label = expected_label.trim();
+    let mut scored: Vec<(usize, f64)> = Vec::new();
+    for (idx, cand) in candidates.iter().enumerate() {
+        if !roles_compatible_for_rebind(expected_role, &cand.role) {
+            continue;
+        }
+        let dist = if !want_label.is_empty() {
+            if !cand.label.trim().eq_ignore_ascii_case(want_label) {
+                continue;
+            }
+            match (expected_bounds, cand.bounds) {
+                (Some(eb), Some(cb)) => {
+                    let Some(d) = rebind_bounds_distance(eb, cb) else { continue };
+                    if d > REBIND_MAX_DISTANCE_LABELED_PX {
+                        continue;
+                    }
+                    d
+                }
+                _ => 0.0,
+            }
+        } else {
+            let (Some(eb), Some(cb)) = (expected_bounds, cand.bounds) else {
+                continue;
+            };
+            let Some(d) = rebind_bounds_distance(eb, cb) else { continue };
+            if d > REBIND_MAX_DISTANCE_UNLABELED_PX {
+                continue;
+            }
+            d
+        };
+        scored.push((idx, dist));
+    }
+    if scored.is_empty() {
+        return None;
+    }
+    scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    if scored.len() >= 2 && (scored[1].1 - scored[0].1).abs() < 1.0 {
+        // Ambiguous tie at identical proximity: fail closed rather than acting on the wrong control.
+        return None;
+    }
+    Some(scored[0].0)
+}
+
+/// Dispatch-time re-check of the live node: requires a LIVE numeric `GetRole` response (failing
+/// closed if `GetRole` fails or returns `ROLE_PASSWORD_TEXT` / any password role), rejects
+/// `DEFUNCT`/`STALE` nodes, requires `ENABLED|SENSITIVE`, and refuses sensitive labels on editable targets.
+fn live_guard(conn: &Connection, o: &Obj, editable: bool) -> Result<(String, StateSet), ActionEffect> {
+    let (role_id, role) = atspi::live_role(conn, o)
+        .ok_or_else(|| refused(RefusalCode::StaleElement, "target AT-SPI2 node failed live GetRole verification"))?;
+    if role_id == atspi::ROLE_PASSWORD_TEXT || is_password_node(&role, false) {
+        return Err(refused(RefusalCode::PasswordField, "target AT-SPI2 node is a password field at dispatch time"));
+    }
+    let st = atspi::states(conn, o)
+        .ok_or_else(|| refused(RefusalCode::StaleElement, "target AT-SPI2 node no longer answers GetState"))?;
+    if st.has(state::DEFUNCT)
+        || st.has(state::STALE)
+        || st.0 == 0
+        || (!st.has(state::VISIBLE) && !st.has(state::SHOWING) && atspi::parent(conn, o).is_none())
+    {
+        return Err(refused(RefusalCode::StaleElement, "target AT-SPI2 node is defunct, detached, or stale"));
+    }
+    if !(st.has(state::ENABLED) || st.has(state::SENSITIVE)) {
+        return Err(refused(RefusalCode::InvalidAction, "target AT-SPI2 node is disabled"));
+    }
+    if editable && atspi::name(conn, o).is_some_and(|n| is_sensitive_field_label(&n)) {
+        return Err(refused(RefusalCode::SensitiveField, "editable target is labelled as a payment/OTP/secret field"));
+    }
+    Ok((role, st))
+}
+
+fn has_selectable_parent(conn: &Connection, o: &Obj, role: &str, st: StateSet) -> bool {
+    if !(st.has(state::SELECTABLE) || atspi::is_selectable_item_role(role)) {
+        return false;
+    }
+    let Some(parent) = atspi::parent(conn, o) else {
+        return false;
+    };
+    if atspi::interfaces(conn, &parent).iter().any(|i| i.ends_with(".Selection")) {
+        return true;
+    }
+    let parent_role = atspi::role_name(conn, &parent);
+    matches!(parent_role.as_str(), "menu" | "popup menu")
+        && atspi::parent(conn, &parent)
+            .is_some_and(|gp| atspi::interfaces(conn, &gp).iter().any(|i| i.ends_with(".Selection")))
+}
+
+fn build_live_atspi_ref(
+    conn: &Connection,
+    o: &Obj,
+    role: String,
+    label: String,
+    bounds: Option<Rect>,
+) -> AtSpiRef {
+    let ifaces = atspi::interfaces(conn, o);
+    let has = |suffix: &str| ifaces.iter().any(|i| i.ends_with(suffix));
+    let st = atspi::states(conn, o).unwrap_or_default();
+    let supports_action = has(".Action") || has_selectable_parent(conn, o, &role, st);
+    AtSpiRef {
+        obj: o.clone(),
+        role,
+        label,
+        bounds,
+        is_password: false,
+        supports_action,
+        supports_editable: has(".EditableText"),
+    }
+}
+
+/// Safely rebind a stale cached AT-SPI2 element path within its verified window by
+/// `(role, name, bounds proximity)`, verifying PID ownership and live non-password/non-secret
+/// invariants before returning a fresh `AtSpiRef`.
+#[allow(clippy::too_many_arguments, reason = "internal verified stale-element rebind parameters")]
+pub(super) fn rebind_stale_atspi_element(
+    conn: &Connection,
+    win: &Obj,
+    expected_pid: u32,
+    stale: &AtSpiRef,
+    expected_role: &str,
+    expected_label: &str,
+    expected_bounds: Option<Rect>,
+    editable: bool,
+) -> Option<AtSpiRef> {
+    if stale.is_password
+        || is_password_node(expected_role, false)
+        || (editable && is_sensitive_field_label(expected_label))
+    {
+        return None;
+    }
+    if atspi::bus_pid(conn, &win.bus) != Some(expected_pid) {
+        return None;
+    }
+    let deadline = Instant::now() + REBIND_DEADLINE;
+    let want_label = expected_label.trim();
+
+    let inspect_live = |cand: &Obj| -> Option<(String, String, Option<Rect>)> {
+        if cand.bus != win.bus {
+            return None;
+        }
+        let (live_role, st) = live_guard(conn, cand, editable).ok()?;
+        if editable && stale.supports_editable && !editable_state_allows_write(st) {
+            return None;
+        }
+        if !roles_compatible_for_rebind(expected_role, &live_role) {
+            return None;
+        }
+        let live_label = atspi::name(conn, cand).map(|s| plain_label(&s, 120)).unwrap_or_default();
+        if !want_label.is_empty() && !live_label.trim().eq_ignore_ascii_case(want_label) {
+            return None;
+        }
+        let live_bounds = atspi::extents(conn, cand);
+        Some((live_role, live_label, live_bounds))
+    };
+
+    // Fast path: point hit-test descent from `win` at the cached element's center.
+    if let Some(exp_b) = expected_bounds {
+        let (cx, cy) = exp_b.center();
+        if cx.is_finite() && cy.is_finite() {
+            let (ix, iy) = (cx.round() as i32, cy.round() as i32);
+            let mut cur = win.clone();
+            let mut seen_path = HashSet::new();
+            for _ in 0..16 {
+                if Instant::now() >= deadline || !seen_path.insert((cur.bus.clone(), cur.path.clone())) {
+                    break;
+                }
+                if let Some((live_role, live_label, live_bounds)) = inspect_live(&cur) {
+                    let cand_meta = RebindCandidate {
+                        role: live_role.clone(),
+                        label: live_label.clone(),
+                        bounds: live_bounds,
+                    };
+                    if pick_best_rebind_candidate(expected_role, expected_label, expected_bounds, &[cand_meta]).is_some()
+                    {
+                        return Some(build_live_atspi_ref(conn, &cur, live_role, live_label, live_bounds));
+                    }
+                }
+                let Some((bus, path)) = call::<(String, OwnedObjectPath)>(
+                    conn,
+                    &cur,
+                    "org.a11y.atspi.Component",
+                    "GetAccessibleAtPoint",
+                    &(ix, iy, 0u32),
+                ) else {
+                    break;
+                };
+                let p = path.as_str();
+                if bus.is_empty() || p.is_empty() || p == "/org/a11y/atspi/null" || bus != win.bus {
+                    break;
+                }
+                cur = Obj::new(bus, p);
+            }
+        }
+    }
+
+    // Bounded BFS fallback within `win` to handle shifted layout positions in dynamic DOM/React trees.
+    let mut queue = VecDeque::from([(win.clone(), 0usize)]);
+    let mut visited: HashSet<(String, String)> = HashSet::new();
+    let mut budget = REBIND_MAX_NODES;
+    let mut matches: Vec<(Obj, RebindCandidate)> = Vec::new();
+    let want_menu = expected_role.to_ascii_lowercase().contains("menu");
+
+    while let Some((node, depth)) = queue.pop_front() {
+        if budget == 0 || Instant::now() >= deadline {
+            break;
+        }
+        if !visited.insert((node.bus.clone(), node.path.clone())) {
+            continue;
+        }
+        budget -= 1;
+
+        if let Some((live_role, live_label, live_bounds)) = inspect_live(&node) {
+            matches.push((node.clone(), RebindCandidate { role: live_role, label: live_label, bounds: live_bounds }));
+        }
+
+        if depth >= REBIND_MAX_DEPTH || Instant::now() >= deadline {
+            continue;
+        }
+        let role = atspi::try_role_name(conn, &node).unwrap_or_default();
+        if !want_menu && role == "menu bar" {
+            continue;
+        }
+        let st = atspi::states(conn, &node).unwrap_or_default();
+        if st.has(state::MANAGES_DESCENDANTS) {
+            continue;
+        }
+        for child in atspi::children(conn, &node) {
+            if child.bus == win.bus && !visited.contains(&(child.bus.clone(), child.path.clone())) {
+                queue.push_back((child, depth + 1));
+            }
+        }
+    }
+
+    let metas: Vec<RebindCandidate> = matches.iter().map(|(_, m)| m.clone()).collect();
+    let best_idx = pick_best_rebind_candidate(expected_role, expected_label, expected_bounds, &metas)?;
+    let (obj, meta) = &matches[best_idx];
+    Some(build_live_atspi_ref(conn, obj, meta.role.clone(), meta.label.clone(), meta.bounds))
+}
+
+/// Verify `cached` is still live or safely rebind it within `win` ONLY when `live_guard` fails
+/// with `StaleElement`. Never bypasses `PasswordField`, `SensitiveField`, or `InvalidAction`.
+#[allow(clippy::too_many_arguments, reason = "verified live-check + stale-element rebind entry point")]
+pub(super) fn resolve_live_or_rebind(
+    conn: &Connection,
+    win: &Obj,
+    pid: u32,
+    cached: &AtSpiRef,
+    expected_role: &str,
+    expected_label: &str,
+    expected_bounds: Option<Rect>,
+    editable: bool,
+) -> Result<AtSpiRef, ActionEffect> {
+    match live_guard(conn, &cached.obj, editable) {
+        Ok(_) => Ok(cached.clone()),
+        Err(eff) if eff.refusal_code() == Some(RefusalCode::StaleElement) => {
+            rebind_stale_atspi_element(conn, win, pid, cached, expected_role, expected_label, expected_bounds, editable)
+                .ok_or(eff)
+        }
+        Err(eff) => Err(eff),
+    }
+}
+
+fn action_index(conn: &Connection, o: &Obj, wanted: &[&str]) -> Option<i32> {
+    let names = atspi::action_names(conn, o);
+    wanted.iter().find_map(|w| names.iter().position(|n| n.eq_ignore_ascii_case(w))).and_then(|i| i32::try_from(i).ok())
+}
+
+fn do_action(conn: &Connection, o: &Obj, index: i32, fence: &RevocationFence) -> Result<bool, ActionEffect> {
+    fence.check()?;
+    call::<bool>(conn, o, ACTION_IFACE, "DoAction", &(index,))
+        .ok_or_else(|| refused(RefusalCode::BackgroundUnavailable, format!("AT-SPI2 DoAction({index}) failed")))
+}
+
+/// Poll live state until `pred` holds or the deadline passes (toolkits often apply actions on idle).
+fn poll_state(conn: &Connection, o: &Obj, pred: impl Fn(StateSet) -> bool) -> Option<StateSet> {
+    let deadline = Instant::now() + STATE_DEADLINE;
+    loop {
+        let st = atspi::states(conn, o);
+        if st.is_some_and(&pred) || Instant::now() >= deadline {
+            return st;
+        }
+        thread::sleep(STATE_POLL);
+    }
+}
+
+/// Read an option/menu-item's visible label, falling back to its first child `label`/`static`
+/// node when the menu item itself exposes an empty `Name` (e.g. custom GTK3 `GtkMenuItem`
+/// wrapping a `GtkLabel`).
+fn option_label(conn: &Connection, o: &Obj) -> Option<String> {
+    if let Some(name) = atspi::name(conn, o) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    for child in atspi::children(conn, o).into_iter().take(4) {
+        let role = atspi::role_name(conn, &child);
+        if matches!(role.as_str(), "label" | "static" | "text")
+            && let Some(name) = atspi::name(conn, &child)
+        {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Read the trimmed label of `Selection.GetSelectedChild(0)` on `sel_target`, if any.
+fn selected_child_label(conn: &Connection, sel_target: &Obj) -> Option<String> {
+    let (bus, path) = call::<(String, OwnedObjectPath)>(
+        conn,
+        sel_target,
+        "org.a11y.atspi.Selection",
+        "GetSelectedChild",
+        &(0_i32,),
+    )?;
+    let p = path.as_str();
+    if bus.is_empty() || p.is_empty() || p == "/org/a11y/atspi/null" {
+        return None;
+    }
+    option_label(conn, &Obj::new(bus, p))
+}
+
+/// Check whether `combo` (or its `Selection` / child entry / toggle-button display) currently
+/// reflects `label`, without calling `Text.GetText` on nodes that do not expose `.Text`
+/// (avoiding GTK3 `ATK_IS_TEXT` critical assertions).
+fn combo_selection_matches(
+    conn: &Connection,
+    combo: &Obj,
+    sel_target: &Obj,
+    opt_obj: &Obj,
+    label: &str,
+    combo_has_text: bool,
+    sel_has_selection: bool,
+) -> bool {
+    if sel_has_selection
+        && selected_child_label(conn, sel_target).is_some_and(|n| n.eq_ignore_ascii_case(label))
+    {
+        return true;
+    }
+    if sel_target != combo && atspi::states(conn, opt_obj).is_some_and(|st| st.has(state::SELECTED)) {
+        return true;
+    }
+    if combo_has_text
+        && read_text(conn, combo).as_deref().is_some_and(|t| t.trim().eq_ignore_ascii_case(label))
+    {
+        return true;
+    }
+    if atspi::name(conn, combo).as_deref().is_some_and(|n| n.trim().eq_ignore_ascii_case(label)) {
+        return true;
+    }
+    for child in atspi::children(conn, combo).into_iter().take(4) {
+        let role = atspi::role_name(conn, &child);
+        if matches!(role.as_str(), "text" | "entry") {
+            if read_text_if_supported(conn, &child).as_deref().is_some_and(|t| t.trim().eq_ignore_ascii_case(label)) {
+                return true;
+            }
+        } else if matches!(role.as_str(), "toggle button" | "push button" | "label")
+            && atspi::name(conn, &child).as_deref().is_some_and(|n| n.trim().eq_ignore_ascii_case(label))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn confirm_combo_selection(
+    conn: &Connection,
+    targets: (&Obj, &Obj, &Obj),
+    label: &str,
+    element_id: u32,
+    expected_value: String,
+    fallback_reason: String,
+) -> ActionEffect {
+    let (combo, sel_target, opt_obj) = targets;
+    let combo_has_text = atspi::interfaces(conn, combo).iter().any(|i| i.ends_with(".Text"));
+    let sel_has_selection = atspi::interfaces(conn, sel_target).iter().any(|i| i.ends_with(".Selection"));
+    let deadline = Instant::now() + Duration::from_millis(120);
+    loop {
+        if combo_selection_matches(conn, combo, sel_target, opt_obj, label, combo_has_text, sel_has_selection) {
+            return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                element_id,
+                observed_value: label.to_string(),
+                expected_value: Some(expected_value),
+            });
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    ActionEffect::unverifiable(fallback_reason)
+}
+
+/// Roles whose default `DoAction(0)` pops open a focus-grabbing X11 override-redirect menu
+/// (e.g. GTK3 `GtkComboBox` calls `gtk_combo_box_popup()` -> `gdk_seat_grab()`, sending `FocusOut`
+/// to the user's focused foreground window). Refused on default background clicks in favor of
+/// `select(comboBoxRef, value)` or `click(menuItemRef)`.
+#[must_use]
+pub fn is_background_popup_trigger_role(role: &str) -> bool {
+    matches!(role.trim().to_ascii_lowercase().as_str(), "combo box")
+}
+
+/// Priority-ordered default click action names across GTK, Qt, LibreOffice, and Chromium/Electron.
+/// Excludes `"showContextMenu"` so primary clicks never accidentally open a focus-grabbing context menu.
+#[must_use]
+pub fn default_click_action_priority() -> &'static [&'static str] {
+    &[
+        "click",
+        "press",
+        "activate",
+        "select",
+        "toggle",
+        "check",
+        "uncheck",
+        "jump",
+        "clickancestor",
+        "dodefault",
+        "open",
+    ]
+}
+
+fn is_context_menu_action(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "showcontextmenu" | "show context menu" | "contextmenu" | "context menu")
+}
+
+fn has_clickable_action(conn: &Connection, o: &Obj) -> bool {
+    if !atspi::interfaces(conn, o).iter().any(|i| i.ends_with(".Action")) {
+        return false;
+    }
+    let names = atspi::action_names(conn, o);
+    if names.is_empty() {
+        return true;
+    }
+    names.iter().any(|n| !is_context_menu_action(n))
+}
+
+/// For a GTK3 `GtkComboBox` child (`combo box` -> `menu`/`popup menu` -> `menu item`) or any
+/// selectable item inside a `Selection`-capable container (`list`, `list box`, `page tab list`,
+/// `tree`, `table`, `combo box`), select its sibling index via `org.a11y.atspi.Selection.SelectChild`
+/// directly in background mode without opening a focus-stealing popup menu.
+fn try_select_combo_menu_item(
+    conn: &Connection,
+    item: &Obj,
+    element_id: u32,
+    fence: &RevocationFence,
+) -> Option<ActionEffect> {
+    let parent = atspi::parent(conn, item)?;
+    let parent_role = atspi::role_name(conn, &parent);
+    let (holder, sel_target, combo_root) = if matches!(parent_role.as_str(), "menu" | "popup menu") {
+        let gp = atspi::parent(conn, &parent)?;
+        if atspi::role_name(conn, &gp) != "combo box" {
+            return None;
+        }
+        (parent, gp.clone(), gp)
+    } else if parent_role == "combo box" {
+        (parent.clone(), parent.clone(), parent)
+    } else if matches!(
+        parent_role.as_str(),
+        "list" | "list box" | "page tab list" | "tree" | "tree table" | "table"
+    ) {
+        let root = atspi::parent(conn, &parent)
+            .filter(|gp| atspi::role_name(conn, gp) == "combo box")
+            .unwrap_or_else(|| parent.clone());
+        (parent.clone(), parent, root)
+    } else {
+        return None;
+    };
+    if !atspi::interfaces(conn, &sel_target).iter().any(|i| i.ends_with(".Selection")) {
+        return None;
+    }
+    let siblings = atspi::children(conn, &holder);
+    let idx = siblings.iter().position(|c| c == item).and_then(|i| i32::try_from(i).ok())?;
+    let label = option_label(conn, item).unwrap_or_default();
+    if let Err(eff) = fence.check() {
+        return Some(eff);
+    }
+    let ok = call::<bool>(conn, &sel_target, "org.a11y.atspi.Selection", "SelectChild", &(idx,)).unwrap_or(false);
+    if !ok {
+        // GTK3 `gtk_combo_box_accessible_add_selection` returns FALSE when `idx` is already active.
+        if !label.is_empty()
+            && (selected_child_label(conn, &sel_target).is_some_and(|cur| cur.eq_ignore_ascii_case(&label))
+                || atspi::states(conn, item).is_some_and(|st| st.has(state::SELECTED)))
+        {
+            return Some(ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                element_id,
+                observed_value: label.clone(),
+                expected_value: Some(label),
+            }));
+        }
+        return None;
+    }
+    if !label.is_empty() {
+        return Some(confirm_combo_selection(
+            conn,
+            (&combo_root, &sel_target, item),
+            &label,
+            element_id,
+            label.clone(),
+            "AT-SPI2 Selection.SelectChild succeeded in background".to_string(),
+        ));
+    }
+    Some(ActionEffect::unverifiable("AT-SPI2 Selection.SelectChild succeeded in background"))
+}
+
+/// True when an AT-SPI2 role marks a web engine document root (`document web` / `document frame`).
+#[must_use]
+pub fn is_web_document_role(role: &str) -> bool {
+    matches!(role.trim().to_ascii_lowercase().as_str(), "document web" | "document frame")
+}
+
+fn has_specific_clickable_action(conn: &Connection, o: &Obj) -> bool {
+    if !atspi::interfaces(conn, o).iter().any(|i| i.ends_with(".Action")) {
+        return false;
+    }
+    let names = atspi::action_names(conn, o);
+    names.iter().any(|n| {
+        let lower = n.trim().to_ascii_lowercase();
+        !lower.is_empty() && !is_context_menu_action(&lower) && lower != "dodefault"
+    })
+}
+
+/// True when `node` lies inside a `document web` / `document frame` ancestor below `win`
+/// (bounded to 128 hops so deep React/Electron DOM trees succeed while cycles never loop).
+fn has_web_document_ancestor(conn: &Connection, node: &Obj, win: &Obj) -> bool {
+    let mut cur = node.clone();
+    let mut seen = HashSet::new();
+    for _ in 0..128 {
+        if cur == *win || cur.bus != win.bus || !seen.insert((cur.bus.clone(), cur.path.clone())) {
+            return false;
+        }
+        let Some(parent) = atspi::parent(conn, &cur) else {
+            return false;
+        };
+        if parent.bus != win.bus {
+            return false;
+        }
+        let role = atspi::role_name(conn, &parent);
+        if is_web_document_role(&role) {
+            return true;
+        }
+        if matches!(role.as_str(), "frame" | "dialog" | "window" | "application" | "desktop frame") {
+            return false;
+        }
+        cur = parent;
+    }
+    false
+}
+
+/// Bounded BFS below `win` locating `document web` / `document frame` roots (used when Electron's
+/// outer Views panels stop `win.GetAccessibleAtPoint` before reaching the Chromium web document).
+fn find_web_documents_in_window(conn: &Connection, win: &Obj, max_docs: usize) -> Vec<Obj> {
+    let deadline = Instant::now() + Duration::from_millis(180);
+    let mut queue = VecDeque::from([(win.clone(), 0usize)]);
+    let mut visited = HashSet::new();
+    let mut budget = 300usize;
+    let mut docs = Vec::new();
+    while let Some((node, depth)) = queue.pop_front() {
+        if budget == 0 || docs.len() >= max_docs || Instant::now() >= deadline {
+            break;
+        }
+        if !visited.insert((node.bus.clone(), node.path.clone())) {
+            continue;
+        }
+        budget -= 1;
+        let role = atspi::try_role_name(conn, &node).unwrap_or_default();
+        if is_web_document_role(&role) {
+            docs.push(node);
+            continue;
+        }
+        if matches!(role.as_str(), "menu bar" | "tool bar" | "status bar" | "notification" | "alert")
+            || depth >= 14
+        {
+            continue;
+        }
+        if atspi::states(conn, &node).is_some_and(|st| st.has(state::MANAGES_DESCENDANTS)) {
+            continue;
+        }
+        for child in atspi::children(conn, &node).into_iter().take(48) {
+            if child.bus == win.bus && !visited.contains(&(child.bus.clone(), child.path.clone())) {
+                queue.push_back((child, depth + 1));
+            }
+        }
+    }
+    docs
+}
+
+/// Resolve an in-window `(px, py)` coordinate click inside a web document (`document web` /
+/// `document frame`, e.g. Chromium/Electron/Gecko/WebKit) in background mode to a verified
+/// same-PID actionable AT-SPI2 target (via live `Component.GetAccessibleAtPoint` on both the
+/// window and its `document web`/`document frame` roots, plus snapshot-bounds fallback),
+/// enforcing password and background popup-focus-steal guards.
+/// Native non-web windows return `Ok(None)` so external/shared Xvfb pointer-input refusals stay intact.
+pub(super) fn resolve_background_point_target(
+    conn: &Connection,
+    win: &Obj,
+    pid: u32,
+    point: (f64, f64),
+    snapshot_hit: Option<&AtSpiRef>,
+    web_doc_hints: &[Obj],
+    allow_popup: bool,
+) -> Result<Option<AtSpiRef>, ActionEffect> {
+    let (px, py) = point;
+    if atspi::bus_pid(conn, &win.bus) != Some(pid) {
+        return Ok(None);
+    }
+    let mut seeds: Vec<Obj> = Vec::with_capacity(6);
+    let mut push_seed = |obj: Obj| {
+        if obj != *win && obj.bus == win.bus && !seeds.contains(&obj) {
+            seeds.push(obj);
+        }
+    };
+
+    // 1. Probe live `document web` / `document frame` roots directly first: Electron's outer
+    //    Views `panel` wrappers stop `win.GetAccessibleAtPoint` at hop 1 before reaching the DOM,
+    //    whereas `doc.GetAccessibleAtPoint(px, py, SCREEN)` hits the live DOM node directly.
+    let mut doc_candidates: Vec<Obj> = web_doc_hints.iter().filter(|d| d.bus == win.bus).cloned().collect();
+    if doc_candidates.is_empty() {
+        doc_candidates = find_web_documents_in_window(conn, win, 6);
+    }
+    let mut ranked_docs: Vec<(Obj, Option<f64>)> = Vec::with_capacity(doc_candidates.len());
+    for doc in doc_candidates {
+        match atspi::extents(conn, &doc) {
+            Some(ext) if ext.width > 0.0 && ext.height > 0.0 => {
+                if ext.contains(px, py) {
+                    ranked_docs.push((doc, Some(ext.width * ext.height)));
+                }
+            }
+            _ => ranked_docs.push((doc, None)),
+        }
+    }
+    ranked_docs.sort_by(|a, b| match (a.1, b.1) {
+        (Some(area_a), Some(area_b)) => area_a.total_cmp(&area_b),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+    for (doc, _) in ranked_docs {
+        let hit = deepest_atspi_node_at_point(conn, &doc, px, py);
+        if hit != doc {
+            push_seed(hit);
+        }
+    }
+
+    // 2. Also probe from the top-level window frame (covers direct Chromium/WebKit hit-testing).
+    let live_hit = deepest_atspi_node_at_point(conn, win, px, py);
+    push_seed(live_hit);
+
+    // 3. Snapshot-retained element bounds fallback (always enforces password check).
+    if let Some(snap) = snapshot_hit {
+        if snap.is_password {
+            return Err(refused(RefusalCode::PasswordField, "target coordinate lies inside a password field"));
+        }
+        push_seed(snap.obj.clone());
+    }
+
+    for seed in seeds {
+        if !has_web_document_ancestor(conn, &seed, win) {
+            continue;
+        }
+        let mut cur = seed;
+        let mut seen = HashSet::new();
+        let mut generic_fallback: Option<(Obj, String)> = None;
+        let mut fallback_hops_left: usize = 0;
+        for _ in 0..16 {
+            if cur == *win || cur.bus != win.bus || !seen.insert((cur.bus.clone(), cur.path.clone())) {
+                break;
+            }
+            if let Some((role_id, role)) = atspi::live_role(conn, &cur) {
+                if role_id == atspi::ROLE_PASSWORD_TEXT || is_password_node(&role, false) {
+                    return Err(refused(
+                        RefusalCode::PasswordField,
+                        "live AT-SPI2 target at background click coordinate is a password field",
+                    ));
+                }
+                if is_web_document_role(&role)
+                    || matches!(
+                        role.as_str(),
+                        "frame"
+                            | "dialog"
+                            | "window"
+                            | "application"
+                            | "desktop frame"
+                            | "scroll pane"
+                            | "viewport"
+                            | "menu bar"
+                    )
+                {
+                    break;
+                }
+                if !allow_popup && is_background_popup_trigger_role(&role) {
+                    return Err(refused(
+                        RefusalCode::BackgroundUnavailable,
+                        "clicking a combo box in background mode would open a focus-stealing popup menu; \
+                         use select(comboBoxRef, value) or click(menuItemRef) directly instead",
+                    ));
+                }
+                if let Ok((_, st)) = live_guard(conn, &cur, false) {
+                    let specific =
+                        has_specific_clickable_action(conn, &cur) || has_selectable_parent(conn, &cur, &role, st);
+                    if specific {
+                        let label = atspi::name(conn, &cur).map(|s| plain_label(&s, 120)).unwrap_or_default();
+                        let bounds = atspi::extents(conn, &cur);
+                        return Ok(Some(build_live_atspi_ref(conn, &cur, role, label, bounds)));
+                    }
+                    if generic_fallback.is_none() && has_clickable_action(conn, &cur) {
+                        generic_fallback = Some((cur.clone(), role));
+                        fallback_hops_left = 6;
+                    }
+                }
+            }
+            if generic_fallback.is_some() {
+                if fallback_hops_left == 0 {
+                    break;
+                }
+                fallback_hops_left -= 1;
+            }
+            let Some(parent) = atspi::parent(conn, &cur) else {
+                break;
+            };
+            cur = parent;
+        }
+        if let Some((fb_obj, fb_role)) = generic_fallback {
+            let label = atspi::name(conn, &fb_obj).map(|s| plain_label(&s, 120)).unwrap_or_default();
+            let bounds = atspi::extents(conn, &fb_obj);
+            return Ok(Some(build_live_atspi_ref(conn, &fb_obj, fb_role, label, bounds)));
+        }
+    }
+    Ok(None)
+}
+
+/// Default (`None`) or named AT-SPI2 action; checkable targets are confirmed by a live state flip.
+pub(super) fn invoke_action(
+    conn: &Connection,
+    o: &Obj,
+    action_name: Option<&str>,
+    element_id: u32,
+    allow_popup: bool,
+    fence: &RevocationFence,
+) -> ActionEffect {
+    let (role, st) = match live_guard(conn, o, false) {
+        Ok(ok) => ok,
+        Err(eff) => return eff,
+    };
+    if !allow_popup && action_name.is_none() && is_background_popup_trigger_role(&role) {
+        return refused(
+            RefusalCode::BackgroundUnavailable,
+            "clicking a combo box in background mode would open a focus-stealing popup menu; \
+             use select(comboBoxRef, value) or click(menuItemRef) directly instead",
+        );
+    }
+    if action_name.is_none()
+        && matches!(role.as_str(), "menu item" | "radio menu item" | "check menu item")
+        && let Some(eff) = try_select_combo_menu_item(conn, o, element_id, fence)
+    {
+        return eff;
+    }
+    let has_action_iface = atspi::interfaces(conn, o).iter().any(|i| i.ends_with(".Action"));
+    if action_name.is_none() && !has_action_iface {
+        if let Some(eff) = try_select_combo_menu_item(conn, o, element_id, fence) {
+            return eff;
+        }
+        return refused(RefusalCode::BackgroundUnavailable, "element exposes no AT-SPI2 Action or Selection parent");
+    }
+    let index = match action_name {
+        None => match action_index(conn, o, default_click_action_priority()) {
+            Some(i) => i,
+            None => {
+                let names = atspi::action_names(conn, o);
+                if !names.is_empty() && names.iter().all(|n| is_context_menu_action(n)) {
+                    if let Some(eff) = try_select_combo_menu_item(conn, o, element_id, fence) {
+                        return eff;
+                    }
+                    return refused(
+                        RefusalCode::BackgroundUnavailable,
+                        "element only exposes showContextMenu; no primary AT-SPI2 click action available",
+                    );
+                }
+                0
+            }
+        },
+        Some(wanted) => match action_index(conn, o, &[wanted]) {
+            Some(i) => i,
+            None => {
+                return refused(
+                    RefusalCode::InvalidAction,
+                    format!("AT-SPI2 element does not expose named action \"{wanted}\""),
+                );
+            }
+        },
+    };
+    let before = st.checked(&role).filter(|_| action_name.is_none());
+    match do_action(conn, o, index, fence) {
+        Err(eff) => eff,
+        Ok(false) => ActionEffect::suspected_noop(format!("AT-SPI2 DoAction({index}) returned false")),
+        Ok(true) => match before {
+            Some(prev) => {
+                match poll_state(conn, o, |s| s.checked(&role) != Some(prev)).and_then(|s| s.checked(&role)) {
+                    Some(after) if after != prev => ActionEffect::confirmed_one(ReadbackEvidence::CheckedFlipped {
+                        element_id,
+                        before: prev,
+                        after,
+                    }),
+                    _ => ActionEffect::suspected_noop("AT-SPI2 DoAction succeeded but the checked state did not flip"),
+                }
+            }
+            None => ActionEffect::unverifiable(format!("AT-SPI2 DoAction({index}) succeeded in background")),
+        },
+    }
+}
+
+/// Whole-field `EditableText.SetTextContents` gated on `STATE_EDITABLE && !STATE_READ_ONLY`
+/// with mandatory `Text.GetText` read-back verification (returning `suspected_noop`, never
+/// `confirmed`, if the text did not actually change).
+pub(super) fn set_text(
+    conn: &Connection,
+    o: &Obj,
+    element_id: u32,
+    text: &str,
+    fence: &RevocationFence,
+) -> ActionEffect {
+    let (_, st) = match live_guard(conn, o, true) {
+        Ok(ok) => ok,
+        Err(eff) => return eff,
+    };
+    if !editable_state_allows_write(st) {
+        return refused(
+            RefusalCode::InvalidAction,
+            "target AT-SPI2 node is read-only or lacks STATE_EDITABLE; refusing SetTextContents",
+        );
+    }
+    if let Err(eff) = fence.check() {
+        return eff;
+    }
+    let before = read_text(conn, o);
+    match call::<bool>(conn, o, "org.a11y.atspi.EditableText", "SetTextContents", &(text,)) {
+        Some(true) => {
+            let deadline = Instant::now() + TEXT_READBACK_DEADLINE;
+            let mut last_observed = None;
+            loop {
+                let observed = read_text(conn, o);
+                if let Some(obs) = observed {
+                    if obs == text {
+                        return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                            element_id,
+                            observed_value: obs,
+                            expected_value: Some(text.to_string()),
+                        });
+                    }
+                    last_observed = Some(obs);
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                thread::sleep(TEXT_READBACK_POLL);
+            }
+            match last_observed {
+                Some(observed) if before.as_deref() == Some(observed.as_str()) => ActionEffect::suspected_noop(format!(
+                    "AT-SPI2 SetTextContents returned true but text remained unchanged ({:?})",
+                    plain_label(&observed, 80)
+                )),
+                Some(observed) => ActionEffect::suspected_noop(format!(
+                    "AT-SPI2 SetTextContents read-back returned {:?}",
+                    plain_label(&observed, 80)
+                )),
+                None => ActionEffect::suspected_noop(
+                    "AT-SPI2 SetTextContents returned true but Text.GetText read-back was unavailable",
+                ),
+            }
+        }
+        Some(false) => ActionEffect::suspected_noop("AT-SPI2 SetTextContents returned false"),
+        None => refused(RefusalCode::BackgroundUnavailable, "AT-SPI2 SetTextContents failed"),
+    }
+}
+
+pub(super) fn read_text(conn: &Connection, o: &Obj) -> Option<String> {
+    let (role_id, role) = atspi::live_role(conn, o)?;
+    if role_id == atspi::ROLE_PASSWORD_TEXT || is_password_node(&role, false) {
+        return None;
+    }
+    let char_count = atspi::prop::<i32>(conn, o, "org.a11y.atspi.Text", "CharacterCount");
+    match char_count {
+        Some(c) if c <= 0 => Some(String::new()),
+        Some(c) => call(conn, o, "org.a11y.atspi.Text", "GetText", &(0i32, c.min(65_536))),
+        None => call(conn, o, "org.a11y.atspi.Text", "GetText", &(0i32, -1i32)),
+    }
+}
+
+/// Read live `org.a11y.atspi.Text` ONLY when `o` actually advertises `.Text` in `GetInterfaces`,
+/// preventing GTK3 `ATK_IS_TEXT` critical assertions on non-Text controls such as `GtkComboBox`.
+pub(super) fn read_text_if_supported(conn: &Connection, o: &Obj) -> Option<String> {
+    if !atspi::interfaces(conn, o).iter().any(|i| i.ends_with(".Text")) {
+        return None;
+    }
+    read_text(conn, o)
+}
+
+/// Pure background numeric `SetValue` via `org.a11y.atspi.Value.CurrentValue` for controls that
+/// expose `Value` instead of `EditableText` (e.g. Chromium `<input type="number">`, `<input type="range">`,
+/// `<input type="time">` spin buttons, GTK3 `GtkSpinButton` / `GtkScale`).
+pub(super) fn try_set_numeric_value(
+    conn: &Connection,
+    o: &Obj,
+    element_id: u32,
+    value: &str,
+    fence: &RevocationFence,
+) -> Option<ActionEffect> {
+    let parsed = value.trim().parse::<f64>().ok().filter(|v| v.is_finite())?;
+    if !atspi::interfaces(conn, o).iter().any(|i| i.ends_with(".Value")) {
+        return None;
+    }
+    let (_, st) = match live_guard(conn, o, true) {
+        Ok(ok) => ok,
+        Err(eff) => return Some(eff),
+    };
+    if st.has(state::READ_ONLY) {
+        return Some(refused(
+            RefusalCode::InvalidAction,
+            "target AT-SPI2 Value node is read-only; refusing CurrentValue update",
+        ));
+    }
+    if let Err(eff) = fence.check() {
+        return Some(eff);
+    }
+    let min_v = atspi::prop::<f64>(conn, o, "org.a11y.atspi.Value", "MinimumValue").filter(|v| v.is_finite());
+    let max_v = atspi::prop::<f64>(conn, o, "org.a11y.atspi.Value", "MaximumValue").filter(|v| v.is_finite());
+    let target_val = match (min_v, max_v) {
+        (Some(lo), Some(hi)) if hi > lo => parsed.clamp(lo, hi),
+        _ => parsed,
+    };
+    let val = zbus::zvariant::Value::F64(target_val);
+    if conn
+        .call_method(
+            Some(o.bus.as_str()),
+            o.path.as_str(),
+            Some("org.freedesktop.DBus.Properties"),
+            "Set",
+            &("org.a11y.atspi.Value", "CurrentValue", val),
+        )
+        .is_err()
+    {
+        return None;
+    }
+    let deadline = Instant::now() + Duration::from_millis(120);
+    loop {
+        if let Some(after) = atspi::prop::<f64>(conn, o, "org.a11y.atspi.Value", "CurrentValue")
+            && (after - target_val).abs() < 1e-3
+        {
+            return Some(ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                element_id,
+                observed_value: if after.fract().abs() < 1e-6 {
+                    format!("{}", after.round() as i64)
+                } else {
+                    format!("{after}")
+                },
+                expected_value: Some(value.to_string()),
+            }));
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    Some(ActionEffect::unverifiable("AT-SPI2 Value.CurrentValue updated in background"))
+}
+
+/// Prefer semantic AT-SPI2 `EditableText.InsertText` for targeted text entry (zero keymap mutation,
+/// full Unicode fidelity). If a non-empty text selection is active (e.g. from `select_text`), deletes
+/// the selected range first so typing replaces only the selection. Returns `Some(effect)` on confirmed
+/// insertion or hard security/fence refusal, or `None` when the toolkit does not support `InsertText`
+/// (or text contains Enter/Tab) so the caller can fall back cleanly to XTest.
+pub(super) fn try_insert_text(
+    conn: &Connection,
+    o: &Obj,
+    element_id: u32,
+    text: &str,
+    fence: &RevocationFence,
+) -> Option<ActionEffect> {
+    let (_, st) = match live_guard(conn, o, true) {
+        Ok(ok) => ok,
+        Err(eff) => return Some(eff),
+    };
+    if !editable_state_allows_write(st) {
+        return Some(refused(
+            RefusalCode::InvalidAction,
+            "target AT-SPI2 node is read-only or lacks STATE_EDITABLE; refusing InsertText",
+        ));
+    }
+    if let Err(eff) = fence.check() {
+        return Some(eff);
+    }
+    if text.is_empty() || text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t')) {
+        return None;
+    }
+    let byte_len = i32::try_from(text.len()).ok()?;
+    let before = read_text(conn, o);
+    let mut insert_at: Option<i32> = None;
+    let mut deleted_selection = false;
+    if let Some(n_sel) = call::<i32>(conn, o, "org.a11y.atspi.Text", "GetNSelections", &())
+        && n_sel > 0
+        && let Some((sel_start, sel_end)) = call::<(i32, i32)>(conn, o, "org.a11y.atspi.Text", "GetSelection", &(0i32,))
+        && sel_start >= 0
+        && sel_end > sel_start
+        && call::<bool>(conn, o, "org.a11y.atspi.EditableText", "DeleteText", &(sel_start, sel_end)) == Some(true)
+    {
+        insert_at = Some(sel_start);
+        deleted_selection = true;
+    }
+    let caret = insert_at.unwrap_or_else(|| {
+        atspi::prop::<i32>(conn, o, "org.a11y.atspi.Text", "CaretOffset")
+            .filter(|&c| c >= 0)
+            .unwrap_or_else(|| {
+                before.as_ref().map_or(0, |b| {
+                    let len = if atspi_uses_utf16_offsets(conn, o, b) {
+                        b.encode_utf16().count()
+                    } else {
+                        b.chars().count()
+                    };
+                    i32::try_from(len).unwrap_or(0)
+                })
+            })
+    });
+    if call::<bool>(conn, o, "org.a11y.atspi.EditableText", "InsertText", &(caret, text, byte_len)) != Some(true) {
+        if deleted_selection {
+            return Some(ActionEffect::unverifiable(
+                "AT-SPI2 DeleteText succeeded but InsertText returned false; refusing XTest fallback",
+            ));
+        }
+        return None;
+    }
+    // InsertText already mutated the target; never fall back to XTest (which would double-type).
+    match read_text(conn, o) {
+        Some(observed) if observed.contains(text) && before.as_deref() != Some(observed.as_str()) => {
+            Some(ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                element_id,
+                observed_value: observed,
+                expected_value: None,
+            }))
+        }
+        Some(observed) if before.as_deref() == Some(observed.as_str()) => {
+            Some(ActionEffect::suspected_noop("AT-SPI2 InsertText returned true but GetText did not change"))
+        }
+        _ => Some(ActionEffect::unverifiable("AT-SPI2 InsertText succeeded; read-back inconclusive")),
+    }
+}
+
+/// Detect whether an AT-SPI2 `Text` provider indexes offsets in UTF-16 code units (e.g. Qt
+/// `QString`) rather than Unicode scalar values (GTK/Chromium) by comparing its reported
+/// `CharacterCount` against `full.encode_utf16().count()` when `full` contains non-BMP scalars.
+fn atspi_uses_utf16_offsets(conn: &Connection, o: &Obj, full: &str) -> bool {
+    let scalar_len = full.chars().count();
+    let utf16_len = full.encode_utf16().count();
+    if utf16_len == scalar_len {
+        return false;
+    }
+    let Ok(expected_utf16) = i32::try_from(utf16_len) else {
+        return false;
+    };
+    atspi::prop::<i32>(conn, o, "org.a11y.atspi.Text", "CharacterCount") == Some(expected_utf16)
+}
+
+/// Surgical background text selection or caret placement via `org.a11y.atspi.Text`.
+#[allow(clippy::too_many_arguments, reason = "mirrors cross-OS SelectText parameters")]
+pub(super) fn select_text(
+    conn: &Connection,
+    o: &Obj,
+    element_id: u32,
+    text: &str,
+    prefix: Option<&str>,
+    suffix: Option<&str>,
+    mode: TextSelectionMode,
+    fence: &RevocationFence,
+) -> ActionEffect {
+    if text.is_empty() {
+        return refused(RefusalCode::InvalidAction, "select_text requires non-empty text");
+    }
+    if let Err(eff) = live_guard(conn, o, true) {
+        return eff;
+    }
+    if let Err(eff) = fence.check() {
+        return eff;
+    }
+    let Some(full) = read_text(conn, o) else {
+        return refused(
+            RefusalCode::BackgroundUnavailable,
+            "target AT-SPI2 element does not expose readable Text for select_text",
+        );
+    };
+    let matches: Vec<usize> = full
+        .match_indices(text)
+        .filter(|&(idx, _)| {
+            prefix.is_none_or(|p| full[..idx].ends_with(p))
+                && suffix.is_none_or(|s| full[idx + text.len()..].starts_with(s))
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    let byte_idx = match matches.as_slice() {
+        [] => {
+            return refused(RefusalCode::InvalidAction, "select_text needle was not found in the target text");
+        }
+        [only] => *only,
+        _ => {
+            return refused(
+                RefusalCode::InvalidAction,
+                "select_text needle matched multiple occurrences; pass prefix or suffix to disambiguate",
+            );
+        }
+    };
+    let utf16 = atspi_uses_utf16_offsets(conn, o, &full);
+    let count_units = |s: &str| if utf16 { s.encode_utf16().count() } else { s.chars().count() };
+    let Ok(start_chars) = i32::try_from(count_units(&full[..byte_idx])) else {
+        return refused(RefusalCode::InvalidAction, "select_text start offset exceeds range");
+    };
+    let Ok(len_chars) = i32::try_from(count_units(text)) else {
+        return refused(RefusalCode::InvalidAction, "select_text length exceeds range");
+    };
+    let Some(end_chars) = start_chars.checked_add(len_chars) else {
+        return refused(RefusalCode::InvalidAction, "select_text end offset exceeds range");
+    };
+
+    if let Err(eff) = fence.check() {
+        return eff;
+    }
+    if let Some(n_sel) = call::<i32>(conn, o, "org.a11y.atspi.Text", "GetNSelections", &()) {
+        for _ in 0..n_sel.clamp(0, 8) {
+            let _ = call::<bool>(conn, o, "org.a11y.atspi.Text", "RemoveSelection", &(0i32,));
+        }
+    }
+
+    match mode {
+        TextSelectionMode::Select => {
+            let applied = call::<bool>(conn, o, "org.a11y.atspi.Text", "AddSelection", &(start_chars, end_chars))
+                .unwrap_or(false)
+                || call::<bool>(conn, o, "org.a11y.atspi.Text", "SetSelection", &(0i32, start_chars, end_chars))
+                    .unwrap_or(false);
+            if !applied {
+                return refused(
+                    RefusalCode::BackgroundUnavailable,
+                    "AT-SPI2 Text.AddSelection/SetSelection failed on target element",
+                );
+            }
+            if let Some((s, e)) = call::<(i32, i32)>(conn, o, "org.a11y.atspi.Text", "GetSelection", &(0i32,)) {
+                if s == start_chars && e == end_chars {
+                    return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                        element_id,
+                        observed_value: text.to_string(),
+                        expected_value: Some(text.to_string()),
+                    });
+                }
+                return ActionEffect::suspected_noop(format!(
+                    "AT-SPI2 selection landed at ({s}, {e}) instead of ({start_chars}, {end_chars}) for {:?}",
+                    plain_label(text, 80)
+                ));
+            }
+            ActionEffect::unverifiable("AT-SPI2 selection applied; GetSelection read-back unavailable")
+        }
+        TextSelectionMode::Before | TextSelectionMode::After => {
+            let offset = if mode == TextSelectionMode::Before { start_chars } else { end_chars };
+            if call::<bool>(conn, o, "org.a11y.atspi.Text", "SetCaretOffset", &(offset,)) != Some(true) {
+                return refused(RefusalCode::BackgroundUnavailable, "AT-SPI2 Text.SetCaretOffset failed");
+            }
+            let expected = if mode == TextSelectionMode::Before {
+                format!("caret before {text}")
+            } else {
+                format!("caret after {text}")
+            };
+            match atspi::prop::<i32>(conn, o, "org.a11y.atspi.Text", "CaretOffset") {
+                Some(cur) if cur == offset => ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                    element_id,
+                    observed_value: expected.clone(),
+                    expected_value: Some(expected),
+                }),
+                Some(cur) => ActionEffect::suspected_noop(format!("AT-SPI2 caret landed at {cur} instead of {offset}")),
+                None => ActionEffect::unverifiable("AT-SPI2 SetCaretOffset succeeded; CaretOffset read-back unavailable"),
+            }
+        }
+    }
+}
+
+fn find_matching_scrollbar(
+    conn: &Connection,
+    root: &Obj,
+    vertical: bool,
+    depth: usize,
+    visited: &mut HashSet<(String, String)>,
+) -> Option<(Obj, f64, f64, f64)> {
+    if depth == 0 || !visited.insert((root.bus.clone(), root.path.clone())) {
+        return None;
+    }
+    let role = atspi::role_name(conn, root);
+    if role == "scroll bar" {
+        let st = atspi::states(conn, root).unwrap_or_default();
+        let orient_matches = if st.has(state::VERTICAL) || st.has(state::HORIZONTAL) {
+            if vertical { st.has(state::VERTICAL) } else { st.has(state::HORIZONTAL) }
+        } else {
+            atspi::extents(conn, root).is_some_and(|r| {
+                r.x > -1e8
+                    && r.y > -1e8
+                    && r.width > 1.0
+                    && r.height > 1.0
+                    && if vertical { r.height > r.width } else { r.width > r.height }
+            })
+        };
+        if orient_matches
+            && atspi::interfaces(conn, root).iter().any(|i| i.ends_with(".Value"))
+            && let (Some(cur), Some(min_v), Some(max_v)) = (
+                atspi::prop::<f64>(conn, root, "org.a11y.atspi.Value", "CurrentValue"),
+                atspi::prop::<f64>(conn, root, "org.a11y.atspi.Value", "MinimumValue"),
+                atspi::prop::<f64>(conn, root, "org.a11y.atspi.Value", "MaximumValue"),
+            )
+            && cur.is_finite()
+            && min_v.is_finite()
+            && max_v.is_finite()
+            && max_v > min_v
+        {
+            return Some((root.clone(), cur, min_v, max_v));
+        }
+    }
+    for child in atspi::children(conn, root).into_iter().take(48) {
+        if let Some(found) = find_matching_scrollbar(conn, &child, vertical, depth - 1, visited) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+pub(super) fn scroll_action_names_for_direction(direction: ScrollDirection) -> &'static [&'static str] {
+    match direction {
+        ScrollDirection::Down => &["scrollDown", "scrollForward"],
+        ScrollDirection::Up => &["scrollUp", "scrollBackward"],
+        ScrollDirection::Right => &["scrollRight"],
+        ScrollDirection::Left => &["scrollLeft"],
+    }
+}
+
+pub(super) fn scroll_action_repeat_count(amount: f64) -> usize {
+    if !amount.is_finite() {
+        return 1;
+    }
+    ((amount.abs() / 3.0).round() as usize).clamp(1, 5)
+}
+
+fn deepest_atspi_node_at_point_in_coords(conn: &Connection, root: &Obj, ix: i32, iy: i32, coord_type: u32) -> Obj {
+    let mut cur = root.clone();
+    let mut seen = HashSet::new();
+    for _ in 0..64 {
+        if !seen.insert((cur.bus.clone(), cur.path.clone())) {
+            break;
+        }
+        let Some((bus, path)) = call::<(String, OwnedObjectPath)>(
+            conn,
+            &cur,
+            "org.a11y.atspi.Component",
+            "GetAccessibleAtPoint",
+            &(ix, iy, coord_type),
+        ) else {
+            break;
+        };
+        let p = path.as_str();
+        if bus.is_empty() || p.is_empty() || p == "/org/a11y/atspi/null" || bus != root.bus {
+            break;
+        }
+        let next = Obj::new(bus, p);
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
+fn deepest_atspi_node_at_point(conn: &Connection, root: &Obj, x: f64, y: f64) -> Obj {
+    if !x.is_finite() || !y.is_finite() {
+        return root.clone();
+    }
+    let (ix, iy) = (x.round() as i32, y.round() as i32);
+    let screen_hit = deepest_atspi_node_at_point_in_coords(conn, root, ix, iy, 0u32);
+    if screen_hit != *root {
+        return screen_hit;
+    }
+    // Fallback for toolkits expecting `ATSPI_COORD_TYPE_WINDOW` (1) relative to root extents.
+    if let Some(ext) = atspi::extents(conn, root)
+        && ext.x.is_finite()
+        && ext.y.is_finite()
+    {
+        let (wx, wy) = ((x - ext.x).round() as i32, (y - ext.y).round() as i32);
+        if wx >= 0 && wy >= 0 {
+            let win_hit = deepest_atspi_node_at_point_in_coords(conn, root, wx, wy, 1u32);
+            if win_hit != *root {
+                return win_hit;
+            }
+        }
+    }
+    screen_hit
+}
+
+fn find_scroll_action_on_node(conn: &Connection, o: &Obj, wanted: &[&str]) -> Option<i32> {
+    if !atspi::interfaces(conn, o).iter().any(|i| i.ends_with(".Action")) {
+        return None;
+    }
+    action_index(conn, o, wanted)
+}
+
+fn find_scroll_action_target(
+    conn: &Connection,
+    start: &Obj,
+    root: &Obj,
+    hints: &[Obj],
+    wanted: &[&str],
+) -> Option<(Obj, i32)> {
+    let mut visited = HashSet::new();
+    // 1. Check `start` (and any snapshot-hit hints) plus their ancestors up to the window frame so
+    //    scrolling inside a nested scrollable container (`overflow: scroll/auto`) scrolls it first.
+    for seed in std::iter::once(start).chain(hints.iter()) {
+        if seed.bus != root.bus {
+            continue;
+        }
+        let mut cur = seed.clone();
+        for _ in 0..16 {
+            if !visited.insert((cur.bus.clone(), cur.path.clone())) {
+                break;
+            }
+            if let Some(idx) = find_scroll_action_on_node(conn, &cur, wanted) {
+                return Some((cur, idx));
+            }
+            let role = atspi::role_name(conn, &cur);
+            if matches!(role.as_str(), "frame" | "dialog" | "window" | "application" | "desktop frame") {
+                break;
+            }
+            let Some(anc) = atspi::parent(conn, &cur) else { break };
+            if anc.bus != root.bus {
+                break;
+            }
+            cur = anc;
+        }
+    }
+    // 2. Bounded BFS below `root` skipping toolbar/menubar/notification chrome to locate
+    //    Chromium/Electron `document web` / scrollable panes.
+    let mut queue = VecDeque::from([(root.clone(), 0usize)]);
+    let mut bfs_visited = HashSet::new();
+    let mut budget = 300usize;
+    while let Some((node, depth)) = queue.pop_front() {
+        if budget == 0 {
+            break;
+        }
+        if !bfs_visited.insert((node.bus.clone(), node.path.clone())) {
+            continue;
+        }
+        budget -= 1;
+        let role = atspi::try_role_name(conn, &node).unwrap_or_default();
+        if matches!(role.as_str(), "menu bar" | "tool bar" | "status bar" | "notification" | "alert") {
+            continue;
+        }
+        if let Some(idx) = find_scroll_action_on_node(conn, &node, wanted) {
+            return Some((node, idx));
+        }
+        if depth >= 12 {
+            continue;
+        }
+        if atspi::states(conn, &node).is_some_and(|st| st.has(state::MANAGES_DESCENDANTS)) {
+            continue;
+        }
+        for child in atspi::children(conn, &node).into_iter().take(48) {
+            if child.bus == root.bus && !bfs_visited.contains(&(child.bus.clone(), child.path.clone())) {
+                queue.push_back((child, depth + 1));
+            }
+        }
+    }
+    None
+}
+
+fn sample_scrollable_child_axis(conn: &Connection, container: &Obj, vertical: bool) -> Option<(Obj, f64)> {
+    for child in atspi::children(conn, container).into_iter().take(12) {
+        if let Some(ext) = atspi::extents(conn, &child)
+            && ext.width > 0.0
+            && ext.height > 0.0
+            && ext.x.is_finite()
+            && ext.y.is_finite()
+        {
+            return Some((child, if vertical { ext.y } else { ext.x }));
+        }
+    }
+    None
+}
+
+/// Pure background AT-SPI2 scrolling via:
+/// 1. `Value.CurrentValue` on a matching `scroll bar`,
+/// 2. native AT-SPI2 scroll actions (`scrollDown`/`scrollUp`/`scrollLeft`/`scrollRight`, exposed
+///    by Chromium/Electron `document web` and `overflow: scroll/auto` containers), or
+/// 3. `Component.ScrollTo` on an off-screen element target.
+///
+/// Returns `None` when none is exposed so callers on foreground/owned Xvfb can fall back cleanly.
+#[allow(clippy::too_many_arguments, reason = "background AT-SPI2 scroll target + point + hints + direction")]
+pub(super) fn try_scroll_atspi(
+    conn: &Connection,
+    o: &Obj,
+    element_id: u32,
+    is_element_target: bool,
+    point: Option<(f64, f64)>,
+    scroll_hints: &[Obj],
+    direction: ScrollDirection,
+    amount: f64,
+    fence: &RevocationFence,
+) -> Option<ActionEffect> {
+    if !amount.is_finite() {
+        return Some(refused(RefusalCode::InvalidAction, "scroll amount must be finite"));
+    }
+    if let Err(eff) = live_guard(conn, o, false) {
+        return Some(eff);
+    }
+    if let Err(eff) = fence.check() {
+        return Some(eff);
+    }
+    let start = if is_element_target {
+        o.clone()
+    } else if let Some((px, py)) = point {
+        deepest_atspi_node_at_point(conn, o, px, py)
+    } else {
+        o.clone()
+    };
+    let vertical = matches!(direction, ScrollDirection::Up | ScrollDirection::Down);
+    let sign = match direction {
+        ScrollDirection::Down | ScrollDirection::Right => 1.0,
+        ScrollDirection::Up | ScrollDirection::Left => -1.0,
+    };
+    let mut visited = HashSet::new();
+    let mut matched = find_matching_scrollbar(conn, &start, vertical, 6, &mut visited);
+    if matched.is_none() {
+        let mut cursor = start.clone();
+        for _ in 0..6 {
+            let Some(anc) = atspi::parent(conn, &cursor) else { break };
+            let anc_role = atspi::role_name(conn, &anc);
+            if matches!(anc_role.as_str(), "application" | "desktop frame") {
+                break;
+            }
+            matched = find_matching_scrollbar(conn, &anc, vertical, 4, &mut visited);
+            if matched.is_some() || matches!(anc_role.as_str(), "frame" | "dialog" | "window") {
+                break;
+            }
+            cursor = anc;
+        }
+    }
+    if let Some((sb, cur, min_v, max_v)) = matched {
+        let min_inc = atspi::prop::<f64>(conn, &sb, "org.a11y.atspi.Value", "MinimumIncrement")
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+        let step = min_inc.max((max_v - min_v) * 0.08).max(1.0);
+        let mag = amount.abs().clamp(0.25, 25.0);
+        let target_val = (cur + sign * step * mag).clamp(min_v, max_v);
+        if (target_val - cur).abs() < f64::EPSILON {
+            return Some(ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                element_id,
+                observed_value: format!("{cur:.1}"),
+                expected_value: Some(format!("{target_val:.1}")),
+            }));
+        }
+        let val = zbus::zvariant::Value::F64(target_val);
+        if conn
+            .call_method(
+                Some(sb.bus.as_str()),
+                sb.path.as_str(),
+                Some("org.freedesktop.DBus.Properties"),
+                "Set",
+                &("org.a11y.atspi.Value", "CurrentValue", val),
+            )
+            .is_ok()
+        {
+            return match atspi::prop::<f64>(conn, &sb, "org.a11y.atspi.Value", "CurrentValue") {
+                Some(after) if (after - cur).abs() > f64::EPSILON => {
+                    Some(ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                        element_id,
+                        observed_value: format!("{after:.1}"),
+                        expected_value: Some(format!("{target_val:.1}")),
+                    }))
+                }
+                _ => Some(ActionEffect::unverifiable("AT-SPI2 scrollbar CurrentValue updated in background")),
+            };
+        }
+    }
+    let wanted_actions = scroll_action_names_for_direction(direction);
+    if let Some((scroll_node, action_idx)) = find_scroll_action_target(conn, &start, o, scroll_hints, wanted_actions) {
+        let probe_before = sample_scrollable_child_axis(conn, &scroll_node, vertical);
+        let steps = scroll_action_repeat_count(amount);
+        let mut any_ok = false;
+        for _ in 0..steps {
+            match do_action(conn, &scroll_node, action_idx, fence) {
+                Ok(true) => any_ok = true,
+                Ok(false) => break,
+                Err(eff) => return Some(eff),
+            }
+        }
+        if any_ok {
+            if let Some((probe_obj, before_pos)) = probe_before {
+                thread::sleep(Duration::from_millis(30));
+                if let Some(after_ext) = atspi::extents(conn, &probe_obj) {
+                    let after_pos = if vertical { after_ext.y } else { after_ext.x };
+                    if (after_pos - before_pos).abs() >= 1.0 {
+                        return Some(ActionEffect::confirmed_one(ReadbackEvidence::ScrollChanged {
+                            element_id,
+                            before_scroll: Some(before_pos),
+                            after_scroll: Some(after_pos),
+                        }));
+                    }
+                }
+            }
+            return Some(ActionEffect::unverifiable("AT-SPI2 scroll action delivered in background"));
+        }
+    }
+    if is_element_target
+        && atspi::interfaces(conn, o).iter().any(|i| i.ends_with(".Component"))
+        && call::<bool>(conn, o, "org.a11y.atspi.Component", "ScrollTo", &(0u32,)) == Some(true)
+    {
+        return Some(ActionEffect::unverifiable("AT-SPI2 Component.ScrollTo delivered in background"));
+    }
+    None
+}
+
+fn find_atspi_option_child(
+    conn: &Connection,
+    root: &Obj,
+    want: &str,
+    depth: usize,
+    visited: &mut HashSet<(String, String)>,
+) -> Option<(Obj, String)> {
+    if depth == 0 || !visited.insert((root.bus.clone(), root.path.clone())) {
+        return None;
+    }
+    let mut ci_match: Option<(Obj, String)> = None;
+    for child in atspi::children(conn, root).into_iter().take(64) {
+        if let Some(trimmed) = option_label(conn, &child) {
+            if trimmed == want {
+                return Some((child, trimmed));
+            }
+            if ci_match.is_none() && trimmed.eq_ignore_ascii_case(want) {
+                ci_match = Some((child.clone(), trimmed));
+            }
+        }
+        if let Some(found) = find_atspi_option_child(conn, &child, want, depth - 1, visited) {
+            return Some(found);
+        }
+    }
+    ci_match
+}
+
+/// Try selecting a matching option directly via `org.a11y.atspi.Selection.SelectChild(index)` on
+/// `container` (or on a direct `list`/`list box` child — never on a `menu`/`popup menu` shell,
+/// where `SelectChild` only highlights the unmapped menu item without activating GTK's `"changed"`
+/// signal). For GTK3 `GtkComboBox` (`combo_box` -> `menu` -> `menu_item`), calling `SelectChild`
+/// on the `combo_box` itself updates the active index and emits `"changed"` without opening a popup.
+fn try_select_child_via_selection_iface(
+    conn: &Connection,
+    container: &Obj,
+    want: &str,
+    fence: &RevocationFence,
+) -> Result<Option<(Obj, Obj, String)>, ActionEffect> {
+    let mut pairs: Vec<(Obj, Obj)> = vec![(container.clone(), container.clone())];
+    for child in atspi::children(conn, container).into_iter().take(8) {
+        let role = atspi::role_name(conn, &child);
+        if matches!(role.as_str(), "menu" | "popup menu") {
+            pairs.push((child, container.clone()));
+        } else if matches!(role.as_str(), "list" | "list box") {
+            pairs.push((child.clone(), child));
+        }
+    }
+    for (holder, sel_target) in pairs {
+        if !atspi::interfaces(conn, &sel_target).iter().any(|i| i.ends_with(".Selection")) {
+            continue;
+        }
+        let kids = atspi::children(conn, &holder);
+        if kids.is_empty() {
+            continue;
+        }
+        let mut exact: Option<(i32, Obj, String)> = None;
+        let mut ci: Option<(i32, Obj, String)> = None;
+        for (idx, kid) in kids.into_iter().take(128).enumerate() {
+            let Ok(idx_i32) = i32::try_from(idx) else {
+                break;
+            };
+            let Some(trimmed) = option_label(conn, &kid) else {
+                continue;
+            };
+            if trimmed == want {
+                exact = Some((idx_i32, kid, trimmed));
+                break;
+            }
+            if ci.is_none() && trimmed.eq_ignore_ascii_case(want) {
+                ci = Some((idx_i32, kid, trimmed));
+            }
+        }
+        let Some((idx_i32, opt_obj, label)) = exact.or(ci) else {
+            continue;
+        };
+        live_guard(conn, &opt_obj, false)?;
+        fence.check()?;
+        let ok = call::<bool>(conn, &sel_target, "org.a11y.atspi.Selection", "SelectChild", &(idx_i32,)).unwrap_or(false);
+        if ok || selected_child_label(conn, &sel_target).is_some_and(|cur| cur.eq_ignore_ascii_case(&label)) {
+            return Ok(Some((sel_target, opt_obj, label)));
+        }
+    }
+    Ok(None)
+}
+
+const MAX_SELECT_OPTION_LABELS: usize = 30;
+
+/// Format the refusal reason when `select_option` is called with an empty value on a container
+/// (matching macOS `ax_actions.rs` parity).
+#[must_use]
+pub fn format_select_option_missing_value(element_id: u32, available: &[String]) -> String {
+    if available.is_empty() {
+        "select_option requires a non-empty option value".to_string()
+    } else {
+        format!(
+            "select_option requires an option value; available on element [{element_id}]: {}",
+            available.join(", ")
+        )
+    }
+}
+
+/// Format the refusal reason when `select_option` cannot match `want` under `element_id`.
+#[must_use]
+pub fn format_select_option_not_found(want: &str, element_id: u32, available: &[String]) -> String {
+    let clean_want = plain_label(want, 64);
+    if available.is_empty() {
+        format!("option \"{clean_want}\" not found under AT-SPI2 element [{element_id}]")
+    } else {
+        format!(
+            "option \"{clean_want}\" not found under AT-SPI2 element [{element_id}]; available: {}",
+            available.join(", ")
+        )
+    }
+}
+
+/// Enumerate selectable option labels under a `combo box` / `list` / `list box` / `menu` container
+/// purely via read-only AT-SPI2 children (zero popup expansion, zero focus steal), capped at
+/// `max_labels`.
+fn collect_atspi_option_labels(conn: &Connection, container: &Obj, max_labels: usize) -> Vec<String> {
+    if max_labels == 0 {
+        return Vec::new();
+    }
+    let mut holders: Vec<Obj> = Vec::new();
+    let direct_kids = atspi::children(conn, container);
+    for child in direct_kids.iter().take(8) {
+        let role = atspi::role_name(conn, child);
+        if matches!(role.as_str(), "menu" | "popup menu" | "list" | "list box") {
+            holders.push(child.clone());
+        }
+    }
+    let mut labels: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let push_label = |labels: &mut Vec<String>, seen: &mut HashSet<String>, raw: String| {
+        let clean = plain_label(&raw, 48);
+        if !clean.is_empty() && labels.len() < max_labels && seen.insert(clean.to_ascii_lowercase()) {
+            labels.push(clean);
+        }
+    };
+    for holder in &holders {
+        for kid in atspi::children(conn, holder).into_iter().take(128) {
+            if labels.len() >= max_labels {
+                break;
+            }
+            if let Some(lbl) = option_label(conn, &kid) {
+                push_label(&mut labels, &mut seen, lbl);
+            }
+        }
+    }
+    if labels.is_empty() {
+        let container_role = atspi::role_name(conn, container);
+        let container_is_list =
+            matches!(container_role.as_str(), "list" | "list box" | "menu" | "popup menu" | "page tab list");
+        for kid in direct_kids.into_iter().take(128) {
+            if labels.len() >= max_labels {
+                break;
+            }
+            let kid_role = atspi::role_name(conn, &kid);
+            let is_option = matches!(
+                kid_role.as_str(),
+                "menu item" | "list item" | "radio menu item" | "check menu item" | "page tab" | "tree item"
+            ) || (container_is_list
+                && !matches!(
+                    kid_role.as_str(),
+                    "scroll bar" | "push button" | "toggle button" | "separator"
+                ));
+            if is_option && let Some(lbl) = option_label(conn, &kid) {
+                push_label(&mut labels, &mut seen, lbl);
+            }
+        }
+    }
+    labels
+}
+
+/// Select an option on a Linux AT-SPI2 combo box / dropdown menu (or directly on a combo box
+/// `menu item` / `list item`) by label, avoiding focus-stealing popup expansion in background mode.
+#[allow(clippy::too_many_arguments, reason = "AT-SPI2 select_option target, capabilities, popup policy, and fence")]
+pub(super) fn select_option(
+    conn: &Connection,
+    o: &Obj,
+    element_id: u32,
+    value: &str,
+    supports_editable: bool,
+    supports_action: bool,
+    allow_popup: bool,
+    fence: &RevocationFence,
+) -> ActionEffect {
+    let (role, _) = match live_guard(conn, o, false) {
+        Ok(ok) => ok,
+        Err(eff) => return eff,
+    };
+    let want = value.trim();
+    let is_option_item = matches!(role.as_str(), "menu item" | "list item" | "radio menu item" | "check menu item");
+
+    // Empty value: on a selectable option item, select it directly via Selection.SelectChild
+    // (zero focus steal); on a container (`combo box`/`list`/`list box`), enumerate available
+    // child option labels without opening any popup (matching macOS `ax_actions.rs` parity).
+    if want.is_empty() {
+        if is_option_item && let Some(eff) = try_select_combo_menu_item(conn, o, element_id, fence) {
+            return eff;
+        }
+        let mut container = o.clone();
+        if is_option_item && let Some(parent) = atspi::parent(conn, o) {
+            let p_role = atspi::role_name(conn, &parent);
+            if matches!(p_role.as_str(), "combo box" | "list" | "list box") {
+                container = parent;
+            } else if matches!(p_role.as_str(), "menu" | "popup menu")
+                && let Some(gp) = atspi::parent(conn, &parent)
+                && atspi::role_name(conn, &gp) == "combo box"
+            {
+                container = gp;
+            }
+        }
+        let available = collect_atspi_option_labels(conn, &container, MAX_SELECT_OPTION_LABELS);
+        return refused(RefusalCode::InvalidAction, format_select_option_missing_value(element_id, &available));
+    }
+
+    // If called directly on a `menu item` or `list item` inside a combo box / list, either select
+    // it directly when its label matches `want` or redirect to its enclosing combo box / list.
+    let mut target_obj = o.clone();
+    if is_option_item {
+        if option_label(conn, o).is_some_and(|lbl| lbl.eq_ignore_ascii_case(want))
+            && let Some(eff) = try_select_combo_menu_item(conn, o, element_id, fence)
+        {
+            return eff;
+        }
+        if let Some(parent) = atspi::parent(conn, o) {
+            let p_role = atspi::role_name(conn, &parent);
+            if matches!(p_role.as_str(), "combo box" | "list" | "list box") {
+                target_obj = parent;
+            } else if matches!(p_role.as_str(), "menu" | "popup menu")
+                && let Some(gp) = atspi::parent(conn, &parent)
+                && atspi::role_name(conn, &gp) == "combo box"
+            {
+                target_obj = gp;
+            }
+        }
+    }
+    match try_select_child_via_selection_iface(conn, &target_obj, want, fence) {
+        Err(eff) => return eff,
+        Ok(Some((sel_target, opt_obj, label))) => {
+            return confirm_combo_selection(
+                conn,
+                (&target_obj, &sel_target, &opt_obj),
+                &label,
+                element_id,
+                value.to_string(),
+                "AT-SPI2 Selection.SelectChild returned true without readback confirmation".to_string(),
+            );
+        }
+        Ok(None) => {}
+    }
+    if supports_editable && target_obj == *o {
+        return set_text(conn, o, element_id, value, fence);
+    }
+    let mut visited = HashSet::new();
+    let mut found = find_atspi_option_child(conn, &target_obj, want, 3, &mut visited);
+    if found.is_none() && allow_popup && supports_action {
+        if let Err(eff) = do_action(conn, &target_obj, 0, fence) {
+            return eff;
+        }
+        thread::sleep(Duration::from_millis(80));
+        visited.clear();
+        found = find_atspi_option_child(conn, &target_obj, want, 3, &mut visited);
+    }
+    let Some((option, label)) = found else {
+        let available = collect_atspi_option_labels(conn, &target_obj, MAX_SELECT_OPTION_LABELS);
+        return refused(RefusalCode::InvalidAction, format_select_option_not_found(want, element_id, &available));
+    };
+    if let Err(eff) = live_guard(conn, &option, false) {
+        return eff;
+    }
+    let act_idx = action_index(conn, &option, &["select", "click", "press", "activate"]).unwrap_or(0);
+    match do_action(conn, &option, act_idx, fence) {
+        Err(eff) => eff,
+        Ok(false) => ActionEffect::suspected_noop(format!("AT-SPI2 DoAction on option \"{label}\" returned false")),
+        Ok(true) => {
+            let sel_holder = atspi::parent(conn, &option).unwrap_or_else(|| target_obj.clone());
+            confirm_combo_selection(
+                conn,
+                (&target_obj, &sel_holder, &option),
+                &label,
+                element_id,
+                value.to_string(),
+                format!("AT-SPI2 DoAction on option \"{label}\" succeeded; selected state read-back unavailable"),
+            )
+        }
+    }
+}
+
+/// Move AT-SPI2 keyboard focus to an element before element-targeted XTest typing.
+pub(super) fn grab_focus(
+    conn: &Connection,
+    o: &Obj,
+    editable: bool,
+    fence: &RevocationFence,
+) -> Result<(), ActionEffect> {
+    let (_, st) = live_guard(conn, o, editable)?;
+    if st.has(state::FOCUSED) {
+        return Ok(());
+    }
+    fence.check()?;
+    let granted = call::<bool>(conn, o, "org.a11y.atspi.Component", "GrabFocus", &()).unwrap_or(false);
+    if granted && poll_state(conn, o, |s| s.has(state::FOCUSED)).is_some_and(|s| s.has(state::FOCUSED)) {
+        Ok(())
+    } else {
+        Err(refused(RefusalCode::BackgroundUnavailable, "AT-SPI2 GrabFocus could not focus the target element"))
+    }
+}
+
+/// Idempotent `set_checked` / `set_expanded`: read the live state, confirm without acting when it
+/// already matches, otherwise run the toggle action and require the live state to land on `desired`.
+pub(super) fn set_state(
+    conn: &Connection,
+    o: &Obj,
+    element_id: u32,
+    which: Stateful,
+    desired: bool,
+    fence: &RevocationFence,
+) -> ActionEffect {
+    let (role, st) = match live_guard(conn, o, false) {
+        Ok(ok) => ok,
+        Err(eff) => return eff,
+    };
+    let read = |s: StateSet| match which {
+        Stateful::Checked => s.checked(&role),
+        Stateful::Expanded => s.expanded(),
+    };
+    let label = |v: bool| match (which, v) {
+        (Stateful::Checked, true) => "checked",
+        (Stateful::Checked, false) => "unchecked",
+        (Stateful::Expanded, true) => "expanded",
+        (Stateful::Expanded, false) => "collapsed",
+    };
+    if which == Stateful::Checked && st.has(state::INDETERMINATE) {
+        return refused(
+            RefusalCode::BackgroundUnavailable,
+            format!("element [{element_id}] is in a mixed/indeterminate state; click directly and re-observe"),
+        );
+    }
+    let Some(before) = read(st) else {
+        return refused(
+            RefusalCode::BackgroundUnavailable,
+            format!("element [{element_id}] exposes no live AT-SPI2 {} state", label(desired)),
+        );
+    };
+    if before == desired {
+        return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+            element_id,
+            observed_value: label(desired).to_string(),
+            expected_value: Some(label(desired).to_string()),
+        });
+    }
+    let names: &[&str] = match (which, desired) {
+        (Stateful::Checked, _) => &["toggle", "click", "press", "activate"],
+        (Stateful::Expanded, true) => &["expand", "expand or contract", "toggle", "activate", "open", "click", "press"],
+        (Stateful::Expanded, false) => {
+            &["collapse", "expand or contract", "toggle", "activate", "close", "click", "press"]
+        }
+    };
+    let Some(index) = action_index(conn, o, names) else {
+        return refused(RefusalCode::BackgroundUnavailable, "element exposes no AT-SPI2 toggle/expand action");
+    };
+    match do_action(conn, o, index, fence) {
+        Err(eff) => eff,
+        Ok(false) => ActionEffect::suspected_noop(format!("AT-SPI2 DoAction({index}) returned false")),
+        Ok(true) => match poll_state(conn, o, |s| read(s) == Some(desired)).and_then(read) {
+            Some(after) if after == desired => match which {
+                Stateful::Checked => {
+                    ActionEffect::confirmed_one(ReadbackEvidence::CheckedFlipped { element_id, before, after })
+                }
+                Stateful::Expanded => ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                    element_id,
+                    observed_value: label(after).to_string(),
+                    expected_value: Some(label(desired).to_string()),
+                }),
+            },
+            Some(after) => {
+                ActionEffect::suspected_noop(format!("AT-SPI2 DoAction succeeded but element stayed {}", label(after)))
+            }
+            None => ActionEffect::unverifiable("AT-SPI2 DoAction dispatched but the live state became unreadable"),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// XTest injection
+// ---------------------------------------------------------------------------------------------
+
+/// Proven X11 target of one XTest action.
+pub(super) struct XTarget<'a> {
+    pub conn: &'a XConn,
+    pub xid: u64,
+    pub pid: u32,
+    pub fence: &'a RevocationFence,
+    pub escape_gate: Option<&'a SelfEscapeGate>,
+}
+
+/// Buttons and keys currently held down; every one is released (in reverse order) on drop, so an
+/// error, fence trip, or panic can never leave a stuck modifier or mouse button.
+struct Held<'a> {
+    conn: &'a XConn,
+    keys: Vec<u8>,
+    buttons: Vec<u32>,
+}
+
+impl<'a> Held<'a> {
+    fn new(conn: &'a XConn) -> Self {
+        Self { conn, keys: Vec::new(), buttons: Vec::new() }
+    }
+
+    fn key_down(&mut self, code: u8) -> bool {
+        let ok = self.conn.fake_key(code, true);
+        if ok {
+            self.keys.push(code);
+        }
+        ok
+    }
+
+    fn key_up(&mut self, code: u8) {
+        if let Some(i) = self.keys.iter().rposition(|k| *k == code) {
+            self.keys.remove(i);
+        }
+        self.conn.fake_key(code, false);
+    }
+
+    fn button_down(&mut self, button: u32) -> bool {
+        let ok = self.conn.fake_button(button, true);
+        if ok {
+            self.buttons.push(button);
+        }
+        ok
+    }
+
+    fn button_up(&mut self, button: u32) {
+        if let Some(i) = self.buttons.iter().rposition(|b| *b == button) {
+            self.buttons.remove(i);
+        }
+        self.conn.fake_button(button, false);
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let conn = self.conn;
+        for button in self.buttons.drain(..).rev() {
+            conn.fake_button(button, false);
+        }
+        for key in self.keys.drain(..).rev() {
+            conn.fake_key(key, false);
+        }
+        conn.flush();
+    }
+}
+
+/// Single scratch unused keycode temporarily bound to Unicode keysyms; always restores its
+/// original keysym mapping on drop so keymap corruption never leaks.
+struct ScratchKeyGuard<'a> {
+    conn: &'a XConn,
+    code: u8,
+    original_syms: Vec<u64>,
+    mapped_sym: Option<u64>,
+}
+
+impl<'a> ScratchKeyGuard<'a> {
+    fn acquire(conn: &'a XConn) -> Option<Self> {
+        let code = conn.spare_keycode()?;
+        let original = conn.keysyms_of(code);
+        let original_syms = if original.is_empty() { vec![0, 0] } else { original };
+        Some(Self { conn, code, original_syms, mapped_sym: None })
+    }
+
+    fn bind_sym(&mut self, sym: u64) -> bool {
+        if self.mapped_sym == Some(sym) {
+            return true;
+        }
+        if self.mapped_sym.is_some() {
+            // Let the X client finish processing the prior key press before rewriting the scratch keycode.
+            self.conn.sync();
+            thread::sleep(REMAP_SETTLE);
+        }
+        if !self.conn.set_keysyms(self.code, &[sym, sym]) {
+            return false;
+        }
+        self.mapped_sym = Some(sym);
+        thread::sleep(REMAP_SETTLE);
+        true
+    }
+}
+
+impl Drop for ScratchKeyGuard<'_> {
+    fn drop(&mut self) {
+        if !self.conn.is_dead() {
+            self.conn.sync();
+            thread::sleep(REMAP_SETTLE);
+            let _ = self.conn.set_keysyms(self.code, &self.original_syms);
+        }
+    }
+}
+
+/// Check the fence, then post one native event.
+fn post(t: &XTarget<'_>, send: impl FnOnce() -> bool) -> Result<(), ActionEffect> {
+    t.fence.check()?;
+    if send() {
+        Ok(())
+    } else {
+        Err(refused(RefusalCode::BackgroundUnavailable, "the X server rejected an XTest event"))
+    }
+}
+
+/// Resolve a target point to root pixels, requiring it inside the live window and unobstructed.
+fn checked_point(t: &XTarget<'_>, point: Option<(f64, f64)>) -> Result<(i32, i32), ActionEffect> {
+    let (x, y) = point.ok_or_else(|| refused(RefusalCode::InvalidCoordinate, "action requires an in-window point"))?;
+    let geo = t
+        .conn
+        .geometry(t.xid)
+        .ok_or_else(|| refused(RefusalCode::WindowMoved, "target X11 window no longer exists"))?;
+    if !geo.viewable {
+        return Err(refused(RefusalCode::BackgroundUnavailable, "target X11 window is not mapped"));
+    }
+    let b = geo.bounds;
+    if b.contained_point((x, y)).is_none() {
+        return Err(refused(RefusalCode::InvalidCoordinate, format!("point ({x:.1}, {y:.1}) is outside {b:?}")));
+    }
+    let px = (x.round() as i32).clamp(b.x as i32, (b.x + b.width) as i32 - 1);
+    let py = (y.round() as i32).clamp(b.y as i32, (b.y + b.height) as i32 - 1);
+    if !t.conn.point_hits(t.xid, t.pid, px, py) {
+        return Err(refused(RefusalCode::CoveredTarget, format!("another window covers ({px}, {py})")));
+    }
+    Ok((px, py))
+}
+
+fn keycode_for(conn: &XConn, sym: u64) -> Option<(u8, bool)> {
+    let active_group = conn.xkb_active_group();
+    let code = conn.keycode(sym);
+    if code != 0 {
+        if let Some(l0) = conn.xkb_keysym(code, active_group, 0) {
+            if l0 == sym {
+                return Some((code, false));
+            }
+            if conn.xkb_keysym(code, active_group, 1) == Some(sym) {
+                return Some((code, true));
+            }
+        } else {
+            let syms = conn.keysyms_of(code);
+            if let Some(shifted) = resolve_keysym_in_levels(sym, active_group, &syms) {
+                return Some((code, shifted));
+            }
+        }
+    }
+    // Scan the active XKB group across the display's keycode range (preferring unshifted level 0)
+    // so multi-group layouts resolve keysyms accurately even when `XKeysymToKeycode` picks group 0.
+    if let Some((min, max)) = conn.keycode_range()
+        && conn.xkb_keysym(min, active_group, 0).is_some()
+    {
+        for kc in min..=max {
+            if conn.xkb_keysym(kc, active_group, 0) == Some(sym) {
+                return Some((kc, false));
+            }
+        }
+        for kc in min..=max {
+            if conn.xkb_keysym(kc, active_group, 1) == Some(sym) {
+                return Some((kc, true));
+            }
+        }
+    }
+    None
+}
+
+fn shift_keycode(conn: &XConn) -> u8 {
+    let left = conn.keycode(XK_SHIFT_L);
+    if left != 0 { left } else { conn.keycode(XK_SHIFT_R) }
+}
+
+/// True when X11 keyboard focus is demonstrably inside `t.xid`, or inside a same-PID window of
+/// `t.pid` while the WM reports `t.xid` as `_NET_ACTIVE_WINDOW` (covering GTK3/LibreOffice/Java
+/// focus-proxy windows without ever accepting a foreign PID).
+fn has_proven_keyboard_focus(t: &XTarget<'_>) -> bool {
+    if t.conn.focus_within(t.xid) {
+        return true;
+    }
+    t.conn.active_client_window() == Some((t.xid, t.pid)) && t.conn.focus_window_pid() == Some(t.pid)
+}
+
+/// Prove keyboard focus is inside the target top-level, moving it there first if needed.
+fn ensure_keyboard_focus(t: &XTarget<'_>) -> Result<(), ActionEffect> {
+    if has_proven_keyboard_focus(t) {
+        return Ok(());
+    }
+    let has_wm = t.conn.has_wm();
+    post(t, || {
+        if has_wm {
+            t.conn.request_active(t.xid)
+        } else {
+            let _ = t.conn.raise(t.xid);
+            t.conn.set_focus(t.xid)
+        }
+    })?;
+    let fallback_at = Instant::now() + Duration::from_millis(150);
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut forced_focus = !has_wm;
+    while Instant::now() < deadline {
+        t.conn.sync();
+        if has_proven_keyboard_focus(t) {
+            return Ok(());
+        }
+        if !forced_focus && Instant::now() >= fallback_at {
+            forced_focus = true;
+            // Some EWMH WMs ignore `_NET_ACTIVE_WINDOW` with timestamp 0 (focus-stealing
+            // prevention) or apps like LibreOffice/Java wait for explicit raise + focus.
+            post(t, || {
+                let _ = t.conn.raise(t.xid);
+                t.conn.set_focus(t.xid)
+            })?;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Err(refused(RefusalCode::BackgroundUnavailable, "keyboard focus could not be proven on the target window"))
+}
+
+/// Execute a pointer/keyboard action through XTest against a proven X11 window.
+pub(super) fn dispatch_xtest(
+    t: &XTarget<'_>,
+    kind: &ActionKind,
+    point: Option<(f64, f64)>,
+    secondary: Option<(f64, f64)>,
+    click_to_focus: bool,
+) -> ActionEffect {
+    if !t.conn.has_xtest() {
+        return refused(RefusalCode::BackgroundUnavailable, "the X server does not offer the XTEST extension");
+    }
+    if t.conn.window_pid(t.xid) != Some(t.pid) {
+        return refused(RefusalCode::SurfaceIdentityUnproven, "X11 window is no longer owned by the leased PID");
+    }
+    let result = match kind {
+        ActionKind::Click { button, click_count, modifiers, .. } => click(t, point, *button, *click_count, modifiers),
+        ActionKind::Hover { .. } => checked_point(t, point).and_then(|(x, y)| {
+            post(t, || t.conn.fake_motion(x, y))?;
+            t.conn.sync();
+            Ok(ActionEffect::unverifiable(format!("XTest pointer moved to ({x}, {y})")))
+        }),
+        ActionKind::Drag { .. } => drag(t, point, secondary),
+        ActionKind::Scroll { direction, amount, .. } => scroll(t, point, *direction, *amount),
+        ActionKind::TypeText { text, newline_mode, .. } => (|| {
+            if click_to_focus && point.is_some() {
+                click(t, point, MouseButton::Left, 1, &[])?;
+                thread::sleep(Duration::from_millis(30));
+            }
+            type_text(t, text, *newline_mode)
+        })(),
+        ActionKind::PressKey { chord, .. } => (|| {
+            if click_to_focus && point.is_some() {
+                click(t, point, MouseButton::Left, 1, &[])?;
+                thread::sleep(Duration::from_millis(30));
+            }
+            press_chord(t, chord)
+        })(),
+        ActionKind::SetValue { value, .. } => (|| {
+            if point.is_some() {
+                click(t, point, MouseButton::Left, 1, &[])?;
+                thread::sleep(Duration::from_millis(30));
+            }
+            press_chord(t, "ctrl+a")?;
+            thread::sleep(Duration::from_millis(20));
+            if value.is_empty() {
+                press_chord(t, "backspace")
+            } else {
+                type_text(t, value, crate::protocol::NewlineMode::Enter)
+            }
+        })(),
+        _ => Err(refused(RefusalCode::InvalidAction, "action has no XTest route")),
+    };
+    match result {
+        Ok(eff) | Err(eff) => eff,
+    }
+}
+
+fn click(
+    t: &XTarget<'_>,
+    point: Option<(f64, f64)>,
+    button: MouseButton,
+    count: u8,
+    modifiers: &[String],
+) -> Result<ActionEffect, ActionEffect> {
+    let (x, y) = checked_point(t, point)?;
+    let mut mod_codes = Vec::new();
+    for m in modifiers {
+        let canonical = normalize_key_chord(&format!("{m}+a")).map_err(|e| refused(RefusalCode::InvalidAction, e))?;
+        let sym = canonical.split('+').next().and_then(modifier_keysym);
+        match sym.map(|s| t.conn.keycode(s)) {
+            Some(code) if code != 0 => mod_codes.push(code),
+            _ => return Err(refused(RefusalCode::InvalidAction, format!("modifier \"{m}\" has no keycode"))),
+        }
+    }
+    let btn = match button {
+        MouseButton::Left => 1,
+        MouseButton::Middle => 2,
+        MouseButton::Right => 3,
+    };
+    let count = count.clamp(1, 3);
+    let mut held = Held::new(t.conn);
+    post(t, || t.conn.fake_motion(x, y))?;
+    for code in &mod_codes {
+        post(t, || held.key_down(*code))?;
+    }
+    for i in 0..count {
+        if i > 0 {
+            t.conn.flush();
+            thread::sleep(CLICK_GAP);
+        }
+        post(t, || held.button_down(btn))?;
+        held.button_up(btn);
+    }
+    drop(held);
+    t.conn.sync();
+    Ok(ActionEffect::unverifiable(format!("XTest {button:?} click x{count} delivered at ({x}, {y})")))
+}
+
+fn drag(t: &XTarget<'_>, from: Option<(f64, f64)>, to: Option<(f64, f64)>) -> Result<ActionEffect, ActionEffect> {
+    let (fx, fy) = checked_point(t, from)?;
+    let (tx, ty) = checked_point(t, to)?;
+    let (dx, dy) = (f64::from(tx - fx), f64::from(ty - fy));
+    let duration = Duration::from_secs_f64(drag_duration_secs(dx.hypot(dy)));
+    let steps = u32::try_from(duration.as_millis() / 8).unwrap_or(40).clamp(6, 40);
+    let mut held = Held::new(t.conn);
+    post(t, || t.conn.fake_motion(fx, fy))?;
+    post(t, || held.button_down(1))?;
+    t.conn.flush();
+    thread::sleep(Duration::from_millis(30));
+    for i in 1..=steps {
+        let k = smootherstep(f64::from(i) / f64::from(steps));
+        let (x, y) = ((f64::from(fx) + dx * k).round() as i32, (f64::from(fy) + dy * k).round() as i32);
+        post(t, || t.conn.fake_motion(x, y))?;
+        t.conn.flush();
+        thread::sleep(duration / steps);
+    }
+    held.button_up(1);
+    drop(held);
+    t.conn.sync();
+    Ok(ActionEffect::unverifiable(format!("XTest drag ({fx}, {fy}) -> ({tx}, {ty}) in {steps} steps")))
+}
+
+fn scroll(
+    t: &XTarget<'_>,
+    point: Option<(f64, f64)>,
+    direction: ScrollDirection,
+    amount: f64,
+) -> Result<ActionEffect, ActionEffect> {
+    if !amount.is_finite() {
+        return Err(refused(RefusalCode::InvalidAction, "scroll amount must be finite"));
+    }
+    let (x, y) = checked_point(t, point)?;
+    let button = match direction {
+        ScrollDirection::Up => 4,
+        ScrollDirection::Down => 5,
+        ScrollDirection::Left => 6,
+        ScrollDirection::Right => 7,
+    };
+    let notches = amount.abs().round().clamp(1.0, 50.0) as u32;
+    let mut held = Held::new(t.conn);
+    post(t, || t.conn.fake_motion(x, y))?;
+    for _ in 0..notches {
+        post(t, || held.button_down(button))?;
+        held.button_up(button);
+        t.conn.flush();
+        thread::sleep(KEY_GAP);
+    }
+    drop(held);
+    t.conn.sync();
+    Ok(ActionEffect::unverifiable(format!("XTest scroll {direction:?} x{notches} at ({x}, {y})")))
+}
+
+/// When Caps Lock is active on X11, ASCII letters invert their Shift level.
+#[must_use]
+pub fn effective_shift_for_caps_lock(shifted: bool, ch: char, caps_lock_active: bool) -> bool {
+    if caps_lock_active && ch.is_ascii_alphabetic() { !shifted } else { shifted }
+}
+
+fn type_text(
+    t: &XTarget<'_>,
+    raw: &str,
+    newline_mode: crate::protocol::NewlineMode,
+) -> Result<ActionEffect, ActionEffect> {
+    let text = raw.replace("\r\n", "\n");
+    if text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
+        return Err(refused(RefusalCode::InvalidAction, "type_text cannot contain control characters"));
+    }
+    ensure_keyboard_focus(t)?;
+    let shift = shift_keycode(t.conn);
+    let caps_lock = t.conn.xkb_caps_lock_active();
+    let mut held = Held::new(t.conn);
+    let mut scratch: Option<ScratchKeyGuard<'_>> = None;
+    let mut typed = 0usize;
+    for c in text.chars() {
+        let fail_or_partial = |err: ActionEffect| {
+            if typed > 0 {
+                ActionEffect::partial(typed as u32, format!("XTest typing interrupted after {typed} chars: {err:?}"))
+                    .unwrap_or(err)
+            } else {
+                err
+            }
+        };
+        t.fence.check().map_err(fail_or_partial)?;
+        if !has_proven_keyboard_focus(t) {
+            return Err(fail_or_partial(refused(
+                RefusalCode::CoveredTarget,
+                "keyboard focus left the target X11 window during typing",
+            )));
+        }
+        let sym = char_keysym(c);
+        let (code, raw_shifted) = match keycode_for(t.conn, sym) {
+            Some(found) => found,
+            None => {
+                if scratch.is_none() {
+                    scratch = Some(ScratchKeyGuard::acquire(t.conn).ok_or_else(|| {
+                        fail_or_partial(refused(
+                            RefusalCode::BackgroundUnavailable,
+                            "no spare keycode for Unicode input",
+                        ))
+                    })?);
+                }
+                let Some(guard) = scratch.as_mut() else {
+                    return Err(fail_or_partial(refused(
+                        RefusalCode::BackgroundUnavailable,
+                        "no spare keycode for Unicode input",
+                    )));
+                };
+                if !guard.bind_sym(sym) {
+                    return Err(fail_or_partial(refused(
+                        RefusalCode::BackgroundUnavailable,
+                        "keyboard remap for Unicode input failed",
+                    )));
+                }
+                (guard.code, false)
+            }
+        };
+        let shifted = if c == '\n' && newline_mode == crate::protocol::NewlineMode::ShiftEnter {
+            true
+        } else {
+            effective_shift_for_caps_lock(raw_shifted, c, caps_lock)
+        };
+        if !has_proven_keyboard_focus(t) {
+            return Err(fail_or_partial(refused(
+                RefusalCode::CoveredTarget,
+                "keyboard focus left the target X11 window before key injection",
+            )));
+        }
+        if shifted {
+            if shift == 0 {
+                return Err(fail_or_partial(refused(
+                    RefusalCode::BackgroundUnavailable,
+                    "keyboard has no Shift keycode",
+                )));
+            }
+            post(t, || held.key_down(shift)).map_err(fail_or_partial)?;
+        }
+        post(t, || held.key_down(code)).map_err(fail_or_partial)?;
+        held.key_up(code);
+        if shifted {
+            held.key_up(shift);
+        }
+        t.conn.flush();
+        typed += 1;
+        thread::sleep(KEY_GAP);
+    }
+    drop(held);
+    drop(scratch);
+    t.conn.sync();
+    Ok(ActionEffect::unverifiable(format!("XTest typed {typed} characters")))
+}
+
+fn press_chord(t: &XTarget<'_>, chord: &str) -> Result<ActionEffect, ActionEffect> {
+    let (mods, key) = chord_keysyms(chord).map_err(|e| refused(RefusalCode::InvalidAction, e))?;
+    let mut mod_codes = Vec::with_capacity(mods.len());
+    for sym in mods {
+        match t.conn.keycode(sym) {
+            0 => return Err(refused(RefusalCode::InvalidAction, format!("modifier keysym {sym:#x} has no keycode"))),
+            code => mod_codes.push(code),
+        }
+    }
+    let Some((key_code, needs_shift)) = keycode_for(t.conn, key) else {
+        return Err(refused(RefusalCode::InvalidAction, format!("keysym {key:#x} has no keycode")));
+    };
+    let codes = resolve_chord_modifiers(&mod_codes, shift_keycode(t.conn), needs_shift)
+        .map_err(|e| refused(RefusalCode::BackgroundUnavailable, e))?;
+    ensure_keyboard_focus(t)?;
+    let _esc_guard = (key == XK_ESCAPE).then(|| t.escape_gate.map(SelfEscapeGate::begin_synthetic_escape)).flatten();
+    let mut held = Held::new(t.conn);
+    for code in &codes {
+        post(t, || held.key_down(*code))?;
+    }
+    post(t, || held.key_down(key_code))?;
+    held.key_up(key_code);
+    drop(held);
+    t.conn.sync();
+    Ok(ActionEffect::unverifiable(format!("XTest key chord \"{chord}\" delivered")))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Foreground X11 CLIPBOARD paste with fail-closed backup & conditional restore
+// ---------------------------------------------------------------------------------------------
+
+enum ClipboardBackup {
+    Empty,
+    Text(Vec<u8>),
+}
+
+/// Outcome of `paste_x11`: the action effect plus an already-handed-off background clipboard
+/// restore holder (when ownership stayed ours and a backup existed).
+pub(super) struct PasteOutcome {
+    pub effect: ActionEffect,
+    pub restore_holder: Option<ClipboardRestoreHolder>,
+}
+
+/// Single replaceable background holder that serves restored user clipboard text after foreground
+/// paste when no `CLIPBOARD_MANAGER` is present, exiting immediately on `SelectionClear`, wake pipe,
+/// or drop (strictly bounded shutdown even against a wedged X server).
+pub(super) struct ClipboardRestoreHolder {
+    stop: Arc<AtomicBool>,
+    wake_write: Option<OwnedFd>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ClipboardRestoreHolder {
+    /// Atomically hand off `CLIPBOARD` ownership from `expected_prev_owner` (still alive!) to a
+    /// dedicated restore holder window. If another client already claimed `CLIPBOARD` before the
+    /// holder acquires it, aborts cleanly without overwriting the user's new clipboard.
+    pub(super) fn handoff(display: &str, expected_prev_owner: u64, require_xvfb: bool, text: Vec<u8>) -> Option<Self> {
+        let (wake_read, wake_write) = new_wake_pipe()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let done_clone = Arc::clone(&done);
+        let disp = display.to_string();
+        let ready = Arc::new((Mutex::new(None::<bool>), Condvar::new()));
+        let ready_clone = Arc::clone(&ready);
+
+        let handle = thread::Builder::new()
+            .name("computah-clip-restore".to_string())
+            .spawn(move || {
+                struct DoneSignal(Arc<(Mutex<bool>, Condvar)>);
+                impl Drop for DoneSignal {
+                    fn drop(&mut self) {
+                        if let Ok(mut g) = self.0.0.lock() {
+                            *g = true;
+                            self.0.1.notify_all();
+                        }
+                    }
+                }
+                let _done_signal = DoneSignal(done_clone);
+                let signal = |ok: bool| {
+                    if let Ok(mut guard) = ready_clone.0.lock() {
+                        *guard = Some(ok);
+                        ready_clone.1.notify_all();
+                    }
+                };
+                let Ok(mut conn) = XConn::open(&disp, false) else {
+                    signal(false);
+                    return;
+                };
+                if require_xvfb && !conn.peer_is_xvfb() {
+                    signal(false);
+                    return;
+                }
+                let Some(win_id) = conn.create_helper_window_raw() else {
+                    signal(false);
+                    return;
+                };
+                let helper = MutHelperWindow { conn: &mut conn, window: win_id };
+                let atoms = ClipboardAtoms::intern(helper.conn);
+                if atoms.clipboard == 0 {
+                    signal(false);
+                    return;
+                }
+                // Verify CLIPBOARD is STILL owned by our live `temp_win` right before claiming restore
+                // ownership; if the user or another app copied something, abort without overwriting.
+                if helper.conn.selection_owner(atoms.clipboard) != expected_prev_owner {
+                    signal(false);
+                    return;
+                }
+                if !helper.conn.set_selection_owner(atoms.clipboard, helper.window)
+                    || helper.conn.selection_owner(atoms.clipboard) != helper.window
+                {
+                    signal(false);
+                    return;
+                }
+                signal(true);
+                // If a clipboard manager exists, offer SAVE_TARGETS first so it can take over.
+                if atoms.clipboard_manager != 0
+                    && atoms.save_targets != 0
+                    && helper.conn.selection_owner(atoms.clipboard_manager) != 0
+                {
+                    let _ = helper.conn.convert_selection(
+                        atoms.clipboard_manager,
+                        atoms.save_targets,
+                        atoms.transfer_prop,
+                        helper.window,
+                    );
+                }
+                let wake_fd = wake_read.as_raw_fd();
+                while !stop_clone.load(Ordering::Acquire) && !helper.conn.is_dead() {
+                    if let Some(ev) = helper.conn.poll_selection_event_with_wake(Duration::from_millis(50), wake_fd) {
+                        match ev {
+                            SelectionEvent::Clear { window, selection }
+                                if window == helper.window && selection == atoms.clipboard =>
+                            {
+                                break;
+                            }
+                            SelectionEvent::Request { owner, requestor, selection, target, property, time }
+                                if owner == helper.window && selection == atoms.clipboard =>
+                            {
+                                let req = SelectionReq { requestor, selection, target, property, time };
+                                let _ = serve_text_request(helper.conn, &atoms, req, &text);
+                            }
+                            SelectionEvent::Notify { requestor, selection, target, .. }
+                                if requestor == helper.window
+                                    && selection == atoms.clipboard_manager
+                                    && target == atoms.save_targets =>
+                            {
+                                // Clipboard manager persisted the restored text; we can exit cleanly.
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                drop(helper);
+                drop(wake_read);
+            })
+            .ok()?;
+
+        let (lock, cvar) = &*ready;
+        let ok = lock
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                cvar.wait_timeout_while(guard, Duration::from_millis(300), |v| v.is_none())
+                    .ok()
+                    .and_then(|(mut g, _)| g.take())
+            })
+            .unwrap_or(false);
+        let mut holder = Self { stop, wake_write: Some(wake_write), done, thread: Some(handle) };
+        if ok {
+            Some(holder)
+        } else {
+            holder.stop();
+            None
+        }
+    }
+
+    pub(super) fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(fd) = self.wake_write.take() {
+            signal_wake_pipe(&fd);
+        }
+        if let Some(handle) = self.thread.take()
+            && handle.thread().id() != thread::current().id()
+        {
+            let (lock, cvar) = &*self.done;
+            let finished = lock
+                .lock()
+                .ok()
+                .and_then(|guard| {
+                    cvar.wait_timeout_while(guard, SHUTDOWN_JOIN_TIMEOUT, |done| !*done).ok().map(|(g, _)| *g)
+                })
+                .unwrap_or(false);
+            if finished {
+                drop(handle.join());
+            }
+        }
+    }
+}
+
+impl Drop for ClipboardRestoreHolder {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct ClipboardAtoms {
+    clipboard: u64,
+    clipboard_manager: u64,
+    save_targets: u64,
+    targets: u64,
+    utf8_string: u64,
+    string: u64,
+    text: u64,
+    text_plain_utf8: u64,
+    text_plain: u64,
+    incr: u64,
+    transfer_prop: u64,
+}
+
+impl ClipboardAtoms {
+    fn intern(conn: &XConn) -> Self {
+        Self {
+            clipboard: conn.intern_atom("CLIPBOARD"),
+            clipboard_manager: conn.intern_atom("CLIPBOARD_MANAGER"),
+            save_targets: conn.intern_atom("SAVE_TARGETS"),
+            targets: conn.intern_atom("TARGETS"),
+            utf8_string: conn.intern_atom("UTF8_STRING"),
+            string: conn.intern_atom("STRING"),
+            text: conn.intern_atom("TEXT"),
+            text_plain_utf8: conn.intern_atom("text/plain;charset=utf-8"),
+            text_plain: conn.intern_atom("text/plain"),
+            incr: conn.intern_atom("INCR"),
+            transfer_prop: conn.intern_atom("COMPUTAH_CLIPBOARD_TRANSFER"),
+        }
+    }
+
+    fn supported_targets(&self) -> Vec<u64> {
+        [self.targets, self.utf8_string, self.string, self.text, self.text_plain_utf8, self.text_plain]
+            .into_iter()
+            .filter(|&a| a != 0)
+            .collect()
+    }
+
+    fn is_text_target(&self, target: u64) -> bool {
+        target != 0
+            && (target == self.utf8_string
+                || target == self.string
+                || target == self.text
+                || target == self.text_plain_utf8
+                || target == self.text_plain)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SelectionReq {
+    requestor: u64,
+    selection: u64,
+    target: u64,
+    property: u64,
+    time: c_ulong,
+}
+
+fn serve_text_request(conn: &XConn, atoms: &ClipboardAtoms, req: SelectionReq, text_bytes: &[u8]) -> bool {
+    let dest_prop = if req.property != 0 { req.property } else { req.target };
+    if req.target == atoms.targets {
+        let supported = atoms.supported_targets();
+        let wrote = conn.set_property_atoms(req.requestor, dest_prop, &supported);
+        let _ = conn.send_selection_notify(
+            req.requestor,
+            req.selection,
+            req.target,
+            if wrote { dest_prop } else { 0 },
+            req.time,
+        );
+        return false;
+    }
+    if atoms.is_text_target(req.target) {
+        let wrote = conn.set_property_bytes(req.requestor, dest_prop, req.target, text_bytes);
+        let _ = conn.send_selection_notify(
+            req.requestor,
+            req.selection,
+            req.target,
+            if wrote { dest_prop } else { 0 },
+            req.time,
+        );
+        return wrote;
+    }
+    let _ = conn.send_selection_notify(req.requestor, req.selection, req.target, 0, req.time);
+    false
+}
+
+fn read_selection_property(
+    conn: &mut XConn,
+    atoms: &ClipboardAtoms,
+    win: u64,
+    target: u64,
+    max_bytes: usize,
+) -> Result<(u64, i32, Vec<u8>), ActionEffect> {
+    conn.delete_property(win, atoms.transfer_prop);
+    if !conn.convert_selection(atoms.clipboard, target, atoms.transfer_prop, win) {
+        return Err(refused(
+            RefusalCode::BackgroundUnavailable,
+            "failed to query existing X11 CLIPBOARD owner; refusing paste to preserve clipboard",
+        ));
+    }
+    let deadline = Instant::now() + CLIPBOARD_READ_TIMEOUT;
+    while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+        let Some(ev) = conn.poll_selection_event(rem) else { break };
+        if let SelectionEvent::Notify { requestor, selection, property, .. } = ev
+            && requestor == win
+            && selection == atoms.clipboard
+        {
+            if property == 0 {
+                return Err(refused(
+                    RefusalCode::BackgroundUnavailable,
+                    "existing X11 CLIPBOARD owner rejected backup read; refusing paste",
+                ));
+            }
+            let read_res = conn.read_property_bounded(win, property, 0, max_bytes);
+            conn.delete_property(win, property);
+            let (actual_type, format, bytes) = match read_res {
+                Ok(Some(v)) => v,
+                Ok(None) => {
+                    return Err(refused(
+                        RefusalCode::BackgroundUnavailable,
+                        "failed to read X11 CLIPBOARD backup property; refusing paste",
+                    ));
+                }
+                Err(()) => {
+                    return Err(refused(
+                        RefusalCode::BackgroundUnavailable,
+                        "existing X11 CLIPBOARD payload exceeds safe backup limits; use type_text",
+                    ));
+                }
+            };
+            if actual_type == atoms.incr {
+                return Err(refused(
+                    RefusalCode::BackgroundUnavailable,
+                    "existing X11 CLIPBOARD uses INCR streaming and cannot be safely snapshotted; use type_text",
+                ));
+            }
+            return Ok((actual_type, format, bytes));
+        }
+    }
+    Err(refused(
+        RefusalCode::BackgroundUnavailable,
+        "timed out reading existing X11 CLIPBOARD owner; refusing paste to preserve clipboard",
+    ))
+}
+
+fn backup_clipboard(conn: &mut XConn, atoms: &ClipboardAtoms, win: u64) -> Result<ClipboardBackup, ActionEffect> {
+    if conn.selection_owner(atoms.clipboard) == 0 {
+        return Ok(ClipboardBackup::Empty);
+    }
+    let (_, format, raw_targets) =
+        read_selection_property(conn, atoms, win, atoms.targets, MAX_CLIPBOARD_TARGETS_BYTES)?;
+    if format != 32 {
+        return Err(refused(
+            RefusalCode::BackgroundUnavailable,
+            "existing X11 CLIPBOARD TARGETS format is unsupported; refusing paste",
+        ));
+    }
+    let target_atoms: Vec<u64> = raw_targets
+        .as_chunks::<{ size_of::<c_ulong>() }>()
+        .0
+        .iter()
+        .map(|a| c_ulong::from_ne_bytes(*a))
+        .filter(|&a| a != 0)
+        .collect();
+    let names: Vec<String> = target_atoms.iter().filter_map(|&a| conn.atom_name(a)).collect();
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    if names.len() != target_atoms.len() || !is_restorable_clipboard_targets(&name_refs) {
+        return Err(refused(
+            RefusalCode::BackgroundUnavailable,
+            "existing X11 CLIPBOARD contains non-text formats that cannot be losslessly restored; use type_text",
+        ));
+    }
+    let read_target = if target_atoms.contains(&atoms.utf8_string) {
+        atoms.utf8_string
+    } else if target_atoms.contains(&atoms.string) {
+        atoms.string
+    } else {
+        return Err(refused(
+            RefusalCode::BackgroundUnavailable,
+            "existing X11 CLIPBOARD exposes no readable UTF8_STRING/STRING target; refusing paste",
+        ));
+    };
+    let (_, text_fmt, bytes) = read_selection_property(conn, atoms, win, read_target, MAX_CLIPBOARD_BACKUP_BYTES)?;
+    if text_fmt != 8 || bytes.len() > MAX_CLIPBOARD_BACKUP_BYTES {
+        return Err(refused(
+            RefusalCode::BackgroundUnavailable,
+            "existing X11 CLIPBOARD payload exceeds safe backup limits; use type_text",
+        ));
+    }
+    Ok(ClipboardBackup::Text(bytes))
+}
+
+struct MutHelperWindow<'a> {
+    conn: &'a mut XConn,
+    window: u64,
+}
+
+impl Drop for MutHelperWindow<'_> {
+    fn drop(&mut self) {
+        self.conn.destroy_helper_window_raw(self.window);
+    }
+}
+
+fn finish_clipboard_restore(
+    helper: &MutHelperWindow<'_>,
+    atoms: &ClipboardAtoms,
+    display: Option<&str>,
+    require_xvfb: bool,
+    backup: ClipboardBackup,
+    ownership_lost: bool,
+) -> Option<ClipboardRestoreHolder> {
+    if ownership_lost || helper.conn.selection_owner(atoms.clipboard) != helper.window {
+        return None;
+    }
+    match backup {
+        ClipboardBackup::Empty => {
+            if helper.conn.selection_owner(atoms.clipboard) == helper.window {
+                let _ = helper.conn.set_selection_owner(atoms.clipboard, 0);
+            }
+            None
+        }
+        ClipboardBackup::Text(bytes) => {
+            // Perform restore handoff WHILE `helper.window` is still alive and owns CLIPBOARD so
+            // there is no gap where CLIPBOARD becomes unowned before the restore holder claims it.
+            display.and_then(|d| ClipboardRestoreHolder::handoff(d, helper.window, require_xvfb, bytes))
+        }
+    }
+}
+
+/// Foreground-only X11 paste: fail-closed clipboard backup -> re-verify focus -> serve UTF-8
+/// `CLIPBOARD` -> re-verify focus right before `Ctrl+V` -> wait for selection transfer ->
+/// atomically hand off restored clipboard while `temp_win` is still alive.
+pub(super) fn paste_x11(
+    conn: &mut XConn,
+    display: Option<&str>,
+    require_xvfb: bool,
+    xid: u64,
+    pid: u32,
+    text: &str,
+    fence: &RevocationFence,
+) -> PasteOutcome {
+    let fail = |eff: ActionEffect| PasteOutcome { effect: eff, restore_holder: None };
+    if !conn.has_xtest() {
+        return fail(refused(RefusalCode::BackgroundUnavailable, "the X server does not offer the XTEST extension"));
+    }
+    if conn.window_pid(xid) != Some(pid) {
+        return fail(refused(RefusalCode::SurfaceIdentityUnproven, "X11 window is no longer owned by the leased PID"));
+    }
+    {
+        let target = XTarget { conn, xid, pid, fence, escape_gate: None };
+        if let Err(eff) = ensure_keyboard_focus(&target) {
+            return fail(eff);
+        }
+    }
+    let ctrl_code = conn.keycode(XK_CONTROL_L);
+    let Some((v_code, v_shift)) = keycode_for(conn, u64::from(b'v')) else {
+        return fail(refused(RefusalCode::BackgroundUnavailable, "keyboard has no 'v' keycode for Ctrl+V paste"));
+    };
+    if ctrl_code == 0 || v_shift {
+        return fail(refused(
+            RefusalCode::BackgroundUnavailable,
+            "keyboard lacks Control_L or unshifted 'v' for Ctrl+V paste",
+        ));
+    }
+    let atoms = ClipboardAtoms::intern(conn);
+    if atoms.clipboard == 0 || atoms.targets == 0 || atoms.utf8_string == 0 {
+        return fail(refused(RefusalCode::BackgroundUnavailable, "failed to intern X11 CLIPBOARD atoms"));
+    }
+    let Some(win) = conn.create_helper_window_raw() else {
+        return fail(refused(RefusalCode::BackgroundUnavailable, "failed to create X11 clipboard helper window"));
+    };
+    let helper = MutHelperWindow { conn, window: win };
+
+    // 1. Fail-closed backup of any existing clipboard contents before touching CLIPBOARD.
+    let backup = match backup_clipboard(helper.conn, &atoms, helper.window) {
+        Ok(b) => b,
+        Err(eff) => return fail(eff),
+    };
+
+    if let Err(eff) = fence.check() {
+        return fail(eff);
+    }
+    // Re-verify PID & focus after clipboard backup (which may have waited up to 600ms) before
+    // mutating CLIPBOARD ownership.
+    if helper.conn.window_pid(xid) != Some(pid) {
+        return fail(refused(RefusalCode::SurfaceIdentityUnproven, "X11 window is no longer owned by the leased PID"));
+    }
+    if !helper.conn.focus_within(xid) {
+        return fail(refused(
+            RefusalCode::CoveredTarget,
+            "keyboard focus left the target X11 window during clipboard backup",
+        ));
+    }
+
+    // 2. Claim CLIPBOARD ownership, then re-verify PID, focus, and fence right BEFORE Ctrl+V.
+    if !helper.conn.set_selection_owner(atoms.clipboard, helper.window)
+        || helper.conn.selection_owner(atoms.clipboard) != helper.window
+    {
+        return fail(refused(RefusalCode::BackgroundUnavailable, "failed to claim X11 CLIPBOARD ownership"));
+    }
+
+    let pre_paste_err = if let Err(eff) = fence.check() {
+        Some(eff)
+    } else if helper.conn.window_pid(xid) != Some(pid) {
+        Some(refused(RefusalCode::SurfaceIdentityUnproven, "X11 window is no longer owned by the leased PID"))
+    } else if !helper.conn.focus_within(xid) {
+        Some(refused(RefusalCode::CoveredTarget, "keyboard focus left the target X11 window before Ctrl+V paste"))
+    } else {
+        None
+    };
+    if let Some(eff) = pre_paste_err {
+        let restore_holder = finish_clipboard_restore(&helper, &atoms, display, require_xvfb, backup, false);
+        return PasteOutcome { effect: eff, restore_holder };
+    }
+
+    let paste_send = {
+        let target = XTarget { conn: helper.conn, xid, pid, fence, escape_gate: None };
+        let mut held = Held::new(target.conn);
+        post(&target, || held.key_down(ctrl_code)).and_then(|()| post(&target, || held.key_down(v_code))).map(|()| {
+            held.key_up(v_code);
+            drop(held);
+            target.conn.flush();
+        })
+    };
+    if let Err(eff) = paste_send {
+        let restore_holder = finish_clipboard_restore(&helper, &atoms, display, require_xvfb, backup, false);
+        return PasteOutcome { effect: eff, restore_holder };
+    }
+
+    // 3. Serve SelectionRequest events for our UTF-8 payload until transferred or deadline expires.
+    let payload = text.as_bytes();
+    let mut transferred = false;
+    let mut ownership_lost = false;
+    let mut deadline = Instant::now() + CLIPBOARD_SERVE_TIMEOUT;
+    while !helper.conn.is_dead() && !fence.is_revoked() {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        let Some(ev) = helper.conn.poll_selection_event(rem.min(Duration::from_millis(25))) else {
+            continue;
+        };
+        match ev {
+            SelectionEvent::Clear { window, selection } if window == helper.window && selection == atoms.clipboard => {
+                ownership_lost = true;
+                break;
+            }
+            SelectionEvent::Request { owner, requestor, selection, target, property, time }
+                if owner == helper.window && selection == atoms.clipboard =>
+            {
+                let req = SelectionReq { requestor, selection, target, property, time };
+                let sent = serve_text_request(helper.conn, &atoms, req, payload);
+                if sent && !transferred {
+                    transferred = true;
+                    let grace = Instant::now() + CLIPBOARD_POST_TRANSFER_GRACE;
+                    if grace < deadline {
+                        deadline = grace;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 4. Atomically hand off restored clipboard while `helper.window` is STILL alive (only if
+    //    ownership remained ours). `helper` drops afterwards, destroying `temp_win` cleanly.
+    let restore_holder = finish_clipboard_restore(&helper, &atoms, display, require_xvfb, backup, ownership_lost);
+
+    let effect = if fence.is_revoked() {
+        refused(RefusalCode::LeaseRevoked, "foreground lock was revoked during X11 paste")
+    } else if transferred {
+        ActionEffect::unverifiable(format!("X11 foreground paste delivered {} bytes via CLIPBOARD", text.len()))
+    } else {
+        ActionEffect::suspected_noop("target application did not request X11 CLIPBOARD data after Ctrl+V")
+    };
+    PasteOutcome { effect, restore_holder }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        default_click_action_priority, format_select_option_missing_value, format_select_option_not_found,
+        is_background_popup_trigger_role, is_context_menu_action, is_web_document_role,
+        scroll_action_names_for_direction, scroll_action_repeat_count,
+    };
+    use crate::protocol::ScrollDirection;
+
+    #[test]
+    fn select_option_error_messages_list_available_options_with_macos_parity() {
+        assert_eq!(
+            format_select_option_missing_value(7, &[]),
+            "select_option requires a non-empty option value"
+        );
+        let opts = vec!["Alpha".to_string(), "Beta".to_string(), "Gamma".to_string()];
+        assert_eq!(
+            format_select_option_missing_value(7, &opts),
+            "select_option requires an option value; available on element [7]: Alpha, Beta, Gamma"
+        );
+        assert_eq!(
+            format_select_option_not_found("Delta", 7, &opts),
+            "option \"Delta\" not found under AT-SPI2 element [7]; available: Alpha, Beta, Gamma"
+        );
+        assert_eq!(
+            format_select_option_not_found("Delta", 7, &[]),
+            "option \"Delta\" not found under AT-SPI2 element [7]"
+        );
+    }
+
+    #[test]
+    fn scroll_action_names_cover_all_four_directions() {
+        assert_eq!(scroll_action_names_for_direction(ScrollDirection::Down), &["scrollDown", "scrollForward"]);
+        assert_eq!(scroll_action_names_for_direction(ScrollDirection::Up), &["scrollUp", "scrollBackward"]);
+        assert_eq!(scroll_action_names_for_direction(ScrollDirection::Right), &["scrollRight"]);
+        assert_eq!(scroll_action_names_for_direction(ScrollDirection::Left), &["scrollLeft"]);
+    }
+
+    #[test]
+    fn scroll_action_repeat_count_is_bounded_and_handles_non_finite() {
+        assert_eq!(scroll_action_repeat_count(1.0), 1);
+        assert_eq!(scroll_action_repeat_count(3.0), 1);
+        assert_eq!(scroll_action_repeat_count(6.0), 2);
+        assert_eq!(scroll_action_repeat_count(100.0), 5);
+        assert_eq!(scroll_action_repeat_count(-9.0), 3);
+        assert_eq!(scroll_action_repeat_count(f64::NAN), 1);
+        assert_eq!(scroll_action_repeat_count(f64::INFINITY), 1);
+    }
+
+    #[test]
+    fn background_popup_trigger_and_click_action_priority_exclude_context_menus() {
+        assert!(is_background_popup_trigger_role("combo box"));
+        assert!(is_background_popup_trigger_role("Combo Box"));
+        assert!(!is_background_popup_trigger_role("push button"));
+        assert!(!is_background_popup_trigger_role("menu item"));
+
+        let prio = default_click_action_priority();
+        assert!(prio.contains(&"clickancestor"));
+        assert!(prio.contains(&"dodefault"));
+        assert!(prio.iter().all(|a| !is_context_menu_action(a)));
+        assert!(is_context_menu_action("showContextMenu"));
+        assert!(!is_context_menu_action("clickAncestor"));
+        assert!(is_web_document_role("document web"));
+        assert!(is_web_document_role("document frame"));
+        assert!(!is_web_document_role("frame"));
+    }
+}

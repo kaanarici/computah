@@ -1,0 +1,559 @@
+//! macOS explicit opt-in HID foreground lock (strict `source_pid == self_pid` filter, Escape abort
+//! from any non-self source keyed by `foreground_id` that trips the reservation's in-flight fences
+//! on the tap thread, a bounded Escape-only key-up drain, retained `CFRunLoopRef` for zero UAF,
+//! fail-closed tap/run-loop-source startup with a verified keyboard event mask) and target-scoped
+//! human-activity yield.
+
+#![allow(unsafe_code, reason = "isolated macOS Quartz HID event tap & cursor FFI")]
+
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::driver::{DriverError, RevocationFence};
+use crate::lease::now_epoch_ms;
+use crate::platform::foreground_lease::CrossAgentForegroundLease;
+use crate::platform::planner::should_yield_to_human;
+use crate::protocol::Rect;
+use crate::receipt::RefusalCode;
+
+use super::capture::{find_window_by_id, topmost_window_at_point};
+use super::cf_helpers::frontmost_application_pid;
+use super::ffi::{
+    CFMachPortCreateRunLoopSource, CFMachPortInvalidate, CFRelease, CFRunLoopAddSource, CFRunLoopGetCurrent,
+    CFRunLoopRemoveSource, CFRunLoopRunInMode, CFRunLoopStop, CGAssociateMouseAndMouseCursorPosition, CGEventCreate,
+    CGEventCreateKeyboardEvent, CGEventGetIntegerValueField, CGEventGetLocation, CGEventRef,
+    CGEventSetIntegerValueField, CGEventSourceButtonState, CGEventSourceCreate, CGEventSourceSecondsSinceLastEventType,
+    CGEventTapCreate, CGEventTapEnable, CGPoint, CGWarpMouseCursorPosition, CfRef, K_CG_ANY_INPUT_EVENT_TYPE,
+    COMPUTAH_SYNTHETIC_EVENT_MAGIC, K_CG_EVENT_KEY_DOWN, K_CG_EVENT_KEY_UP,
+    K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, K_CG_EVENT_SOURCE_STATE_HID_SYSTEM,
+    K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, K_CG_EVENT_SOURCE_USER_DATA, K_CG_EVENT_TARGET_UNIX_PROCESS_ID,
+    K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT,
+    K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT, K_CG_EVENT_TAP_OPTION_DEFAULT, K_CG_HEAD_INSERT_EVENT_TAP,
+    K_CG_HID_EVENT_TAP, K_CG_KEYBOARD_EVENT_KEYCODE, K_CG_MOUSE_BUTTON_LEFT, kCFRunLoopDefaultMode,
+};
+use super::tap_list::{new_tap_keeps_keyboard_events, tap_ids_before};
+
+const ESCAPE_KEYCODE: i64 = 0x35;
+/// Exact 24-type HID event mask covering mouse, keyboard, scroll, tablet, gesture, magnify, swipe, rotate, pressure.
+const FOREGROUND_HID_EVENTS_MASK: u64 = 0x0000_0005_efdc_1cfe;
+/// After Escape KEY_DOWN the tap stays up only to swallow the paired KEY_UP, for at most this long.
+const ESCAPE_DRAIN_WINDOW: Duration = Duration::from_millis(250);
+
+pub(super) type EscapeCallback = Arc<dyn Fn(String) + Send + Sync>;
+/// Latched `foreground_id` whose lock saw Escape.
+pub(super) type EscapeLatch = Arc<Mutex<Option<String>>>;
+
+/// In-flight fences of `act`s dispatched under one reservation; Escape trips them on the tap thread.
+#[derive(Default)]
+struct EscapeFences {
+    latched: bool,
+    armed: Vec<Weak<AtomicBool>>,
+}
+
+impl EscapeFences {
+    fn trip_all(&mut self) {
+        self.latched = true;
+        for flag in self.armed.drain(..).filter_map(|weak| weak.upgrade()) {
+            flag.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Process-wide timestamp (epoch ms) of the most recent synthetic CGEvent posted by this helper
+/// (including focus events, button-release drops, and keyboard posts) so `hid_interacted_since`
+/// never mistakes our own synthetic events for human activity (`UserActive`).
+static LAST_SELF_INPUT_EPOCH_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Record that this helper just posted a synthetic CGEvent.
+pub(super) fn record_self_input() {
+    LAST_SELF_INPUT_EPOCH_MS.store(now_epoch_ms(), Ordering::Release);
+}
+
+fn global_last_self_input_epoch_ms() -> Option<u64> {
+    let ts = LAST_SELF_INPUT_EPOCH_MS.load(Ordering::Acquire);
+    (ts > 0).then_some(ts)
+}
+
+/// Active HID foreground lock passing ONLY self-tagged events. Escape from any non-self source
+/// revokes immediately, then the tap drains just the paired Escape KEY_UP before tearing down.
+pub(super) struct ForegroundGuard {
+    saved_cursor: Arc<Mutex<Option<CGPoint>>>,
+    stop_flag: Arc<AtomicBool>,
+    run_loop: Arc<Mutex<Option<CfRef>>>,
+    fences: Arc<Mutex<EscapeFences>>,
+    last_non_self_hid_ms: Arc<AtomicU64>,
+    thread: Option<JoinHandle<()>>,
+    cross_agent: Option<CrossAgentForegroundLease>,
+}
+
+struct TapContext {
+    self_pid: i64,
+    foreground_id: String,
+    escaped: EscapeLatch,
+    fences: Arc<Mutex<EscapeFences>>,
+    stop_flag: Arc<AtomicBool>,
+    tap_port: AtomicUsize,
+    /// Milliseconds (since `drain_epoch`) at which Escape KEY_DOWN arrived; `0` = not draining.
+    escape_down_at_ms: AtomicU64,
+    escape_up_seen: AtomicBool,
+    /// Epoch ms of the most recent non-self HID event observed by this foreground tap (`0` = none).
+    last_non_self_hid_ms: Arc<AtomicU64>,
+    on_escape: Option<EscapeCallback>,
+}
+
+fn drain_epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+fn now_drain_ms() -> u64 {
+    u64::try_from(drain_epoch().elapsed().as_millis()).unwrap_or(u64::MAX).max(1)
+}
+
+impl TapContext {
+    fn draining(&self) -> bool {
+        let down_at = self.escape_down_at_ms.load(Ordering::Acquire);
+        down_at != 0
+            && !self.escape_up_seen.load(Ordering::Acquire)
+            && now_drain_ms().saturating_sub(down_at) < ESCAPE_DRAIN_WINDOW.as_millis() as u64
+    }
+}
+
+extern "C" fn foreground_hid_tap_cb(
+    _proxy: *mut c_void,
+    event_type: u32,
+    event: CGEventRef,
+    user_info: *mut c_void,
+) -> CGEventRef {
+    if user_info.is_null() {
+        return event;
+    }
+    // SAFETY: `user_info` points to heap-pinned `TapContext` alive until tap invalidation.
+    let ctx = unsafe { &*(user_info.cast::<TapContext>()) };
+
+    if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT {
+        if !ctx.stop_flag.load(Ordering::Acquire) || ctx.draining() {
+            let port = ctx.tap_port.load(Ordering::Acquire);
+            if port != 0 {
+                // SAFETY: `port` is this tap's live CFMachPortRef while not stopping.
+                unsafe { CGEventTapEnable(port as *mut c_void, 1) };
+            }
+        }
+        return event;
+    }
+
+    if event.is_null() {
+        return event;
+    }
+    // SAFETY: `event` is a non-null Quartz CGEventRef.
+    let (source_pid, user_data, target_pid) = unsafe {
+        (
+            CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_UNIX_PROCESS_ID),
+            CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA),
+            CGEventGetIntegerValueField(event, K_CG_EVENT_TARGET_UNIX_PROCESS_ID),
+        )
+    };
+    // Allow our own process's stamped events, and pass through targeted background events from
+    // sibling `computah` agents without mistaking them for human input or Escape.
+    if source_pid == ctx.self_pid || (user_data == COMPUTAH_SYNTHETIC_EVENT_MAGIC && target_pid != 0) {
+        return event;
+    }
+    ctx.last_non_self_hid_ms.store(now_epoch_ms(), Ordering::Release);
+    let is_escape = (event_type == K_CG_EVENT_KEY_DOWN || event_type == K_CG_EVENT_KEY_UP)
+        // SAFETY: `event` is a keyboard CGEventRef.
+        && unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) } == ESCAPE_KEYCODE;
+
+    // Escape already revoked control: only the paired Escape KEY_UP is still swallowed.
+    if ctx.escape_down_at_ms.load(Ordering::Acquire) != 0 {
+        if is_escape && event_type == K_CG_EVENT_KEY_UP && ctx.draining() {
+            ctx.escape_up_seen.store(true, Ordering::Release);
+            return ptr::null_mut();
+        }
+        return event;
+    }
+
+    // Escape from ANY non-self source (hardware, Screen Sharing, accessibility tools) aborts:
+    // trip this reservation's in-flight fences right here, then queue the lease cleanup.
+    if is_escape && event_type == K_CG_EVENT_KEY_DOWN {
+        if let Ok(mut fences) = ctx.fences.lock() {
+            fences.trip_all();
+        }
+        ctx.escape_down_at_ms.store(now_drain_ms(), Ordering::Release);
+        if let Ok(mut latch) = ctx.escaped.lock() {
+            *latch = Some(ctx.foreground_id.clone());
+        }
+        ctx.stop_flag.store(true, Ordering::Release);
+        if let Some(cb) = ctx.on_escape.clone() {
+            let fg_id = ctx.foreground_id.clone();
+            // Release the reservation off the tap thread so the tap never stalls.
+            drop(thread::Builder::new().name("computah-escape".to_string()).spawn(move || cb(fg_id)));
+        }
+        return ptr::null_mut();
+    }
+    ptr::null_mut()
+}
+
+/// Result of driving a synthetic `CGEvent` directly through `foreground_hid_tap_cb` in tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HidTapTestOutcome {
+    pub passed_through: bool,
+    pub escape_triggered: bool,
+    pub draining: bool,
+    pub stop_triggered: bool,
+    /// The in-flight fence armed under this reservation was tripped synchronously by the tap.
+    pub fence_tripped: bool,
+}
+
+/// Drive real CoreGraphics keyboard events directly through `foreground_hid_tap_cb` to verify
+/// Escape revocation (latched by `foreground_id`, fence tripped on the tap thread), the
+/// Escape-only key-up drain, and strict `source_pid == self_pid` filtering.
+#[must_use]
+pub fn test_hid_tap_sequence(self_pid: i64, events: &[(u32, u16, i64)]) -> Option<Vec<HidTapTestOutcome>> {
+    let fence = RevocationFence::for_foreground("fg-test");
+    let mut fences = EscapeFences::default();
+    fences.armed.push(fence.downgrade());
+    let ctx = Box::new(TapContext {
+        self_pid,
+        foreground_id: "fg-test".to_string(),
+        escaped: Arc::default(),
+        fences: Arc::new(Mutex::new(fences)),
+        stop_flag: Arc::new(AtomicBool::new(false)),
+        tap_port: AtomicUsize::new(0),
+        escape_down_at_ms: AtomicU64::new(0),
+        escape_up_seen: AtomicBool::new(false),
+        last_non_self_hid_ms: Arc::new(AtomicU64::new(0)),
+        on_escape: None,
+    });
+    let ctx_ptr: *mut TapContext = (&raw const *ctx).cast_mut();
+    // SAFETY: Allocates real Quartz keyboard CGEvents and invokes `foreground_hid_tap_cb` directly
+    // without posting them to the OS.
+    let src = CfRef::from_owned(unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM).cast_const() })?;
+    let mut results = Vec::with_capacity(events.len());
+    for &(event_type, keycode, source_pid) in events {
+        let is_down = u8::from(event_type == K_CG_EVENT_KEY_DOWN);
+        // SAFETY: `src` is a live CGEventSourceRef.
+        let ev =
+            CfRef::from_owned(unsafe { CGEventCreateKeyboardEvent(src.as_mut_ptr(), keycode, is_down).cast_const() })?;
+        // SAFETY: Stamps field 41 (`source_pid`) onto the freshly created event.
+        unsafe {
+            CGEventSetIntegerValueField(ev.as_mut_ptr(), K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, source_pid);
+        }
+        let ret = foreground_hid_tap_cb(ptr::null_mut(), event_type, ev.as_mut_ptr(), ctx_ptr.cast());
+        results.push(HidTapTestOutcome {
+            passed_through: !ret.is_null(),
+            escape_triggered: ctx.escaped.lock().ok().is_some_and(|g| g.as_deref() == Some("fg-test")),
+            draining: ctx.draining(),
+            stop_triggered: ctx.stop_flag.load(Ordering::Acquire),
+            fence_tripped: fence.is_revoked(),
+        });
+    }
+    drop(ctx);
+    Some(results)
+}
+
+impl ForegroundGuard {
+    pub(super) fn engage(
+        foreground_id: &str,
+        escaped: EscapeLatch,
+        on_escape: Option<EscapeCallback>,
+        cross_agent: CrossAgentForegroundLease,
+    ) -> Result<Self, DriverError> {
+        let saved_cursor = Arc::new(Mutex::new(current_cursor_location_point()));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let run_loop: Arc<Mutex<Option<CfRef>>> = Arc::new(Mutex::new(None));
+        let fences: Arc<Mutex<EscapeFences>> = Arc::default();
+        let last_non_self_hid_ms = Arc::new(AtomicU64::new(0));
+        let ready = Arc::new((Mutex::new(None::<Result<(), String>>), Condvar::new()));
+
+        let fences_clone = Arc::clone(&fences);
+        let non_self_hid_clone = Arc::clone(&last_non_self_hid_ms);
+        let foreground_id = foreground_id.to_string();
+        let stop_clone = Arc::clone(&stop_flag);
+        let rl_clone = Arc::clone(&run_loop);
+        let ready_clone = Arc::clone(&ready);
+        let cursor_clone = Arc::clone(&saved_cursor);
+        let self_pid = i64::from(std::process::id());
+        let signal = move |res: Result<(), String>| {
+            if let Ok(mut guard) = ready_clone.0.lock() {
+                *guard = Some(res);
+                ready_clone.1.notify_all();
+            }
+        };
+
+        let handle = thread::Builder::new()
+            .name("computah-hid-tap".to_string())
+            .spawn(move || {
+                let tap_ctx = Box::new(TapContext {
+                    self_pid,
+                    foreground_id,
+                    escaped,
+                    fences: fences_clone,
+                    stop_flag: Arc::clone(&stop_clone),
+                    tap_port: AtomicUsize::new(0),
+                    escape_down_at_ms: AtomicU64::new(0),
+                    escape_up_seen: AtomicBool::new(false),
+                    last_non_self_hid_ms: non_self_hid_clone,
+                    on_escape,
+                });
+                let ctx_ptr: *mut TapContext = (&raw const *tap_ctx).cast_mut();
+                let Some(taps_before) = tap_ids_before() else {
+                    signal(Err("CGGetEventTapList failed before creating HID event tap".to_string()));
+                    return;
+                };
+                // SAFETY: `ctx_ptr` stays pinned until after `CFMachPortInvalidate` below.
+                let tap = unsafe {
+                    CGEventTapCreate(
+                        K_CG_HID_EVENT_TAP,
+                        K_CG_HEAD_INSERT_EVENT_TAP,
+                        K_CG_EVENT_TAP_OPTION_DEFAULT,
+                        FOREGROUND_HID_EVENTS_MASK,
+                        foreground_hid_tap_cb,
+                        ctx_ptr.cast(),
+                    )
+                };
+                if tap.is_null() {
+                    signal(Err("failed to create HID event tap (grant Input Monitoring permission)".to_string()));
+                    return;
+                }
+                // Quartz strips keyboard bits it will not deliver: without them Escape cannot abort.
+                let keys_granted = new_tap_keeps_keyboard_events(&taps_before, K_CG_HID_EVENT_TAP);
+                let src = if keys_granted {
+                    // SAFETY: `tap` is a live owned CFMachPortRef.
+                    unsafe { CFMachPortCreateRunLoopSource(ptr::null(), tap, 0) }
+                } else {
+                    ptr::null_mut()
+                };
+                if src.is_null() {
+                    // SAFETY: Invalidates and releases the tap we own before reporting failure.
+                    unsafe {
+                        CFMachPortInvalidate(tap);
+                        CFRelease(tap.cast());
+                    }
+                    signal(Err(if keys_granted {
+                        "failed to create HID event tap run-loop source".to_string()
+                    } else {
+                        "HID event tap was granted without key down/up events; Escape could not abort (grant \
+                         Input Monitoring)"
+                            .to_string()
+                    }));
+                    return;
+                }
+                tap_ctx.tap_port.store(tap as usize, Ordering::Release);
+
+                // SAFETY: `tap`/`src` are live; the run loop is retained with `CfRef` before sharing
+                // across threads and released only after removal/invalidation.
+                unsafe {
+                    let rl = CFRunLoopGetCurrent();
+                    if let Some(retained_rl) = CfRef::retain_borrowed(rl.cast_const())
+                        && let Ok(mut guard) = rl_clone.lock()
+                    {
+                        *guard = Some(retained_rl);
+                    }
+                    CFRunLoopAddSource(rl, src, kCFRunLoopDefaultMode);
+                    CGEventTapEnable(tap, 1);
+                    signal(Ok(()));
+                    while !stop_clone.load(Ordering::Acquire) || tap_ctx.draining() {
+                        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, 0);
+                    }
+                    CGEventTapEnable(tap, 0);
+                    CFRunLoopRemoveSource(rl, src, kCFRunLoopDefaultMode);
+                    CFMachPortInvalidate(tap);
+                    if let Ok(mut guard) = rl_clone.lock() {
+                        *guard = None;
+                    }
+                    tap_ctx.tap_port.store(0, Ordering::Release);
+                    CFRelease(src.cast());
+                    CFRelease(tap.cast());
+                }
+                if tap_ctx.escape_down_at_ms.load(Ordering::Acquire) != 0 {
+                    restore_saved_cursor(&cursor_clone);
+                }
+                drop(tap_ctx);
+            })
+            .map_err(|err| DriverError::new(format!("failed to spawn HID tap thread: {err}")))?;
+
+        let (lock, cvar) = &*ready;
+        let startup = lock
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                cvar.wait_timeout_while(guard, Duration::from_secs(2), |res| res.is_none())
+                    .ok()
+                    .and_then(|(mut g, _)| g.take())
+            })
+            .unwrap_or_else(|| Err("HID tap startup timed out".to_string()));
+
+        if let Err(msg) = startup {
+            stop_flag.store(true, Ordering::Release);
+            drop(handle.join());
+            return Err(DriverError::refused(RefusalCode::PermissionDenied, msg));
+        }
+
+        Ok(Self {
+            saved_cursor,
+            stop_flag,
+            run_loop,
+            fences,
+            last_non_self_hid_ms,
+            thread: Some(handle),
+            cross_agent: Some(cross_agent),
+        })
+    }
+
+    #[must_use]
+    pub(super) fn last_non_self_hid_ms(&self) -> u64 {
+        self.last_non_self_hid_ms.load(Ordering::Acquire)
+    }
+
+    /// Arm `fence` so Escape on this lock trips it from the tap thread (at once if already latched).
+    pub(super) fn attach_fence(&self, fence: &RevocationFence) {
+        match self.fences.lock() {
+            Ok(mut fences) if !fences.latched => {
+                fences.armed.retain(|weak| weak.strong_count() > 0);
+                fences.armed.push(fence.downgrade());
+            }
+            _ => fence.revoke(),
+        }
+    }
+
+    pub(super) fn release(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        let retained_rl = self.run_loop.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(rl) = retained_rl {
+            // SAFETY: `rl` is a CFRetain-owned CFRunLoopRef; stopping it cannot UAF.
+            unsafe { CFRunLoopStop(rl.as_mut_ptr()) };
+        }
+        if let Some(handle) = self.thread.take()
+            && handle.thread().id() != thread::current().id()
+        {
+            drop(handle.join());
+        }
+        restore_saved_cursor(&self.saved_cursor);
+        self.cross_agent = None;
+    }
+}
+
+impl Drop for ForegroundGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn restore_saved_cursor(saved: &Mutex<Option<CGPoint>>) {
+    let pt = saved.lock().ok().and_then(|mut guard| guard.take());
+    if let Some(pt) = pt {
+        // SAFETY: Restores the user's pre-foreground cursor location and mouse association.
+        unsafe {
+            let _ = CGWarpMouseCursorPosition(pt);
+            let _ = CGAssociateMouseAndMouseCursorPosition(1);
+        }
+    }
+}
+
+/// Target-scoped human-activity yield check.
+///
+/// When `fg_non_self_hid_ms` is `Some(ts)` (an active `ForegroundGuard` HID tap is filtering
+/// `source_pid == self_pid`), yields ONLY when the tap actually saw a non-self HID event after
+/// `since_epoch_ms` — eliminating false `UserActive` from synthetic events or clock jitter.
+/// In background mode, yields only when human HID input targets the leased app/window.
+#[must_use]
+pub(super) fn human_interacted_with_target(
+    pid: u32,
+    window_id: u64,
+    since_epoch_ms: u64,
+    last_self_input: Option<Instant>,
+    fg_non_self_hid_ms: Option<u64>,
+) -> bool {
+    if let Some(non_self_ms) = fg_non_self_hid_ms {
+        return non_self_ms > since_epoch_ms;
+    }
+    let hid_active = hid_interacted_since(since_epoch_ms, last_self_input);
+    if !hid_active {
+        return false;
+    }
+    let front_pid = frontmost_application_pid();
+    let cursor = current_cursor_location_point().map(|p| (p.x, p.y));
+    let leased_bounds: Option<Rect> = find_window_by_id(pid, window_id).ok().flatten().map(|w| w.bounds);
+    let top_is_leased = cursor
+        .and_then(|(x, y)| topmost_window_at_point(x, y))
+        .is_some_and(|(top_pid, top_wid)| top_pid == pid && top_wid == window_id);
+
+    should_yield_to_human(false, pid, front_pid, leased_bounds, cursor, top_is_leased, hid_active)
+}
+
+fn classify_hid_activity(elapsed_secs: f64, idle_secs: f64, since_self_secs: Option<f64>, button_held: bool) -> bool {
+    if elapsed_secs <= 0.02 {
+        return false;
+    }
+    if button_held {
+        return true;
+    }
+    if !idle_secs.is_finite() || idle_secs < 0.0 || idle_secs >= elapsed_secs {
+        return false;
+    }
+    // If our own helper posted a synthetic CGEvent at `since_self` ago, and the OS session idle
+    // timer is at or older than `since_self` (within 200 ms VM/kernel delivery tolerance), the
+    // observed session activity came from our own synthetic post rather than a human.
+    if let Some(since_self) = since_self_secs
+        && since_self <= elapsed_secs + 0.25
+        && idle_secs + 0.20 >= since_self
+    {
+        return false;
+    }
+    true
+}
+
+fn hid_interacted_since(since_epoch_ms: u64, last_self_input: Option<Instant>) -> bool {
+    let now_ms = now_epoch_ms();
+    let elapsed_secs = now_ms.saturating_sub(since_epoch_ms) as f64 / 1000.0;
+    if elapsed_secs <= 0.02 {
+        return false;
+    }
+    // SAFETY: Pure read of Quartz combined session idle time since any HID input event.
+    let idle_secs = unsafe {
+        CGEventSourceSecondsSinceLastEventType(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, K_CG_ANY_INPUT_EVENT_TYPE)
+    };
+    let local_since_self = last_self_input.map(|t| t.elapsed().as_secs_f64());
+    let global_since_self =
+        global_last_self_input_epoch_ms().map(|ts| now_ms.saturating_sub(ts) as f64 / 1000.0);
+    let since_self = match (local_since_self, global_since_self) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    // SAFETY: Pure read of left mouse button state.
+    let button_held =
+        unsafe { CGEventSourceButtonState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, K_CG_MOUSE_BUTTON_LEFT) != 0 };
+    classify_hid_activity(elapsed_secs, idle_secs, since_self, button_held)
+}
+
+fn current_cursor_location_point() -> Option<CGPoint> {
+    // SAFETY: `CGEventCreate(NULL)` snapshots current cursor coordinates.
+    let ev = CfRef::from_owned(unsafe { CGEventCreate(ptr::null_mut()).cast_const() })?;
+    // SAFETY: `ev` is a live CGEventRef.
+    Some(unsafe { CGEventGetLocation(ev.as_mut_ptr()) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::classify_hid_activity;
+
+    #[test]
+    fn synthetic_event_jitter_does_not_trigger_false_user_active_but_real_human_input_does() {
+        // Synthetic post happened 0.12s ago; OS reports idle_secs=0.05s (70ms skew) -> NOT human!
+        assert!(!classify_hid_activity(0.50, 0.05, Some(0.12), false));
+        // Synthetic post happened 0.10s ago; OS reports idle_secs=0.19s (90ms skew) -> NOT human!
+        assert!(!classify_hid_activity(0.50, 0.19, Some(0.10), false));
+        // No synthetic post since observe, human acted 0.10s ago (elapsed 0.50s) -> human!
+        assert!(classify_hid_activity(0.50, 0.10, None, false));
+        // Synthetic post happened 0.45s ago, human acted 0.05s ago (400ms AFTER self) -> human!
+        assert!(classify_hid_activity(0.60, 0.05, Some(0.45), false));
+        // Held mouse button always reports active human input.
+        assert!(classify_hid_activity(0.50, 5.0, Some(0.10), true));
+        // No activity since observe.
+        assert!(!classify_hid_activity(0.50, 1.2, None, false));
+    }
+}
