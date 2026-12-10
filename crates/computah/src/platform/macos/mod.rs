@@ -789,19 +789,33 @@ impl SurfaceDriver for MacOsDriver {
             );
         }
         let _fence = FenceScope::install(ctx.fence);
-        let cursor_pt = ctx
-            .resolved_point
-            .or_else(|| ctx.resolved_element.and_then(|e| e.bounds).map(|b| (b.x + b.width * 0.5, b.y + b.height * 0.5)));
-        if let Some(pt) = cursor_pt {
-            let (kind, ripple) = match ctx.kind {
-                ActionKind::Click { .. } => ("click", true),
-                ActionKind::Drag { .. } => ("drag", true),
-                ActionKind::TypeText { .. } | ActionKind::SetValue { .. } | ActionKind::Paste { .. } => ("type", true),
-                ActionKind::Scroll { .. } => ("scroll", false),
-                ActionKind::Hover { .. } => ("hover", false),
-                _ => ("action", true),
-            };
-            self.cursor_overlay.emit_action(&ctx.lease.lease_id, kind, pt, ripple);
+        if self.cursor_overlay.is_enabled() {
+            let cursor_pt = ctx
+                .resolved_point
+                .or_else(|| ctx.resolved_element.and_then(|e| e.bounds).map(|b| (b.x + b.width * 0.5, b.y + b.height * 0.5)))
+                .or_else(|| {
+                    retained_el
+                        .as_ref()
+                        .and_then(|el| ax_filters::read_element_bounds(el.as_ptr()))
+                        .map(|b| (b.x + b.width * 0.5, b.y + b.height * 0.5))
+                })
+                .or_else(|| {
+                    let b = ctx.snapshot.window_bounds;
+                    (b.width > 0.0 && b.height > 0.0).then_some((b.x + b.width * 0.5, b.y + b.height * 0.5))
+                });
+            if let Some(pt) = cursor_pt {
+                let (kind, ripple) = match ctx.kind {
+                    ActionKind::Click { .. } => ("click", true),
+                    ActionKind::Drag { .. } => ("drag", true),
+                    ActionKind::TypeText { .. } | ActionKind::SetValue { .. } | ActionKind::Paste { .. } => {
+                        ("type", true)
+                    }
+                    ActionKind::Scroll { .. } => ("scroll", false),
+                    ActionKind::Hover { .. } => ("hover", false),
+                    _ => ("action", true),
+                };
+                self.cursor_overlay.emit_action(&ctx.lease.lease_id, kind, pt, ripple);
+            }
         }
         let effect = input::dispatch_action(
             ctx,

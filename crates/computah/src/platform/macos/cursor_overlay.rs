@@ -24,15 +24,15 @@ use serde::{Deserialize, Serialize};
 
 use super::ffi::{CGDisplayBounds, CGMainDisplayID, CGPoint, CGRect, CGSize, CfRef};
 use super::objc_rt::{
-    AutoreleasePool, class_addMethod, objc_allocateClassPair, objc_class, objc_getClass, objc_msgSend,
-    objc_registerClassPair, objc_sel,
+    AutoreleasePool, class_addMethod, ensure_appkit_loaded, objc_allocateClassPair, objc_class, objc_getClass,
+    objc_msgSend, objc_registerClassPair, objc_sel,
 };
 
-const WINDOW_SIZE_PT: f64 = 64.0;
-const HOTSPOT_X_PT: f64 = 18.0;
-const HOTSPOT_Y_PT: f64 = 18.0;
+const WINDOW_SIZE_PT: f64 = 96.0;
+const HOTSPOT_X_PT: f64 = 36.0;
+const HOTSPOT_Y_PT: f64 = 36.0;
 const IDLE_HIDE_SECS: f64 = 3.0;
-const RIPPLE_DURATION_SECS: f64 = 0.42;
+const RIPPLE_DURATION_SECS: f64 = 0.52;
 
 /// Distinct high-contrast per-agent cursor palette `(r, g, b)` in `0.0..=1.0`.
 const AGENT_PALETTE: [(f64, f64, f64); 8] = [
@@ -62,15 +62,53 @@ pub enum CursorEvent {
     },
 }
 
-/// Deterministic palette color for an agent/lease identifier.
-#[must_use]
-pub fn agent_color_rgb(agent_id: &str) -> (f64, f64, f64) {
+/// Pick the next distinct palette slot across concurrent `--cursor-overlay` processes on the same
+/// machine (persisted in a tiny temp-dir counter file under `flock`), falling back to deterministic
+/// hashing of `agent_id` if the counter file is unavailable. Guarantees the first 8 parallel agents
+/// running with `COMPUTAH_AGENT_CURSOR=1` receive 8 distinct high-contrast colors with zero collisions.
+fn allocate_palette_slot(agent_id: &str) -> usize {
+    use std::fs::OpenOptions;
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: `geteuid()` is a thread-safe POSIX syscall with no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    let path = std::env::temp_dir().join(format!("computah-cursor-slot-{euid}.dat"));
+    if let Ok(mut file) = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path) {
+        let fd = file.as_raw_fd();
+        // SAFETY: `fd` is a valid open file descriptor; LOCK_EX serializes the 1-byte counter update.
+        if unsafe { libc::flock(fd, libc::LOCK_EX) } == 0 {
+            let mut buf = [0u8; 1];
+            let slot = if file.read(&mut buf).unwrap_or(0) == 1 {
+                usize::from(buf[0]) % AGENT_PALETTE.len()
+            } else {
+                0
+            };
+            let next = ((slot + 1) % AGENT_PALETTE.len()) as u8;
+            drop(file.seek(SeekFrom::Start(0)));
+            drop(file.write_all(&[next]));
+            drop(file.flush());
+            // SAFETY: Releases the lock acquired above.
+            let _ = unsafe { libc::flock(fd, libc::LOCK_UN) };
+            return slot;
+        }
+    }
+    hash_palette_slot(agent_id)
+}
+
+fn hash_palette_slot(agent_id: &str) -> usize {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in agent_id.as_bytes() {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    AGENT_PALETTE[(hash as usize) % AGENT_PALETTE.len()]
+    (hash as usize) % AGENT_PALETTE.len()
+}
+
+/// Deterministic palette color for an agent/lease identifier.
+#[must_use]
+pub fn agent_color_rgb(agent_id: &str) -> (f64, f64, f64) {
+    AGENT_PALETTE[hash_palette_slot(agent_id)]
 }
 
 /// Convert a CoreGraphics global screen point `(cg_x, cg_y)` (top-left origin, negative-Y for
@@ -114,6 +152,11 @@ impl AgentCursorOverlay {
     #[must_use]
     pub(super) fn new(enabled: bool) -> Self {
         Self { enabled, proc: Mutex::new(None) }
+    }
+
+    #[must_use]
+    pub(super) fn is_enabled(&self) -> bool {
+        self.enabled
     }
 
     pub(super) fn emit_action(&self, agent: &str, action: &str, point: (f64, f64), ripple: bool) {
@@ -260,13 +303,14 @@ struct OverlayState {
 static OVERLAY_STATE: OnceLock<Arc<OverlayState>> = OnceLock::new();
 
 fn build_cursor_visual(agent: &str, cg_x: f64, cg_y: f64, main_h: f64) -> Option<CursorVisual> {
-    let (r, g, b) = agent_color_rgb(agent);
+    let (r, g, b) = AGENT_PALETTE[allocate_palette_slot(agent)];
     let (wx, wy) = cg_to_cocoa_window_origin(cg_x, cg_y, main_h, WINDOW_SIZE_PT, HOTSPOT_X_PT, HOTSPOT_Y_PT);
 
     // SAFETY: Runs exclusively on the macOS AppKit main thread after `NSApplication.sharedApplication`.
     unsafe {
         let cls_win = objc_class("NSWindow")?;
         let cls_color = objc_class("NSColor")?;
+        let cls_layer = objc_class("CALayer")?;
         let cls_shape = objc_class("CAShapeLayer")?;
 
         let sel_alloc = objc_sel("alloc")?;
@@ -280,6 +324,7 @@ fn build_cursor_visual(agent: &str, cg_x: f64, cg_y: f64, main_h: f64) -> Option
         let sel_set_behavior = objc_sel("setCollectionBehavior:")?;
         let sel_set_released = objc_sel("setReleasedWhenClosed:")?;
         let sel_content_view = objc_sel("contentView")?;
+        let sel_set_layer = objc_sel("setLayer:")?;
         let sel_set_wants_layer = objc_sel("setWantsLayer:")?;
         let sel_layer = objc_sel("layer")?;
         let sel_new = objc_sel("new")?;
@@ -290,6 +335,8 @@ fn build_cursor_visual(agent: &str, cg_x: f64, cg_y: f64, main_h: f64) -> Option
         let sel_set_bounds = objc_sel("setBounds:")?;
         let sel_set_position = objc_sel("setPosition:")?;
         let sel_set_opacity = objc_sel("setOpacity:")?;
+        let sel_set_shadow_opacity = objc_sel("setShadowOpacity:")?;
+        let sel_set_shadow_radius = objc_sel("setShadowRadius:")?;
         let sel_add_sublayer = objc_sel("addSublayer:")?;
         let sel_order_front = objc_sel("orderFrontRegardless")?;
 
@@ -330,6 +377,9 @@ fn build_cursor_visual(agent: &str, cg_x: f64, cg_y: f64, main_h: f64) -> Option
         send_usize(raw_win, sel_set_behavior, (1 << 0) | (1 << 4) | (1 << 6) | (1 << 8));
 
         let content_view = send_id(raw_win, sel_content_view);
+        let backing_raw = send_id(cls_layer, sel_new);
+        let _backing_guard = CfRef::from_owned(backing_raw)?;
+        send_id_arg(content_view, sel_set_layer, backing_raw);
         send_bool(content_view, sel_set_wants_layer, 1);
         let root_layer = send_id(content_view, sel_layer);
         if root_layer.is_null() {
@@ -342,17 +392,17 @@ fn build_cursor_visual(agent: &str, cg_x: f64, cg_y: f64, main_h: f64) -> Option
         let ripple_layer = CfRef::from_owned(ripple_raw)?;
         let ring_rect = CGRect {
             origin: CGPoint { x: 0.0, y: 0.0 },
-            size: CGSize { width: 28.0, height: 28.0 },
+            size: CGSize { width: 34.0, height: 34.0 },
         };
         let ring_path = CGPathCreateWithEllipseInRect(ring_rect, ptr::null());
-        let ring_fill = CGColorCreateGenericRGB(r, g, b, 0.24);
-        let ring_stroke = CGColorCreateGenericRGB(r, g, b, 0.92);
+        let ring_fill = CGColorCreateGenericRGB(r, g, b, 0.28);
+        let ring_stroke = CGColorCreateGenericRGB(r, g, b, 0.96);
         send_rect(ripple_raw, sel_set_bounds, ring_rect);
         send_pt(ripple_raw, sel_set_position, CGPoint { x: HOTSPOT_X_PT, y: tip_y });
         send_id_arg(ripple_raw, sel_set_path, ring_path);
         send_id_arg(ripple_raw, sel_set_fill, ring_fill);
         send_id_arg(ripple_raw, sel_set_stroke, ring_stroke);
-        send_f64(ripple_raw, sel_set_line_width, 2.2);
+        send_f64(ripple_raw, sel_set_line_width, 2.8);
         send_f32(ripple_raw, sel_set_opacity, 0.0);
         CGPathRelease(ring_path);
         CGColorRelease(ring_fill);
@@ -364,19 +414,21 @@ fn build_cursor_visual(agent: &str, cg_x: f64, cg_y: f64, main_h: f64) -> Option
         let _arrow_guard = CfRef::from_owned(arrow_raw)?;
         let path = CGPathCreateMutable();
         CGPathMoveToPoint(path, ptr::null(), HOTSPOT_X_PT, tip_y);
-        CGPathAddLineToPoint(path, ptr::null(), HOTSPOT_X_PT, tip_y - 21.0);
-        CGPathAddLineToPoint(path, ptr::null(), HOTSPOT_X_PT + 5.5, tip_y - 16.0);
-        CGPathAddLineToPoint(path, ptr::null(), HOTSPOT_X_PT + 10.5, tip_y - 24.0);
-        CGPathAddLineToPoint(path, ptr::null(), HOTSPOT_X_PT + 13.8, tip_y - 22.3);
-        CGPathAddLineToPoint(path, ptr::null(), HOTSPOT_X_PT + 8.8, tip_y - 14.3);
-        CGPathAddLineToPoint(path, ptr::null(), HOTSPOT_X_PT + 15.5, tip_y - 14.0);
+        CGPathAddLineToPoint(path, ptr::null(), HOTSPOT_X_PT, tip_y - 27.0);
+        CGPathAddLineToPoint(path, ptr::null(), HOTSPOT_X_PT + 7.0, tip_y - 20.5);
+        CGPathAddLineToPoint(path, ptr::null(), HOTSPOT_X_PT + 13.5, tip_y - 31.0);
+        CGPathAddLineToPoint(path, ptr::null(), HOTSPOT_X_PT + 17.8, tip_y - 28.8);
+        CGPathAddLineToPoint(path, ptr::null(), HOTSPOT_X_PT + 11.4, tip_y - 18.4);
+        CGPathAddLineToPoint(path, ptr::null(), HOTSPOT_X_PT + 20.0, tip_y - 18.0);
         CGPathCloseSubpath(path);
-        let arrow_fill = CGColorCreateGenericRGB(r, g, b, 0.96);
+        let arrow_fill = CGColorCreateGenericRGB(r, g, b, 0.98);
         let arrow_stroke = CGColorCreateGenericRGB(1.0, 1.0, 1.0, 0.98);
         send_id_arg(arrow_raw, sel_set_path, path);
         send_id_arg(arrow_raw, sel_set_fill, arrow_fill);
         send_id_arg(arrow_raw, sel_set_stroke, arrow_stroke);
-        send_f64(arrow_raw, sel_set_line_width, 1.75);
+        send_f64(arrow_raw, sel_set_line_width, 2.2);
+        send_f32(arrow_raw, sel_set_shadow_opacity, 0.45);
+        send_f64(arrow_raw, sel_set_shadow_radius, 3.0);
         CGPathRelease(path);
         CGColorRelease(arrow_fill);
         CGColorRelease(arrow_stroke);
@@ -560,6 +612,9 @@ fn tick_target_class() -> Option<*mut c_void> {
 /// Entrypoint for `computah --cursor-overlay`: runs a non-activating AppKit RunLoop rendering
 /// per-agent colored cursors streamed over stdin until stdin closes.
 pub fn run_overlay_process() {
+    if !ensure_appkit_loaded() {
+        return;
+    }
     let state = Arc::new(OverlayState {
         events: Mutex::new(VecDeque::new()),
         eof: AtomicBool::new(false),

@@ -466,8 +466,10 @@ pub(super) fn check_live_point_target(
     let mut res = verify_point_with_recovery(
         |deadline| {
             let outcome = check_live_point_target_once(pid, expected_window_id, pt, mode, deadline);
-            terminal_hit_cannot_complete =
-                matches!(outcome, Err(PointProbeError::Ax("hit-test", K_AX_ERROR_CANNOT_COMPLETE)));
+            terminal_hit_cannot_complete = matches!(
+                outcome,
+                Err(PointProbeError::Ax("hit-test", K_AX_ERROR_CANNOT_COMPLETE | K_AX_ERROR_NOT_IMPLEMENTED))
+            );
             outcome
         },
         check_fence,
@@ -480,8 +482,10 @@ pub(super) fn check_live_point_target(
         res = verify_point_with_recovery(
             |deadline| {
                 let outcome = check_live_point_target_once(pid, expected_window_id, pt, mode, deadline);
-                terminal_hit_cannot_complete =
-                    matches!(outcome, Err(PointProbeError::Ax("hit-test", K_AX_ERROR_CANNOT_COMPLETE)));
+                terminal_hit_cannot_complete = matches!(
+                    outcome,
+                    Err(PointProbeError::Ax("hit-test", K_AX_ERROR_CANNOT_COMPLETE | K_AX_ERROR_NOT_IMPLEMENTED))
+                );
                 outcome
             },
             check_fence,
@@ -761,7 +765,29 @@ fn labels_match_exact(candidate: &str, expected: &str) -> bool {
     if want.is_empty() {
         return false;
     }
-    normalize_rebind_label(candidate) == want
+    let got = normalize_rebind_label(candidate);
+    if got == want {
+        return true;
+    }
+    // Cached snapshot labels are truncated with a trailing `…` (`plain_label`); allow normalized
+    // prefix matching ONLY for long truncated labels (>= 16 chars before `…`) so short labels
+    // like "Save" vs "Don't Save" can never falsely match.
+    if let Some(prefix) = want.strip_suffix('…').map(str::trim)
+        && prefix.chars().count() >= 16
+    {
+        return got.starts_with(prefix);
+    }
+    false
+}
+
+#[must_use]
+fn rebind_search_query(expected_label: &str) -> &str {
+    let trimmed = expected_label.trim().trim_end_matches('…').trim();
+    if trimmed.chars().count() <= 64 {
+        return trimmed;
+    }
+    let end = trimmed.char_indices().nth(64).map_or(trimmed.len(), |(idx, _)| idx);
+    trimmed[..end].trim()
 }
 
 fn live_label_matches_exact(el: AXUIElementRef, expected_label: &str) -> bool {
@@ -998,7 +1024,12 @@ pub(super) fn rebind_stale_ax_element(
         if cur_role.as_deref() == Some("AXWebArea") {
             // Fast single-IPC Chromium/Electron search avoids burning the 300 ms rebind budget on
             // deep DOM wrapper groups when rebinding stale buttons/checkboxes on compact reads.
-            let hits = super::ax::web_area_search_predicate(cur.as_ptr(), 32, false, Some(expected_label));
+            let search_q = rebind_search_query(expected_label);
+            let hits = if search_q.is_empty() {
+                Vec::new()
+            } else {
+                super::ax::web_area_search_predicate(cur.as_ptr(), 32, false, Some(search_q))
+            };
             if !hits.is_empty() {
                 for hit in hits {
                     if let Ok(Some(parent)) = copy_ax_parent_strict(hit.as_ptr(), deadline)
@@ -1388,5 +1419,12 @@ mod tests {
         assert!(!labels_match_exact("Book", "OK"));
         assert!(!labels_match_exact("OK", "Book"));
         assert!(!labels_match_exact("", ""));
+        // Truncated long labels ending with `…` (>= 16 chars before `…`) match their full live label.
+        assert!(labels_match_exact(
+            "Ione Pell Oct 10, 4:08 PM NAR-773 bench amplifier repair invoice",
+            "Ione Pell Oct 10, 4:08 PM NAR-773 bench amplifier…"
+        ));
+        assert!(!labels_match_exact("Don't Save changes", "Save…"));
+        assert_eq!(rebind_search_query("Ione Pell Oct 10, 4:08 PM…"), "Ione Pell Oct 10, 4:08 PM");
     }
 }

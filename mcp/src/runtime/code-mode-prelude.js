@@ -219,17 +219,51 @@ const { computer } = (function (__tools) {
   }
 
   async function readStructured(args) {
+    let result;
     if (typeof __computerStructured === "function") {
       const out = await __computerStructured(args);
       const text = out && typeof out.text === "string" ? out.text : "";
       const details = out && out.details && typeof out.details === "object" ? out.details : null;
-      return details
+      result = details
         ? Object.assign({ text }, details, { nodes: Array.isArray(details.nodes) ? details.nodes : parseNodes(text) })
         : { text, nodes: parseNodes(text) };
+    } else {
+      const raw = await callTool("computer", args);
+      const text = typeof raw === "string" ? raw : String(raw);
+      result = { text, nodes: parseNodes(text) };
     }
-    const raw = await callTool("computer", args);
-    const text = typeof raw === "string" ? raw : String(raw);
-    return { text, nodes: parseNodes(text) };
+    if (result && typeof result === "object" && Array.isArray(result.nodes)) {
+      for (const n of result.nodes) {
+        if (n && typeof n === "object" && typeof n.label === "string") {
+          if (!Object.prototype.hasOwnProperty.call(n, "name")) {
+            Object.defineProperty(n, "name", {
+              get() {
+                return this.label;
+              },
+              enumerable: false,
+              configurable: true,
+            });
+          }
+          if (!Object.prototype.hasOwnProperty.call(n, "title")) {
+            Object.defineProperty(n, "title", {
+              get() {
+                return this.label;
+              },
+              enumerable: false,
+              configurable: true,
+            });
+          }
+        }
+      }
+      Object.defineProperty(result, Symbol.iterator, {
+        value() {
+          return this.nodes[Symbol.iterator]();
+        },
+        enumerable: false,
+        configurable: true,
+      });
+    }
+    return result;
   }
 
   function isBareRef(value) {
@@ -308,6 +342,11 @@ const { computer } = (function (__tools) {
     refOrKeyOrOpts = unwrapNodeTarget(refOrKeyOrOpts, "press");
     const appBase = appId ? { action: "press", app: appId } : { action: "press" };
     if (refOrKeyOrOpts && typeof refOrKeyOrOpts === "object") {
+      if (typeof keyOrOpts === "string" && refOrKeyOrOpts.key === undefined) {
+        const extra =
+          typeof refOrKeyOrOpts.windowId === "number" ? { windowId: refOrKeyOrOpts.windowId } : undefined;
+        return normalizeArgModifiers(mergeOpts(appBase, extra, maybeOpts, { key: keyOrOpts }));
+      }
       return normalizeArgModifiers(mergeOpts(appBase, refOrKeyOrOpts));
     }
     if (typeof refOrKeyOrOpts === "string") {

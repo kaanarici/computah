@@ -537,6 +537,17 @@ pub(super) fn post_key_chord(
         "key chords",
     ) {
         Ok(t) => t,
+        Err(eff)
+            if target_el.is_some()
+                && chord_allows_window_level_fallback(key, flags)
+                && matches!(eff.refusal_code(), Some(RefusalCode::CoveredTarget | RefusalCode::StaleElement)) =>
+        {
+            match acquire_keyboard_target(pid, window_id, win_bounds, mode, last_self_input, make_key, None, "key chords")
+            {
+                Ok(t) => t,
+                Err(fallback_eff) => return fallback_eff,
+            }
+        }
         Err(eff) => return eff,
     };
     if let Err(eff) = post_key_pair(pid, window_id, mode, keycode, flags, unicode_slice) {
@@ -546,6 +557,19 @@ pub(super) fn post_key_chord(
         *guard = Some(Instant::now());
     }
     ActionEffect::unverifiable(format!("key chord \"{normalized}\" delivered"))
+}
+
+/// Command/control/alt shortcuts and navigation/commit keys (`Return`, `Escape`, `Tab`, arrows)
+/// routinely target a window container (such as a spreadsheet `AXTable` or dialog) while live
+/// `AXFocusedUIElement` sits on an inner cell or sibling control in the same leased window.
+fn chord_allows_window_level_fallback(key: &str, flags: u64) -> bool {
+    let has_shortcut_mod =
+        (flags & (K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_ALTERNATE)) != 0;
+    has_shortcut_mod
+        || matches!(
+            key,
+            "return" | "escape" | "tab" | "up" | "down" | "left" | "right" | "pageup" | "pagedown" | "home" | "end"
+        )
 }
 
 /// Return the UTF-16 character to stamp onto a plain or Shift-only printable `press()` chord so
@@ -703,7 +727,10 @@ mod tests {
         CGEventRef, K_CG_EVENT_FLAG_MASK_ALTERNATE, K_CG_EVENT_FLAG_MASK_COMMAND, K_CG_EVENT_FLAG_MASK_CONTROL,
         K_CG_EVENT_FLAG_MASK_SHIFT,
     };
-    use super::{TextSegment, build_keyboard_event_pair, macos_ascii_key, macos_virtual_keycode, split_text_segments};
+    use super::{
+        TextSegment, build_keyboard_event_pair, chord_allows_window_level_fallback, macos_ascii_key,
+        macos_virtual_keycode, split_text_segments,
+    };
 
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
@@ -810,5 +837,18 @@ mod tests {
         assert_eq!(super::chord_unicode_unit("a", super::K_CG_EVENT_FLAG_MASK_CONTROL), None);
         assert_eq!(super::chord_unicode_unit("return", 0), None);
         assert_eq!(super::chord_unicode_unit("escape", 0), None);
+    }
+
+    #[test]
+    fn window_level_chord_fallback_allows_shortcuts_and_nav_keys_only() {
+        assert!(chord_allows_window_level_fallback("s", K_CG_EVENT_FLAG_MASK_COMMAND));
+        assert!(chord_allows_window_level_fallback("s", K_CG_EVENT_FLAG_MASK_CONTROL));
+        assert!(chord_allows_window_level_fallback("return", 0));
+        assert!(chord_allows_window_level_fallback("escape", 0));
+        assert!(chord_allows_window_level_fallback("tab", 0));
+        assert!(chord_allows_window_level_fallback("down", 0));
+        assert!(!chord_allows_window_level_fallback("a", 0));
+        assert!(!chord_allows_window_level_fallback("a", K_CG_EVENT_FLAG_MASK_SHIFT));
+        assert!(!chord_allows_window_level_fallback("backspace", 0));
     }
 }

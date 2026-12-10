@@ -306,7 +306,7 @@ export function planCall(ctx: PlanContext, p: Params) {
         message: 'windowId only applies to a read, screenshot, wait, foreground, or pinned action',
       });
     }
-    if (p.query !== undefined && p.action !== 'read') {
+    if (p.query !== undefined && p.action !== 'read' && p.action !== 'screenshot') {
       return yield* fail('invalid', { message: 'query is only available for read' });
     }
     if (p.whole !== undefined && p.action !== 'read') {

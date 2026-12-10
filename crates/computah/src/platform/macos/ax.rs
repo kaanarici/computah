@@ -1136,8 +1136,7 @@ impl AxWalker<'_> {
                     }
                     expanded
                 } else if !self.whole {
-                    let vis = web_area_search_predicate(el.as_ptr(), limit, true, None);
-                    if vis.is_empty() { web_area_search_predicate(el.as_ptr(), limit, false, None) } else { vis }
+                    select_web_area_nodes(el.as_ptr(), limit)
                 } else {
                     web_area_search_predicate(el.as_ptr(), limit, false, None)
                 }
@@ -1164,8 +1163,7 @@ impl AxWalker<'_> {
                     via_predicate = if let Some(q) = self.query {
                         web_area_search_predicate(el.as_ptr(), 250, false, Some(q))
                     } else if !self.whole {
-                        let vis = web_area_search_predicate(el.as_ptr(), limit, true, None);
-                        if vis.is_empty() { web_area_search_predicate(el.as_ptr(), limit, false, None) } else { vis }
+                        select_web_area_nodes(el.as_ptr(), limit)
                     } else {
                         web_area_search_predicate(el.as_ptr(), limit, false, None)
                     };
@@ -1289,6 +1287,26 @@ fn is_potentially_settable_role(role: &str) -> bool {
 #[must_use]
 pub(super) fn element_window_id(el: AXUIElementRef) -> Option<u64> {
     copy_ax_ui_element(el, "AXWindow").and_then(|win| ax_window_id(win.as_ptr())).or_else(|| ax_window_id(el))
+}
+
+/// Maximum full-document node count for which a normal (`whole=false`) web read returns the
+/// complete `AXWebArea` instead of clipping to `AXVisibleOnly` — keeps compact Electron/web apps
+/// (mail, chat, forms, settings) completely readable including buttons just below the fold while
+/// preserving viewport-first scrolling on huge multi-hundred-row tables.
+const COMPACT_WEB_AREA_NODE_LIMIT: usize = 400;
+
+fn select_web_area_nodes(web_area: AXUIElementRef, limit: i32) -> Vec<CfRef> {
+    let probe_limit = (COMPACT_WEB_AREA_NODE_LIMIT as i32 + 1).min(limit);
+    let all = web_area_search_predicate(web_area, probe_limit, false, None);
+    if !all.is_empty() && all.len() <= COMPACT_WEB_AREA_NODE_LIMIT {
+        return all;
+    }
+    let vis = web_area_search_predicate(web_area, limit, true, None);
+    if vis.is_empty() {
+        if all.is_empty() { web_area_search_predicate(web_area, limit, false, None) } else { all }
+    } else {
+        vis
+    }
 }
 
 /// Enumerate web-area descendants quickly via `AXUIElementsForSearchPredicate`, optionally
