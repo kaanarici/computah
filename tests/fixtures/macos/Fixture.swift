@@ -128,23 +128,29 @@ case "drag":
     stack([source, open, NSView(frame: NSRect(x: 0, y: 0, width: 10, height: 80)), target], in: w)
     w.orderFrontRegardless()
     keep = [w]
+    // The cover window is centred on the drop target's screen rect, whatever the display layout.
+    w.contentView?.layoutSubtreeIfNeeded()
+    let r = w.convertToScreen(target.convert(target.bounds, to: nil)).insetBy(dx: -40, dy: -30)
     let cover = Bundle.main.bundleURL.deletingLastPathComponent()
         .appendingPathComponent("ComputahCover.app/Contents/MacOS/ComputahCover")
     let p = Process()
     p.executableURL = cover
-    p.arguments = ["cover"]
+    p.arguments = ["cover", "\(r.origin.x)", "\(r.origin.y)", "\(r.width)", "\(r.height)"]
     let pipe = Pipe()
     p.standardOutput = pipe
     try! p.run()
     _ = pipe.fileHandleForReading.availableData // wait for the cover's READY
     print("READY"); fflush(stdout)
 case "cover":
-    // Covers the lower half of the Fixture Drag window, where the drop target sits.
+    // Sits over the Fixture Drag drop target; its rect comes from the drag fixture's arguments.
+    let a = CommandLine.arguments.dropFirst(2).compactMap { Double($0) }
+    let rect = a.count == 4 ? NSRect(x: a[0], y: a[1], width: a[2], height: a[3]) : NSRect(x: 180, y: 260, width: 460, height: 160)
     let target = DropTarget(frame: NSRect(x: 0, y: 0, width: 300, height: 60))
     target.prefix = "Cover drops"
     target.isEditable = false
     target.stringValue = "Cover drops: 0"
-    let w = window("Fixture Cover", NSRect(x: 180, y: 260, width: 460, height: 160))
+    let w = window("Fixture Cover", .zero)
+    w.setFrame(rect, display: true)
     stack([target], in: w)
     w.orderFrontRegardless()
     keep = [w]
