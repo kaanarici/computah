@@ -89,9 +89,54 @@ function stripAppSuffix(raw: string): string {
   return raw.replace(/#\d+$/, '').replace(/\.(?:app|exe)$/i, '');
 }
 
+function stripWindowTitleDisambiguator(raw: string): string {
+  const idx = raw.indexOf(' — ');
+  return idx > 0 ? raw.slice(0, idx).trim() : raw;
+}
+
+const GENERIC_RUNTIME_STEMS = new Set(['electron', 'python', 'python2', 'python3', 'java', 'javaw', 'node']);
+
+function isGenericRuntimeAppId(idStem: string, idTail: string | undefined): boolean {
+  return GENERIC_RUNTIME_STEMS.has(idStem) || (idTail !== undefined && GENERIC_RUNTIME_STEMS.has(idTail));
+}
+
 function bundleTail(id: string): string | undefined {
   const dot = id.lastIndexOf('.');
   return dot > 0 && dot < id.length - 1 ? id.slice(dot + 1) : undefined;
+}
+
+function matchesAppList(
+  app: Pick<AppInfo, 'id' | 'name'>,
+  list: readonly string[],
+  mode: 'allow' | 'deny',
+): boolean {
+  const idNorm = normalizeAppId(app.id);
+  const nameNorm = normalizeAppId(app.name);
+  const idBase = idNorm.replace(/#\d+$/, '');
+  const idStem = stripAppSuffix(idBase);
+  const idTail = bundleTail(idStem);
+  const nameStem = stripAppSuffix(nameNorm);
+  const nameBase = stripAppSuffix(stripWindowTitleDisambiguator(nameNorm));
+  const genericRuntime = isGenericRuntimeAppId(idStem, idTail);
+
+  for (const entry of list) {
+    const want = normalizeAppId(entry);
+    if (!want) continue;
+    const wantBase = want.replace(/#\d+$/, '');
+    const wantStem = stripAppSuffix(wantBase);
+    if (want === idNorm || wantBase === idBase || wantStem === idStem) return true;
+    if (!want.includes('.') && wantStem.length >= 2 && idTail !== undefined && idTail === wantStem) return true;
+    // On `--deny-app`, match both full name and disambiguator-stripped base name so
+    // `--deny-app Calculator` still blocks `"Calculator — Basic"` / `com.apple.calculator#123`.
+    if (mode === 'deny') {
+      if (want === nameNorm || wantStem === nameStem || wantStem === nameBase) return true;
+    } else if (!genericRuntime) {
+      // On `--app` allowlists, never let an untrusted window title on a generic runtime host
+      // (Python/Electron/Java/Node) spoof an allowed app's display name.
+      if (want === nameNorm || wantStem === nameStem) return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -105,29 +150,15 @@ export function matchesAllowedApp(
 ): boolean {
   if (allowedApps === undefined) return true;
   if (allowedApps.length === 0) return false;
-  const idNorm = normalizeAppId(app.id);
-  const nameNorm = normalizeAppId(app.name);
-  const idStem = stripAppSuffix(idNorm);
-  const nameStem = stripAppSuffix(nameNorm);
-  const idTail = bundleTail(idNorm);
-
-  for (const entry of allowedApps) {
-    const want = normalizeAppId(entry);
-    if (!want) continue;
-    const wantStem = stripAppSuffix(want);
-    if (want === idNorm || want === nameNorm) return true;
-    if (wantStem === idStem || wantStem === nameStem) return true;
-    if (!want.includes('.') && wantStem.length >= 2 && idTail !== undefined && idTail === wantStem) return true;
-  }
-  return false;
+  return matchesAppList(app, allowedApps, 'allow');
 }
 
-function isAppPermitted(
+export function isAppPermitted(
   app: Pick<AppInfo, 'id' | 'name'>,
   allowedApps: readonly string[] | undefined,
   deniedApps: readonly string[] | undefined,
 ): boolean {
-  if (deniedApps && deniedApps.length > 0 && matchesAllowedApp(app, deniedApps)) return false;
+  if (deniedApps && deniedApps.length > 0 && matchesAppList(app, deniedApps, 'deny')) return false;
   return matchesAllowedApp(app, allowedApps);
 }
 

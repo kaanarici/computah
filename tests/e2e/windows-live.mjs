@@ -74,7 +74,11 @@ try {
   const fgb2 = await b.call('foreground', { lease_id: lb.result.lease_id, reason: 'win-b-takeover', duration_ms: 2000 });
   assert.equal(fgb2.ok, true, JSON.stringify(fgb2));
 
-  await b.call('release_foreground', { foreground_id: fgb2.result.foreground_id });
+  const endFg = await b.call('end_foreground', {
+    lease_id: lb.result.lease_id,
+    foreground_id: fgb2.result.foreground_id,
+  });
+  assert.equal(endFg.ok, true, JSON.stringify(endFg));
   await b.call('shutdown');
   console.log(`Windows live E2E PASS (displays=${displays.result.length}, LockFileEx crash takeover OK)`);
 } finally {

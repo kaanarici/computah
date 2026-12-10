@@ -7,9 +7,9 @@ use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Accessibility::{IUIAutomation, IUIAutomationElement};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetCursorPos, GetSystemMetrics, IsIconic, IsWindowVisible, PostMessageW, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WHEEL_DELTA, WM_CANCELMODE, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WindowFromPoint,
+    GetClientRect, GetCursorPos, GetLastActivePopup, GetSystemMetrics, IsIconic, IsWindowVisible, PostMessageW,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WHEEL_DELTA, WM_CANCELMODE,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WindowFromPoint,
 };
 
 use crate::driver::ActionContext;
@@ -124,11 +124,29 @@ impl Session<'_, '_> {
             return Err(ActionEffect::refused(RefusalCode::WindowMoved, "target HWND moved after observe"));
         }
         // SAFETY: Uses verified HWND in read-only Win32 queries.
-        if unsafe {
-            IsIconic(self.hwnd).as_bool()
-                || !IsWindowVisible(self.hwnd).as_bool()
-                || !IsWindowEnabled(self.hwnd).as_bool()
-        } {
+        if unsafe { IsIconic(self.hwnd).as_bool() || !IsWindowVisible(self.hwnd).as_bool() } {
+            return Err(covered());
+        }
+        // SAFETY: `self.hwnd` is verified; if disabled by an owned modal dialog, name the modal's windowId.
+        if !unsafe { IsWindowEnabled(self.hwnd).as_bool() } {
+            // SAFETY: `GetLastActivePopup` is a read-only HWND query on the verified window.
+            let popup = unsafe { GetLastActivePopup(self.hwnd) };
+            if !popup.0.is_null()
+                && popup != self.hwnd
+                && window::owned_by(popup, self.ctx.lease.app.pid)
+                // SAFETY: `popup` belongs to the leased PID.
+                && unsafe { IsWindowVisible(popup).as_bool() }
+            {
+                let modal_id = popup.0 as usize as u64;
+                let modal_title = window::title(popup);
+                return Err(ActionEffect::refused(
+                    RefusalCode::CoveredTarget,
+                    format!(
+                        "window is disabled by same-app modal dialog {modal_id} (\"{modal_title}\"); call \
+                         read({{ windowId: {modal_id} }}) to inspect or dismiss it"
+                    ),
+                ));
+            }
             return Err(covered());
         }
         self.ctx.fence.check()

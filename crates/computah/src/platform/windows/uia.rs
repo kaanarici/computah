@@ -646,7 +646,6 @@ pub(super) enum UiaOp<'a> {
     Check(bool),
     Expand(bool),
     SetValue(&'a str),
-    BackgroundTypeValue(&'a str),
     SelectOption(&'a str),
     SelectText {
         text: &'a str,
@@ -1071,12 +1070,6 @@ pub(super) fn dispatch(
                     }))
                 }
                 UiaOp::SetValue(value) => set_value_with_readback(root, el, element_id, value, mode, fence),
-                UiaOp::BackgroundTypeValue(text) => {
-                    if text.is_empty() {
-                        return Ok(ActionEffect::suspected_noop("empty text payload"));
-                    }
-                    set_value_with_readback(root, el, element_id, text, mode, fence)
-                }
                 UiaOp::SelectOption(value) => select_option_dispatch(root, el, element_id, value, mode, fence),
                 UiaOp::SelectText { text, prefix, suffix, mode: sel_mode } => {
                     if text.is_empty() {

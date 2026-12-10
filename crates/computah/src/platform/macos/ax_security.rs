@@ -40,7 +40,7 @@ use super::ffi::{
 const HIT_PARENT_TIMEOUT_SECS: f32 = 0.35;
 const MAX_HIT_PARENT_HOPS: usize = 24;
 const MAX_REBIND_PARENT_HOPS: usize = 12;
-const MAX_REBIND_WINDOW_NODES: usize = 600;
+const MAX_REBIND_WINDOW_NODES: usize = 1200;
 const MAX_FALLBACK_SCAN_NODES: usize = 256;
 
 fn build_static_attr_array(names: &[&str]) -> Option<CfRef> {
@@ -691,46 +691,63 @@ fn roles_match_ax(live_role: &str, expected_role: &str) -> bool {
     !live_role.trim().is_empty() && norm(live_role) == norm(expected_role)
 }
 
-fn live_label_matches_expected(el: AXUIElementRef, expected_label: &str) -> bool {
-    let want = expected_label.trim();
-    if want.is_empty() {
-        return true;
-    }
-    let want_lower = want.to_ascii_lowercase();
-    let want_prefix: String = want_lower.chars().take(24).collect();
-    for attr in ["AXTitle", "AXDescription", "AXHelp", "AXPlaceholderValue", "AXValue"] {
-        if let Ok(Some(raw)) = copy_ax_raw(el, attr)
-            && let Some(val) = cf_string_to_rust(raw.as_ptr())
-        {
-            let got = val.trim().to_ascii_lowercase();
-            if !got.is_empty()
-                && (got == want_lower
-                    || got.contains(&want_lower)
-                    || want_lower.contains(&got)
-                    || (want_prefix.len() >= 8 && got.contains(&want_prefix)))
-            {
-                return true;
-            }
-        }
-    }
-    false
+fn normalize_rebind_label(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
 }
 
-fn live_label_matches_exact(el: AXUIElementRef, expected_label: &str) -> bool {
-    let want = expected_label.trim();
+#[must_use]
+fn labels_match_exact(candidate: &str, expected: &str) -> bool {
+    let want = normalize_rebind_label(expected);
     if want.is_empty() {
         return false;
     }
-    let want_lower = want.to_ascii_lowercase();
+    normalize_rebind_label(candidate) == want
+}
+
+fn live_label_matches_exact(el: AXUIElementRef, expected_label: &str) -> bool {
+    if normalize_rebind_label(expected_label).is_empty() {
+        return false;
+    }
     for attr in ["AXTitle", "AXDescription", "AXHelp", "AXPlaceholderValue", "AXValue"] {
         if let Ok(Some(raw)) = copy_ax_raw(el, attr)
             && let Some(val) = cf_string_to_rust(raw.as_ptr())
-            && val.trim().to_ascii_lowercase() == want_lower
+            && labels_match_exact(&val, expected_label)
         {
             return true;
         }
     }
-    false
+    // Chromium/Electron web buttons often expose their visible text via a direct `AXStaticText`
+    // child while leaving `AXTitle`/`AXDescription` blank on the `AXButton` itself. Check direct
+    // child text strictly for exact normalized equality (never substring matching).
+    let mut parts = Vec::new();
+    for child in copy_ax_element_array_paged(el, "AXChildren", 8) {
+        if let Ok(Some(raw_role)) = copy_ax_raw(child.as_ptr(), "AXRole")
+            && cf_string_to_rust(raw_role.as_ptr()).as_deref() == Some("AXStaticText")
+        {
+            for attr in ["AXValue", "AXTitle", "AXDescription"] {
+                if let Ok(Some(raw)) = copy_ax_raw(child.as_ptr(), attr)
+                    && let Some(val) = cf_string_to_rust(raw.as_ptr())
+                {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        if labels_match_exact(trimmed, expected_label) {
+                            return true;
+                        }
+                        parts.push(trimmed.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    !parts.is_empty() && labels_match_exact(&parts.join(" "), expected_label)
+}
+
+fn live_label_matches_tier1(el: AXUIElementRef, expected_label: &str) -> bool {
+    if expected_label.trim().is_empty() {
+        return true;
+    }
+    live_label_matches_exact(el, expected_label)
 }
 
 /// Verify that a rebound candidate's live screen geometry is consistent with the snapshot's known
@@ -850,8 +867,8 @@ pub(super) fn rebind_stale_ax_element(
                 };
                 if element_window_id(cur.as_ptr()) == Some(expected_window_id)
                     && roles_match_ax(&live_role, expected_role)
-                    && (live_label_matches_expected(cur.as_ptr(), expected_label)
-                        || (hop > 0 && live_label_matches_expected(hit_el.as_ptr(), expected_label)))
+                    && (live_label_matches_tier1(cur.as_ptr(), expected_label)
+                        || (hop > 0 && live_label_matches_tier1(hit_el.as_ptr(), expected_label)))
                     && rebind_bounds_match(expected_bounds, effective_pt, read_element_bounds(cur.as_ptr()))
                     && verify_rebind_ancestors(&cur, pid, mode, deadline)?
                 {
@@ -887,7 +904,6 @@ pub(super) fn rebind_stale_ax_element(
     let mut visited_count = 0usize;
     let mut complete = true;
     let mut exact_matches: Vec<(CfRef, String)> = Vec::new();
-    let mut fuzzy_matches: Vec<(CfRef, String)> = Vec::new();
 
     while let Some(cur) = queue.pop_front() {
         check_fence()?;
@@ -901,27 +917,20 @@ pub(super) fn rebind_stale_ax_element(
         }
         if let Some(role) = copy_ax_raw(cur.as_ptr(), "AXRole").ok().flatten().and_then(|v| cf_string_to_rust(v.as_ptr()))
             && roles_match_ax(&role, expected_role)
+            && live_label_matches_exact(cur.as_ptr(), expected_label)
         {
-            let is_exact = live_label_matches_exact(cur.as_ptr(), expected_label);
-            let is_fuzzy = !is_exact && effective_pt.is_some() && live_label_matches_expected(cur.as_ptr(), expected_label);
-            if is_exact || is_fuzzy {
-                let live_role = match check_live_element_probe(cur.as_ptr(), mode) {
-                    Ok(r) => r,
-                    Err(PointProbeError::Refusal(sec_eff)) => return Err(sec_eff),
-                    Err(PointProbeError::Ax(..)) => continue,
-                };
-                if element_window_id(cur.as_ptr()) == Some(expected_window_id)
-                    && rebind_bounds_match(expected_bounds, effective_pt, read_element_bounds(cur.as_ptr()))
-                    && verify_rebind_ancestors(&cur, pid, mode, deadline)?
-                {
-                    if is_exact {
-                        exact_matches.push((cur.clone(), live_role));
-                        if exact_matches.len() > 1 {
-                            return Ok(None);
-                        }
-                    } else {
-                        fuzzy_matches.push((cur.clone(), live_role));
-                    }
+            let live_role = match check_live_element_probe(cur.as_ptr(), mode) {
+                Ok(r) => r,
+                Err(PointProbeError::Refusal(sec_eff)) => return Err(sec_eff),
+                Err(PointProbeError::Ax(..)) => continue,
+            };
+            if element_window_id(cur.as_ptr()) == Some(expected_window_id)
+                && rebind_bounds_match(expected_bounds, effective_pt, read_element_bounds(cur.as_ptr()))
+                && verify_rebind_ancestors(&cur, pid, mode, deadline)?
+            {
+                exact_matches.push((cur.clone(), live_role));
+                if exact_matches.len() > 1 {
+                    return Ok(None);
                 }
             }
         }
@@ -938,9 +947,6 @@ pub(super) fn rebind_stale_ax_element(
     }
     if exact_matches.len() == 1 {
         return Ok(exact_matches.pop());
-    }
-    if exact_matches.is_empty() && effective_pt.is_some() && fuzzy_matches.len() == 1 {
-        return Ok(fuzzy_matches.pop());
     }
     Ok(None)
 }
@@ -1289,5 +1295,19 @@ mod tests {
         assert!(!rebind_bounds_match(Some(exp), Some((160.0, 215.0)), None));
         // Point-less rebind (fast `whole=false` observe) defers to unique window-wide match.
         assert!(rebind_bounds_match(None, None, Some(distant)));
+    }
+
+    #[test]
+    fn rebind_label_matching_is_exact_and_never_confuses_opposites() {
+        assert!(labels_match_exact("Save", "Save"));
+        assert!(labels_match_exact("  Save  ", "save"));
+        assert!(labels_match_exact("Open   read-only\tattachment", "open read-only attachment"));
+        assert!(!labels_match_exact("Don't Save", "Save"));
+        assert!(!labels_match_exact("Save", "Don't Save"));
+        assert!(!labels_match_exact("Don't Allow", "Allow"));
+        assert!(!labels_match_exact("Allow", "Don't Allow"));
+        assert!(!labels_match_exact("Book", "OK"));
+        assert!(!labels_match_exact("OK", "Book"));
+        assert!(!labels_match_exact("", ""));
     }
 }

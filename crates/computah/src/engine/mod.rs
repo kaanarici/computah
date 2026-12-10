@@ -251,7 +251,10 @@ impl ComputerEngine {
         } else if let Some(app_id) = &req.app_id {
             let allowed: Vec<AppInfo> =
                 all_apps.iter().filter(|a| blocked_app_info_reason(a).is_none()).cloned().collect();
-            resolve_app(&allowed, Some(app_id), None).ok().map(|a| a.pid)
+            let Ok(app) = resolve_app(&allowed, Some(app_id), None) else {
+                return Ok(Vec::new());
+            };
+            Some(app.pid)
         } else {
             None
         };

@@ -761,26 +761,10 @@ impl SurfaceDriver for WindowsDriver {
                     ));
                 }
                 ActionKind::TypeText { .. } => {
-                    let cached = ctx.resolved_element.and_then(|summary| {
-                        self.element_metas.lock().ok().and_then(|metas| {
-                            metas
-                                .get(&ctx.snapshot.snapshot_id)
-                                .and_then(|snap| snap.elements.get(&summary.element_id))
-                                .cloned()
-                        })
-                    });
-                    let has_target = ctx.resolved_element.is_some();
-                    let is_password = ctx.resolved_element.is_some_and(|e| e.secure)
-                        || cached.as_ref().is_some_and(|c| c.is_password);
-                    let supports_value = cached.as_ref().is_some_and(|c| c.supports_value);
-                    if let Err(code) = logic::background_type_text_eligibility(has_target, is_password, supports_value)
-                    {
-                        let msg = match code {
-                            RefusalCode::PasswordField => "refusing background type_text on a password control",
-                            _ => "target exposes no writable UIA ValuePattern for background type_text; request foreground mode",
-                        };
-                        return Err(DriverError::refused(code, msg));
-                    }
+                    return Err(DriverError::refused(
+                        RefusalCode::BackgroundUnavailable,
+                        "Windows type_text is foreground-only; use set_value for full-field replacement",
+                    ));
                 }
                 ActionKind::PressKey { .. }
                 | ActionKind::Drag { .. }
@@ -1039,28 +1023,6 @@ impl WindowsDriver {
                 );
             }
             ActionKind::SetValue { target, value } => return dispatch(UiaOp::SetValue(value), target.element_id),
-            ActionKind::TypeText { text, .. } if ctx.delivery_mode == DeliveryMode::Background => {
-                let is_password = ctx.resolved_element.is_some_and(|e| e.secure)
-                    || primary.as_ref().is_some_and(|p| p.is_password);
-                let supports_value = primary.as_ref().is_some_and(|p| p.supports_value);
-                if let Err(code) = logic::background_type_text_eligibility(
-                    ctx.resolved_element.is_some(),
-                    is_password,
-                    supports_value,
-                ) {
-                    return Err(ActionEffect::refused(
-                        code,
-                        "target exposes no writable non-password UIA ValuePattern for background type_text",
-                    ));
-                }
-                let Some(target) = ctx.resolved_element else {
-                    return Err(ActionEffect::refused(
-                        RefusalCode::BackgroundUnavailable,
-                        "background type_text requires a pinned target control",
-                    ));
-                };
-                return dispatch(UiaOp::BackgroundTypeValue(text), target.element_id);
-            }
             ActionKind::SelectOption { target, value } => {
                 if primary.as_ref().is_some_and(|p| p.supports_value || p.supports_expand || p.is_combo_box()) {
                     return dispatch(UiaOp::SelectOption(value), target.element_id);

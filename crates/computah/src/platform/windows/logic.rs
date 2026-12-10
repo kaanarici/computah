@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::policy::{is_sensitive_field_label, plain_label};
 use crate::protocol::{AppInfo, ObserveSurface, Rect, WindowInfo};
-use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode};
+use crate::receipt::{ActionEffect, ReadbackEvidence};
 
 /// Generic runtime host executables whose processes host arbitrary distinct desktop applications.
 /// Each PID gets a unique `<exe>#<pid>` `app_id` and a window-title-derived display `name`.
@@ -737,28 +737,7 @@ fn values_match_with_newlines(actual: &str, expected: &str) -> bool {
     actual == expected || actual.replace("\r\n", "\n") == expected.replace("\r\n", "\n")
 }
 
-/// Evaluate pre-dispatch eligibility for focus-silent `TypeText` in `DeliveryMode::Background`.
-/// Allows only pinned non-password targets that expose a writable `ValuePattern`; fails closed
-/// with `PasswordField` or `BackgroundUnavailable` otherwise.
-pub(crate) fn background_type_text_eligibility(
-    has_target: bool,
-    is_password: bool,
-    supports_writable_value: bool,
-) -> Result<(), RefusalCode> {
-    if !has_target {
-        return Err(RefusalCode::BackgroundUnavailable);
-    }
-    if is_password {
-        return Err(RefusalCode::PasswordField);
-    }
-    if !supports_writable_value {
-        return Err(RefusalCode::BackgroundUnavailable);
-    }
-    Ok(())
-}
-
-/// Evaluate immediate UIA `ValuePattern` read-back after `SetValue` (used by both `SetValue` and
-/// focus-silent background `TypeText`).
+/// Evaluate immediate UIA `ValuePattern` read-back after `SetValue`.
 ///
 /// - Confirmed when read-back matches `expected` (allowing Win32 `\r\n` <-> `\n` normalization),
 ///   even if the UIA provider returned an error HRESULT despite applying the edit.

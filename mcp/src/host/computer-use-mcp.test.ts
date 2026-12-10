@@ -16,7 +16,12 @@ import { HelperSupervisor, resolveInstalledHelperPathSync } from '../features/co
 import { findInstalledLinuxApp, findInstalledWindowsApp } from '../features/computer-use/installed.ts';
 import { createComputah } from '../index.ts';
 import { parseCliArgs } from './computer-use-mcp-cli.ts';
-import { COMPUTER_MCP_INSTRUCTIONS, createComputerMcpServer, matchesAllowedApp } from './computer-use-mcp.ts';
+import {
+  COMPUTER_MCP_INSTRUCTIONS,
+  createComputerMcpServer,
+  isAppPermitted,
+  matchesAllowedApp,
+} from './computer-use-mcp.ts';
 import {
   applyInstallConfig,
   applyUninstallConfig,
@@ -81,6 +86,33 @@ test('matchesAllowedApp enforces exact cross-OS app scoping and never matches Wa
     true,
   );
   assert.equal(matchesAllowedApp({ id: 'com.apple.finder', name: 'Finder' }, ['SampleApp']), false);
+  // Multi-instance #<pid> and "Name — title" disambiguators never bypass --deny-app.
+  assert.equal(
+    isAppPermitted({ id: 'com.apple.calculator#1234', name: 'Calculator — Basic' }, undefined, ['Calculator']),
+    false,
+  );
+  assert.equal(
+    isAppPermitted({ id: 'com.apple.calculator#5678', name: 'Calculator — Scientific' }, undefined, ['Calculator']),
+    false,
+  );
+  assert.equal(
+    isAppPermitted({ id: 'electron.exe#4200', name: 'Secret Console' }, undefined, ['electron']),
+    false,
+  );
+  // Untrusted window titles on generic runtime hosts cannot spoof an --app allowlist.
+  assert.equal(
+    isAppPermitted({ id: 'org.python.python#999', name: 'Calculator' }, ['Calculator'], undefined),
+    false,
+  );
+  assert.equal(
+    isAppPermitted({ id: 'electron.exe#44', name: 'SampleApp' }, ['SampleApp'], undefined),
+    false,
+  );
+  // Explicit generic runtime ID still matches its own allowlist entry.
+  assert.equal(
+    isAppPermitted({ id: 'electron.exe#44', name: 'Workspace' }, ['electron.exe'], undefined),
+    true,
+  );
 });
 
 test('parseCliArgs parses repeatable --app, --transport, --helper, --print-manifest, --doctor, and COMPUTAH_ALLOWED_APPS', () => {

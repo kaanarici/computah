@@ -9,7 +9,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, FindWindowExW, GA_ROOT, GUITHREADINFO, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
     GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindow, GetWindowLongW, GetWindowRect,
-    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, SW_HIDE, SW_RESTORE, SW_SHOWMINNOACTIVE,
+    GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, SW_HIDE, SW_RESTORE,
+    SW_SHOWMINNOACTIVE,
     SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow,
     ShowWindowAsync, WindowFromPoint,
 };
@@ -21,6 +22,17 @@ use crate::protocol::{DeliveryMode, Rect, WindowInfo, WindowOperation};
 use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode};
 
 use super::logic::{self, WindowCandidate};
+
+pub(super) fn title(hwnd: HWND) -> String {
+    let mut buf = [0_u16; 256];
+    // SAFETY: `buf` is a writable UTF-16 buffer for the Win32 title query.
+    let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if copied <= 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buf[..(copied as usize).min(buf.len())])
+    }
+}
 
 #[link(name = "user32")]
 unsafe extern "system" {

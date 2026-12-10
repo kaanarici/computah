@@ -267,3 +267,22 @@ fn human_activity_yield_aborts_and_returns_fresh_observe() -> Result<(), String>
     assert_ne!(fresh.snapshot_id, snap_id);
     Ok(())
 }
+
+#[test]
+fn list_windows_with_unknown_app_id_returns_empty_not_all_windows() -> Result<(), String> {
+    let driver = HarnessDriver::new();
+    let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+    let all = engine
+        .list_windows(&computah::WindowsRequest { lease_id: None, app_id: None, pid: None })
+        .map_err(|e| e.message)?;
+    assert!(!all.is_empty(), "sanity: harness exposes at least one window");
+    let unknown = engine
+        .list_windows(&computah::WindowsRequest {
+            lease_id: None,
+            app_id: Some("com.example.definitely-missing".to_string()),
+            pid: None,
+        })
+        .map_err(|e| e.message)?;
+    assert!(unknown.is_empty(), "unknown app_id must return empty window list, got {unknown:?}");
+    Ok(())
+}

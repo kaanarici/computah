@@ -14,7 +14,6 @@ pub mod atspi;
 pub mod capture;
 pub mod identity;
 pub mod input;
-pub mod virtual_display;
 pub mod window;
 mod x11;
 mod xlib;
@@ -36,7 +35,6 @@ use self::identity::{
     probe_desktop_portals, resolve_launch_command,
 };
 use self::input::{ClipboardRestoreHolder, SelfEscapeGate, Stateful, XTarget};
-use self::virtual_display::{VirtualDisplayRegistry, is_process_owned_display};
 use self::x11::{WaitOutcome, XConn, new_wake_pipe, signal_wake_pipe};
 use crate::driver::{ActionContext, DriverError, RevocationFence, SurfaceDriver};
 use crate::platform::StartupEnv;
@@ -445,7 +443,7 @@ pub struct LinuxDriver {
     escaped: EscapeLatch,
     escape_callback: Mutex<Option<EscapeCallback>>,
     clipboard_restore: Mutex<Option<ClipboardRestoreHolder>>,
-    virtual_displays: VirtualDisplayRegistry,
+    owned_virtual: bool,
 }
 
 impl Drop for LinuxDriver {
@@ -460,7 +458,6 @@ impl Drop for LinuxDriver {
         {
             holder.stop();
         }
-        self.clear_virtual_displays();
         self.dbus.restore_a11y_status();
     }
 }
@@ -514,34 +511,15 @@ impl LinuxDriver {
             escaped: Arc::default(),
             escape_callback: Mutex::new(None),
             clipboard_restore: Mutex::new(None),
-            virtual_displays: VirtualDisplayRegistry::default(),
+            owned_virtual: snap.owned_virtual,
         }
     }
 
-    /// True ONLY when this driver's active X11 display is a live verified Xvfb display that was
-    /// explicitly created and is currently owned by `computah` (`create_virtual_display`), NEVER
-    /// for an external or shared Xvfb display.
+    /// True ONLY when this driver's active X11 display is a live verified Xvfb display explicitly
+    /// opted in as private (`COMPUTAH_XVFB_PRIVATE=1`), NEVER for a shared Xvfb desktop.
     #[must_use]
     pub fn is_owned_virtual_display(&self) -> bool {
-        if !self.is_live_xvfb() {
-            return false;
-        }
-        self.x_display
-            .as_deref()
-            .is_some_and(|d| self.virtual_displays.owns_display(d) || is_process_owned_display(d))
-    }
-
-    /// True when `display` (e.g. `":100"`) is owned by this driver's `VirtualDisplayRegistry`.
-    #[must_use]
-    pub fn is_owned_virtual_display_name(&self, display: &str) -> bool {
-        self.virtual_displays.owns_display(display) || is_process_owned_display(display)
-    }
-
-    /// Return `(DISPLAY, DBUS_SESSION_BUS_ADDRESS)` for a live owned virtual display created by
-    /// `create_virtual_display`.
-    #[must_use]
-    pub fn virtual_display_env(&self, display_id: u32) -> Option<(String, Option<String>)> {
-        self.virtual_displays.display_env(display_id)
+        self.owned_virtual && self.is_live_xvfb()
     }
 
     fn connect_a11y(&self) -> Result<Connection, DriverError> {
@@ -1136,30 +1114,7 @@ impl SurfaceDriver for LinuxDriver {
                 Vec::new()
             }
         };
-        for vdisp in self.virtual_displays.list_infos() {
-            if !out.iter().any(|d| d.display_id == vdisp.display_id) {
-                out.push(vdisp);
-            }
-        }
         Ok(out)
-    }
-
-    fn create_virtual_display(
-        &self,
-        width: u32,
-        height: u32,
-        hi_dpi: bool,
-        name: Option<&str>,
-    ) -> Result<DisplayInfo, DriverError> {
-        self.virtual_displays.create(width, height, hi_dpi, name)
-    }
-
-    fn remove_virtual_display(&self, display_id: u32) -> Result<bool, DriverError> {
-        Ok(self.virtual_displays.remove(display_id))
-    }
-
-    fn clear_virtual_displays(&self) {
-        self.virtual_displays.remove_all();
     }
 
     fn list_apps(&self) -> Result<Vec<AppInfo>, DriverError> {

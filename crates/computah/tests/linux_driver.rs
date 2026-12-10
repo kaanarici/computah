@@ -409,7 +409,6 @@ mod linux_native {
         is_restorable_clipboard_targets, key_keysym, pick_best_rebind_candidate, resolve_chord_modifiers,
         resolve_keysym_in_levels, roles_compatible_for_rebind,
     };
-    use computah::platform::linux::virtual_display::clamp_virtual_display_size;
     use computah::platform::linux::window::frame_request;
     use computah::platform::planner::LinuxEnvSnapshot;
     use computah::policy::is_password_node;
@@ -1932,66 +1931,11 @@ x11.XCloseDisplay(dpy)
     }
 
     #[test]
-    fn virtual_display_size_clamping_and_owned_background_gate() {
-        assert_eq!(clamp_virtual_display_size(200, 100), (640, 480));
-        assert_eq!(clamp_virtual_display_size(9999, 9999), (3840, 2160));
-        assert_eq!(clamp_virtual_display_size(1280, 720), (1280, 720));
+    fn owned_xvfb_background_gate_is_fail_closed_by_default() {
         assert!(allow_headless_virtual_background_input(true));
         assert!(!allow_headless_virtual_background_input(false));
         let driver = LinuxDriver::new(&StartupEnv::default());
         assert!(!driver.is_owned_virtual_display());
-    }
-
-    #[test]
-    #[ignore = "needs Xvfb installed on Linux"]
-    fn live_linux_virtual_display_lifecycle_zero_zombies() -> TestResult {
-        let driver = LinuxDriver::new(&StartupEnv::default());
-        assert!(!driver.is_owned_virtual_display());
-
-        let disp = driver.create_virtual_display(1280, 720, false, Some("Proof")).map_err(|e| e.message)?;
-        assert_eq!((disp.bounds.width, disp.bounds.height), (1280.0, 720.0));
-        let (x_display, dbus_addr) =
-            driver.virtual_display_env(disp.display_id).ok_or("missing virtual display env")?;
-        println!("created Linux virtual display id={} DISPLAY={x_display} DBUS={dbus_addr:?}", disp.display_id);
-        assert!(driver.is_owned_virtual_display_name(&x_display));
-        assert!(
-            driver.list_displays().map_err(|e| e.message)?.iter().any(|d| d.display_id == disp.display_id),
-            "list_displays must include active virtual display"
-        );
-
-        // A driver targeting the computah-owned display sees `is_owned_virtual_display() == true`.
-        let owned_env = StartupEnv {
-            linux: LinuxEnvSnapshot { display: Some(x_display.clone()), ..LinuxEnvSnapshot::default() },
-            ..StartupEnv::default()
-        };
-        let owned_driver = LinuxDriver::new(&owned_env);
-        assert!(owned_driver.is_owned_virtual_display(), "owned display must be recognized as owned");
-        assert!(owned_driver.capabilities().background_input_routing);
-        drop(owned_driver);
-
-        // Teardown removes display cleanly and leaves zero zombie child processes.
-        let removed = driver.remove_virtual_display(disp.display_id).map_err(|e| e.message)?;
-        assert!(removed, "remove_virtual_display must return true");
-        assert!(!driver.is_owned_virtual_display_name(&x_display));
-        assert!(!driver.remove_virtual_display(disp.display_id).map_err(|e| e.message)?);
-
-        // Verify zero zombie (`Z`) children of this test process.
-        let my_pid = std::process::id();
-        let zombies: Vec<String> = std::fs::read_dir("/proc")
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| {
-                let stat = std::fs::read_to_string(e.path().join("stat")).ok()?;
-                let rparen = stat.rfind(')')?;
-                let fields: Vec<&str> = stat[rparen + 2..].split_whitespace().collect();
-                let state_ch = *fields.first()?;
-                let ppid: u32 = fields.get(1)?.parse().ok()?;
-                (ppid == my_pid && state_ch == "Z").then_some(stat)
-            })
-            .collect();
-        assert!(zombies.is_empty(), "found zombie child processes after remove_virtual_display: {zombies:?}");
-        Ok(())
     }
 
     #[test]

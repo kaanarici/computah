@@ -1,14 +1,12 @@
 use computah::policy;
-use computah::{
-    ActionEffect, AxFlags, AxNode, ObserveSurface, ReadbackEvidence, Rect, RefusalCode, WindowInfo,
-};
+use computah::{ActionEffect, AxFlags, AxNode, ObserveSurface, ReadbackEvidence, Rect, WindowInfo};
 
 mod protocol {
     pub use computah::{AppInfo, ObserveSurface, Rect, WindowInfo};
 }
 
 mod receipt {
-    pub use computah::{ActionEffect, ReadbackEvidence, RefusalCode};
+    pub use computah::{ActionEffect, ReadbackEvidence};
 }
 
 mod tree {
@@ -21,12 +19,11 @@ mod logic;
 use logic::{
     CHROMIUM_WARMUP_BACKOFF_MS, CHROMIUM_WARMUP_BUDGET_MS, GENERIC_WINDOWS_RUNTIMES, REBIND_MAX_CENTER_DISTANCE_PX,
     RebindCandidate, RebindTarget, UNPAINTED_BGRA, WIN_WS_CAPTION, WIN_WS_DLGFRAME, WIN_WS_EX_NOACTIVATE,
-    WIN_WS_EX_TOOLWINDOW, WIN_WS_POPUP, WindowCandidate, WindowStyleInfo, background_type_text_eligibility,
-    build_windows_apps, chromium_needs_warmup, classify_window_style, composite_bgra_overlay,
-    evaluate_value_pattern_readback, has_populated_document, is_generic_windows_runtime, is_overlay_popup_candidate,
-    is_tiny_ghost_window, normalize_uia_name, option_label_matches, resolve_windows_app_query,
-    select_default_window, select_rebind_candidate, strip_pid_suffix, windows_exe_file_and_stem,
-    windows_launch_command,
+    WIN_WS_EX_TOOLWINDOW, WIN_WS_POPUP, WindowCandidate, WindowStyleInfo, build_windows_apps,
+    chromium_needs_warmup, classify_window_style, composite_bgra_overlay, evaluate_value_pattern_readback,
+    has_populated_document, is_generic_windows_runtime, is_overlay_popup_candidate, is_tiny_ghost_window,
+    normalize_uia_name, option_label_matches, resolve_windows_app_query, select_default_window,
+    select_rebind_candidate, strip_pid_suffix, windows_exe_file_and_stem, windows_launch_command,
 };
 
 fn win(window_id: u64, pid: u32, title: &str, layer: i32, focused: bool, bounds: Rect) -> WindowInfo {
@@ -691,12 +688,6 @@ fn combobox_option_matching_and_value_pattern_readback_enforce_fail_closed_contr
     assert!(option_label_matches("  United   States ", "united states"));
     assert!(!option_label_matches("Canada", "United States"));
     assert!(!option_label_matches("Anything", "   "));
-
-    // Background TypeText eligibility: only pinned, non-password, writable ValuePattern targets.
-    assert_eq!(background_type_text_eligibility(true, false, true), Ok(()));
-    assert_eq!(background_type_text_eligibility(false, false, true), Err(RefusalCode::BackgroundUnavailable));
-    assert_eq!(background_type_text_eligibility(true, false, false), Err(RefusalCode::BackgroundUnavailable));
-    assert_eq!(background_type_text_eligibility(true, true, true), Err(RefusalCode::PasswordField));
 
     // Read-back confirmation on exact match and Win32 CRLF normalization.
     let exact = evaluate_value_pattern_readback(7, "hello", Some("hello"), None);

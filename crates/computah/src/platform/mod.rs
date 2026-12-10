@@ -55,6 +55,7 @@ impl StartupEnv {
         let idle_exit_secs = non_empty("COMPUTAH_IDLE_EXIT_SECS").and_then(|s| s.parse::<u64>().ok());
         let shared_daemon_disabled = non_empty("COMPUTAH_SHARED_DAEMON").as_deref() == Some("0");
         let enable_screen_reader = non_empty("COMPUTAH_LINUX_SCREEN_READER").as_deref() == Some("1");
+        let owned_virtual = non_empty("COMPUTAH_XVFB_PRIVATE").as_deref() == Some("1");
         let home_dir = std::env::var("HOME").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from);
         let xdg_state_home = std::env::var("XDG_STATE_HOME").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from);
         let local_app_data = std::env::var("LOCALAPPDATA").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from);
@@ -79,7 +80,7 @@ impl StartupEnv {
                 enable_screen_reader,
                 is_xvfb: false,
                 is_weston_headless: false,
-                owned_virtual: false,
+                owned_virtual,
                 has_xcomposite: false,
                 has_libei: false,
                 has_remote_desktop_portal: false,
