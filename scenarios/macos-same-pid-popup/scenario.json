@@ -18,26 +18,28 @@
     },
     "witness": {
       "cursorMoved": false,
-      "samples": 32,
+      "samples": 13,
       "focusStole": false,
       "frontPids": [
-        3019
+        381
       ],
       "frontBefore": {
-        "pid": 3019,
-        "x": -356.4,
-        "y": -118
+        "pid": 381,
+        "bundleId": "com.apple.finder",
+        "x": 10,
+        "y": 10
       },
       "frontAfter": {
-        "pid": 3019,
-        "x": -356.4,
-        "y": -118
+        "pid": 381,
+        "bundleId": "com.apple.finder",
+        "x": 10,
+        "y": 10
       }
     },
-    "ms": 1718,
-    "build": "aff9a08fc61e",
+    "ms": 931,
+    "build": "26658de3e899",
     "dirty": false,
-    "os": "darwin 27.0.0",
-    "at": "2026-12-10T20:52:13.469Z"
+    "os": "darwin 25.6.0",
+    "at": "2026-12-10T21:13:19.555Z"
   }
 }

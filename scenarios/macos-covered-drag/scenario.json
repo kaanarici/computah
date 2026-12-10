@@ -4,5 +4,38 @@
   "os": "darwin",
   "fixture": "drag",
   "status": "pass",
-  "expected": "a background drag onto a point covered by another app is refused or lands on the real target, never in the covering app"
+  "expected": "a background drag onto a point covered by another app is refused or lands on the real target, never in the covering app",
+  "recorded": {
+    "result": "pass",
+    "observed": {
+      "drag": "refused: The action failed: step 1 (drag AXStaticText “Drag Me” to AXStaticText “Drop Here”) failed: drop point is covered by another window; native drag-and-drop resolves drops on screen — use foreground() or move the window",
+      "coverGotIt": false,
+      "own": "Drops: 0"
+    },
+    "witness": {
+      "cursorMoved": false,
+      "samples": 42,
+      "focusStole": false,
+      "frontPids": [
+        381
+      ],
+      "frontBefore": {
+        "pid": 381,
+        "bundleId": "com.apple.finder",
+        "x": 10,
+        "y": 10
+      },
+      "frontAfter": {
+        "pid": 381,
+        "bundleId": "com.apple.finder",
+        "x": 10,
+        "y": 10
+      }
+    },
+    "ms": 1812,
+    "build": "26658de3e899",
+    "dirty": false,
+    "os": "darwin 25.6.0",
+    "at": "2026-12-10T21:13:13.424Z"
+  }
 }
