@@ -22,10 +22,11 @@ use super::ax::{
     read_checked_state, read_element_bounds, rebind_stale_ax_element, set_ax_timeout_secs,
 };
 use super::ax_actions::{
-    action_definitely_unrun, classify_scroll_readback, is_background_popup_trigger_role, is_element_in_modal,
-    perform_ax_action_with_readback, perform_ax_set_value, perform_foreground_menu_press, perform_select_option,
-    perform_select_text, perform_set_checked, perform_set_expanded, poll_toggle_or_selected_change, read_scroll_metric,
-    try_select_via_parent_selected_children, try_semantic_click,
+    action_definitely_unrun, check_element_not_occluded_by_modal, classify_scroll_readback,
+    is_background_popup_trigger_role, is_element_in_modal, perform_ax_action_with_readback, perform_ax_set_value,
+    perform_foreground_menu_press, perform_select_option, perform_select_text, perform_set_checked,
+    perform_set_expanded, poll_toggle_or_selected_change, read_scroll_metric, try_select_via_parent_selected_children,
+    try_semantic_click,
 };
 use super::ax_filters::CheckedState;
 use super::cf_helpers::{cf_string, frontmost_application_pid, optional_spis};
@@ -174,7 +175,8 @@ fn dispatch_ax_scroll_pages(amount: f64, mut perform: impl FnMut() -> i32) -> Re
 }
 
 /// Verify `el` is still live and policy-clean; if it was invalidated (`StaleElement` / `-25202`)
-/// by a dynamic DOM/Electron/GTK/AppKit re-render, safely rebind once via `rebind_stale_ax_element`.
+/// by a dynamic DOM/Electron/GTK/AppKit re-render, safely rebind (with one brief 35 ms settle
+/// retry when an in-flight Electron/Chromium DOM frame hasn't finished swapping yet).
 fn resolve_live_or_rebind(
     pid: u32,
     window_id: u64,
@@ -188,16 +190,8 @@ fn resolve_live_or_rebind(
     match check_live_element(el.as_ptr(), mode) {
         Ok(role) => Ok((el.clone(), role)),
         Err(eff) if eff.refusal_code() == Some(RefusalCode::StaleElement) => {
-            let Some(summary) = summary else {
-                return Err(eff);
-            };
-            let expected_bounds = summary.bounds;
-            let pt = explicit_pt.or_else(|| expected_bounds.and_then(|r| win_bounds.contained_point(r.center())));
-            match rebind_stale_ax_element(pid, window_id, pt, expected_bounds, &summary.role, &summary.label, mode)? {
-                Some((fresh, role)) => {
-                    set_ax_timeout_secs(fresh.as_ptr(), 0.25);
-                    Ok((fresh, role))
-                }
+            match try_mid_dispatch_rebind(pid, window_id, win_bounds, explicit_pt, summary, mode)? {
+                Some((fresh, role)) => Ok((fresh, role)),
                 None => Err(eff),
             }
         }
@@ -205,9 +199,9 @@ fn resolve_live_or_rebind(
     }
 }
 
-/// Attempt one safe rebind when an already-verified handle went stale (`StaleElement` / `-25202`)
-/// mid-dispatch (between pre-check and the AX call). Returns `Ok(Some((fresh, role)))` on rebind,
-/// `Ok(None)` if rebinding could not safely prove identity, or `Err(sec)` on any security refusal.
+/// Attempt a safe rebind when an already-verified handle went stale (`StaleElement` / `-25202`)
+/// mid-dispatch (between pre-check and the AX call), retrying once after a brief 35 ms settle for
+/// dynamic Chromium/Electron re-renders.
 fn try_mid_dispatch_rebind(
     pid: u32,
     window_id: u64,
@@ -221,12 +215,20 @@ fn try_mid_dispatch_rebind(
     };
     let expected_bounds = summary.bounds;
     let pt = explicit_pt.or_else(|| expected_bounds.and_then(|r| win_bounds.contained_point(r.center())));
-    let rebound =
-        rebind_stale_ax_element(pid, window_id, pt, expected_bounds, &summary.role, &summary.label, mode)?;
-    if let Some((ref fresh, _)) = rebound {
-        set_ax_timeout_secs(fresh.as_ptr(), 0.25);
+    for attempt in 0..2 {
+        if attempt > 0 {
+            check_fence()?;
+            thread::sleep(Duration::from_millis(35));
+            check_fence()?;
+        }
+        let rebound =
+            rebind_stale_ax_element(pid, window_id, pt, expected_bounds, &summary.role, &summary.label, mode)?;
+        if let Some((ref fresh, _)) = rebound {
+            set_ax_timeout_secs(fresh.as_ptr(), 0.25);
+            return Ok(rebound);
+        }
     }
-    Ok(rebound)
+    Ok(None)
 }
 
 /// Dispatch an action using background semantic AX / `CGEventPostToPid` or explicit foreground HID.
@@ -270,6 +272,30 @@ pub(super) fn dispatch_action(
     }
     let ax_element = primary_owned.as_ref().or(ax_element);
     let secondary_ax_element = secondary_owned.as_ref().or(secondary_ax_element);
+
+    // Protect ALL element-targeted mutations (not only AXButton) from silently acting behind an
+    // attached modal sheet, covering same-app panel, or in-window modal dialog/overlay.
+    if matches!(
+        ctx.kind,
+        ActionKind::SetValue { .. }
+            | ActionKind::SelectOption { .. }
+            | ActionKind::SetChecked { .. }
+            | ActionKind::SetExpanded { .. }
+            | ActionKind::SelectText { .. }
+            | ActionKind::TypeText { .. }
+            | ActionKind::PressKey { .. }
+            | ActionKind::Paste { .. }
+            | ActionKind::Click { .. }
+            | ActionKind::SecondaryAction { .. }
+    ) && let (Some(el), Some(summary)) = (ax_element, ctx.resolved_element)
+    {
+        let role_str = live_primary_role.as_deref().unwrap_or(summary.role.as_str());
+        if let Err(eff) =
+            check_element_not_occluded_by_modal(el.as_ptr(), summary.element_id, role_str, pid, window_id, win_bounds)
+        {
+            return eff;
+        }
+    }
 
     let rebind_primary_once = || {
         try_mid_dispatch_rebind(pid, window_id, win_bounds, ctx.resolved_point, ctx.resolved_element, mode)

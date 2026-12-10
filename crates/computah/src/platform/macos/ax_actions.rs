@@ -221,18 +221,58 @@ pub(super) fn is_element_in_modal(el: AXUIElementRef) -> bool {
     false
 }
 
-/// Before dispatching semantic `AXPress` on a visible in-window `AXButton`, verify it is not
-/// covered by an in-window modal dialog or full-window overlay backdrop (e.g. cookie/consent wall
-/// or confirmation modal that appeared after the last read). Scrolled off-screen buttons (`vis`
-/// empty) and buttons inside the modal itself remain clickable.
-fn check_button_not_occluded_by_modal(
+/// Before dispatching a semantic mutation on a visible in-window element, verify it is not
+/// blocked by an attached `AXSheet`, a covering same-app floating/modal window, or an in-window
+/// modal dialog / overlay backdrop (e.g. confirmation modal or consent wall that appeared after
+/// the last read). Scrolled off-screen controls and controls inside the modal/sheet itself remain
+/// actionable.
+pub(super) fn check_element_not_occluded_by_modal(
     el: AXUIElementRef,
     element_id: u32,
+    role: &str,
     pid: u32,
+    window_id: u64,
     win_bounds: Rect,
 ) -> Result<(), ActionEffect> {
+    if matches!(role, "AXMenuItem" | "AXMenuBarItem" | "AXMenu" | "AXMenuBar") {
+        return Ok(());
+    }
     if win_bounds.width <= 0.0 || win_bounds.height <= 0.0 {
         return Ok(());
+    }
+    // Native window chrome traffic-light buttons (Close / Minimize / Zoom / FullScreen) sit under
+    // macOS 26's 66x20 traffic-light hover overlay window; never treat that chrome overlay as a
+    // modal dialog blocking AXPress on the window's own close/zoom controls.
+    if matches!(
+        copy_ax_string(el, "AXSubrole").as_deref(),
+        Some("AXCloseButton" | "AXMinimizeButton" | "AXZoomButton" | "AXFullScreenButton")
+    ) {
+        return Ok(());
+    }
+    // Controls inside an attached sheet/modal/popover itself remain actionable even if the
+    // parent document window sits in the same window group.
+    if is_element_in_modal(el) {
+        return Ok(());
+    }
+    // Fast-path check for attached `AXSheets` (e.g. Save/Open/Confirm sheet blocking the entire
+    // parent window, even for controls outside the sheet's bounding box). Only incurs AX IPC when
+    // another same-PID window actually sits above `window_id` in WindowServer Z-order.
+    let above = u32::try_from(window_id).ok().map(query_above_window_records).unwrap_or_default();
+    let has_same_pid_above = above.iter().any(|rec| rec.owner_pid == pid && u64::from(rec.window_id) != window_id);
+    if has_same_pid_above {
+        let sheets = super::ax::attached_sheet_window_ids(pid, window_id);
+        let el_wid = element_window_id(el);
+        if let Some(&sheet_wid) = sheets.first()
+            && el_wid != Some(sheet_wid)
+        {
+            return Err(ActionEffect::refused(
+                RefusalCode::CoveredTarget,
+                format!(
+                    "{role} [{element_id}] is blocked by an attached sheet (window {sheet_wid}); call read(\"sheet\") \
+                     or read({{ windowId: {sheet_wid} }}) to inspect or dismiss it"
+                ),
+            ));
+        }
     }
     let Some(el_bounds) = read_element_bounds(el) else {
         return Ok(());
@@ -266,20 +306,6 @@ fn check_button_not_occluded_by_modal(
     if unsafe { CFEqual(hit.as_ptr(), el) != 0 } {
         return Ok(());
     }
-    // Native window chrome traffic-light buttons (Close / Minimize / Zoom / FullScreen) sit under
-    // macOS 26's 66x20 traffic-light hover overlay window; never treat that chrome overlay as a
-    // modal dialog blocking AXPress on the window's own close/zoom controls.
-    if matches!(
-        copy_ax_string(el, "AXSubrole").as_deref(),
-        Some("AXCloseButton" | "AXMinimizeButton" | "AXZoomButton" | "AXFullScreenButton")
-    ) {
-        return Ok(());
-    }
-    // Buttons inside an attached sheet/modal/popover itself remain clickable even if the
-    // parent document window sits in the same window group.
-    if is_element_in_modal(el) {
-        return Ok(());
-    }
     // If hit-testing at `el`'s center landed on a DIFFERENT same-app window that is ACTUALLY
     // stacked ABOVE `el`'s window in WindowServer Z-order (e.g. a floating notification panel or
     // sheet covering a main window — never a parent document window behind an attached AXSheet,
@@ -297,13 +323,13 @@ fn check_button_not_occluded_by_modal(
         return Err(ActionEffect::refused(
             RefusalCode::CoveredTarget,
             format!(
-                "AXButton [{element_id}] is covered by same-app window {hit_wid} (\"{cover_title}\"); call \
+                "{role} [{element_id}] is covered by same-app window {hit_wid} (\"{cover_title}\"); call \
                  read({{ windowId: {hit_wid} }}) to inspect or dismiss it"
             ),
         ));
     }
     let hit_role = copy_ax_string(hit.as_ptr(), "AXRole").unwrap_or_default();
-    // Window/web/scroll containers are never modal overlays; hitting one usually means the button
+    // Window/web/scroll containers are never modal overlays; hitting one usually means the control
     // is scrolled out of an inner viewport or deep in a Chromium/Electron AX hierarchy.
     if matches!(hit_role.as_str(), "AXWindow" | "AXWebArea" | "AXScrollArea" | "AXSplitGroup") {
         return Ok(());
@@ -349,8 +375,8 @@ fn check_button_not_occluded_by_modal(
         return Err(ActionEffect::refused(
             RefusalCode::CoveredTarget,
             format!(
-                "AXButton [{element_id}] is covered by an in-window modal or overlay; dismiss the overlay and re-read \
-                 before clicking"
+                "{role} [{element_id}] is covered by an in-window modal or overlay; dismiss the overlay and re-read \
+                 before acting"
             ),
         ));
     }
@@ -508,7 +534,7 @@ pub(super) fn try_semantic_click(
         return None;
     }
     if role == "AXButton"
-        && let Err(eff) = check_button_not_occluded_by_modal(el, element_id, pid, win_bounds)
+        && let Err(eff) = check_element_not_occluded_by_modal(el, element_id, role, pid, 0, win_bounds)
     {
         return Some(eff);
     }

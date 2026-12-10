@@ -303,6 +303,7 @@ fn move_window_across_mixed_scale_and_negative_coord_displays_then_read_click_an
                 include_screenshot,
                 disable_diffing: true,
                 skip_diff_baseline: false,
+                ..Default::default()
             })
             .map_err(|e| e.message)
     };

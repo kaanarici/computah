@@ -9,6 +9,7 @@ import {
   DriverError,
   type AppInfo,
   type CallMeta,
+  type OcrBox,
   type Step,
   type Surface,
   type Tree,
@@ -54,6 +55,7 @@ type EngineRuntime = {
   readonly queue: Semaphore.Semaphore;
   readonly reads: Map<string, Read>;
   readonly appMetaById: Map<string, AppInfo>;
+  readonly windowTitles: Map<string, string>;
   readonly sessionPrefix: string;
   appsCache?: { readonly at: number; readonly apps: readonly AppInfo[] };
   lastSelectedText?: { readonly appId: string; readonly nodeId: string };
@@ -285,6 +287,101 @@ function joinWithinObservationCap(text: string, sibNote: string): string {
   return `${lines.join('\n')}\n…${suffix}`;
 }
 
+function windowTitleKey(appId: string, wid: WindowId): string {
+  return `${normalizeAppId(appId)}:${readWindowId(wid)}`;
+}
+
+function rememberWindowTitle(rt: EngineRuntime, appId: string, wid: WindowId | undefined, title: string | undefined): void {
+  if (wid === undefined || !title) return;
+  const trimmed = title.trim();
+  if (!trimmed) return;
+  rt.windowTitles.set(windowTitleKey(appId, wid), trimmed);
+  if (rt.windowTitles.size > 256) {
+    const first = rt.windowTitles.keys().next().value;
+    if (first !== undefined) rt.windowTitles.delete(first);
+  }
+}
+
+function isWindowMissingError(err: DriverError | Revoked): boolean {
+  if (err instanceof Revoked) return false;
+  return (
+    err.code === 'window_moved' ||
+    /window \d+ is no longer present|not present in accessible windows|target window not found|window_moved/i.test(
+      err.message,
+    )
+  );
+}
+
+function rebindRecreatedWindowId(
+  rt: EngineRuntime,
+  app: AppInfo,
+  requestedWid: WindowId | undefined,
+  meta: CallMeta,
+  allowed: Effect.Effect<boolean>,
+) {
+  return Effect.gen(function* () {
+    if (requestedWid === undefined) return undefined;
+    const prevTitle = rt.windowTitles.get(windowTitleKey(app.id, requestedWid));
+    if (!prevTitle) return undefined;
+    const winsRes = yield* Effect.result(useDriver(rt, (d) => d.windows(app.id, meta), allowed));
+    if (winsRes._tag !== 'Success') return undefined;
+    for (const w of winsRes.success) rememberWindowTitle(rt, app.id, w.id, w.title);
+    const matches = winsRes.success.filter((w) => !w.minimized && w.title.trim() === prevTitle);
+    return matches.length === 1 ? matches[0]!.id : undefined;
+  });
+}
+
+function formatAndScrubOcr(
+  rt: EngineRuntime,
+  boxes: readonly OcrBox[] | undefined,
+  query?: string,
+): { readonly paused: boolean; readonly text: string; readonly items: Json[] } {
+  if (!boxes || boxes.length === 0) return { paused: false, text: '', items: [] };
+  const needle = query?.trim().toLowerCase() ?? '';
+  const scrubbed: OcrBox[] = [];
+  for (const box of boxes) {
+    const cleanText = rt.scrubber.scrub(plain(box.text, 180));
+    if (rt.scrubber.isScreenshotPaused()) {
+      return { paused: true, text: '', items: [] };
+    }
+    if (!cleanText) continue;
+    if (needle && !cleanText.toLowerCase().includes(needle)) continue;
+    scrubbed.push({ ...box, text: cleanText });
+  }
+  if (scrubbed.length === 0) return { paused: false, text: '', items: [] };
+  const lines: string[] = [];
+  let chars = 0;
+  for (const box of scrubbed) {
+    const line = `${JSON.stringify(box.text)} @(${Math.round(box.cx)}, ${Math.round(box.cy)})`;
+    if (lines.length >= 160 || (lines.length > 0 && chars + line.length > 8_000)) break;
+    lines.push(line);
+    chars += line.length + 1;
+  }
+  const items: Json[] = scrubbed.map((box) => ({
+    text: box.text,
+    label: box.text,
+    role: 'ocr_text',
+    x: Math.round(box.x),
+    y: Math.round(box.y),
+    width: Math.round(box.width),
+    height: Math.round(box.height),
+    cx: Math.round(box.cx),
+    cy: Math.round(box.cy),
+    bounds: {
+      x: Math.round(box.x),
+      y: Math.round(box.y),
+      width: Math.round(box.width),
+      height: Math.round(box.height),
+    },
+  }));
+  const suffix = lines.length < scrubbed.length ? `\n… (${scrubbed.length - lines.length} more OCR lines)` : '';
+  return {
+    paused: false,
+    text: `OCR text (calibrated screenshot coords — click({ x, y }) or app.find("...") works directly):\n${lines.join('\n')}${suffix}`,
+    items,
+  };
+}
+
 function attachBareWindowScreenshot(
   rt: EngineRuntime,
   app: AppInfo,
@@ -294,6 +391,7 @@ function attachBareWindowScreenshot(
   prefix: string,
 ) {
   return Effect.gen(function* () {
+    rememberWindowTitle(rt, app.id, tree.windowId, tree.title);
     const fallbackRecord = () =>
       recordRead(rt.reads, () => String(++rt.readSeq), app, 'window', tree, (s) => rt.scrubber.scrub(s));
     if (!isBareWindowTree(tree) || rt.scrubber.isScreenshotPaused()) {
@@ -304,7 +402,11 @@ function attachBareWindowScreenshot(
         details: recorded.details,
       } satisfies ToolResult;
     }
-    const shotMeta: CallMeta = { ...meta, ...(tree.windowId !== undefined ? { windowId: tree.windowId } : {}) };
+    const shotMeta: CallMeta = {
+      ...meta,
+      includeOcr: true,
+      ...(tree.windowId !== undefined ? { windowId: tree.windowId } : {}),
+    };
     const shotRes = yield* Effect.result(useDriver(rt, (d) => d.screenshot(app.id, shotMeta), allowed));
     if (shotRes._tag !== 'Success' || rt.scrubber.isScreenshotPaused()) {
       const recorded = fallbackRecord();
@@ -316,6 +418,7 @@ function attachBareWindowScreenshot(
     }
     const shot = shotRes.success;
     const baseTree = shot.tree ?? tree;
+    rememberWindowTitle(rt, app.id, baseTree.windowId, baseTree.title);
     const calibratedTree: Tree =
       baseTree.bounds && shot.width > 0 && shot.height > 0
         ? {
@@ -334,20 +437,19 @@ function attachBareWindowScreenshot(
       calibratedTree,
       (s) => rt.scrubber.scrub(s),
     );
+    const ocrResult = formatAndScrubOcr(rt, shot.ocr ?? baseTree.ocr);
     const sibNote = yield* otherVisibleWindowsNote(rt, app, calibratedTree.windowId, meta, allowed);
-    if (rt.scrubber.isScreenshotPaused()) {
+    if (ocrResult.paused || rt.scrubber.isScreenshotPaused()) {
       return {
         text: joinWithinObservationCap(prefix ? `${prefix}\n${observed.text}` : observed.text, sibNote),
         details: observed.details,
       } satisfies ToolResult;
     }
     const heading = `Screenshot of ${app.name}, ${shot.width}×${shot.height}.`;
+    const body = ocrResult.text ? `${heading}\n${observed.text}\n${ocrResult.text}` : `${heading}\n${observed.text}`;
     return {
-      text: joinWithinObservationCap(
-        prefix ? `${prefix}\n${heading}\n${observed.text}` : `${heading}\n${observed.text}`,
-        sibNote,
-      ),
-      details: observed.details,
+      text: joinWithinObservationCap(prefix ? `${prefix}\n${body}` : body, sibNote),
+      details: ocrResult.items.length > 0 ? { ...observed.details, ocr: ocrResult.items } : observed.details,
       images: [{ data: shot.data, mimeType: shot.mimeType }],
     } satisfies ToolResult;
   });
@@ -686,6 +788,7 @@ export function createComputerEngine(
     queue: Semaphore.makeUnsafe(1),
     reads: new Map(),
     appMetaById: new Map(),
+    windowTitles: new Map(),
     sessionPrefix: `standalone:${randomBytes(4).toString('hex')}`,
     activeForeground: null,
     readSeq: 0,
@@ -853,7 +956,7 @@ export function createComputerEngine(
           });
         }
 
-        if (p.action === 'screenshot' && rt.scrubber.isScreenshotPaused()) {
+        if ((p.action === 'screenshot' || p.action === 'ocr') && rt.scrubber.isScreenshotPaused()) {
           return yield* fail('sensitive-screen', { app: app.name });
         }
 
@@ -909,6 +1012,7 @@ export function createComputerEngine(
 
         if (p.action === 'windows') {
           const windows = yield* useDriver(rt, (d) => d.windows(app.id, meta), allowed).pipe(Effect.mapError(failed));
+          for (const w of windows) rememberWindowTitle(rt, app.id, w.id, w.title);
           const safe = windows.map((w) => ({
             id: w.id,
             title: rt.scrubber.scrub(plain(w.title, 120)),
@@ -943,24 +1047,107 @@ export function createComputerEngine(
         }
 
         if (p.action === 'screenshot') {
-          const shot = yield* useDriver(rt, (d) => d.screenshot(app.id, meta), allowed).pipe(Effect.mapError(failed));
+          let shotMeta: CallMeta = {
+            ...meta,
+            ...(p.ocr ? { includeOcr: true } : {}),
+            ...(p.region ? { region: p.region } : {}),
+          };
+          let reboundNote = '';
+          let shotRes = yield* Effect.result(useDriver(rt, (d) => d.screenshot(app.id, shotMeta), allowed));
+          if (shotRes._tag === 'Failure' && isWindowMissingError(shotRes.failure) && p.windowId !== undefined) {
+            const reboundWid = yield* rebindRecreatedWindowId(rt, app, p.windowId, meta, allowed);
+            if (reboundWid !== undefined) {
+              shotMeta = { ...shotMeta, windowId: reboundWid };
+              reboundNote = ` (window ${p.windowId} recreated as window ${reboundWid})`;
+              shotRes = yield* Effect.result(useDriver(rt, (d) => d.screenshot(app.id, shotMeta), allowed));
+            }
+          }
+          if (shotRes._tag === 'Failure') return yield* Effect.fail(failed(shotRes.failure));
+          const shot = shotRes.success;
+          if (shot.tree) rememberWindowTitle(rt, app.id, shot.tree.windowId, shot.tree.title);
           if (rt.scrubber.isScreenshotPaused()) return yield* fail('sensitive-screen', { app: app.name });
           const observed = shot.tree
             ? recordRead(rt.reads, () => String(++rt.readSeq), app, 'window', shot.tree, (s) => rt.scrubber.scrub(s))
             : undefined;
-          if (rt.scrubber.isScreenshotPaused()) return yield* fail('sensitive-screen', { app: app.name });
+          const ocrResult = formatAndScrubOcr(rt, shot.ocr ?? shot.tree?.ocr, p.query);
+          if (ocrResult.paused || rt.scrubber.isScreenshotPaused()) {
+            return yield* fail('sensitive-screen', { app: app.name });
+          }
           const sibNote = yield* otherVisibleWindowsNote(
             rt,
             app,
-            shot.tree?.windowId ?? meta.windowId,
-            meta,
+            shot.tree?.windowId ?? shotMeta.windowId,
+            shotMeta,
             allowed,
           );
-          const heading = `Screenshot of ${app.name}, ${shot.width}×${shot.height}.`;
+          const regionNote = shot.region
+            ? ` (crop [${Math.round(shot.region.x)}, ${Math.round(shot.region.y)}, ${Math.round(shot.region.width)}×${Math.round(shot.region.height)}]; coords remain in full-window space)`
+            : '';
+          const heading = `Screenshot of ${app.name}, ${shot.width}×${shot.height}${regionNote}${reboundNote}.`;
+          const bodyParts = [heading];
+          if (observed) bodyParts.push(observed.text);
+          if (ocrResult.text) bodyParts.push(ocrResult.text);
+          const details: { [key: string]: Json } | undefined =
+            observed || ocrResult.items.length > 0
+              ? {
+                  ...(observed?.details ?? {}),
+                  ...(ocrResult.items.length > 0 ? { ocr: ocrResult.items } : {}),
+                  ...(shot.region ? { region: { ...shot.region } } : {}),
+                }
+              : undefined;
           return {
-            text: joinWithinObservationCap(observed ? `${heading}\n${observed.text}` : heading, sibNote),
-            ...(observed ? { details: observed.details } : {}),
+            text: joinWithinObservationCap(bodyParts.join('\n'), sibNote),
+            ...(details ? { details } : {}),
             images: [{ data: shot.data, mimeType: shot.mimeType }],
+          } satisfies ToolResult;
+        }
+
+        if (p.action === 'ocr') {
+          let ocrMeta: CallMeta = {
+            ...meta,
+            includeOcr: true,
+            ...(p.region ? { region: p.region } : {}),
+          };
+          const runOcr = (m: CallMeta) =>
+            useDriver(
+              rt,
+              (d) =>
+                d.ocr
+                  ? d.ocr(app.id, m)
+                  : d.screenshot(app.id, m).pipe(
+                      Effect.map((s): Tree => ({
+                        ...(s.tree ?? { title: app.name, nodes: [] }),
+                        ...(s.ocr ? { ocr: s.ocr } : {}),
+                        ...(s.region ? { screenshotRegion: s.region } : {}),
+                      })),
+                    ),
+              allowed,
+            );
+          let reboundNote = '';
+          let ocrTreeRes = yield* Effect.result(runOcr(ocrMeta));
+          if (ocrTreeRes._tag === 'Failure' && isWindowMissingError(ocrTreeRes.failure) && p.windowId !== undefined) {
+            const reboundWid = yield* rebindRecreatedWindowId(rt, app, p.windowId, meta, allowed);
+            if (reboundWid !== undefined) {
+              ocrMeta = { ...ocrMeta, windowId: reboundWid };
+              reboundNote = ` (window ${p.windowId} recreated as window ${reboundWid})`;
+              ocrTreeRes = yield* Effect.result(runOcr(ocrMeta));
+            }
+          }
+          if (ocrTreeRes._tag === 'Failure') return yield* Effect.fail(failed(ocrTreeRes.failure));
+          const ocrTree = ocrTreeRes.success;
+          rememberWindowTitle(rt, app.id, ocrTree.windowId, ocrTree.title);
+          if (rt.scrubber.isScreenshotPaused()) return yield* fail('sensitive-screen', { app: app.name });
+          const observed = recordRead(rt.reads, () => String(++rt.readSeq), app, 'window', ocrTree, (s) =>
+            rt.scrubber.scrub(s),
+          );
+          const ocrResult = formatAndScrubOcr(rt, ocrTree.ocr, p.query);
+          if (ocrResult.paused || rt.scrubber.isScreenshotPaused()) {
+            return yield* fail('sensitive-screen', { app: app.name });
+          }
+          const heading = `OCR of ${app.name}${ocrTree.windowId !== undefined ? `, window ${ocrTree.windowId}` : ''}${reboundNote}: ${ocrResult.items.length} text boxes.`;
+          return {
+            text: ocrResult.text ? `${heading}\n${ocrResult.text}` : `${heading}\n(no text recognized)`,
+            details: { ...observed.details, ocr: ocrResult.items },
           } satisfies ToolResult;
         }
 
@@ -1037,16 +1224,31 @@ export function createComputerEngine(
         }
 
         if (p.action === 'read') {
-          const readMeta: CallMeta = {
+          let readMeta: CallMeta = {
             ...meta,
             ...(p.disableDiffing !== undefined ? { disableDiffing: p.disableDiffing } : {}),
             ...(p.whole !== undefined ? { whole: p.whole } : {}),
             ...(p.query !== undefined ? { query: p.query } : {}),
           };
           const surface = p.surface ?? 'window';
-          let tree = yield* useDriver(rt, (d) => d.read(app.id, surface, readMeta), allowed).pipe(
-            Effect.mapError(failed),
-          );
+          let reboundPrefix = '';
+          let treeRes = yield* Effect.result(useDriver(rt, (d) => d.read(app.id, surface, readMeta), allowed));
+          if (
+            treeRes._tag === 'Failure' &&
+            surface === 'window' &&
+            isWindowMissingError(treeRes.failure) &&
+            p.windowId !== undefined
+          ) {
+            const reboundWid = yield* rebindRecreatedWindowId(rt, app, p.windowId, meta, allowed);
+            if (reboundWid !== undefined) {
+              readMeta = { ...readMeta, windowId: reboundWid };
+              reboundPrefix = `(Window ${p.windowId} was recreated as window ${reboundWid}.)`;
+              treeRes = yield* Effect.result(useDriver(rt, (d) => d.read(app.id, surface, readMeta), allowed));
+            }
+          }
+          if (treeRes._tag === 'Failure') return yield* Effect.fail(failed(treeRes.failure));
+          let tree = treeRes.success;
+          rememberWindowTitle(rt, app.id, tree.windowId, tree.title);
           if (surface === 'window' && !p.query && tree.incompleteReason === 'web content still loading') {
             const settled = yield* readUntil(
               rt,
@@ -1060,16 +1262,17 @@ export function createComputerEngine(
             if (settled.tree) tree = settled.tree;
           }
           if (surface === 'window' && !p.query) {
-            return yield* attachBareWindowScreenshot(rt, app, tree, meta, allowed, '');
+            return yield* attachBareWindowScreenshot(rt, app, tree, readMeta, allowed, reboundPrefix);
           }
           const recorded = recordRead(rt.reads, () => String(++rt.readSeq), app, surface, tree, (s) =>
             rt.scrubber.scrub(s),
           );
           const sibNote =
             surface === 'window'
-              ? yield* otherVisibleWindowsNote(rt, app, tree.windowId, meta, allowed)
+              ? yield* otherVisibleWindowsNote(rt, app, tree.windowId, readMeta, allowed)
               : '';
-          return { text: joinWithinObservationCap(recorded.text, sibNote), details: recorded.details } satisfies ToolResult;
+          const body = reboundPrefix ? `${reboundPrefix}\n${recorded.text}` : recorded.text;
+          return { text: joinWithinObservationCap(body, sibNote), details: recorded.details } satisfies ToolResult;
         }
 
         if (p.action === 'wait') {

@@ -301,11 +301,14 @@ export function planCall(ctx: PlanContext, p: Params) {
         message: 'windowId only applies to a read, screenshot, wait, foreground, or pinned action',
       });
     }
-    if (p.query !== undefined && p.action !== 'read' && p.action !== 'screenshot') {
-      return yield* fail('invalid', { message: 'query is only available for read' });
+    if (p.query !== undefined && p.action !== 'read' && p.action !== 'screenshot' && p.action !== 'ocr') {
+      return yield* fail('invalid', { message: 'query is only available for read, screenshot, or ocr' });
     }
     if (p.whole !== undefined && p.action !== 'read') {
       return yield* fail('invalid', { message: 'whole is only available for read' });
+    }
+    if (p.region !== undefined && p.action !== 'screenshot' && p.action !== 'ocr') {
+      return yield* fail('invalid', { message: 'region is only available for screenshot or ocr' });
     }
     if (
       p.action === 'displays' ||
@@ -344,6 +347,7 @@ export function planCall(ctx: PlanContext, p: Params) {
       p.action === 'read' ||
       p.action === 'wait' ||
       p.action === 'screenshot' ||
+      p.action === 'ocr' ||
       p.action === 'foreground'
     ) {
       return { app: yield* ctx.resolveApp(p.app, p.action === 'open'), steps: emptySteps };

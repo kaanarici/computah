@@ -11,6 +11,7 @@ import {
   type DisplayInfo,
   type ElementPin,
   type Node,
+  type OcrBox,
   type Permissions,
   type Point,
   type Rect,
@@ -61,6 +62,36 @@ function parseRect(raw: Json | undefined): Rect | undefined {
     return undefined;
   }
   return { x: obj.x, y: obj.y, width: obj.width, height: obj.height };
+}
+
+function parseHelperOcr(raw: Json | undefined): readonly OcrBox[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: OcrBox[] = [];
+  for (const item of raw) {
+    const obj = asJsonObject(item);
+    if (
+      !obj ||
+      typeof obj.text !== 'string' ||
+      typeof obj.x !== 'number' ||
+      typeof obj.y !== 'number' ||
+      typeof obj.width !== 'number' ||
+      typeof obj.height !== 'number' ||
+      typeof obj.cx !== 'number' ||
+      typeof obj.cy !== 'number'
+    ) {
+      continue;
+    }
+    out.push({
+      text: obj.text,
+      x: obj.x,
+      y: obj.y,
+      width: obj.width,
+      height: obj.height,
+      cx: obj.cx,
+      cy: obj.cy,
+    });
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 function parseStringList(raw: Json | undefined): readonly string[] | undefined {
@@ -166,6 +197,8 @@ function parseHelperTree(raw: Json): Tree {
   const treeMarkdown = typeof obj?.tree_markdown === 'string' ? obj.tree_markdown : undefined;
   const bounds = parseRect(obj?.bounds);
   const windowId = readWindowId(obj?.window_id);
+  const ocr = parseHelperOcr(obj?.ocr);
+  const screenshotRegion = parseRect(obj?.screenshot_region);
   const metaFields = {
     ...(windowId !== undefined ? { windowId } : {}),
     ...(typeof obj?.traversal_complete === 'boolean' ? { traversalComplete: obj.traversal_complete } : {}),
@@ -187,6 +220,8 @@ function parseHelperTree(raw: Json): Tree {
     ...(outputMode !== undefined ? { outputMode } : {}),
     ...(treeMarkdown !== undefined ? { treeMarkdown } : {}),
     ...(captureBackend !== undefined ? { captureBackend } : {}),
+    ...(ocr !== undefined ? { ocr } : {}),
+    ...(screenshotRegion !== undefined ? { screenshotRegion } : {}),
   };
   const nodes: Node[] = [];
   if (Array.isArray(obj?.elements)) {
@@ -629,11 +664,38 @@ export function makeHelperDriver(supervisor: HelperSupervisor, options: HelperDr
           sessionKey: sessionFor(targetApp, meta),
           ensureLease: true,
           includeScreenshot: true,
+          ...(meta?.includeOcr ? { includeOcr: true } : {}),
+          ...(meta?.region ? { region: meta.region } : {}),
           disableDiffing: true,
           ...(meta?.windowId !== undefined ? { windowId: meta.windowId } : {}),
         });
         const shot = parseHelperShot(asJsonObject(reply)?.screenshot);
-        return { ...shot, tree: { ...parseHelperTree(reply), imageWidth: shot.width, imageHeight: shot.height } };
+        const tree = parseHelperTree(reply);
+        return {
+          ...shot,
+          ...(tree.ocr ? { ocr: tree.ocr } : {}),
+          ...(tree.screenshotRegion ? { region: tree.screenshotRegion } : {}),
+          tree: {
+            ...tree,
+            imageWidth: tree.imageWidth ?? shot.width,
+            imageHeight: tree.imageHeight ?? shot.height,
+          },
+        };
       }),
+    ocr: (targetApp, meta) =>
+      toEffect(async (): Promise<Tree> =>
+        parseHelperTree(
+          await supervisor.observe({
+            targetApp,
+            sessionKey: sessionFor(targetApp, meta),
+            ensureLease: true,
+            includeScreenshot: false,
+            includeOcr: true,
+            ...(meta?.region ? { region: meta.region } : {}),
+            disableDiffing: true,
+            ...(meta?.windowId !== undefined ? { windowId: meta.windowId } : {}),
+          }),
+        ),
+      ),
   });
 }

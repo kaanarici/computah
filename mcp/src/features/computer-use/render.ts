@@ -85,6 +85,32 @@ export function resolveReadRef(
   if (!/^e\d+$/.test(rawRef ?? '')) return undefined;
   const bareId = rawRef!;
   const all = [...reads.values()];
+  const resolveUnambiguousBare = (candidates: readonly Read[]) => {
+    // Check the latest read per distinct window: if two different windows of the app were read
+    // and both define the same bare `eN` ref, refuse instead of silently clicking the wrong window.
+    const latestByWindow = new Map<string, Read>();
+    for (let i = candidates.length - 1; i >= 0; i--) {
+      const read = candidates[i]!;
+      const winKey = `${normalizeAppId(read.app.id)}:${readWindowId(read.windowId) ?? 'default'}`;
+      if (!latestByWindow.has(winKey)) latestByWindow.set(winKey, read);
+    }
+    const matchingWindows = [...latestByWindow.values()].filter((r) => r.nodes.has(bareId));
+    if (matchingWindows.length > 1) return undefined;
+    if (matchingWindows.length === 1) {
+      const read = matchingWindows[0]!;
+      const node = read.nodes.get(bareId);
+      if (node) return { read, node };
+    }
+    // Fall back to older reads only when no ambiguity across windows exists.
+    const distinctWindows = new Set(latestByWindow.keys());
+    if (distinctWindows.size > 1) return undefined;
+    for (let i = candidates.length - 1; i >= 0; i--) {
+      const read = candidates[i]!;
+      const node = read.nodes.get(bareId);
+      if (node) return { read, node };
+    }
+    return undefined;
+  };
   if (preferredApp) {
     if (preferredWindowId !== undefined) {
       for (let i = all.length - 1; i >= 0; i--) {
@@ -94,22 +120,11 @@ export function resolveReadRef(
         if (node) return { read, node };
       }
     }
-    for (let i = all.length - 1; i >= 0; i--) {
-      const read = all[i]!;
-      if (!matchesReadApp(read, preferredApp)) continue;
-      const node = read.nodes.get(bareId);
-      if (node) return { read, node };
-    }
-    return undefined;
+    return resolveUnambiguousBare(all.filter((r) => matchesReadApp(r, preferredApp)));
   }
   const distinctApps = new Set(all.map((r) => normalizeAppId(r.app.id)));
   if (distinctApps.size !== 1) return undefined;
-  for (let i = all.length - 1; i >= 0; i--) {
-    const read = all[i]!;
-    const node = read.nodes.get(bareId);
-    if (node) return { read, node };
-  }
-  return undefined;
+  return resolveUnambiguousBare(all);
 }
 
 export function latestWindowReadForApp(

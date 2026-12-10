@@ -441,7 +441,7 @@ pub enum ObserveSurface {
     Alert,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ObserveRequest {
     pub lease_id: String,
     #[serde(default)]
@@ -466,6 +466,10 @@ pub struct ObserveRequest {
     pub skip_diff_baseline: bool,
     #[serde(default)]
     pub include_screenshot: bool,
+    #[serde(default)]
+    pub include_ocr: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_region: Option<Rect>,
     #[serde(default)]
     pub max_chars: Option<usize>,
 }
@@ -517,6 +521,17 @@ pub struct ElementSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OcrBox {
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub cx: f64,
+    pub cy: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CapturedImage {
     pub data_url: String,
     pub width: u32,
@@ -559,6 +574,10 @@ pub struct ObserveResponse {
     pub elements: Vec<ElementSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub screenshot: Option<CapturedImage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ocr: Vec<OcrBox>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_region: Option<Rect>,
     pub elapsed_ms: u64,
 }
 

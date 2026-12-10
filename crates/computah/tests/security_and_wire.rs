@@ -182,6 +182,7 @@ fn security_guards_block_apps_passwords_secure_input_lock_chords_and_titlebar() 
             include_screenshot: false,
             disable_diffing: false,
             skip_diff_baseline: false,
+            ..Default::default()
         })
         .err()
         .ok_or("expected observe refusal when target pid exited/changed")?;

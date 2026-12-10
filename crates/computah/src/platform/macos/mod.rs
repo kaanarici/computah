@@ -21,6 +21,7 @@ mod indicator;
 pub mod input;
 mod keyboard;
 mod objc_rt;
+pub mod ocr;
 pub mod paste;
 mod pointer;
 mod sck;
@@ -41,7 +42,7 @@ use crate::driver::{ActionContext, DriverError, SurfaceDriver};
 use crate::platform::StartupEnv;
 use crate::platform::foreground_lease::{CrossAgentForegroundLease, ForegroundLeaseConfig};
 use crate::protocol::{
-    ActionKind, AppInfo, CapturedImage, DeliveryMode, DisplayInfo, OBSERVE_JPEG_QUALITY, ObserveSurface,
+    ActionKind, AppInfo, CapturedImage, DeliveryMode, DisplayInfo, OBSERVE_JPEG_QUALITY, ObserveSurface, OcrBox,
     PermissionStatus, PlatformCapabilities, Rect, WindowInfo,
 };
 use crate::receipt::{ActionEffect, RefusalCode};
@@ -739,6 +740,18 @@ impl SurfaceDriver for MacOsDriver {
         jpeg_quality: f64,
     ) -> Result<CapturedImage, DriverError> {
         capture::capture_window(pid, window_id, max_side, jpeg_quality)
+    }
+
+    fn capture_window_with_options(
+        &self,
+        pid: u32,
+        window_id: u64,
+        max_side: u32,
+        jpeg_quality: f64,
+        include_ocr: bool,
+        region: Option<Rect>,
+    ) -> Result<(CapturedImage, Vec<OcrBox>, Option<Rect>), DriverError> {
+        capture::capture_window_with_options(pid, window_id, max_side, jpeg_quality, include_ocr, region)
     }
 
     fn perform_action(&self, ctx: &ActionContext<'_>) -> ActionEffect {

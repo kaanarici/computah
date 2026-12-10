@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use crate::lease::{LeaseRecord, SnapshotRecord};
 use crate::protocol::{
-    ActionKind, AppInfo, CapturedImage, DeliveryMode, DisplayInfo, ElementSummary, ObserveSurface, PermissionStatus,
-    PlatformCapabilities, Rect, WindowInfo,
+    ActionKind, AppInfo, CapturedImage, DeliveryMode, DisplayInfo, ElementSummary, ObserveSurface, OcrBox,
+    PermissionStatus, PlatformCapabilities, Rect, WindowInfo,
 };
 use crate::receipt::{ActionEffect, RefusalCode};
 use crate::tree::AxTree;
@@ -217,6 +217,21 @@ pub trait SurfaceDriver: Send + Sync {
         _jpeg_quality: f64,
     ) -> Result<CapturedImage, DriverError> {
         self.capture_window(pid, window_id, max_side)
+    }
+    /// Capture a window screenshot with optional full-resolution on-device OCR and optional
+    /// calibrated-pixel crop region. Returns `(image, ocr_boxes, applied_region)`.
+    #[allow(clippy::too_many_arguments)]
+    fn capture_window_with_options(
+        &self,
+        pid: u32,
+        window_id: u64,
+        max_side: u32,
+        jpeg_quality: f64,
+        _include_ocr: bool,
+        _region: Option<Rect>,
+    ) -> Result<(CapturedImage, Vec<OcrBox>, Option<Rect>), DriverError> {
+        let img = self.capture_window_with_quality(pid, window_id, max_side, jpeg_quality)?;
+        Ok((img, Vec::new(), None))
     }
     /// Optional pre-journal check allowing drivers to refuse unimplemented operations before
     /// persisting a `non_replayable` write-ahead marker.

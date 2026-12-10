@@ -278,6 +278,60 @@ const { computer } = (function (__tools) {
     return typeof value === "string" && /^(?:@[A-Za-z0-9_-]+:)?e\d+$/.test(value);
   }
 
+  function isPassiveRole(role) {
+    const r = String(role || "").toLowerCase();
+    return (
+      r === "axstatictext" ||
+      r === "static_text" ||
+      r === "statictext" ||
+      r === "label" ||
+      r === "text" ||
+      r === "axgroup" ||
+      r === "group" ||
+      r === "axgeneric" ||
+      r === "panel" ||
+      r === "filler" ||
+      r === "axheading" ||
+      r === "heading"
+    );
+  }
+
+  function matchPriority(node, matcher) {
+    const hasVerbs = Array.isArray(node.verbs) && node.verbs.length > 0;
+    const interactive = hasVerbs && !isPassiveRole(node.role);
+    let labelMatched = false;
+    if (typeof matcher === "string" || matcher instanceof RegExp) {
+      labelMatched = matchesField(node.label, matcher);
+    } else if (matcher && typeof matcher === "object") {
+      const target = matcher.name ?? matcher.title ?? matcher.label ?? matcher.text ?? matcher.query;
+      labelMatched = target !== undefined ? matchesField(node.label, target) : true;
+    }
+    if (interactive && labelMatched) return 0;
+    if (interactive) return 1;
+    if (labelMatched) return 2;
+    return 3;
+  }
+
+  function rankFoundNodes(nodes, matcher) {
+    if (nodes.length <= 1) return nodes;
+    return nodes
+      .map((n, idx) => ({ n, idx, prio: matchPriority(n, matcher) }))
+      .sort((a, b) => a.prio - b.prio || a.idx - b.idx)
+      .map((x) => x.n);
+  }
+
+  function isOcrBoxObject(value) {
+    return Boolean(
+      value &&
+        typeof value === "object" &&
+        !Array.isArray(value) &&
+        typeof value.cx === "number" &&
+        typeof value.cy === "number" &&
+        typeof value.text === "string" &&
+        typeof value.ref !== "string",
+    );
+  }
+
   function isPointLike(value) {
     return Boolean(value && typeof value === "object" && typeof value.x === "number" && typeof value.y === "number");
   }
@@ -294,23 +348,42 @@ const { computer } = (function (__tools) {
 
   function unwrapNodeTarget(value, verb) {
     if (Array.isArray(value)) {
-      if (value.length === 1 && isNodeObject(value[0])) {
-        return value[0].ref;
+      if (value.length === 1) {
+        if (isNodeObject(value[0])) return value[0].ref;
+        if (isOcrBoxObject(value[0])) return { x: value[0].cx, y: value[0].cy };
       }
       throw new TypeError(
         verb + "() received an array of " + value.length + " items (for example from find()); pass match[0] or match[0].ref instead.",
       );
     }
+    if (isOcrBoxObject(value)) return { x: value.cx, y: value.cy };
     return isNodeObject(value) ? value.ref : value;
   }
 
   function liftPointOpts(value) {
     if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+    if (isOcrBoxObject(value)) {
+      return { point: { x: value.cx, y: value.cy } };
+    }
     if (isPointLike(value) && value.point === undefined) {
       const { x, y, ...rest } = value;
       return Object.assign({ point: { x, y } }, rest);
     }
     return value;
+  }
+
+  let lastAppId = null;
+  function rememberApp(appId) {
+    if (typeof appId === "string" && appId.trim()) lastAppId = appId.trim();
+  }
+
+  function findMatchingNodesOrOcr(data, matcher) {
+    const matchedNodes = rankFoundNodes(data.nodes.filter((n) => matchNode(n, matcher)), matcher);
+    if (matchedNodes.length > 0) return matchedNodes;
+    if (Array.isArray(data.ocr) && data.ocr.length > 0) {
+      return data.ocr.filter((box) => matchNode(box, matcher));
+    }
+    return [];
   }
 
   function withRefApp(appId, ref, base) {
@@ -748,6 +821,7 @@ const { computer } = (function (__tools) {
     if (typeof appId !== "string" || appId.trim() === "") {
       throw new TypeError("computer.getApp(app) requires a non-empty bundle id or app name.");
     }
+    rememberApp(appId);
     return freezeNamespace(
       {
         id: appId,
@@ -776,7 +850,20 @@ const { computer } = (function (__tools) {
                 }
               : surfaceOrOpts;
           const data = await readStructured(buildReadArgs(appId, readOpts, extraOpts));
-          return data.nodes.filter((n) => matchNode(n, matcher));
+          return findMatchingNodesOrOcr(data, matcher);
+        },
+        async ocr(opts) {
+          const res = await __computerStructured(mergeOpts({ action: "ocr", app: appId }, opts));
+          const list = Array.isArray(res && res.details && res.details.ocr) ? res.details.ocr.slice() : [];
+          Object.defineProperty(list, "text", {
+            value: res && typeof res.text === "string" ? res.text : "",
+            enumerable: false,
+            configurable: true,
+          });
+          return list;
+        },
+        zoom(region, opts) {
+          return callTool("computer", mergeOpts({ action: "screenshot", app: appId, region, ocr: true }, opts));
         },
         click(refOrAppOrOpts, opts) {
           return callTool("computer", buildPointerArgs("click", appId, refOrAppOrOpts, opts));
@@ -910,6 +997,7 @@ const { computer } = (function (__tools) {
         return callTool("computer", buildReadTextArgs(null, refOrAppOrOpts, optsOrRef, extraOpts));
       },
       async find(appId, matcher, surfaceOrOpts, extraOpts) {
+        rememberApp(appId);
         const readOpts =
           surfaceOrOpts === undefined && extraOpts === undefined && matcher && typeof matcher === "object" && !(matcher instanceof RegExp)
             ? {
@@ -918,7 +1006,42 @@ const { computer } = (function (__tools) {
               }
             : surfaceOrOpts;
         const data = await readStructured(buildReadArgs(appId, readOpts, extraOpts));
-        return data.nodes.filter((n) => matchNode(n, matcher));
+        return findMatchingNodesOrOcr(data, matcher);
+      },
+      async ocr(appId, opts) {
+        if (appId && typeof appId === "object") {
+          const targetApp = appId.app || lastAppId;
+          if (!targetApp) throw new Error('ocr() requires an app: call app.ocr() or computer.ocr("AppName").');
+          const res = await __computerStructured(mergeOpts({ action: "ocr", app: targetApp }, appId));
+          const list = Array.isArray(res && res.details && res.details.ocr) ? res.details.ocr.slice() : [];
+          Object.defineProperty(list, "text", {
+            value: res && typeof res.text === "string" ? res.text : "",
+            enumerable: false,
+            configurable: true,
+          });
+          return list;
+        }
+        const targetApp = typeof appId === "string" && appId.trim() ? appId : lastAppId;
+        if (!targetApp) throw new Error('ocr() requires an app: call app.ocr() or computer.ocr("AppName").');
+        rememberApp(targetApp);
+        const res = await __computerStructured(mergeOpts({ action: "ocr", app: targetApp }, opts));
+        const list = Array.isArray(res && res.details && res.details.ocr) ? res.details.ocr.slice() : [];
+        Object.defineProperty(list, "text", {
+          value: res && typeof res.text === "string" ? res.text : "",
+          enumerable: false,
+          configurable: true,
+        });
+        return list;
+      },
+      zoom(appId, region, opts) {
+        if (typeof appId === "string" && appId.trim()) {
+          rememberApp(appId);
+          return callTool("computer", mergeOpts({ action: "screenshot", app: appId, region, ocr: true }, opts));
+        }
+        if (appId && typeof appId === "object" && lastAppId) {
+          return callTool("computer", mergeOpts({ action: "screenshot", app: lastAppId, region: appId, ocr: true }, region));
+        }
+        throw new Error('zoom() requires an app and region: call app.zoom({ x, y, width, height }).');
       },
       parseNodes,
       click(refOrAppOrOpts, opts, maybeOpts) {
@@ -995,15 +1118,19 @@ const { computer } = (function (__tools) {
       },
       screenshot(appId, opts) {
         if (appId && typeof appId === "object") {
-          if (!appId.app) {
+          const targetApp = appId.app || lastAppId;
+          if (!targetApp) {
             throw new Error('screenshot() requires an app: call app.screenshot() or computer.screenshot("AppName").');
           }
-          return callTool("computer", mergeOpts({ action: "screenshot" }, appId));
+          rememberApp(targetApp);
+          return callTool("computer", mergeOpts({ action: "screenshot", app: targetApp }, appId));
         }
-        if (typeof appId !== "string" || !appId.trim()) {
+        const targetApp = typeof appId === "string" && appId.trim() ? appId : lastAppId;
+        if (!targetApp) {
           throw new Error('screenshot() requires an app: call app.screenshot() or computer.screenshot("AppName").');
         }
-        return callTool("computer", mergeOpts({ action: "screenshot", app: appId }, opts));
+        rememberApp(targetApp);
+        return callTool("computer", mergeOpts({ action: "screenshot", app: targetApp }, opts));
       },
       foreground(appId, opts) {
         if (appId && typeof appId === "object") {

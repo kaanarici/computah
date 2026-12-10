@@ -37,7 +37,7 @@ use crate::driver::DriverError;
 use crate::lease::WINDOW_MOVED_TOLERANCE_PT;
 use crate::platform::planner::{WindowOverlayRecord, collect_composited_window_ids, compute_downscale_dimensions};
 use crate::policy::plain_label;
-use crate::protocol::{CapturedImage, DisplayInfo, Rect, WindowInfo};
+use crate::protocol::{CapturedImage, DisplayInfo, OcrBox, Rect, WindowInfo};
 use crate::receipt::RefusalCode;
 
 use super::cf_helpers::{
@@ -49,8 +49,9 @@ use super::ffi::{
     CFDataGetLength, CFDictionaryCreate, CFGetTypeID, CFTypeRef, CGBitmapContextCreate, CGBitmapContextCreateImage,
     CGColorSpaceCreateDeviceRGB, CGColorSpaceCreateWithName, CGContextDrawImage, CGContextSetInterpolationQuality,
     CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayModeGetPixelWidth, CGDisplayModeGetWidth,
-    CGGetActiveDisplayList, CGGetDisplaysWithPoint, CGImageDestinationAddImage, CGImageDestinationCreateWithData,
-    CGImageDestinationFinalize, CGImageGetHeight, CGImageGetTypeID, CGImageGetWidth, CGImageRef,
+    CGGetActiveDisplayList, CGGetDisplaysWithPoint, CGImageCreateWithImageInRect, CGImageDestinationAddImage,
+    CGImageDestinationCreateWithData, CGImageDestinationFinalize, CGImageGetHeight, CGImageGetTypeID, CGImageGetWidth,
+    CGImageRef,
     CGImageSourceCreateImageAtIndex, CGImageSourceCreateWithData, CGMainDisplayID, CGPoint, CGRect, CGSize,
     CGWindowListCopyWindowInfo, CfRef, K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST, K_CG_INTERPOLATION_HIGH,
     K_CG_WINDOW_IMAGE_BEST_RESOLUTION, K_CG_WINDOW_IMAGE_BOUNDS_IGNORE_FRAMING,
@@ -112,6 +113,9 @@ pub enum CaptureBackendPreference {
 }
 
 fn is_selectable_cg_window(title: &str, on_screen: bool, alpha: f64, bounds: Rect) -> bool {
+    if title == "VCL ImplGetDefaultWindow" {
+        return false;
+    }
     let is_hidden_menubar_strip = title.is_empty() && !on_screen && bounds.height <= 44.0;
     let is_hidden_backing_tile = title.is_empty() && !on_screen && bounds.width <= 64.0 && bounds.height <= 64.0;
     !is_hidden_menubar_strip && !is_hidden_backing_tile && alpha > 0.01 && bounds.width >= 32.0 && bounds.height >= 32.0
@@ -603,6 +607,38 @@ fn classify_display_sized_system_backdrop(
     process_path(pid).as_deref().and_then(classify_system_backdrop_path)
 }
 
+/// Clamp a requested screenshot crop region (in full-window calibrated screenshot pixels)
+/// to valid positive dimensions inside `[0..full_w, 0..full_h]`.
+fn clamp_screenshot_region(region: Rect, full_w: u32, full_h: u32) -> Result<Rect, DriverError> {
+    if !region.x.is_finite()
+        || !region.y.is_finite()
+        || !region.width.is_finite()
+        || !region.height.is_finite()
+        || region.width <= 0.0
+        || region.height <= 0.0
+    {
+        return Err(DriverError::refused(
+            RefusalCode::InvalidCoordinate,
+            "screenshot region requires finite positive width and height",
+        ));
+    }
+    let fw = f64::from(full_w);
+    let fh = f64::from(full_h);
+    let x0 = region.x.clamp(0.0, fw);
+    let y0 = region.y.clamp(0.0, fh);
+    let x1 = (region.x + region.width).clamp(0.0, fw);
+    let y1 = (region.y + region.height).clamp(0.0, fh);
+    let width = (x1 - x0).floor();
+    let height = (y1 - y0).floor();
+    if width < 8.0 || height < 8.0 {
+        return Err(DriverError::refused(
+            RefusalCode::InvalidCoordinate,
+            format!("screenshot region does not intersect the {full_w}x{full_h} window screenshot"),
+        ));
+    }
+    Ok(Rect { x: x0.floor(), y: y0.floor(), width, height })
+}
+
 /// Capture an occlusion-proof window screenshot using the primary SkyLight -> SCK -> CG order.
 pub(super) fn capture_window(
     pid: u32,
@@ -611,6 +647,19 @@ pub(super) fn capture_window(
     jpeg_quality: f64,
 ) -> Result<CapturedImage, DriverError> {
     capture_window_with_backend(pid, window_id, max_side, jpeg_quality, CaptureBackendPreference::Auto)
+}
+
+/// Capture an occlusion-proof window screenshot with optional full-resolution Retina crop and
+/// on-device Apple Vision OCR (run on the full-resolution `CGImage` before downscale).
+pub(super) fn capture_window_with_options(
+    pid: u32,
+    window_id: u64,
+    max_side: u32,
+    jpeg_quality: f64,
+    include_ocr: bool,
+    region: Option<Rect>,
+) -> Result<(CapturedImage, Vec<OcrBox>, Option<Rect>), DriverError> {
+    capture_window_impl(pid, window_id, max_side, jpeg_quality, CaptureBackendPreference::Auto, include_ocr, region)
 }
 
 /// Capture a window screenshot with an explicit backend preference (used by production `Auto`
@@ -622,6 +671,19 @@ pub fn capture_window_with_backend(
     jpeg_quality: f64,
     preference: CaptureBackendPreference,
 ) -> Result<CapturedImage, DriverError> {
+    let (img, _, _) = capture_window_impl(pid, window_id, max_side, jpeg_quality, preference, false, None)?;
+    Ok(img)
+}
+
+fn capture_window_impl(
+    pid: u32,
+    window_id: u64,
+    max_side: u32,
+    jpeg_quality: f64,
+    preference: CaptureBackendPreference,
+    include_ocr: bool,
+    region: Option<Rect>,
+) -> Result<(CapturedImage, Vec<OcrBox>, Option<Rect>), DriverError> {
     let before = find_nonnegative_layer_window_by_id(pid, window_id)?.ok_or_else(|| {
         DriverError::refused(RefusalCode::WindowMoved, "target window not found or ownership changed")
     })?;
@@ -694,23 +756,71 @@ pub fn capture_window_with_backend(
     // Verify window did not disappear, change owner, or move/resize during capture!
     verify_window_unchanged(pid, window_id, bounds_before)?;
 
-    let (jpeg_bytes, out_w, out_h) = downscale_and_encode_jpeg(&cg_image, max_side, jpeg_quality)?;
-    let scale_x = bounds_before.width / f64::from(out_w.max(1));
-    let scale_y = bounds_before.height / f64::from(out_h.max(1));
+    // SAFETY: `cg_image` is a valid live CGImageRef.
+    let (src_w, src_h) = unsafe {
+        (
+            u32::try_from(CGImageGetWidth(cg_image.as_mut_ptr())).unwrap_or(0),
+            u32::try_from(CGImageGetHeight(cg_image.as_mut_ptr())).unwrap_or(0),
+        )
+    };
+    if src_w == 0 || src_h == 0 {
+        return Err(DriverError::new("captured image has zero dimensions"));
+    }
+    let (full_out_w, full_out_h) = compute_downscale_dimensions(src_w, src_h, max_side);
+    let full_scale_x = bounds_before.width / f64::from(full_out_w.max(1));
+    let full_scale_y = bounds_before.height / f64::from(full_out_h.max(1));
+
+    let (encode_source, applied_region, ocr_boxes) = if let Some(req_region) = region {
+        let clamped = clamp_screenshot_region(req_region, full_out_w, full_out_h)?;
+        let rx = f64::from(src_w) / f64::from(full_out_w.max(1));
+        let ry = f64::from(src_h) / f64::from(full_out_h.max(1));
+        let crop_rect = CGRect {
+            origin: CGPoint { x: (clamped.x * rx).floor(), y: (clamped.y * ry).floor() },
+            size: CGSize { width: (clamped.width * rx).ceil().max(1.0), height: (clamped.height * ry).ceil().max(1.0) },
+        };
+        // SAFETY: `cg_image` is a valid live CGImageRef; `CGImageCreateWithImageInRect` returns an owned (+1) CGImageRef.
+        let cropped = CfRef::from_owned(unsafe { CGImageCreateWithImageInRect(cg_image.as_mut_ptr(), crop_rect).cast_const() })
+            .ok_or_else(|| DriverError::new("failed to crop full-resolution window image"))?;
+        let boxes = if include_ocr {
+            super::ocr::recognize_text_in_cg_image_region(
+                cropped.as_mut_ptr(),
+                clamped.width,
+                clamped.height,
+                clamped.x,
+                clamped.y,
+            )
+        } else {
+            Vec::new()
+        };
+        (cropped, Some(clamped), boxes)
+    } else {
+        let boxes = if include_ocr {
+            super::ocr::recognize_text_in_cg_image(cg_image.as_mut_ptr(), full_out_w, full_out_h)
+        } else {
+            Vec::new()
+        };
+        (cg_image, None, boxes)
+    };
+
+    let (jpeg_bytes, out_w, out_h) = downscale_and_encode_jpeg(&encode_source, max_side, jpeg_quality)?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
 
-    Ok(CapturedImage {
-        data_url: format!("data:image/jpeg;base64,{b64}"),
-        width: out_w,
-        height: out_h,
-        scale_x,
-        scale_y,
-        window_id,
-        captured_bounds: bounds_before,
-        capture_backend: Some(backend_name.to_string()),
-        frame_hash: None,
-        unchanged: false,
-    })
+    Ok((
+        CapturedImage {
+            data_url: format!("data:image/jpeg;base64,{b64}"),
+            width: out_w,
+            height: out_h,
+            scale_x: full_scale_x,
+            scale_y: full_scale_y,
+            window_id,
+            captured_bounds: bounds_before,
+            capture_backend: Some(backend_name.to_string()),
+            frame_hash: None,
+            unchanged: false,
+        },
+        ocr_boxes,
+        applied_region,
+    ))
 }
 
 fn verify_window_unchanged(pid: u32, window_id: u64, bounds_before: Rect) -> Result<(), DriverError> {
@@ -1254,8 +1364,19 @@ mod tests {
         // Real minimized user window (larger than 64x64 or titled)
         assert!(is_selectable_cg_window("", false, 1.0, Rect { x: 0.0, y: 0.0, width: 1440.0, height: 900.0 }));
         assert!(is_selectable_cg_window("DemoApp", false, 1.0, Rect { x: 0.0, y: 0.0, width: 64.0, height: 64.0 }));
+        // LibreOffice internal invisible default window is excluded
+        assert!(!is_selectable_cg_window("VCL ImplGetDefaultWindow", true, 1.0, Rect { x: 0.0, y: 0.0, width: 100.0, height: 100.0 }));
         // Real visible window
         assert!(is_selectable_cg_window("DemoApp", true, 1.0, Rect { x: 120.0, y: 60.0, width: 1440.0, height: 900.0 }));
+    }
+
+    #[test]
+    fn clamp_screenshot_region_clamps_to_image_bounds_and_rejects_empty() {
+        use super::clamp_screenshot_region;
+        let r = clamp_screenshot_region(Rect { x: -20.0, y: 50.0, width: 400.0, height: 200.0 }, 1000, 800);
+        assert_eq!(r, Ok(Rect { x: 0.0, y: 50.0, width: 380.0, height: 200.0 }));
+        assert!(clamp_screenshot_region(Rect { x: 1200.0, y: 50.0, width: 100.0, height: 100.0 }, 1000, 800).is_err());
+        assert!(clamp_screenshot_region(Rect { x: 10.0, y: 10.0, width: 0.0, height: 100.0 }, 1000, 800).is_err());
     }
 
     #[test]

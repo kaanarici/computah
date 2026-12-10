@@ -92,6 +92,7 @@ export const Params = Schema.Struct({
     'batch',
     'wait',
     'screenshot',
+    'ocr',
     'foreground',
     'end_foreground',
     'stop',
@@ -100,6 +101,8 @@ export const Params = Schema.Struct({
   surface: Schema.optionalKey(Schema.Literals(['window', 'focused', 'menubar', 'menu', 'sheet', 'popover', 'alert'])),
   disableDiffing: Schema.optionalKey(Schema.Boolean),
   whole: Schema.optionalKey(Schema.Boolean),
+  ocr: Schema.optionalKey(Schema.Boolean),
+  region: Schema.optionalKey(RectSchema),
   windowId: Schema.optionalKey(
     Schema.Union([Schema.Int, Schema.String])
       .check(Schema.makeFilter((id) => readWindowId(id) !== undefined))

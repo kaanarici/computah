@@ -22,10 +22,10 @@ use crate::protocol::{
     AppInfo, AsyncEvent, CapturedImage, CreateDisplayRequest, CreateDisplayResponse, DEFAULT_FOREGROUND_DURATION_MS,
     DisplayInfo, EndForegroundRequest, EndForegroundResponse, ForegroundRequest, ForegroundResponse, KeepaliveRequest,
     KeepaliveResponse, MAX_FOREGROUND_DURATION_MS, MAX_OBSERVE_SCREENSHOT_SIDE, MAX_PREVIEW_SCREENSHOT_SIDE,
-    MAX_READ_TEXT_CHARS, OBSERVE_JPEG_QUALITY, ObserveRequest, ObserveResponse, ObserveSurface, PREVIEW_JPEG_QUALITY,
-    PROTOCOL_VERSION, PermissionStatus, PreviewRequest, ReadTextRequest, ReadTextResponse, RemoveDisplayRequest,
-    RemoveDisplayResponse, SelfTestReport, StartRequest, StartResponse, StatusResponse, StopRequest, StopResponse,
-    TreeOutputMode, WindowInfo, WindowsRequest,
+    MAX_READ_TEXT_CHARS, OBSERVE_JPEG_QUALITY, ObserveRequest, ObserveResponse, ObserveSurface, OcrBox,
+    PREVIEW_JPEG_QUALITY, PROTOCOL_VERSION, PermissionStatus, PreviewRequest, ReadTextRequest, ReadTextResponse, Rect,
+    RemoveDisplayRequest, RemoveDisplayResponse, SelfTestReport, StartRequest, StartResponse, StatusResponse,
+    StopRequest, StopResponse, TreeOutputMode, WindowInfo, WindowsRequest,
 };
 use crate::receipt::RefusalCode;
 use crate::tree::{AxTree, project_query, render_tree, resolve_char_budget, summarize_elements};
@@ -648,10 +648,18 @@ impl ComputerEngine {
         }
         let mut uncommitted_guard =
             UncommittedSnapshotGuard { driver: self.inner.driver.as_ref(), snapshot_id: snapshot_id.clone(), committed: false };
-        let (tree, screenshot) = self.observe_pinned(&lease, req, max_chars, &snapshot_id, speculative_wid)?;
-        let (scale_x, scale_y, image_dims) = match &screenshot {
-            Some(img) => (img.scale_x, img.scale_y, Some((img.width, img.height))),
-            None => self
+        let (tree, captured, ocr, screenshot_region) =
+            self.observe_pinned(&lease, req, max_chars, &snapshot_id, speculative_wid)?;
+        let (scale_x, scale_y, image_dims) = match (&captured, screenshot_region) {
+            (Some(img), None) => (img.scale_x, img.scale_y, Some((img.width, img.height))),
+            (Some(img), Some(_)) => {
+                // Keep full-window calibration so coordinate actions after a zoomed crop still map
+                // cleanly into full-window calibrated screenshot pixel space.
+                let full_w = (tree.bounds.width / img.scale_x).round().max(1.0) as u32;
+                let full_h = (tree.bounds.height / img.scale_y).round().max(1.0) as u32;
+                (img.scale_x, img.scale_y, Some((full_w, full_h)))
+            }
+            (None, _) => self
                 .inner
                 .leases
                 .lock()
@@ -675,11 +683,12 @@ impl ComputerEngine {
                 })
                 .unwrap_or((1.0, 1.0, None)),
         };
+        let screenshot = if req.include_screenshot { captured } else { None };
         let mut elements = summarize_elements(&tree);
         // On a same-window screenshot observe where the window did not move, preserve any prior
         // retained AX element refs/handles missing from this walk so `read() -> screenshot() -> click(ref)`
         // never breaks even if the screenshot walk was partial or truncated.
-        let inherited_from_snap = if req.include_screenshot {
+        let inherited_from_snap = if req.include_screenshot || req.include_ocr {
             self.inner.leases.lock().ok().and_then(|g| {
                 let prev = g.latest_snapshot_for_window(&lease.lease_id, tree.window_id, req.surface)?;
                 if prev.window_bounds.moved_beyond(&tree.bounds, WINDOW_MOVED_TOLERANCE_PT) {
@@ -778,6 +787,8 @@ impl ComputerEngine {
             shown_nodes,
             elements,
             screenshot,
+            ocr,
+            screenshot_region,
             elapsed_ms: elapsed_ms(started),
         })
     }
@@ -851,6 +862,7 @@ impl ComputerEngine {
 
     /// Walk + capture with the AX window bounds pinned against the captured frame bounds, so a
     /// snapshot never mixes AX geometry from one window position with screenshot scales from another.
+    #[allow(clippy::type_complexity)]
     fn observe_pinned(
         &self,
         lease: &LeaseRecord,
@@ -858,8 +870,9 @@ impl ComputerEngine {
         max_chars: usize,
         snapshot_id: &str,
         speculative_wid: Option<u64>,
-    ) -> Result<(AxTree, Option<CapturedImage>), DriverError> {
+    ) -> Result<(AxTree, Option<CapturedImage>, Vec<OcrBox>, Option<Rect>), DriverError> {
         let mut moved = None;
+        let need_capture = req.include_screenshot || req.include_ocr;
         // On Windows, multiple UWP/WinUI apps share `ApplicationFrameHost.exe`'s PID; scope
         // default observations by matching the leased UWP app's window title so sibling UWP apps
         // never bleed into each other.
@@ -877,15 +890,17 @@ impl ComputerEngine {
         };
         for attempt in 0..2 {
             let requested_wid = req.window_id.or(lease.window_id).or(uwp_default_wid);
-            let parallel_wid = (attempt == 0 && req.include_screenshot).then_some(speculative_wid).flatten();
-            let (tree, img) = if let Some(spec_wid) = parallel_wid {
+            let parallel_wid = (attempt == 0 && need_capture).then_some(speculative_wid).flatten();
+            let (tree, cap_out) = if let Some(spec_wid) = parallel_wid {
                 let (tree_res, img_res) = std::thread::scope(|s| {
                     let cap = s.spawn(|| {
-                        self.inner.driver.capture_window_with_quality(
+                        self.inner.driver.capture_window_with_options(
                             lease.app.pid,
                             spec_wid,
                             MAX_OBSERVE_SCREENSHOT_SIDE,
                             OBSERVE_JPEG_QUALITY,
+                            req.include_ocr,
+                            req.screenshot_region,
                         )
                     });
                     let tree = self.inner.driver.observe_surface_tree_with_query(
@@ -901,18 +916,20 @@ impl ComputerEngine {
                     (tree, cap.join())
                 });
                 let tree = tree_res?;
-                let img = match img_res {
+                let out = match img_res {
                     Err(panic) => std::panic::resume_unwind(panic),
-                    Ok(Ok(img)) if img.window_id == tree.window_id => img,
+                    Ok(Ok(out)) if out.0.window_id == tree.window_id => out,
                     Ok(Err(err)) if spec_wid == tree.window_id => return Err(err),
-                    Ok(_) => self.inner.driver.capture_window_with_quality(
+                    Ok(_) => self.inner.driver.capture_window_with_options(
                         lease.app.pid,
                         tree.window_id,
                         MAX_OBSERVE_SCREENSHOT_SIDE,
                         OBSERVE_JPEG_QUALITY,
+                        req.include_ocr,
+                        req.screenshot_region,
                     )?,
                 };
-                (tree, Some(img))
+                (tree, Some(out))
             } else {
                 let tree = self.inner.driver.observe_surface_tree_with_query(
                     lease.app.pid,
@@ -924,22 +941,24 @@ impl ComputerEngine {
                     snapshot_id,
                     req.query.as_deref(),
                 )?;
-                if !req.include_screenshot {
-                    return Ok((tree, None));
+                if !need_capture {
+                    return Ok((tree, None, Vec::new(), None));
                 }
-                let img = self.inner.driver.capture_window_with_quality(
+                let out = self.inner.driver.capture_window_with_options(
                     lease.app.pid,
                     tree.window_id,
                     MAX_OBSERVE_SCREENSHOT_SIDE,
                     OBSERVE_JPEG_QUALITY,
+                    req.include_ocr,
+                    req.screenshot_region,
                 )?;
-                (tree, Some(img))
+                (tree, Some(out))
             };
-            let Some(img) = img else {
-                return Ok((tree, None));
+            let Some((img, ocr, applied_region)) = cap_out else {
+                return Ok((tree, None, Vec::new(), None));
             };
             if !tree.bounds.moved_beyond(&img.captured_bounds, WINDOW_MOVED_TOLERANCE_PT) {
-                return Ok((tree, Some(img)));
+                return Ok((tree, Some(img), ocr, applied_region));
             }
             moved = Some(format!(
                 "window {} moved between AX walk ({:?}) and capture ({:?})",

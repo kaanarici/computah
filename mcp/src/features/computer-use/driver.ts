@@ -84,6 +84,15 @@ export type Node = {
   readonly secondaryActions?: readonly string[];
   readonly pin?: ElementPin;
 };
+export type OcrBox = {
+  readonly text: string;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly cx: number;
+  readonly cy: number;
+};
 export type Tree = {
   readonly title: string;
   readonly windowId?: WindowId;
@@ -103,6 +112,8 @@ export type Tree = {
   readonly truncated?: boolean;
   readonly shownNodes?: number;
   readonly captureBackend?: string;
+  readonly ocr?: readonly OcrBox[];
+  readonly screenshotRegion?: Rect;
 };
 export type Shot = {
   readonly tree?: Tree;
@@ -111,6 +122,8 @@ export type Shot = {
   readonly width: number;
   readonly height: number;
   readonly captureBackend?: string;
+  readonly ocr?: readonly OcrBox[];
+  readonly region?: Rect;
 };
 export type ReadTextResult = {
   readonly text: string;
@@ -152,6 +165,8 @@ export type CallMeta = {
   readonly windowId?: WindowId;
   readonly disableDiffing?: boolean;
   readonly whole?: boolean;
+  readonly includeOcr?: boolean;
+  readonly region?: Rect;
 };
 
 /** A driver failure; `code` is the helper's typed refusal or error code when it sent one (e.g. `stale_element`). */
@@ -185,6 +200,7 @@ export class Driver extends Context.Service<
     ) => Effect.Effect<ReadTextResult, DriverError>;
     readonly act: (app: string, step: Step, meta?: CallMeta) => Effect.Effect<ActionOutcome, DriverError>;
     readonly screenshot: (app: string, meta?: CallMeta) => Effect.Effect<Shot, DriverError>;
+    readonly ocr?: (app: string, meta?: CallMeta) => Effect.Effect<Tree, DriverError>;
   }
 >()('computah/Driver') {}
 

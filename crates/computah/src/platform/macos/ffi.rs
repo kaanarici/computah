@@ -408,6 +408,7 @@ unsafe extern "C" {
     pub fn CGImageGetTypeID() -> usize;
     pub fn CGImageGetWidth(image: CGImageRef) -> usize;
     pub fn CGImageGetHeight(image: CGImageRef) -> usize;
+    pub fn CGImageCreateWithImageInRect(image: CGImageRef, rect: CGRect) -> CGImageRef;
     pub fn CGColorSpaceCreateWithName(name: CFStringRef) -> CGColorSpaceRef;
     pub fn CGColorSpaceCreateDeviceRGB() -> CGColorSpaceRef;
     pub fn CGBitmapContextCreate(

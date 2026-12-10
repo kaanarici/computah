@@ -2446,3 +2446,176 @@ test('empty keystroke type("") succeeds as a clean no-op while settable ref type
     await cu.close();
   }
 });
+
+test('bare windows surface calibrated OCR, app.ocr()/app.zoom()/find() OCR fallback work, and find() ranks editable controls ahead of static text', async () => {
+  const seenClicks: Array<unknown> = [];
+  let dialogWindowId = 157;
+  let requestedZoomRegion: unknown;
+  const driver = Layer.succeed(Driver, {
+    kind: 'memory',
+    apps: () =>
+      Effect.succeed([
+        { id: 'org.example.canvas', name: 'CanvasApp', signer: '', running: true },
+        { id: 'org.example.form', name: 'FormApp', signer: '', running: true },
+      ]),
+    windows: (appId) => {
+      if (appId === 'org.example.canvas') {
+        return Effect.succeed([
+          { id: 100, title: 'Ledger', bounds: { x: 0, y: 0, width: 1000, height: 700 }, focused: true, minimized: false },
+          { id: dialogWindowId, title: 'Reconcile', bounds: { x: 100, y: 100, width: 600, height: 420 }, focused: false, minimized: false },
+        ]);
+      }
+      return Effect.succeed([
+        { id: 201, title: 'Window A', bounds: { x: 0, y: 0, width: 800, height: 600 }, focused: true, minimized: false },
+        { id: 202, title: 'Window B', bounds: { x: 50, y: 50, width: 800, height: 600 }, focused: false, minimized: false },
+      ]);
+    },
+    permissions: () => Effect.succeed({ accessibility: 'granted', screen: 'granted' }),
+    open: () => Effect.void,
+    read: (appId, _surface, meta) => {
+      if (appId === 'org.example.canvas') {
+        if (meta?.windowId !== undefined && Number(meta.windowId) !== 100 && Number(meta.windowId) !== dialogWindowId) {
+          return Effect.fail(
+            new DriverError({ code: 'window_moved', message: `window ${meta.windowId} is no longer present` }),
+          );
+        }
+        const wid = meta?.windowId !== undefined ? Number(meta.windowId) : 100;
+        const title = wid === 100 ? 'Ledger' : 'Reconcile';
+        return Effect.succeed({
+          title,
+          windowId: wid,
+          bounds: { x: 0, y: 0, width: 1000, height: 700 },
+          traversalComplete: true,
+          nodes: [{ id: '1', role: 'AXWindow', label: title, depth: 0, verbs: ['click'] }],
+        });
+      }
+      const wid = meta?.windowId !== undefined ? Number(meta.windowId) : 201;
+      return Effect.succeed({
+        title: wid === 201 ? 'Window A' : 'Window B',
+        windowId: wid,
+        bounds: { x: 0, y: 0, width: 800, height: 600 },
+        traversalComplete: true,
+        nodes: [
+          { id: '1', role: 'AXStaticText', label: 'Room', value: 'Room', depth: 1, verbs: [] },
+          { id: '2', role: 'AXTextField', label: 'Room', value: 'A1', depth: 1, flags: ['settable'], verbs: ['click', 'type'] },
+        ],
+      });
+    },
+    screenshot: (_appId, meta) => {
+      if (meta?.region) requestedZoomRegion = meta.region;
+      const wid = meta?.windowId !== undefined ? Number(meta.windowId) : 100;
+      return Effect.succeed({
+        data: 'iVBORw0KGgo=',
+        mimeType: 'image/jpeg',
+        width: meta?.region ? 400 : 1000,
+        height: meta?.region ? 200 : 700,
+        ...(meta?.region ? { region: meta.region } : {}),
+        ocr: [
+          { text: 'Reconcile', x: 940, y: 50, width: 90, height: 24, cx: 985, cy: 62 },
+          { text: 'Finish', x: 520, y: 380, width: 70, height: 26, cx: 555, cy: 393 },
+        ],
+        tree: {
+          title: wid === 100 ? 'Ledger' : 'Reconcile',
+          windowId: wid,
+          bounds: { x: 0, y: 0, width: 1000, height: 700 },
+          imageWidth: 1000,
+          imageHeight: 700,
+          scaleX: 1,
+          scaleY: 1,
+          traversalComplete: true,
+          nodes: [{ id: '1', role: 'AXWindow', label: wid === 100 ? 'Ledger' : 'Reconcile', depth: 0, verbs: ['click'] }],
+        },
+      });
+    },
+    ocr: (_appId, meta) => {
+      const wid = meta?.windowId !== undefined ? Number(meta.windowId) : 100;
+      return Effect.succeed({
+        title: wid === 100 ? 'Ledger' : 'Reconcile',
+        windowId: wid,
+        bounds: { x: 0, y: 0, width: 1000, height: 700 },
+        imageWidth: 1000,
+        imageHeight: 700,
+        scaleX: 1,
+        scaleY: 1,
+        traversalComplete: true,
+        nodes: [{ id: '1', role: 'AXWindow', label: 'Ledger', depth: 0, verbs: ['click'] }],
+        ocr: [{ text: 'Reconcile', x: 940, y: 50, width: 90, height: 24, cx: 985, cy: 62 }],
+      });
+    },
+    act: (_appId, step) => {
+      seenClicks.push(step.point ?? step.node);
+      return Effect.succeed({ effect: 'unverifiable', summary: 'ok' });
+    },
+  });
+
+  const cu = await createComputah({ driver });
+  try {
+    // 1. Bare window auto-OCR + find() OCR fallback + click(ocrHit) + zoom(region) + last-app computer.screenshot()
+    const canvasRes = await cu.eval(`
+      const c = computer.getApp("CanvasApp");
+      const text = await c.read();
+      if (!text.includes("Reconcile") || !text.includes("@(985, 62)")) {
+        throw new Error("missing OCR text in bare window read: " + text);
+      }
+      const hits = await c.find("Reconcile");
+      if (hits.length !== 1 || hits[0].cx !== 985 || hits[0].cy !== 62) {
+        throw new Error("unexpected OCR find hits: " + JSON.stringify(hits));
+      }
+      await c.click(hits[0]);
+      const ocrList = await c.ocr();
+      if (ocrList.length !== 1 || ocrList[0].text !== "Reconcile") {
+        throw new Error("unexpected app.ocr() result: " + JSON.stringify(ocrList));
+      }
+      const zoomOut = await c.zoom({ x: 400, y: 300, width: 400, height: 200 });
+      if (!zoomOut.includes("crop [400, 300, 400×200]")) {
+        throw new Error("missing crop heading: " + zoomOut);
+      }
+      await c.click({ x: 555, y: 393 });
+      // computer.screenshot() with no app defaults to last-used app
+      const fallbackShot = await computer.screenshot();
+      if (!fallbackShot.includes("Screenshot of CanvasApp")) {
+        throw new Error("expected fallback screenshot: " + fallbackShot);
+      }
+      // Remember window 157 ("Reconcile"), then simulate recreation as 160
+      await c.read({ windowId: 157 });
+      return "ok";
+    `);
+    assert.equal(canvasRes.ok, true, canvasRes.text);
+    assert.deepEqual(seenClicks, [
+      { x: 985, y: 62 },
+      { x: 555, y: 393 },
+    ]);
+    assert.deepEqual(requestedZoomRegion, { x: 400, y: 300, width: 400, height: 200 });
+
+    // Simulate recreated Reconcile dialog (157 -> 160)
+    dialogWindowId = 160;
+    const reboundRes = await cu.eval(`
+      const c = computer.getApp("CanvasApp");
+      return await c.read({ windowId: 157 });
+    `);
+    assert.equal(reboundRes.ok, true, reboundRes.text);
+    assert.match(reboundRes.text, /recreated as window 160/);
+
+    // 2. find({ name: "Room" }) ranks AXTextField before AXStaticText, and bare "e2" is refused across 2 read windows
+    const formRes = await cu.eval(`
+      const f = computer.getApp("FormApp");
+      const matches = await f.find({ name: "Room" });
+      if (matches.length !== 2 || matches[0].role !== "AXTextField" || matches[1].role !== "AXStaticText") {
+        throw new Error("expected editable control ranked first: " + JSON.stringify(matches));
+      }
+      await f.read({ windowId: 201 });
+      await f.read({ windowId: 202 });
+      let bareErr = "";
+      try {
+        await f.click("e2");
+      } catch (e) {
+        bareErr = String(e && e.message ? e.message : e);
+      }
+      if (!bareErr) throw new Error("expected ambiguous bare e2 across two windows to fail");
+      return "ok";
+    `);
+    assert.equal(formRes.ok, true, formRes.text);
+  } finally {
+    await cu.close();
+  }
+});

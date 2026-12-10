@@ -49,9 +49,9 @@ const MCP_COMPUTER_TOOL_DESCRIPTION = [
 
 const REPL_TOOL_DESCRIPTION = [
   'Run JavaScript in a sandboxed QuickJS VM whose only API is `computer` (256 MB memory, 100k interrupt budget, 300 s timeout, 1 MB store). Top-level `await`, `console.log`, and `store(k, v)`/`load(k)` (persists across calls) are available. Each `repl` call runs in a fresh scope (re-bind `computer.getApp(...)`; persist data with `store`/`load`), and every method except `getApp` is async (`await`).',
-  'Discovery (structured arrays/objects): `computer.listDisplays()` -> array, `computer.listApps()` -> array of `{ id, name, running }`, `computer.getApp(app)` -> `open()` (tree string), `listWindows()` -> array of `{ id, title, focused, minimized, bounds? }`, `read(surface?, opts?)` (AX tree string), `readNodes(surface?, opts?)` -> `{ text, nodes, title, windowId }`, `text(ref, { from?, length? }?)` (raw multiline text up to 32 KB with newlines preserved), `find(matcher, surface?, opts?)` -> array of nodes, `screenshot(opts?)` (attaches image + AX tree).',
-  'Actions on `app` (accept element ref, node from `find()`, or `{ x, y }` screenshot coordinates for pointer verbs): `click`, `hover`, `drag`, `type` (replaces full value on settable fields; pass `{ mode: "keys" }` to insert at caret or after `selectText`), `paste`, `press`, `select`, `selectText`, `check`, `scroll`, `secondaryAction`, `expand`, `collapse`, `setFrame`, `batch`, `wait`, `foreground`, `endForeground`, `stop`.',
-  'Options: `windowId`, `query`, `disableDiffing`, `whole`, `readback` (`"none"` default on clean actions; `"full"` to return updated tree), `expect`, `mode`, `modifiers`, `button`, `clicks`.',
+  'Discovery (structured arrays/objects): `computer.listDisplays()` -> array, `computer.listApps()` -> array of `{ id, name, running }`, `computer.getApp(app)` -> `open()` (tree string), `listWindows()` -> array of `{ id, title, focused, minimized, bounds? }`, `read(surface?, opts?)` (AX tree string; auto-attaches screenshot + calibrated OCR on bare/canvas windows), `readNodes(surface?, opts?)` -> `{ text, nodes, ocr?, title, windowId }`, `text(ref, { from?, length? }?)` (raw multiline text up to 32 KB with newlines preserved), `find(matcher, surface?, opts?)` -> array of matching AX nodes (or calibrated OCR boxes on bare windows), `ocr(opts?)` -> array of `{ text, x, y, width, height, cx, cy }`, `screenshot(opts?)` (attaches image + AX tree; supports `{ region, ocr }`), `zoom(region, opts?)` (high-res cropped screenshot + OCR in full-window coords).',
+  'Actions on `app` (accept element ref, node/OCR hit from `find()`/`ocr()`, or `{ x, y }` screenshot coordinates for pointer verbs): `click`, `hover`, `drag`, `type` (replaces full value on settable fields; pass `{ mode: "keys" }` to insert at caret or after `selectText`), `paste`, `press`, `select`, `selectText`, `check`, `scroll`, `secondaryAction`, `expand`, `collapse`, `setFrame`, `batch`, `wait`, `foreground`, `endForeground`, `stop`.',
+  'Options: `windowId`, `disableDiffing`, `readback` (`"none"` default on clean actions; `"full"` to return updated tree), `expect`, `mode`, `modifiers`, `button`, `clicks`, plus read-only `query` and `whole` (on `read`/`readNodes` only).',
 ].join(' ');
 
 const REPL_PARAMETERS: JsonSchema = {
@@ -81,6 +81,7 @@ const NON_MUTATING_ACTIONS = new Set([
   'read_text',
   'wait',
   'screenshot',
+  'ocr',
   'foreground',
   'end_foreground',
   'stop',
@@ -263,6 +264,11 @@ function scopeDriverLayer(
           : {}),
         act: (app, step, meta) => ensureAllowed(app).pipe(Effect.andThen(inner.act(app, step, meta))),
         screenshot: (app, meta) => ensureAllowed(app).pipe(Effect.andThen(inner.screenshot(app, meta))),
+        ...(inner.ocr
+          ? {
+              ocr: (app, meta) => ensureAllowed(app).pipe(Effect.andThen(inner.ocr!(app, meta))),
+            }
+          : {}),
       };
     }),
   ).pipe(Layer.provide(innerLayer));

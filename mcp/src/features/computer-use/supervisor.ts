@@ -933,6 +933,8 @@ export class HelperSupervisor {
     readonly disableDiffing?: boolean;
     readonly whole?: boolean;
     readonly includeScreenshot?: boolean;
+    readonly includeOcr?: boolean;
+    readonly region?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
     readonly windowId?: WindowId;
     readonly ensureLease?: boolean;
   }): Promise<Json> {
@@ -960,6 +962,17 @@ export class HelperSupervisor {
           ...(forceFull ? { disable_diffing: true } : {}),
           ...(options.whole ? { whole: true } : {}),
           ...(options.includeScreenshot ? { include_screenshot: true } : {}),
+          ...(options.includeOcr ? { include_ocr: true } : {}),
+          ...(options.region
+            ? {
+                screenshot_region: {
+                  x: options.region.x,
+                  y: options.region.y,
+                  width: options.region.width,
+                  height: options.region.height,
+                },
+              }
+            : {}),
         });
       let reply: Json;
       try {
