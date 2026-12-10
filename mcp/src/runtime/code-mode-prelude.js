@@ -536,34 +536,86 @@ const { computer } = (function (__tools) {
     return normalizeArgModifiers(mergeOpts(base, extra));
   }
 
-  function buildDragArgs(appId, from, toRefOrPoint, opts) {
+  function normalizeDragDest(dest) {
+    dest = dest !== undefined ? unwrapNodeTarget(dest, "drag") : dest;
+    if (dest === undefined || dest === null) return {};
+    if (typeof dest === "string") return { toRef: dest };
+    if (isPointLike(dest)) {
+      const { x, y, ...rest } = dest;
+      return Object.assign({ toPoint: { x, y } }, rest);
+    }
+    if (typeof dest === "object") {
+      if (dest.toRef !== undefined || dest.toPoint !== undefined) return dest;
+      if (dest.point && isPointLike(dest.point)) {
+        const { point, ...rest } = dest;
+        return Object.assign({ toPoint: { x: point.x, y: point.y } }, rest);
+      }
+      if (typeof dest.ref === "string") {
+        const { ref, ...rest } = dest;
+        return Object.assign({ toRef: ref }, rest);
+      }
+      if (dest.to !== undefined) {
+        const { to, ...rest } = dest;
+        return mergeOpts(normalizeDragDest(to), rest);
+      }
+    }
+    return {};
+  }
+
+  function buildDragArgs(appId, from, toRefOrPoint, opts, maybeOpts) {
+    if (
+      !appId &&
+      typeof from === "string" &&
+      !isComputerRef(from) &&
+      toRefOrPoint !== undefined &&
+      (typeof toRefOrPoint === "string" ||
+        isNodeObject(toRefOrPoint) ||
+        Array.isArray(toRefOrPoint) ||
+        isPointLike(toRefOrPoint) ||
+        (typeof toRefOrPoint === "object" &&
+          toRefOrPoint !== null &&
+          ("from" in toRefOrPoint ||
+            "fromPoint" in toRefOrPoint ||
+            "fromRef" in toRefOrPoint ||
+            "point" in toRefOrPoint ||
+            "ref" in toRefOrPoint)))
+    ) {
+      return buildDragArgs(from, toRefOrPoint, opts, maybeOpts);
+    }
+    if (from && typeof from === "object" && !Array.isArray(from) && !isNodeObject(from)) {
+      const hasFromAlias = "from" in from || "fromPoint" in from || "fromRef" in from;
+      const hasToAlias = "to" in from;
+      if (hasFromAlias || hasToAlias) {
+        const { from: fromAlias, fromPoint, fromRef, to: toAlias, ...rest } = from;
+        const src =
+          fromAlias !== undefined
+            ? fromAlias
+            : fromRef !== undefined
+              ? fromRef
+              : fromPoint !== undefined
+                ? fromPoint
+                : rest;
+        const dst = toAlias !== undefined ? toAlias : toRefOrPoint;
+        const extraOpts =
+          src === rest ? mergeOpts(opts, maybeOpts) : mergeOpts(rest, toAlias !== undefined ? toRefOrPoint : opts);
+        return buildDragArgs(appId, src, dst, extraOpts);
+      }
+    }
     from = unwrapNodeTarget(from, "drag");
     toRefOrPoint = toRefOrPoint !== undefined ? unwrapNodeTarget(toRefOrPoint, "drag") : toRefOrPoint;
     if (from === undefined || from === null) {
       throw new TypeError("drag() received undefined/null source target (check that find() matched an element).");
     }
     const base = pointerTarget("drag", appId, from);
+    const dest = normalizeDragDest(toRefOrPoint);
     if (isPointLike(from) && from.point === undefined) {
       const { x, y, ...fromRest } = from;
-      const dest =
-        typeof toRefOrPoint === "string"
-          ? { toRef: toRefOrPoint }
-          : isPointLike(toRefOrPoint)
-            ? { toPoint: { x: toRefOrPoint.x, y: toRefOrPoint.y } }
-            : toRefOrPoint && typeof toRefOrPoint === "object" && toRefOrPoint.point
-              ? { toPoint: toRefOrPoint.point }
-              : {};
       return mergeOpts(Object.assign(base, { point: { x, y } }, fromRest, dest), opts);
     }
     if (!("ref" in base)) {
-      return mergeOpts(base, typeof from === "string" ? liftPointOpts(toRefOrPoint) : liftPointOpts(from));
+      const lifted = typeof from === "string" ? liftPointOpts(toRefOrPoint) : liftPointOpts(from);
+      return mergeOpts(Object.assign(base, lifted, dest), opts);
     }
-    const dest =
-      typeof toRefOrPoint === "string"
-        ? { toRef: toRefOrPoint }
-        : toRefOrPoint && typeof toRefOrPoint === "object"
-          ? { toPoint: toRefOrPoint.point ?? toRefOrPoint }
-          : {};
     return mergeOpts(Object.assign(base, dest), opts);
   }
 
@@ -874,8 +926,8 @@ const { computer } = (function (__tools) {
       hover(refOrAppOrOpts, opts, maybeOpts) {
         return callTool("computer", buildPointerArgs("hover", null, refOrAppOrOpts, opts, maybeOpts));
       },
-      drag(from, toRefOrPoint, opts) {
-        return callTool("computer", buildDragArgs(null, from, toRefOrPoint, opts));
+      drag(from, toRefOrPoint, opts, maybeOpts) {
+        return callTool("computer", buildDragArgs(null, from, toRefOrPoint, opts, maybeOpts));
       },
       type(refOrAppOrOpts, text, opts, maybeOpts) {
         return callComputerAction(buildTextInputArgs("type", null, refOrAppOrOpts, text, opts, maybeOpts));

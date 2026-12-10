@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::platform::planner::is_same_pid_foreground_target;
+use crate::platform::planner::{WindowOverlayRecord, is_same_pid_foreground_target};
 use crate::policy::{
     blocked_menu_item_reason_in_mode, is_apple_menu_label, is_menu_role, is_password_node, is_sensitive_field_label,
     is_text_input_role, normalize_key_chord,
@@ -24,7 +24,7 @@ use super::ax_filters::{
     batch_optional_label_checked, batch_string_checked, batch_subrole_checked, copy_ax_element_array_paged,
     copy_ax_raw, copy_ax_string, copy_ax_ui_element, is_attr_settable, read_element_bounds,
 };
-use super::capture::{find_nonnegative_layer_window_by_id, query_above_window_records};
+use super::capture::{find_nonnegative_layer_window_by_id, find_window_by_id, query_above_window_records};
 use super::cf_helpers::{
     ax_window_id, cf_array_from_refs, cf_string, cf_string_to_rust, frontmost_application_pid, query_session_security,
 };
@@ -615,11 +615,29 @@ fn check_live_point_target_once(
             hit_wid.or(ancestor_wid)
         };
         if resolved_wid != Some(expected_window_id) {
-            let overlay_ok = resolved_wid.is_some_and(|wid| {
-                let above = u32::try_from(expected_window_id).ok().map(query_above_window_records).unwrap_or_default();
-                let sheets = attached_sheet_window_ids(pid, expected_window_id);
-                is_same_pid_foreground_target(pid, expected_window_id, Some((pid, wid)), &above, &sheets)
-            });
+            let overlay_ok = match resolved_wid {
+                Some(wid) => {
+                    let above = u32::try_from(expected_window_id).ok().map(query_above_window_records).unwrap_or_default();
+                    let sheets = attached_sheet_window_ids(pid, expected_window_id);
+                    is_same_pid_foreground_target(pid, expected_window_id, Some((pid, wid)), &above, &sheets)
+                }
+                // Some non-Cocoa toolkits (e.g. LibreOffice VCL formula bars, GTK3/Qt subwidgets)
+                // return a live same-PID AX child whose `_AXUIElementGetWindow` is unavailable and
+                // whose `AXParent` chain terminates without an `AXWindow`. Accept only when
+                // WindowServer proves `expected_window_id` is on-screen at `pt` with no other
+                // same-PID window covering `pt` above it (the hit + ancestors already passed
+                // live PID and password/sensitive checks).
+                None if hit_role != "AXApplication" => {
+                    let on_screen_bounds = find_window_by_id(pid, expected_window_id)
+                        .ok()
+                        .flatten()
+                        .filter(|w| w.on_screen)
+                        .map(|w| w.bounds);
+                    let above = u32::try_from(expected_window_id).ok().map(query_above_window_records).unwrap_or_default();
+                    detached_hit_belongs_to_unobscured_window(pid, expected_window_id, pt, on_screen_bounds, &above)
+                }
+                None => false,
+            };
             if !overlay_ok {
                 let detail = match resolved_wid {
                     None => format!(
@@ -650,6 +668,29 @@ fn check_live_point_target_once(
         }
     }
     Ok(PointProbe::Verified)
+}
+
+fn detached_hit_belongs_to_unobscured_window(
+    pid: u32,
+    expected_window_id: u64,
+    pt: (f64, f64),
+    expected_on_screen_bounds: Option<Rect>,
+    above: &[WindowOverlayRecord],
+) -> bool {
+    let Some(bounds) = expected_on_screen_bounds else {
+        return false;
+    };
+    if !bounds.contains(pt.0, pt.1) {
+        return false;
+    }
+    !above.iter().any(|rec| {
+        rec.owner_pid == pid
+            && u64::from(rec.window_id) != expected_window_id
+            && rec.layer >= 0
+            && rec.bounds.width >= 48.0
+            && rec.bounds.height >= 48.0
+            && rec.bounds.contains(pt.0, pt.1)
+    })
 }
 
 fn check_live_menu_item_probe(
@@ -1651,5 +1692,38 @@ mod tests {
         assert!(menu_item_matches_shortcut("cmd+s", Some("S"), Some(1), None, None).is_none());
         assert!(menu_item_matches_shortcut("cmd+s", Some("S"), Some(1 << 3), None, None).is_none());
         assert!(menu_item_matches_shortcut("cmd+c", Some("C"), Some(1 << 4), None, None).is_none());
+    }
+
+    #[test]
+    fn detached_hit_requires_onscreen_bounds_and_no_covering_same_pid_window() {
+        let win = Rect { x: 350.0, y: 150.0, width: 1180.0, height: 780.0 };
+        let sibling_aside = WindowOverlayRecord {
+            window_id: 88,
+            owner_pid: 42,
+            layer: 0,
+            bounds: Rect { x: 1233.0, y: 193.0, width: 285.0, height: 89.0 },
+        };
+        let covering_dialog = WindowOverlayRecord {
+            window_id: 99,
+            owner_pid: 42,
+            layer: 0,
+            bounds: Rect { x: 500.0, y: 200.0, width: 400.0, height: 220.0 },
+        };
+        let tiny_tooltip = WindowOverlayRecord {
+            window_id: 100,
+            owner_pid: 42,
+            layer: 3,
+            bounds: Rect { x: 640.0, y: 250.0, width: 40.0, height: 20.0 },
+        };
+        // Uncovered point inside on-screen window with non-overlapping sibling popup passes.
+        assert!(detached_hit_belongs_to_unobscured_window(42, 62, (660.0, 268.0), Some(win), &[sibling_aside]));
+        // Tiny non-window tooltip does not falsely block.
+        assert!(detached_hit_belongs_to_unobscured_window(42, 62, (660.0, 268.0), Some(win), &[tiny_tooltip]));
+        // Real same-PID dialog covering the point fails closed.
+        assert!(!detached_hit_belongs_to_unobscured_window(42, 62, (660.0, 268.0), Some(win), &[covering_dialog]));
+        // Off-screen / inactive-Space window (`None` bounds) fails closed.
+        assert!(!detached_hit_belongs_to_unobscured_window(42, 62, (660.0, 268.0), None, &[]));
+        // Point outside window bounds fails closed.
+        assert!(!detached_hit_belongs_to_unobscured_window(42, 62, (100.0, 100.0), Some(win), &[]));
     }
 }

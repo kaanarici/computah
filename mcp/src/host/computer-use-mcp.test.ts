@@ -1113,6 +1113,72 @@ test('QuickJS app scroll supports window center, element refs, and point overloa
   );
 });
 
+test('REPL drag accepts point, ref, {point}/{toPoint}, {from, to}, and computer.drag(app, ...)', async (t) => {
+  const app = { id: 'org.example.canvas', name: 'Canvas', signer: 'Dev', running: true };
+  const steps: Step[] = [];
+  const tree: Tree = {
+    title: 'Board',
+    windowId: 12,
+    leaseId: 'lease',
+    snapshotId: 'snap',
+    bounds: { x: 0, y: 0, width: 1600, height: 1200 },
+    scaleX: 1,
+    scaleY: 1,
+    imageWidth: 1600,
+    imageHeight: 1200,
+    nodes: [
+      { id: 'card1', role: 'AXGroup', label: 'Card 1', depth: 0, verbs: ['click', 'drag'] },
+      { id: 'col2', role: 'AXGroup', label: 'Column 2', depth: 0, verbs: ['click', 'drag'] },
+    ],
+  };
+  const server = await createComputerMcpServer({
+    allowedApps: [app.id],
+    driver: Layer.succeed(Driver, {
+      kind: 'memory',
+      permissions: () => Effect.succeed({ accessibility: 'granted', screen: 'granted' }),
+      apps: () => Effect.succeed([app]),
+      windows: () => Effect.succeed([{ id: 12, title: 'Board', focused: true, minimized: false }]),
+      open: () => Effect.void,
+      read: () => Effect.succeed(tree),
+      act: (_app, step) =>
+        Effect.sync(() => {
+          steps.push(step);
+          return { effect: 'unverifiable' as const, summary: 'dispatched' };
+        }),
+      screenshot: () => Effect.succeed({ data: 'AA==', mimeType: 'image/png', width: 1600, height: 1200, tree }),
+    }),
+  });
+  t.after(() => server.close());
+  const code = `
+    const app = computer.getApp("Canvas");
+    await app.screenshot({ windowId: 12 });
+    const { nodes: [c1, c2] } = await app.readNodes({ windowId: 12 });
+    await app.drag(c1.ref, c2.ref);
+    await app.drag(c1.ref, { toPoint: { x: 300, y: 200 } });
+    await app.drag({ x: 100, y: 120 }, { x: 400, y: 220 });
+    await app.drag({ point: { x: 110, y: 130 } }, { x: 410, y: 230 });
+    await app.drag({ from: { x: 120, y: 140 }, to: { x: 420, y: 240 } });
+    await app.drag({ from: c1.ref, to: c2.ref });
+    await computer.drag("Canvas", { x: 130, y: 150 }, { x: 430, y: 250 });
+  `;
+  const reply = (await Effect.runPromise(
+    handle(server.target, 'repl-drag', 'tools/call', { name: 'repl', arguments: { code } }, 1),
+  )) as { content?: { text?: string }[]; isError?: boolean };
+  assert.equal(reply.isError ?? false, false, reply.content?.[0]?.text);
+  assert.deepEqual(
+    steps.map(({ node, point, toNode, toPoint }) => [node ?? point, toNode ?? toPoint]),
+    [
+      ['card1', 'col2'],
+      ['card1', { x: 300, y: 200 }],
+      [{ x: 100, y: 120 }, { x: 400, y: 220 }],
+      [{ x: 110, y: 130 }, { x: 410, y: 230 }],
+      [{ x: 120, y: 140 }, { x: 420, y: 240 }],
+      ['card1', 'col2'],
+      [{ x: 130, y: 150 }, { x: 430, y: 250 }],
+    ],
+  );
+});
+
 test('REPL exposes structured readNodes/find, preserves store() writes when a later line throws, allows computer.read().slice(), and foreground() returns fresh state', async (t) => {
   const app = { id: 'org.example.calc', name: 'SheetPad', signer: 'TDF', running: true };
   const server = await createComputerMcpServer({
