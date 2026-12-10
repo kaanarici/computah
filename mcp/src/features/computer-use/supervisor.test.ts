@@ -1504,7 +1504,10 @@ test('late foreground cleanup spares the held grant and survives a failed retry 
   });
 });
 
-test('running is false once the helper dies on a signal, even while a descendant holds stdout (TEAR-10)', async (t) => {
+test(
+  'running is false once the helper dies on a signal, even while a descendant holds stdout (TEAR-10)',
+  { skip: process.platform === 'win32' },
+  async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'computah-signal-'));
   const helper = writeHelperScript(
     dir,

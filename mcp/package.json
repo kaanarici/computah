@@ -5,7 +5,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/kaanarici/computah.git",
+    "url": "git+https://github.com/kaanarici/computah.git",
     "directory": "mcp"
   },
   "homepage": "https://github.com/kaanarici/computah#readme",

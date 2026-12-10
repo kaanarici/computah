@@ -94,10 +94,16 @@ try {
   assert.equal(displays.ok, true, JSON.stringify(displays));
   assert.ok(displays.result.length >= 1, 'expected >=1 X11 display');
 
-  const apps = await a.call('apps');
-  assert.equal(apps.ok, true, JSON.stringify(apps));
   const targetPid = Number(process.env.APP_PID || 0);
-  const gtk = (targetPid ? apps.result.find((x) => x.pid === targetPid) : null) ?? apps.result[0];
+  let apps;
+  let gtk;
+  for (let attempt = 0; attempt < 25; attempt++) {
+    apps = await a.call('apps');
+    assert.equal(apps.ok, true, JSON.stringify(apps));
+    gtk = (targetPid ? apps.result.find((x) => x.pid === targetPid) : null) ?? apps.result[0];
+    if (gtk) break;
+    await new Promise((r) => setTimeout(r, 250));
+  }
   assert.ok(gtk, `expected GTK app in apps() (targetPid=${targetPid}, got=${JSON.stringify(apps.result)})`);
 
   const la = await a.call('start', { session_id: 'ci-a', target_app: gtk.app_id });
