@@ -190,6 +190,9 @@ const { computer } = (function (__tools) {
       if (matcher.text !== undefined) {
         if (!matchesField(node.label, matcher.text) && !matchesField(node.value, matcher.text)) return false;
       }
+      if (matcher.query !== undefined && !matchNode(node, matcher.query)) {
+        return false;
+      }
       if (matcher.flag !== undefined) {
         const flags = Array.isArray(node.flags) ? node.flags : [];
         if (!flags.includes(matcher.flag)) return false;
@@ -712,7 +715,14 @@ const { computer } = (function (__tools) {
           return callTool("computer", buildReadTextArgs(appId, refOrOpts, opts));
         },
         async find(matcher, surfaceOrOpts, extraOpts) {
-          const data = await readStructured(buildReadArgs(appId, surfaceOrOpts, extraOpts));
+          const readOpts =
+            surfaceOrOpts === undefined && extraOpts === undefined && matcher && typeof matcher === "object" && !(matcher instanceof RegExp)
+              ? {
+                  ...(matcher.windowId !== undefined ? { windowId: matcher.windowId } : {}),
+                  ...(matcher.surface !== undefined ? { surface: matcher.surface } : {}),
+                }
+              : surfaceOrOpts;
+          const data = await readStructured(buildReadArgs(appId, readOpts, extraOpts));
           return data.nodes.filter((n) => matchNode(n, matcher));
         },
         click(refOrAppOrOpts, opts) {
@@ -847,7 +857,14 @@ const { computer } = (function (__tools) {
         return callTool("computer", buildReadTextArgs(null, refOrAppOrOpts, optsOrRef, extraOpts));
       },
       async find(appId, matcher, surfaceOrOpts, extraOpts) {
-        const data = await readStructured(buildReadArgs(appId, surfaceOrOpts, extraOpts));
+        const readOpts =
+          surfaceOrOpts === undefined && extraOpts === undefined && matcher && typeof matcher === "object" && !(matcher instanceof RegExp)
+            ? {
+                ...(matcher.windowId !== undefined ? { windowId: matcher.windowId } : {}),
+                ...(matcher.surface !== undefined ? { surface: matcher.surface } : {}),
+              }
+            : surfaceOrOpts;
+        const data = await readStructured(buildReadArgs(appId, readOpts, extraOpts));
         return data.nodes.filter((n) => matchNode(n, matcher));
       },
       parseNodes,

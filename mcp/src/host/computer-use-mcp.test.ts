@@ -2361,6 +2361,10 @@ test('empty keystroke type("") succeeds as a clean no-op while settable ref type
     const res = await cu.eval(`
       const c = computer.getApp("Calc");
       await c.read();
+      const hits = await c.find({ query: "Cell", windowId: 64 });
+      if (hits.length !== 1 || hits[0].role !== "AXTextField") {
+        throw new Error("unexpected find({query}) hits: " + JSON.stringify(hits));
+      }
       await c.type("", { mode: "keys" });
       await c.type("hello", { mode: "keys" });
       const cell = (await c.find({ label: "Cell" }))[0];

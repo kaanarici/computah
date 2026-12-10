@@ -506,7 +506,7 @@ fn hit_window_at_point(x: f64, y: f64, below_backdrop: Option<&mut BackdropSlot>
                 continue;
             }
             let layer = cf_number_i64(cf_dict_get(dict, "kCGWindowLayer")).unwrap_or(0);
-            if layer < 0 {
+            if layer < 0 || is_cursor_overlay_window(layer, cf_string_to_rust(cf_dict_get(dict, "kCGWindowOwnerName")).as_deref()) {
                 continue;
             }
             let alpha = cf_number_f64(cf_dict_get(dict, "kCGWindowAlpha")).unwrap_or(1.0);
@@ -551,6 +551,14 @@ fn hit_window_at_point(x: f64, y: f64, below_backdrop: Option<&mut BackdropSlot>
         slot.kind = backdrop_kind;
     }
     backdrop
+}
+
+/// WindowServer exposes the hardware pointer cursor as a tiny top-layer window
+/// (`kCGCursorWindowLevel == 2_147_483_630`, owner `"Window Server"`). Skipping it prevents
+/// foreground clicks from failing as "covered" when the cursor happens to rest on the target point.
+#[must_use]
+fn is_cursor_overlay_window(layer: i64, owner_name: Option<&str>) -> bool {
+    layer >= 2_147_483_600 && owner_name == Some("Window Server")
 }
 
 fn classify_system_backdrop_path(path: &str) -> Option<SystemBackdropKind> {
@@ -1174,6 +1182,15 @@ fn parse_bounds_dict(dict: CFTypeRef) -> Option<Rect> {
 mod tests {
     use super::{SystemBackdropKind, classify_system_backdrop_path, overlay_cg_draw_rect};
     use crate::protocol::Rect;
+
+    #[test]
+    fn cursor_overlay_window_filter_skips_window_server_cursor_only() {
+        assert!(super::is_cursor_overlay_window(2_147_483_630, Some("Window Server")));
+        assert!(!super::is_cursor_overlay_window(0, Some("Window Server")));
+        assert!(!super::is_cursor_overlay_window(1000, Some("SecurityAgent")));
+        assert!(!super::is_cursor_overlay_window(2_147_483_630, Some("OtherApp")));
+        assert!(!super::is_cursor_overlay_window(2_147_483_630, None));
+    }
 
     #[test]
     fn classify_system_backdrop_path_matches_dock_and_transparent_system_overlays_only() {

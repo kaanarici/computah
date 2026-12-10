@@ -266,6 +266,15 @@ fn check_button_not_occluded_by_modal(
     if unsafe { CFEqual(hit.as_ptr(), el) != 0 } {
         return Ok(());
     }
+    // Native window chrome traffic-light buttons (Close / Minimize / Zoom / FullScreen) sit under
+    // macOS 26's 66x20 traffic-light hover overlay window; never treat that chrome overlay as a
+    // modal dialog blocking AXPress on the window's own close/zoom controls.
+    if matches!(
+        copy_ax_string(el, "AXSubrole").as_deref(),
+        Some("AXCloseButton" | "AXMinimizeButton" | "AXZoomButton" | "AXFullScreenButton")
+    ) {
+        return Ok(());
+    }
     // Buttons inside an attached sheet/modal/popover itself remain clickable even if the
     // parent document window sits in the same window group.
     if is_element_in_modal(el) {
@@ -273,19 +282,18 @@ fn check_button_not_occluded_by_modal(
     }
     // If hit-testing at `el`'s center landed on a DIFFERENT same-app window that is ACTUALLY
     // stacked ABOVE `el`'s window in WindowServer Z-order (e.g. a floating notification panel or
-    // sheet covering a main window — never a parent document window behind an attached AXSheet),
+    // sheet covering a main window — never a parent document window behind an attached AXSheet,
+    // nor a tiny non-selectable tooltip/chrome overlay like macOS 26's 66x20 traffic-light strip),
     // refuse with its exact windowId and title so callers can immediately `read({ windowId })`.
     if let (Some(el_wid), Some(hit_wid)) = (element_window_id(el), element_window_id(hit.as_ptr()))
         && hit_wid != el_wid
         && u32::try_from(el_wid)
             .ok()
             .is_some_and(|w| query_above_window_records(w).iter().any(|rec| u64::from(rec.window_id) == hit_wid))
+        && let Ok(Some(cover)) = find_nonnegative_layer_window_by_id(pid, hit_wid)
+        && super::capture::is_supported_cg_window(&cover)
     {
-        let cover_title = find_nonnegative_layer_window_by_id(pid, hit_wid)
-            .ok()
-            .flatten()
-            .map(|w| w.title)
-            .unwrap_or_default();
+        let cover_title = cover.title;
         return Err(ActionEffect::refused(
             RefusalCode::CoveredTarget,
             format!(

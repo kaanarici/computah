@@ -1303,7 +1303,7 @@ pub(super) enum MenuShortcutLookup {
     None,
 }
 
-const MENU_SHORTCUT_LOOKUP_BUDGET: Duration = Duration::from_millis(150);
+const MENU_SHORTCUT_LOOKUP_BUDGET: Duration = Duration::from_millis(600);
 const MAX_MENU_SHORTCUT_NODES: usize = 384;
 const MAX_MENU_SHORTCUT_DEPTH: usize = 4;
 
@@ -1325,9 +1325,11 @@ pub(super) fn menu_item_matches_shortcut(
     (norm == target_normalized).then_some(raw)
 }
 
-/// Walk `pid`'s native `AXMenuBar` (skipping the Apple menu and unreadable top-level entries) to
-/// locate a unique enabled `AXMenuItem` bound to `normalized` (e.g. `cmd+s`, `cmd+z`). Enforces
-/// menu policy blocks fail-closed before returning any match.
+/// Walk `pid`'s native `AXMenuBar` in menu-bar DFS order (App -> File -> Edit -> View -> ...,
+/// skipping the Apple menu and unreadable top-level entries) to locate the first enabled
+/// `AXMenuItem` bound to `normalized` (e.g. `cmd+s`, `cmd+z`). DFS avoids triggering lazy
+/// `menuNeedsUpdate:` across unrelated later menus (e.g. LibreOffice's 12 top-level menus)
+/// before reaching `File > Save` or `Edit > Undo`. Enforces menu policy blocks fail-closed.
 pub(super) fn find_background_menu_shortcut_item(
     pid: u32,
     normalized: &str,
@@ -1356,7 +1358,7 @@ pub(super) fn find_background_menu_shortcut_item(
         return MenuShortcutLookup::None;
     }
 
-    let mut queue: VecDeque<(CfRef, usize)> = VecDeque::new();
+    let mut top_items: Vec<CfRef> = Vec::new();
     for (idx, top_item) in copy_ax_element_array_paged(bar.as_ptr(), "AXChildren", 32).into_iter().enumerate() {
         if idx == 0 {
             continue;
@@ -1371,13 +1373,13 @@ pub(super) fn find_background_menu_shortcut_item(
         if skip {
             continue;
         }
-        queue.push_back((top_item, 1));
+        top_items.push(top_item);
     }
 
+    // DFS stack pushed in reverse order so menu-bar order (App, File, Edit, ...) is searched first.
+    let mut stack: Vec<(CfRef, usize)> = top_items.into_iter().rev().map(|el| (el, 1)).collect();
     let mut visited = 0usize;
-    let mut found: Option<(CfRef, String)> = None;
-    let mut ambiguous = false;
-    while let Some((el, depth)) = queue.pop_front() {
+    while let Some((el, depth)) = stack.pop() {
         if visited >= MAX_MENU_SHORTCUT_NODES || Instant::now() >= deadline {
             break;
         }
@@ -1398,15 +1400,14 @@ pub(super) fn find_background_menu_shortcut_item(
             if let Some(raw_sc) =
                 menu_item_matches_shortcut(normalized, cmd_char.as_deref(), cmd_mods, cmd_vk, cmd_glyph)
             {
+                if ax_element_pid_checked(el.as_ptr()).ok() != Some(pid) {
+                    continue;
+                }
                 if let Some(reason) = blocked_menu_item_reason_in_mode("AXMenuItem", &title, Some(&raw_sc), mode) {
                     return MenuShortcutLookup::Blocked(reason.to_string());
                 }
                 if enabled == Some(true) {
-                    if found.is_some() {
-                        ambiguous = true;
-                        break;
-                    }
-                    found = Some((el.clone(), title));
+                    return MenuShortcutLookup::Found { element: el, title };
                 }
             }
         }
@@ -1414,30 +1415,23 @@ pub(super) fn find_background_menu_shortcut_item(
             continue;
         }
         let max_children = if depth == 1 { 4 } else { 64 };
-        for child in copy_ax_element_array_paged(el.as_ptr(), "AXChildren", max_children) {
+        let children = copy_ax_element_array_paged(el.as_ptr(), "AXChildren", max_children);
+        for child in children.into_iter().rev() {
             if Instant::now() >= deadline {
                 break;
             }
-            if ax_element_pid_checked(child.as_ptr()).ok() != Some(pid) {
-                continue;
-            }
             if depth == 1
-                && apply_deadline_timeout(child.as_ptr(), deadline)
-                && copy_ax_string(child.as_ptr(), "AXRole").as_deref() != Some("AXMenu")
+                && (!apply_deadline_timeout(child.as_ptr(), deadline)
+                    || ax_element_pid_checked(child.as_ptr()).ok() != Some(pid)
+                    || copy_ax_string(child.as_ptr(), "AXRole").as_deref() != Some("AXMenu"))
             {
                 continue;
             }
-            queue.push_back((child, depth + 1));
+            stack.push((child, depth + 1));
         }
     }
 
-    if ambiguous {
-        return MenuShortcutLookup::None;
-    }
-    match found {
-        Some((element, title)) => MenuShortcutLookup::Found { element, title },
-        None => MenuShortcutLookup::None,
-    }
+    MenuShortcutLookup::None
 }
 
 #[cfg(test)]
