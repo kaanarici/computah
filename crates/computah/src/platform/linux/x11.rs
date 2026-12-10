@@ -719,7 +719,7 @@ impl XConn {
             .unwrap_or_default()
     }
 
-    /// ICCCM `WM_CLASS` application class (`res_class`, falling back to `res_name`).
+    /// ICCCM `WM_CLASS` application class (`res_class`, preferring non-generic `res_name` when `res_class` is generic).
     pub(crate) fn wm_class(&self, w: u64) -> Option<String> {
         let (8, bytes) = self.property(w, XA_WM_CLASS, XA_STRING)? else { return None };
         let mut parts = bytes
@@ -728,7 +728,15 @@ impl XConn {
             .filter(|s| !s.is_empty());
         let instance = parts.next();
         let class = parts.next();
-        class.or(instance)
+        match (class, instance) {
+            (Some(c), Some(i))
+                if super::identity::is_generic_runtime(&c) && !super::identity::is_generic_runtime(&i) =>
+            {
+                Some(i)
+            }
+            (Some(c), _) => Some(c),
+            (None, i) => i,
+        }
     }
 
     pub(crate) fn transient_for(&self, w: u64) -> Option<u64> {

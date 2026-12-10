@@ -194,15 +194,81 @@ pub fn disambiguate_linux_apps(apps: &mut [AppInfo], primary_titles: &HashMap<u3
     }
 }
 
+/// Read immutable `productName` (or `name`) from an unpacked Electron app's `package.json` using
+/// `/proc/<pid>/cmdline` (strictly capped at 16 KiB cmdline / 32 KiB manifest). Never consults mutable window titles.
+fn read_electron_package_name_from_cmdline(cmdline: &[u8]) -> Option<String> {
+    let mut args = cmdline.split(|&b| b == 0).map(|s| String::from_utf8_lossy(s)).filter(|s| !s.is_empty());
+    let _argv0 = args.next()?;
+    for arg in args {
+        let s = arg.trim();
+        if s.is_empty() || s.starts_with('-') || s == "." {
+            continue;
+        }
+        let p = Path::new(s);
+        let dir = if p.is_dir() {
+            p.to_path_buf()
+        } else if p.is_file() {
+            p.parent()?.to_path_buf()
+        } else {
+            continue;
+        };
+        let pkg_path = dir.join("package.json");
+        let meta = fs::metadata(&pkg_path).ok()?;
+        if !meta.is_file() || meta.len() > 32 * 1024 {
+            return None;
+        }
+        let raw = fs::read_to_string(&pkg_path).ok()?;
+        let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let candidate = parsed
+            .get("productName")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| parsed.get("name").and_then(serde_json::Value::as_str))?;
+        let cleaned = plain_label(candidate, 80);
+        if !cleaned.is_empty() && !is_generic_runtime(&cleaned) {
+            return Some(cleaned);
+        }
+        return None;
+    }
+    None
+}
+
+fn read_electron_package_name(pid: u32, exe: Option<&str>) -> Option<String> {
+    let exe_base = exe
+        .and_then(|p| Path::new(p).file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if !exe_base.eq_ignore_ascii_case("electron") {
+        return None;
+    }
+    let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    if bytes.len() > 16 * 1024 {
+        return None;
+    }
+    read_electron_package_name_from_cmdline(&bytes)
+}
+
 /// Resolves Linux `AppInfo` from `/proc/<pid>/exe`, `/proc/<pid>/comm`, AT-SPI2 app name, and X11 `WM_CLASS`.
-/// Generic runtimes use their specific `WM_CLASS` or AT-SPI2 app name as `app_id` so multiple hosted apps do
-/// not collide on one executable name, while `bundle_path` always remains pinned to kernel `/proc/<pid>/exe`.
+/// Generic runtimes use their specific `WM_CLASS`, AT-SPI2 app name, or immutable Electron `package.json`
+/// name as `app_id` so multiple hosted apps do not collide on one executable name, while `bundle_path`
+/// always remains pinned to kernel `/proc/<pid>/exe`.
 pub(super) fn resolve_app_info(
     pid: u32,
     exe: Option<String>,
     comm: Option<String>,
     atspi_name: Option<String>,
     wm_class: Option<String>,
+    active: bool,
+) -> AppInfo {
+    resolve_app_info_with_pkg(pid, exe, comm, atspi_name, wm_class, None, active)
+}
+
+pub(super) fn resolve_app_info_with_pkg(
+    pid: u32,
+    exe: Option<String>,
+    comm: Option<String>,
+    atspi_name: Option<String>,
+    wm_class: Option<String>,
+    pkg_name: Option<String>,
     active: bool,
 ) -> AppInfo {
     let exe_name = exe
@@ -215,12 +281,24 @@ pub(super) fn resolve_app_info(
     let clean_atspi = atspi_name.map(|s| plain_label(&s, 80)).filter(|s| !s.is_empty());
     let clean_class = wm_class.map(|s| plain_label(&s, 80)).filter(|s| !s.is_empty());
     let clean_comm = comm.map(|s| plain_label(&s, 80)).filter(|s| !s.is_empty());
+    let clean_pkg = pkg_name.map(|s| plain_label(&s, 80)).filter(|s| !s.is_empty());
 
     let specific_atspi = clean_atspi.as_ref().filter(|n| !is_generic_runtime(n)).cloned();
     let specific_class = clean_class.as_ref().filter(|n| !is_generic_runtime(n)).cloned();
+    let specific_pkg = clean_pkg.as_ref().filter(|n| !is_generic_runtime(n)).cloned();
 
-    let name = specific_atspi
+    // When AT-SPI2 merely echoes the raw binary basename (e.g. `soffice.bin`), prefer the more
+    // specific `WM_CLASS` component name (e.g. `libreoffice-calc`) for display matching while
+    // keeping `app_id` pinned to `exe_name` for non-generic native executables.
+    let atspi_is_raw_exe = specific_atspi
+        .as_deref()
+        .zip(exe_name.as_deref())
+        .is_some_and(|(a, e)| a.eq_ignore_ascii_case(e));
+
+    let name = specific_pkg
         .clone()
+        .or_else(|| if atspi_is_raw_exe { specific_class.clone() } else { None })
+        .or_else(|| specific_atspi.clone())
         .or_else(|| specific_class.clone())
         .or(clean_atspi)
         .or(clean_class)
@@ -228,7 +306,9 @@ pub(super) fn resolve_app_info(
         .unwrap_or_else(|| pid.to_string());
 
     let app_id = match exe_name {
-        Some(ref bin) if is_generic_runtime(bin) => specific_class.or(specific_atspi).unwrap_or_else(|| bin.clone()),
+        Some(ref bin) if is_generic_runtime(bin) => {
+            specific_pkg.or(specific_class).or(specific_atspi).unwrap_or_else(|| bin.clone())
+        }
         Some(bin) => bin,
         None => name.clone(),
     };
@@ -238,8 +318,9 @@ pub(super) fn resolve_app_info(
 
 pub(super) fn app_info(pid: u32, name: Option<String>, wm_class: Option<String>, active: bool) -> AppInfo {
     let exe = read_proc_exe(pid);
+    let pkg = read_electron_package_name(pid, exe.as_deref());
     let comm = fs::read_to_string(format!("/proc/{pid}/comm")).ok().map(|s| s.trim().to_string());
-    resolve_app_info(pid, exe, comm, name, wm_class, active)
+    resolve_app_info_with_pkg(pid, exe, comm, name, wm_class, pkg, active)
 }
 
 /// Observed inputs to the fail-closed Linux screen-lock decision.
@@ -1027,6 +1108,41 @@ mod tests {
         );
         assert_eq!(kp.app_id, "keepassxc");
         assert!(blocked_app_info_reason(&kp).is_some());
+
+        // Multi-component launcher whose AT-SPI echoes the raw `.bin` binary prefers WM_CLASS for display name.
+        let suite = resolve_app_info(
+            302,
+            Some("/usr/lib/office/program/suite.bin".into()),
+            Some("suite.bin".into()),
+            Some("suite.bin".into()),
+            Some("office-sheet".into()),
+            false,
+        );
+        assert_eq!(suite.app_id, "suite.bin");
+        assert_eq!(suite.name, "office-sheet");
+    }
+
+    #[test]
+    fn electron_package_json_yields_immutable_app_identity() {
+        let dir = std::env::temp_dir().join(format!("computah-pkg-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"name":"sample-desk","productName":"Sample Desk"}"#).unwrap();
+        let cmdline = format!("/opt/electron/electron\0--no-sandbox\0{}\0", dir.display());
+        let parsed = super::read_electron_package_name_from_cmdline(cmdline.as_bytes());
+        assert_eq!(parsed.as_deref(), Some("Sample Desk"));
+        let info = super::resolve_app_info_with_pkg(
+            401,
+            Some("/opt/electron/electron".into()),
+            Some("electron".into()),
+            Some("electron".into()),
+            Some("Electron".into()),
+            parsed,
+            false,
+        );
+        assert_eq!(info.app_id, "Sample Desk");
+        assert_eq!(info.name, "Sample Desk");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

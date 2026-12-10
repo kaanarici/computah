@@ -1039,9 +1039,24 @@ pub(super) fn app_windows_with_apps(conn: &Connection, pid: Option<u32>) -> Vec<
         }
         let mut kids = children(conn, &app);
         if kids.is_empty() && pid.is_some() {
-            // Wake lazy app object (e.g. Chromium/Electron or secondary Qt app object) once.
+            // Wake lazy app object (e.g. Chromium/Electron or secondary Qt app object) and give
+            // Chromium/Electron a bounded window to attach its top-level AT-SPI2 frame before
+            // falling back to an X11-only surface (`atspi: None`).
             let _ = attributes(conn, &app);
             kids = children(conn, &app);
+            if kids.is_empty() && read_proc_exe(owner).is_some_and(|e| super::identity::is_chromium_or_electron_exe(&e))
+            {
+                let deadline = Instant::now() + Duration::from_millis(600);
+                let mut nudge = 0u32;
+                while kids.is_empty() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(50));
+                    nudge = nudge.saturating_add(1);
+                    if nudge == 4 {
+                        let _ = attributes(conn, &app);
+                    }
+                    kids = children(conn, &app);
+                }
+            }
         }
         for w in kids {
             if seen.insert((w.bus.clone(), w.path.clone())) {

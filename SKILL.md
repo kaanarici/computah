@@ -20,7 +20,7 @@ One QuickJS `repl` tool exposes a single frozen global: `computer` (256 MB memor
    - `await app.read(surface?, opts?)` → formatted AX tree string (`surface`: `"window"`, `"focused"`, `"menubar"`, `"menu"`, `"sheet"`, `"popover"`, `"alert"`)
    - `const { text, nodes, title, windowId } = await app.readNodes(surface?, opts?)` → structured object with `nodes` array
    - `await app.find(matcher, surface?, opts?)` → `Array<Node>` matching string, regex, predicate, or `{ role, label, value, text, flag, verb }`
-3. **Act in background**: `await app.click(el)`, `await app.type(input, "text")`, `await app.selectText(editor, "old", { prefix, suffix })` then `await app.type(editor, "new")`, `await app.scroll(el, "down", 5)`, `await app.setFrame({ displayId, x, y, width, height })`.
+3. **Act in background**: `await app.click(el)`, `await app.select(dropdown, "Option")`, `await app.type(input, "text")`, `await app.selectText(editor, "old", { prefix, suffix })` then `await app.type(editor, "new")`, `await app.scroll(el, "down", 5)`, `await app.setFrame({ displayId, x, y, width, height })`.
 4. **Verify**: read back the changed state or call `await app.screenshot()` (window-scoped and occlusion-proof).
 5. **Release**: always call `await computer.stop(appName)` when done.
 

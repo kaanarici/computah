@@ -1428,8 +1428,14 @@ test('findInstalledLinuxApp (.desktop scan) and findInstalledWindowsApp (.exe/AU
       '[Desktop Entry]\nType=Application\nName=Firefox Web Browser\nExec=/usr/bin/firefox %u\nStartupWMClass=firefox\n',
     );
     writeFileSync(
-      join(dir, 'libreoffice-calc.desktop'),
-      '[Desktop Entry]\nType=Application\nName=LibreOffice Calc\nExec=libreoffice --calc %U\n',
+      join(dir, 'libreoffice-calc-target.desktop.src'),
+      '[Desktop Entry]\nType=Application\nName=LibreOffice Calc\nExec=libreoffice --calc %U\nStartupWMClass=libreoffice-calc\n',
+    );
+    // Debian/Ubuntu packages install symlinked `.desktop` entries under `/usr/share/applications`.
+    symlinkSync(join(dir, 'libreoffice-calc-target.desktop.src'), join(dir, 'libreoffice-calc.desktop'));
+    writeFileSync(
+      join(dir, 'chromium-browser.desktop'),
+      '[Desktop Entry]\nType=Application\nName=Chromium Web Browser\nExec=/usr/bin/chromium-browser %U\nStartupWMClass=chromium-browser\n',
     );
     writeFileSync(
       join(dir, 'hidden-tool.desktop'),
@@ -1441,8 +1447,22 @@ test('findInstalledLinuxApp (.desktop scan) and findInstalledWindowsApp (.exe/AU
     assert.equal(ffByExec?.id, 'org.mozilla.firefox');
     const calc = await findInstalledLinuxApp('LibreOffice Calc', [dir]);
     assert.deepEqual(calc, { id: 'libreoffice-calc', name: 'LibreOffice Calc', signer: 'unverified', running: false });
+    const calcByStem = await findInstalledLinuxApp('libreoffice-calc', [dir]);
+    assert.equal(calcByStem?.id, 'libreoffice-calc');
+    const chromium = await findInstalledLinuxApp('Chromium', [dir]);
+    assert.deepEqual(chromium, {
+      id: 'chromium-browser',
+      name: 'Chromium Web Browser',
+      signer: 'unverified',
+      running: false,
+    });
     const hidden = await findInstalledLinuxApp('Hidden Tool', [dir]);
     assert.equal(hidden, undefined);
+
+    // Allowlist matches hyphen/space variants and Linux `-browser` suffixes without admitting generic-runtime spoofs.
+    assert.equal(matchesAllowedApp({ id: 'soffice.bin', name: 'libreoffice-calc' }, ['LibreOffice Calc']), true);
+    assert.equal(matchesAllowedApp({ id: 'chromium-browser', name: 'Chromium Web Browser' }, ['Chromium']), true);
+    assert.equal(matchesAllowedApp({ id: 'python3#42', name: 'LibreOffice Calc' }, ['LibreOffice Calc']), false);
 
     const notepad = await findInstalledWindowsApp('Notepad');
     assert.deepEqual(notepad, { id: 'notepad.exe', name: 'Notepad', signer: 'unverified', running: false });

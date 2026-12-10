@@ -94,6 +94,17 @@ function stripWindowTitleDisambiguator(raw: string): string {
   return idx > 0 ? raw.slice(0, idx).trim() : raw;
 }
 
+function normalizeAppWords(raw: string): string {
+  return raw
+    .replace(/[-_]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function stripLinuxAppSuffix(raw: string): string {
+  return raw.replace(/(?:[-_](?:browser|desktop)|\s+web\s+browser)$/i, '').trim();
+}
+
 const GENERIC_RUNTIME_STEMS = new Set(['electron', 'python', 'python2', 'python3', 'java', 'javaw', 'node']);
 
 function isGenericRuntimeAppId(idStem: string, idTail: string | undefined): boolean {
@@ -115,8 +126,13 @@ function matchesAppList(
   const idBase = idNorm.replace(/#\d+$/, '');
   const idStem = stripAppSuffix(idBase);
   const idTail = bundleTail(idStem);
+  const idWords = normalizeAppWords(idStem);
+  const idBare = normalizeAppWords(stripLinuxAppSuffix(idStem));
   const nameStem = stripAppSuffix(nameNorm);
+  const nameWords = normalizeAppWords(nameStem);
+  const nameBare = normalizeAppWords(stripLinuxAppSuffix(nameStem));
   const nameBase = stripAppSuffix(stripWindowTitleDisambiguator(nameNorm));
+  const nameBaseWords = normalizeAppWords(nameBase);
   const genericRuntime = isGenericRuntimeAppId(idStem, idTail);
 
   for (const entry of list) {
@@ -124,16 +140,37 @@ function matchesAppList(
     if (!want) continue;
     const wantBase = want.replace(/#\d+$/, '');
     const wantStem = stripAppSuffix(wantBase);
-    if (want === idNorm || wantBase === idBase || wantStem === idStem) return true;
+    const wantWords = normalizeAppWords(wantStem);
+    if (
+      want === idNorm ||
+      wantBase === idBase ||
+      wantStem === idStem ||
+      (wantWords.length >= 2 && (wantWords === idWords || wantWords === idBare))
+    ) {
+      return true;
+    }
     if (!want.includes('.') && wantStem.length >= 2 && idTail !== undefined && idTail === wantStem) return true;
     // On `--deny-app`, match both full name and disambiguator-stripped base name so
     // `--deny-app Calculator` still blocks `"Calculator — Basic"` / `com.apple.calculator#123`.
     if (mode === 'deny') {
-      if (want === nameNorm || wantStem === nameStem || wantStem === nameBase) return true;
+      if (
+        want === nameNorm ||
+        wantStem === nameStem ||
+        wantStem === nameBase ||
+        (wantWords.length >= 2 && (wantWords === nameWords || wantWords === nameBaseWords || wantWords === nameBare))
+      ) {
+        return true;
+      }
     } else if (!genericRuntime) {
       // On `--app` allowlists, never let an untrusted window title on a generic runtime host
       // (Python/Electron/Java/Node) spoof an allowed app's display name.
-      if (want === nameNorm || wantStem === nameStem) return true;
+      if (
+        want === nameNorm ||
+        wantStem === nameStem ||
+        (wantWords.length >= 2 && (wantWords === nameWords || wantWords === nameBare))
+      ) {
+        return true;
+      }
     }
   }
   return false;
@@ -231,7 +268,9 @@ function scopeFindInstalled(
 ): FindInstalledApp {
   if (allowedApps === undefined && (!deniedApps || deniedApps.length === 0)) return findInstalled;
   return async (query) => {
-    if (!isAppPermitted({ id: query, name: query }, allowedApps, deniedApps)) return undefined;
+    if (deniedApps && deniedApps.length > 0 && matchesAppList({ id: query, name: query }, deniedApps, 'deny')) {
+      return undefined;
+    }
     const found = await findInstalled(query);
     if (!found || !isAppPermitted(found, allowedApps, deniedApps)) return undefined;
     return found;

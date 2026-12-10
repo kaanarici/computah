@@ -108,6 +108,13 @@ function stripPidSuffix(id: string): string {
   return id;
 }
 
+function normalizeAppWords(raw: string): string {
+  return normalizeAppId(raw)
+    .replace(/[-_]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function matchRunningApp(
   all: readonly AppInfo[],
   wanted: string,
@@ -119,7 +126,17 @@ function matchRunningApp(
   if (byName.length > 1) return { ambiguous: byName };
   const byBase = all.filter((a) => normalizeAppId(stripPidSuffix(a.id)) === wanted);
   if (byBase.length === 1) return byBase[0]!;
-  return byBase.length > 1 ? { ambiguous: byBase } : undefined;
+  if (byBase.length > 1) return { ambiguous: byBase };
+  const wantWords = normalizeAppWords(wanted);
+  if (wantWords) {
+    const byWords = all.filter(
+      (a) =>
+        normalizeAppWords(a.name) === wantWords || normalizeAppWords(stripPidSuffix(a.id)) === wantWords,
+    );
+    if (byWords.length === 1) return byWords[0]!;
+    if (byWords.length > 1) return { ambiguous: byWords };
+  }
+  return undefined;
 }
 
 function resolveApp(rt: EngineRuntime, name: string | undefined, installed = false) {

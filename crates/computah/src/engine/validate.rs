@@ -229,6 +229,26 @@ pub(super) fn strip_pid_suffix(app_id: &str) -> &str {
     }
 }
 
+fn normalize_app_words(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.trim().chars() {
+        if matches!(ch, '-' | '_') || ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.extend(ch.to_lowercase());
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
 pub(super) fn resolve_app(apps: &[AppInfo], app_id: Option<&str>, pid: Option<u32>) -> Result<AppInfo, DriverError> {
     if let Some(pid) = pid
         && let Some(found) = apps.iter().find(|a| a.pid == pid)
@@ -247,6 +267,19 @@ pub(super) fn resolve_app(apps: &[AppInfo], app_id: Option<&str>, pid: Option<u3
             apps.iter().filter(|a| strip_pid_suffix(&a.app_id).eq_ignore_ascii_case(query)).collect();
         if by_base.len() == 1 {
             return Ok(by_base[0].clone());
+        }
+        let want_words = normalize_app_words(query);
+        if !want_words.is_empty() {
+            let by_words: Vec<&AppInfo> = apps
+                .iter()
+                .filter(|a| {
+                    normalize_app_words(&a.name) == want_words
+                        || normalize_app_words(strip_pid_suffix(&a.app_id)) == want_words
+                })
+                .collect();
+            if by_words.len() == 1 {
+                return Ok(by_words[0].clone());
+            }
         }
     }
     Err(DriverError::new(format!("target application not found (app_id={app_id:?}, pid={pid:?})")))

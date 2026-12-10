@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { lstat, readdir, readFile } from 'node:fs/promises';
+import { lstat, readdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { promisify } from 'node:util';
@@ -188,6 +188,35 @@ export async function findInstalledMacApp(query: string): Promise<AppInfo | unde
   return hit && { id: hit.id, name: hit.names[0]!, signer: 'unverified', running: false };
 }
 
+function normalizeAppWords(raw: string): string {
+  return normalizeAppId(raw)
+    .replace(/[-_]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function expandDesktopAliases(id: string, execBase: string, name: string, wmClass: string): readonly string[] {
+  const out = new Set<string>();
+  const add = (value: string) => {
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    out.add(trimmed);
+    const words = normalizeAppWords(trimmed);
+    if (words) out.add(words);
+    // Standard Freedesktop suffixes: `chromium-browser` -> `chromium`, `Chromium Web Browser` -> `Chromium`.
+    const strippedSuffix = trimmed.replace(/(?:[-_](?:browser|desktop)|\s+web\s+browser)$/i, '').trim();
+    if (strippedSuffix.length >= 2 && strippedSuffix !== trimmed) {
+      out.add(strippedSuffix);
+      out.add(normalizeAppWords(strippedSuffix));
+    }
+  };
+  add(id);
+  add(execBase);
+  add(name);
+  add(wmClass);
+  return [...out];
+}
+
 /** Parse one FreeDesktop `.desktop` file's `[Desktop Entry]` section into an installable candidate. */
 export function parseDesktopEntry(
   desktopFileName: string,
@@ -229,7 +258,7 @@ export function parseDesktopEntry(
   const execBase = firstToken ? basename(firstToken) : '';
   // Native Linux launcher resolves `<app_id>.desktop`, so the canonical ID is the `.desktop` stem.
   const id = stem || execBase;
-  const aliases = [id, execBase, name, wmClass].filter((s) => s.length > 0);
+  const aliases = expandDesktopAliases(id, execBase, name, wmClass);
   return { id, name, aliases };
 }
 
@@ -241,6 +270,7 @@ export async function findInstalledLinuxApp(
   dirsOverride?: readonly string[],
 ): Promise<AppInfo | undefined> {
   const wanted = normalizeAppId(query);
+  const wantedWords = normalizeAppWords(query);
   if (!wanted) return undefined;
   const deadline = Date.now() + TOTAL_SCAN_BUDGET_MS;
   const home = homedir();
@@ -257,7 +287,10 @@ export async function findInstalledLinuxApp(
     if (!(await isRealDirectory(dir))) continue;
     const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
-      if (!entry.isSymbolicLink() && entry.isFile() && entry.name.endsWith('.desktop')) {
+      if (!entry.name.endsWith('.desktop')) continue;
+      if (entry.isFile() || entry.isSymbolicLink()) {
+        // Debian/Ubuntu packages (e.g. LibreOffice, Snap, Flatpak) install `.desktop` symlinks
+        // inside `/usr/share/applications`; verify the target resolves to a small regular file.
         files.push(join(dir, entry.name));
       }
     }
@@ -267,13 +300,15 @@ export async function findInstalledLinuxApp(
     const batch = files.slice(i, i + READS_AT_ONCE);
     const parsed = await Promise.all(
       batch.map(async (filePath) => {
+        const info = await stat(filePath).catch(() => undefined);
+        if (!info || !info.isFile() || info.size > 64 * 1024) return undefined;
         const text = await readFile(filePath, 'utf8').catch(() => undefined);
         return text ? parseDesktopEntry(basename(filePath), text) : undefined;
       }),
     );
     for (const entry of parsed) {
       if (!entry) continue;
-      if (entry.aliases.some((alias) => normalizeAppId(alias) === wanted)) {
+      if (entry.aliases.some((alias) => normalizeAppId(alias) === wanted || normalizeAppWords(alias) === wantedWords)) {
         matches.push({ id: entry.id, name: entry.name });
       }
     }
