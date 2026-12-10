@@ -74,7 +74,6 @@ type RefusalCode =
   | 'password_field'
   | 'lease_revoked'
   | 'screen_locked'
-  | 'non_replayable_write_failed'
   | 'blocked_key_chord'
   | 'sensitive_field'
   | 'title_bar_click'
@@ -162,7 +161,6 @@ const REFUSAL_CODES: ReadonlySet<string> = new Set<RefusalCode>([
   'password_field',
   'lease_revoked',
   'screen_locked',
-  'non_replayable_write_failed',
   'blocked_key_chord',
   'sensitive_field',
   'title_bar_click',

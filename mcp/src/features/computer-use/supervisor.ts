@@ -97,8 +97,6 @@ export type ActiveLease = {
   readonly displayName?: string;
   readonly sessionKey: string;
   lastKeepaliveAt: number;
-  lastSnapshotId?: string;
-  elements?: Map<string, CachedElementRef>;
 };
 
 type HelperSupervisorOptions = {
@@ -222,6 +220,7 @@ export class HelperSupervisor {
   #healthInFlight = false;
   #consecutiveDataTimeouts = 0;
   #closed = false;
+  #agentName: string | undefined;
 
   constructor(options: HelperSupervisorOptions) {
     this.#command = options.command;
@@ -235,6 +234,11 @@ export class HelperSupervisor {
     this.#requestTimeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
     this.#onHelperEvent = options.onHelperEvent;
     this.#onStderr = options.onStderr;
+  }
+
+  /** Names this agent's cursor pill (`COMPUTAH_AGENT_NAME`) for helpers launched from now on, unless the env sets one. */
+  setAgentName(name: string): void {
+    this.#agentName = name;
   }
 
   get running(): boolean {
@@ -287,7 +291,7 @@ export class HelperSupervisor {
       if (this.running && this.#child) return this.#child;
       const spawnArgs = shouldDisclaimHelper(this.#command) && !this.#args.includes('--disclaim') ? ['--disclaim', ...this.#args] : [...this.#args];
       const child = spawn(this.#command, spawnArgs, {
-        env: helperEnv(),
+        env: { ...(this.#agentName ? { COMPUTAH_AGENT_NAME: this.#agentName } : {}), ...helperEnv() },
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
       });
@@ -795,28 +799,6 @@ export class HelperSupervisor {
     return lease;
   }
 
-  #recordObserveSnapshot(lease: ActiveLease | undefined, reply: Json): void {
-    if (!lease) return;
-    const obj = asJsonObject(reply);
-    if (!obj) return;
-    if (typeof obj.snapshot_id === 'string' && obj.snapshot_id.length > 0) {
-      lease.lastSnapshotId = obj.snapshot_id;
-    }
-    if (!Array.isArray(obj.elements)) return;
-    const map = new Map<string, CachedElementRef>();
-    for (const item of obj.elements) {
-      const entry = asJsonObject(item);
-      if (!entry || typeof entry.element_id !== 'number' || typeof entry.element_token !== 'string') continue;
-      const ref: CachedElementRef = {
-        elementId: entry.element_id,
-        elementToken: entry.element_token,
-      };
-      map.set(String(entry.element_id), ref);
-      map.set(entry.element_token, ref);
-    }
-    lease.elements = map;
-  }
-
   /** Sends a session-serialized RPC to the helper. */
   async request(
     method: HelperMethod,
@@ -1003,7 +985,6 @@ export class HelperSupervisor {
       ) {
         throw new DriverError({ code: 'window_moved', message: 'The helper did not observe the requested window.' });
       }
-      this.#recordObserveSnapshot(lease, reply);
       if (options.windowId !== undefined && surface === 'window') {
         this.#lastFullObserveAt.delete(observeBaselineKey(options.sessionKey, options.targetApp, surface));
       }
@@ -1057,31 +1038,6 @@ export class HelperSupervisor {
     });
   }
 
-  /** Resolves cached snapshot + element token for a session lease (used when translating high-level `Step` into Rust `ActRequest`). */
-  cachedTargetFor(
-    sessionKey: string,
-    targetApp: string,
-    nodeId: string,
-  ):
-    | {
-        readonly leaseId: string;
-        readonly generation?: number;
-        readonly snapshotId: string;
-        readonly element: CachedElementRef;
-      }
-    | undefined {
-    const lease = this.#findLease(sessionKey, targetApp);
-    if (!lease?.lastSnapshotId || !lease.elements) return undefined;
-    const element = lease.elements.get(nodeId);
-    if (!element) return undefined;
-    return {
-      leaseId: lease.leaseId,
-      ...(lease.generation !== undefined ? { generation: lease.generation } : {}),
-      snapshotId: lease.lastSnapshotId,
-      element,
-    };
-  }
-
   /**
    * Executes an action in the helper and schema-validates its returned `ActionReceipt`.
    * Rejects `confirmed` without evidence and `partial` without `delivered_count`.
@@ -1098,9 +1054,6 @@ export class HelperSupervisor {
       try {
         reply = await this.#sendRaw('act', {
           ...(lease && options.params.lease_id === undefined ? { lease_id: lease.leaseId } : {}),
-          ...(lease?.lastSnapshotId && options.params.snapshot_id === undefined
-            ? { snapshot_id: lease.lastSnapshotId }
-            : {}),
           ...(lease?.generation !== undefined && options.params.generation === undefined
             ? { generation: lease.generation }
             : {}),
@@ -1130,45 +1083,6 @@ export class HelperSupervisor {
         await this.#invalidateStaleLeaseLocked(lease, options.sessionKey, options.targetApp);
       }
       return validated.receipt;
-    });
-  }
-
-  /** Sends an `ActionKind::Paste` action to the helper (targeting an observed element when `nodeId` is given). */
-  async paste(options: {
-    readonly targetApp: string;
-    readonly sessionKey: string;
-    readonly text: string;
-    readonly nodeId?: string;
-  }): Promise<ActionReceipt> {
-    const cached =
-      options.nodeId !== undefined
-        ? this.cachedTargetFor(options.sessionKey, options.targetApp, options.nodeId)
-        : undefined;
-    // Pasting into whatever has focus instead of the element asked for would put the text somewhere unseen.
-    if (options.nodeId !== undefined && !cached) {
-      throw new DriverError({
-        message: `Element ${options.nodeId} is not in the last read of ${options.targetApp}; read the app again before pasting.`,
-        code: 'stale_element',
-      });
-    }
-    const kind: Json = cached
-      ? {
-          action: 'paste',
-          text: options.text,
-          target: {
-            element_id: cached.element.elementId,
-            element_token: cached.element.elementToken,
-          },
-        }
-      : { action: 'paste', text: options.text };
-    return this.act({
-      targetApp: options.targetApp,
-      sessionKey: options.sessionKey,
-      params: {
-        ...(cached ? { lease_id: cached.leaseId, snapshot_id: cached.snapshotId } : {}),
-        ...(cached?.generation !== undefined ? { generation: cached.generation } : {}),
-        kind,
-      },
     });
   }
 

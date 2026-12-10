@@ -207,7 +207,9 @@ impl WindowElementIdTable {
         }
     }
 
+    // Used by tests/windows_driver.rs, which includes this file via #[path]; the lib's own tests don't call it.
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn len(&self) -> usize {
         self.by_runtime_id.len()
     }
@@ -406,21 +408,7 @@ pub(crate) fn set_binary_state(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        WindowElementIdTable, background_key_spec, is_background_postable_key, is_stale_uia_hresult, win32_key_lparam,
-    };
-    use std::collections::HashSet;
-
-    #[test]
-    fn id_table_tracks_length() {
-        let mut table = WindowElementIdTable::default();
-        assert_eq!(table.len(), 0);
-        let mut used = HashSet::new();
-        let first = table.id_for(Some(&[1, 2]), &mut used);
-        used.clear();
-        assert_eq!(table.id_for(Some(&[1, 2]), &mut used), first);
-        assert_eq!(table.len(), 1);
-    }
+    use super::{background_key_spec, is_background_postable_key, is_stale_uia_hresult, win32_key_lparam};
 
     #[test]
     fn background_key_spec_accepts_plain_navigation_keys_and_rejects_modifiers_and_text() {

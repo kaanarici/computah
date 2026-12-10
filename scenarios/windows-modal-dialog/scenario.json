@@ -1,0 +1,8 @@
+{
+  "id": "windows-modal-dialog",
+  "class": "modal dialog over its parent",
+  "os": "win32",
+  "fixture": "modal",
+  "status": "pass",
+  "expected": "a click on a modal-blocked parent is refused or takes effect, never a silent no-op; the dialog's button closes it in the background"
+}

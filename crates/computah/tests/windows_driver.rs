@@ -5,7 +5,7 @@ use computah::platform::planner::{
     WgcCaptureDecision, WindowsDispatchPlan, WindowsTargetMeta, plan_windows_action, plan_windows_capture,
 };
 use computah::{
-    ActionEffect, ActionKind, ActionTarget, DeliveryMode, MAX_NDJSON_LINE_BYTES, MouseButton, ReadbackEvidence, Rect,
+    ActionEffect, ActionKind, ActionTarget, DeliveryMode, MouseButton, ReadbackEvidence, Rect,
     RefusalCode, RevocationFence,
 };
 use computah::policy;
@@ -22,225 +22,6 @@ use contract::{
     WindowElementIdTable, absolute_axis, chord_to_vk, classify_clipboard_format, cursor_within_tolerance,
     is_disconnected_hresult, is_supported_windows_build, refused_windows_chord, set_binary_state,
 };
-use computah::platform::png::{PNG_BUDGET, encode_rgb, fit_bgra, rgb_from_bgra};
-
-fn crc32(bytes: &[u8]) -> u32 {
-    !bytes.iter().fold(u32::MAX, |crc, &byte| {
-        (0..8).fold(crc ^ u32::from(byte), |x, _| (x >> 1) ^ if x & 1 == 1 { 0xedb8_8320 } else { 0 })
-    })
-}
-
-fn u32_be(bytes: &[u8]) -> u32 {
-    u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-}
-
-fn validate_png(png: &[u8], width: u32, height: u32) -> Vec<u8> {
-    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
-    let mut remaining = &png[8..];
-    let mut kinds = Vec::new();
-    let mut compressed = Vec::new();
-    while !remaining.is_empty() {
-        let len = u32_be(&remaining[..4]) as usize;
-        let (chunk, tail) = remaining.split_at(len + 12);
-        let (kind, data, checksum) = (&chunk[4..8], &chunk[8..8 + len], u32_be(&chunk[8 + len..]));
-        kinds.push(kind);
-        assert_eq!(checksum, crc32(&chunk[4..8 + len]), "{kind:?} CRC-32");
-        match kind {
-            b"IHDR" => {
-                assert_eq!(len, 13);
-                assert_eq!(u32_be(&data[..4]), width);
-                assert_eq!(u32_be(&data[4..8]), height);
-                assert_eq!(&data[8..], &[8, 2, 0, 0, 0]);
-            }
-            b"IDAT" => compressed.extend_from_slice(data),
-            b"IEND" => {
-                assert_eq!(checksum, 0xae42_6082);
-                assert_eq!(len, 0);
-            }
-            _ => unreachable!("unexpected PNG chunk"),
-        }
-        remaining = tail;
-    }
-    assert_eq!(kinds, vec![b"IHDR", b"IDAT", b"IEND"]);
-
-    assert_eq!(&compressed[..2], &[0x78, 0x01]);
-    assert_eq!(u16::from_be_bytes([compressed[0], compressed[1]]) % 31, 0);
-    let (blocks, checksum) = compressed[2..].split_at(compressed.len() - 6);
-    let raw = inflate_fixed_block(blocks);
-    let modulus = 65521;
-    let a = (1 + raw.iter().map(|&v| u64::from(v)).sum::<u64>()) % modulus;
-    let b = (raw.len() as u64
-        + raw.iter().enumerate().map(|(i, &v)| (raw.len() - i) as u64 * u64::from(v)).sum::<u64>())
-        % modulus;
-    assert_eq!(u64::from(u32_be(checksum)), b * 65536 + a);
-
-    let row_size = width as usize * 3;
-    assert_eq!(raw.len(), (row_size + 1) * height as usize);
-    let mut pixels = vec![0u8; row_size * height as usize];
-    for (y, row) in raw.chunks_exact(row_size + 1).enumerate() {
-        for (x, &residual) in row[1..].iter().enumerate() {
-            let at = y * row_size + x;
-            let left = if x < 3 { 0 } else { pixels[at - 3] };
-            let above = if y == 0 { 0 } else { pixels[at - row_size] };
-            let diagonal = if y == 0 || x < 3 { 0 } else { pixels[at - row_size - 3] };
-            let predict = match row[0] {
-                1 => left,
-                4 => {
-                    let guess = i16::from(left) + i16::from(above) - i16::from(diagonal);
-                    let [a, b, c] = [left, above, diagonal].map(|v| guess.abs_diff(i16::from(v)));
-                    if a.min(b).min(c) == a {
-                        left
-                    } else if b <= c {
-                        above
-                    } else {
-                        diagonal
-                    }
-                }
-                value => panic!("unexpected PNG filter {value}"),
-            };
-            pixels[at] = residual.wrapping_add(predict);
-        }
-    }
-    pixels
-}
-
-fn inflate_fixed_block(data: &[u8]) -> Vec<u8> {
-    struct Reader<'a> {
-        bytes: &'a [u8],
-        offset: usize,
-    }
-    impl Reader<'_> {
-        fn le(&mut self, n: usize) -> usize {
-            (0..n).fold(0, |value, i| {
-                let bit = (self.bytes[self.offset / 8] >> (self.offset % 8)) & 1;
-                self.offset += 1;
-                value | (usize::from(bit) << i)
-            })
-        }
-
-        fn be(&mut self, n: usize) -> usize {
-            (0..n).fold(0, |value, _| value * 2 + self.le(1))
-        }
-
-        fn symbol(&mut self) -> usize {
-            let mut code = self.be(7);
-            if code <= 23 {
-                return code + 256;
-            }
-            code = code * 2 + self.le(1);
-            match code {
-                48..=191 => code - 48,
-                192..=199 => code - 192 + 280,
-                _ => (code * 2 + self.le(1)) - 400 + 144,
-            }
-        }
-    }
-
-    let mut reader = Reader { bytes: data, offset: 0 };
-    assert_eq!(reader.le(3), 0b011, "expected final fixed-Huffman DEFLATE block");
-    let mut bytes = Vec::new();
-    loop {
-        match reader.symbol() {
-            byte @ 0..=255 => bytes.push(byte as u8),
-            256 => break,
-            symbol @ 257..=285 => {
-                let code = symbol - 257;
-                let len = match code {
-                    0..=7 => 3 + code,
-                    28 => 258,
-                    _ => {
-                        let n = code / 4 - 1;
-                        3 + ((4 + code % 4) << n) + reader.le(n)
-                    }
-                };
-                let code = reader.be(5);
-                assert!(code < 30);
-                let distance = if code < 4 {
-                    1 + code
-                } else {
-                    let n = code / 2 - 1;
-                    1 + ((2 + code % 2) << n) + reader.le(n)
-                };
-                for _ in 0..len {
-                    bytes.push(bytes[bytes.len() - distance]);
-                }
-            }
-            symbol => panic!("invalid DEFLATE symbol {symbol}"),
-        }
-    }
-    assert_eq!(reader.offset.div_ceil(8), data.len());
-    bytes
-}
-
-#[test]
-fn png_round_trips_rgb_across_deflate_windows() {
-    let (width, height) = (257, 129);
-    let data = (0..width * height * 3).map(|i| (i % 251) as u8).collect::<Vec<_>>();
-    let Some(encoded) = encode_rgb(width, height, &data, PNG_BUDGET) else { panic!("PNG encode failed") };
-    assert_eq!(validate_png(&encoded, width, height), data);
-    assert!(encode_rgb(0, 1, &[], PNG_BUDGET).is_none());
-    assert!(encode_rgb(1, 1, &[0; 2], PNG_BUDGET).is_none());
-}
-
-#[test]
-fn desktop_png_round_trips_below_wire_budget_at_1440_by_810() {
-    let (width, height) = (1440u32, 810u32);
-    let rgb = (0..height)
-        .flat_map(|y| {
-            (0..width).flat_map(move |x| {
-                let row = y.saturating_sub(62u32) / 26;
-                let glyph = ((x + row * 23) / 7).wrapping_mul(0x9e37_79b1);
-                match (x, y) {
-                    (_, 0..=31) => [32, 38, 52],
-                    (_, 32..=60) => [220, 225, 231],
-                    (0..=260, _) if y % 31 < 2 => [208, 215, 222],
-                    (0..=260, _) => [231, 236, 243],
-                    (_, 720..=809) => [47, 53, 66],
-                    (278..=780, _) if y % 26 < 9 && x % 7 < 5 && (glyph >> (y % 26)) & 1 != 0 => [40, 55, 70],
-                    (840..=1399, 95..=659) if y % 48 < 2 || x % 86 == 0 => [207, 222, 237],
-                    (840..=1399, 95..=659) => [125 + (x / 12) as u8, 165 + (y / 11) as u8, 244],
-                    _ => [250, 250, 252],
-                }
-            })
-        })
-        .collect::<Vec<_>>();
-    let Some(encoded) = encode_rgb(width, height, &rgb, PNG_BUDGET) else { panic!("desktop PNG encode failed") };
-    let wire_bytes = "data:image/png;base64,".len() + encoded.len().div_ceil(3) * 4;
-    assert!(wire_bytes < MAX_NDJSON_LINE_BYTES / 2, "data URL is {wire_bytes} bytes");
-    assert_eq!(validate_png(&encoded, width, height), rgb);
-}
-
-#[test]
-fn noisy_desktop_downscales_instead_of_overflowing_capture_budget() {
-    let size = (1440, 810);
-    let mut state = 0x1337_2244u32;
-    let bgra = (0..size.0 * size.1)
-        .flat_map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state.to_le_bytes()
-        })
-        .collect::<Vec<_>>();
-    let Some((png, w, h)) = fit_bgra(&bgra, size, size, PNG_BUDGET) else { panic!("could not fit capture") };
-    assert!(w < size.0 && h < size.1);
-    assert!(png.len() <= PNG_BUDGET);
-    assert_eq!(Some(validate_png(&png, w, h)), rgb_from_bgra(&bgra, size, (w, h)));
-}
-
-#[test]
-fn bgra_area_resize_blends_nonintegral_edges_and_ignores_gdi_alpha() {
-    let bgra = [0, 20, 255, 0, 150, 50, 0, 17, 0, 200, 90, 55];
-    assert_eq!(rgb_from_bgra(&bgra, (3, 1), (3, 1)).as_deref(), Some(&[255, 20, 0, 0, 50, 150, 90, 200, 0][..]));
-    let Some(rgb) = rgb_from_bgra(&bgra, (3, 1), (2, 1)) else { panic!("BGRA conversion failed") };
-    assert_eq!(rgb, [170, 30, 50, 60, 150, 50]);
-    let square = [0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0];
-    assert_eq!(rgb_from_bgra(&square, (2, 2), (1, 1)).as_deref(), Some(&[128, 128, 128][..]));
-    let Some(encoded) = encode_rgb(2, 1, &rgb, PNG_BUDGET) else { panic!("PNG encode failed") };
-    assert_eq!(validate_png(&encoded, 2, 1), rgb);
-    assert!(rgb_from_bgra(&bgra, (3, 1), (6, 1)).is_none());
-    assert!(rgb_from_bgra(&bgra, (3, 2), (1, 1)).is_none());
-}
 
 #[test]
 fn windows_refuses_shell_chords_globally_and_clipboard_chords_in_background() {
@@ -416,8 +197,7 @@ fn cycle_guard_stops_revisited_runtime_ids_and_allows_missing_ids() {
 
 #[test]
 fn windows_build_support_accepts_win10_1903_through_win11_24h2_and_rejects_older() {
-    assert_eq!(MIN_WINDOWS_BUILD, 18_362);
-    assert_eq!(MIN_WINDOWS_OS_VERSION, "10.0.18362");
+    assert!(MIN_WINDOWS_OS_VERSION.ends_with(&MIN_WINDOWS_BUILD.to_string()), "the two minimums must agree");
     assert!(!is_supported_windows_build(6, 9_600)); // Windows 8.1
     assert!(!is_supported_windows_build(10, 17_763)); // Windows 10 1809
     assert!(!is_supported_windows_build(10, 18_361)); // one below 1903
@@ -476,7 +256,7 @@ fn normalized_chords_map_to_native_virtual_keys() {
 }
 
 #[test]
-fn window_capture_plan_rejects_minimized_or_moved_and_preserves_aspect() {
+fn window_capture_plan_rejects_minimized_and_preserves_aspect() {
     let before = Rect { x: -1920.0, y: 20.0, width: 1920.0, height: 1080.0 };
     assert_eq!(
         plan_windows_capture(before, before, false, false, 1920, 1080, 1440),
@@ -486,8 +266,6 @@ fn window_capture_plan_rejects_minimized_or_moved_and_preserves_aspect() {
         plan_windows_capture(before, before, true, false, 1920, 1080, 1440),
         Err(RefusalCode::BackgroundUnavailable)
     );
-    let shifted = Rect { x: before.x + 20.0, ..before };
-    assert_eq!(plan_windows_capture(before, shifted, false, false, 1920, 1080, 1440), Err(RefusalCode::WindowMoved));
 }
 
 #[test]

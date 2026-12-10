@@ -233,7 +233,7 @@ pub trait SurfaceDriver: Send + Sync {
         let img = self.capture_window_with_quality(pid, window_id, max_side, jpeg_quality)?;
         Ok((img, Vec::new(), None))
     }
-    /// Optional pre-journal check allowing drivers to refuse unimplemented operations before
+    /// Optional pre-dispatch check allowing drivers to refuse unimplemented operations before
     /// persisting a `non_replayable` write-ahead marker.
     fn preflight_action(&self, _ctx: &ActionContext<'_>) -> Result<(), DriverError> {
         Ok(())

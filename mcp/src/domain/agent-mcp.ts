@@ -47,6 +47,8 @@ export type Target = {
   readonly instructions: string;
   readonly serverName?: string;
   readonly serverVersion?: string;
+  /** Called with the client's `clientInfo.name` on `initialize`. */
+  readonly onClientName?: (name: string) => void;
 };
 
 export class McpToolError extends Error {
@@ -115,7 +117,9 @@ export const handle = (
 ) =>
   Effect.gen(function* () {
     switch (method) {
-      case 'initialize':
+      case 'initialize': {
+        const clientName = (params as { clientInfo?: { name?: unknown } } | undefined)?.clientInfo?.name;
+        if (typeof clientName === 'string' && clientName.trim()) target.onClientName?.(clientName.trim());
         return {
           protocolVersion: PROTOCOL_VERSION,
           capabilities: { tools: {} },
@@ -125,6 +129,7 @@ export const handle = (
           },
           instructions: target.instructions,
         };
+      }
       case 'ping':
         return {};
       case 'tools/list': {

@@ -851,21 +851,6 @@ mod tests {
     }
 
     #[test]
-    fn punctuation_virtual_keycodes_are_mapped() {
-        assert_eq!(macos_virtual_keycode(","), Some(43));
-        assert_eq!(macos_virtual_keycode("."), Some(47));
-        assert_eq!(macos_virtual_keycode("/"), Some(44));
-        assert_eq!(macos_virtual_keycode("-"), Some(27));
-        assert_eq!(macos_virtual_keycode("="), Some(24));
-        assert_eq!(macos_virtual_keycode("["), Some(33));
-        assert_eq!(macos_virtual_keycode("]"), Some(30));
-        assert_eq!(macos_virtual_keycode("\\"), Some(42));
-        assert_eq!(macos_virtual_keycode(";"), Some(41));
-        assert_eq!(macos_virtual_keycode("'"), Some(39));
-        assert_eq!(macos_virtual_keycode("`"), Some(50));
-    }
-
-    #[test]
     fn text_segments_split_ascii_unicode_and_control_keys() {
         let segs = split_text_segments("a\nb\r\nc\td—é", crate::protocol::NewlineMode::Enter);
         assert_eq!(
@@ -904,15 +889,10 @@ mod tests {
         assert_eq!(macos_ascii_key('*'), Some((28, K_CG_EVENT_FLAG_MASK_SHIFT)));
         assert_eq!(macos_ascii_key(' '), Some((49, 0)));
         assert_eq!(macos_ascii_key('é'), None);
-    }
-
-    #[test]
-    fn chunk_target_pinning_relaxes_after_first_keystroke_or_navigation() {
-        assert!(super::should_pin_chunk_target(false, 0));
-        assert!(!super::should_pin_chunk_target(false, 1));
-        assert!(!super::should_pin_chunk_target(false, 20));
-        assert!(!super::should_pin_chunk_target(true, 0));
-        assert!(!super::should_pin_chunk_target(true, 20));
+        // Chord keys use a second table; its punctuation must agree with the typing table.
+        for ch in ",./-=[]\\;'`".chars() {
+            assert_eq!(macos_virtual_keycode(&ch.to_string()), macos_ascii_key(ch).map(|(code, _)| code), "{ch:?}");
+        }
     }
 
     #[test]

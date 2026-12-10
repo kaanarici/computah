@@ -1,24 +1,27 @@
-//! Falsifying contract tests for receipts, lease fencing, snapshot pinning, write-ahead
-//! `non_replayable` markers, and human-activity yield.
+//! Falsifying contract tests for receipts, lease fencing, snapshot pinning, and human-activity yield.
 
 mod common;
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use computah::{AtomicFileJournal, NonReplayableJournal, NonReplayableMarker};
 use computah::{
     ActRequest, ActionEffect, ActionKind, ActionTarget, ComputerEngine, DeliveryMode, ElementTarget, MouseButton,
-    ObserveRequest, ReadbackEvidence, ReceiptError, RefusalCode, StartRequest, StopRequest, SurfaceDriver,
+    ReadbackEvidence, ReceiptError, RefusalCode, StartRequest, StopRequest, SurfaceDriver,
 };
 
 use common::{HarnessDriver, start_and_observe};
 
-struct FailingJournal;
-impl NonReplayableJournal for FailingJournal {
-    fn persist(&self, _marker: &NonReplayableMarker) -> Result<(), String> {
-        Err("simulated ENOSPC journal failure".to_string())
+fn start_req() -> StartRequest {
+    StartRequest {
+        session_id: "sess-1".to_string(),
+        app_id: Some("com.example.notes".to_string()),
+        pid: None,
+        window_id: Some(42),
+        permission_fingerprint: "fp-v2".to_string(),
+        delivery_mode: DeliveryMode::Background,
+        reset_user_stop: false,
+        launch_if_closed: false,
     }
 }
 
@@ -44,40 +47,13 @@ fn receipt_contract_forbids_empty_confirmed_and_zero_partial() {
 
 #[test]
 fn stale_snapshot_and_stale_element_refuse_without_dispatching() -> Result<(), String> {
+    // Ring eviction (StaleSnapshot + handle release) lives in snapshot_and_calibration::snapshot_ring_evicts….
     let driver = HarnessDriver::new();
-    let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
-    let (lease_id, _, snap1, target) = start_and_observe(&engine)?;
-
-    // Same-window snapshot ring retains `MAX_RETAINED_SNAPSHOTS_PER_WINDOW` snapshots so
-    // interleaved read/screenshot calls do not self-invalidate; the next observe evicts `snap1`.
-    let mut latest = engine
-        .observe(&ObserveRequest { lease_id: lease_id.clone(), ..ObserveRequest::default() })
-        .map_err(|e| e.message)?;
-    for _ in 1..computah::MAX_RETAINED_SNAPSHOTS_PER_WINDOW {
-        latest = engine
-            .observe(&ObserveRequest { lease_id: lease_id.clone(), ..ObserveRequest::default() })
-            .map_err(|e| e.message)?;
-    }
-    assert!(
-        driver.released_snapshots.lock().is_ok_and(|g| g.contains(&snap1)),
-        "evicted snapshot must release its native handles"
-    );
-
-    let r1 = engine.act(&ActRequest {
-        lease_id: lease_id.clone(),
-        snapshot_id: snap1,
-        generation: None,
-        permission_fingerprint: None,
-        delivery_mode: None,
-        tool_call_id: None,
-        kind: ActionKind::SetValue { target: target.clone(), value: "Updated".to_string() },
-    });
-    assert_eq!(r1.effect.refusal_code(), Some(RefusalCode::StaleSnapshot));
-    assert_eq!(driver.dispatched(), 0);
-
-    let r2 = engine.act(&ActRequest {
+    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+    let (lease_id, _, snap_id, target) = start_and_observe(&engine)?;
+    let r = engine.act(&ActRequest {
         lease_id,
-        snapshot_id: latest.snapshot_id,
+        snapshot_id: snap_id,
         generation: None,
         permission_fingerprint: None,
         delivery_mode: None,
@@ -87,7 +63,7 @@ fn stale_snapshot_and_stale_element_refuse_without_dispatching() -> Result<(), S
             value: "Updated".to_string(),
         },
     });
-    assert_eq!(r2.effect.refusal_code(), Some(RefusalCode::StaleElement));
+    assert_eq!(r.effect.refusal_code(), Some(RefusalCode::StaleElement));
     assert_eq!(driver.dispatched(), 0);
     Ok(())
 }
@@ -95,7 +71,7 @@ fn stale_snapshot_and_stale_element_refuse_without_dispatching() -> Result<(), S
 #[test]
 fn moved_window_refuses_action_before_dispatch() -> Result<(), String> {
     let driver = HarnessDriver::new();
-    let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
     let (lease_id, _, snap_id, target) = start_and_observe(&engine)?;
 
     if let Ok(mut b) = driver.window_bounds.lock() {
@@ -122,60 +98,9 @@ fn moved_window_refuses_action_before_dispatch() -> Result<(), String> {
 }
 
 #[test]
-fn non_replayable_write_failure_refuses_input_and_atomic_journal_persists() -> Result<(), String> {
-    let driver = HarnessDriver::new();
-    let failing_engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>, Arc::new(FailingJournal));
-    let (lease_id, _, snap_id, target) = start_and_observe(&failing_engine)?;
-
-    let refused = failing_engine.act(&ActRequest {
-        lease_id,
-        snapshot_id: snap_id,
-        generation: None,
-        permission_fingerprint: None,
-        delivery_mode: None,
-        tool_call_id: Some("call-42".to_string()),
-        kind: ActionKind::SetValue { target, value: "Hello".to_string() },
-    });
-    assert_eq!(refused.effect.refusal_code(), Some(RefusalCode::NonReplayableWriteFailed));
-    assert!(refused.non_replayable_id.is_none());
-    assert_eq!(driver.dispatched(), 0);
-
-    let tmp_dir: PathBuf = std::env::temp_dir().join(format!("computah-journal-test-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&tmp_dir));
-    let journal = Arc::new(AtomicFileJournal::new(tmp_dir.clone()));
-    let good_engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>, journal);
-    let (lid2, _, snap2, target2) = start_and_observe(&good_engine)?;
-    let ok_receipt = good_engine.act(&ActRequest {
-        lease_id: lid2,
-        snapshot_id: snap2,
-        generation: None,
-        permission_fingerprint: None,
-        delivery_mode: None,
-        tool_call_id: Some("call-99".to_string()),
-        kind: ActionKind::SetValue { target: target2, value: "Persisted".to_string() },
-    });
-    assert!(ok_receipt.effect.is_confirmed());
-    let marker_id = ok_receipt.non_replayable_id.ok_or_else(|| "missing non_replayable_id".to_string())?;
-    let mut found = false;
-    for entry in std::fs::read_dir(&tmp_dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let name = entry.file_name();
-        if name.to_str().is_some_and(|n| n.starts_with("journal-") && n.ends_with(".jsonl")) {
-            let content = std::fs::read_to_string(entry.path()).map_err(|e| e.to_string())?;
-            if content.contains(&marker_id) && content.contains("\"tool_call_id\":\"call-99\"") {
-                found = true;
-            }
-        }
-    }
-    assert!(found, "persisted marker {marker_id} with tool_call_id=call-99 must exist in journal segments");
-    drop(std::fs::remove_dir_all(&tmp_dir));
-    Ok(())
-}
-
-#[test]
 fn lease_fencing_permission_change_and_user_stop_memory() -> Result<(), String> {
     let driver = HarnessDriver::new();
-    let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
     let (lease_id, gen1, snap_id, target) = start_and_observe(&engine)?;
 
     let revoked = engine.update_permission_fingerprint(None, "fp-v2");
@@ -193,18 +118,7 @@ fn lease_fencing_permission_change_and_user_stop_memory() -> Result<(), String> 
     assert_eq!(r.effect.refusal_code(), Some(RefusalCode::LeaseRevoked));
     assert_eq!(driver.dispatched(), 0);
 
-    let st2 = engine
-        .start(&StartRequest {
-            session_id: "sess-1".to_string(),
-            app_id: Some("com.example.notes".to_string()),
-            pid: None,
-            window_id: Some(42),
-            permission_fingerprint: "fp-v2".to_string(),
-            delivery_mode: DeliveryMode::Background,
-            reset_user_stop: false,
-            launch_if_closed: false,
-        })
-        .map_err(|e| e.message)?;
+    let st2 = engine.start(&start_req()).map_err(|e| e.message)?;
     assert!(st2.generation > gen1);
 
     let stopped = engine
@@ -216,31 +130,11 @@ fn lease_fencing_permission_change_and_user_stop_memory() -> Result<(), String> 
         .map_err(|e| e.message)?;
     assert!(stopped.stopped);
 
-    let retry = engine.start(&StartRequest {
-        session_id: "sess-1".to_string(),
-        app_id: Some("com.example.notes".to_string()),
-        pid: None,
-        window_id: Some(42),
-        permission_fingerprint: "fp-v2".to_string(),
-        delivery_mode: DeliveryMode::Background,
-        reset_user_stop: false,
-        launch_if_closed: false,
-    });
+    let retry = engine.start(&start_req());
     assert_eq!(retry.err().and_then(|e| e.refusal), Some(RefusalCode::LeaseRevoked));
 
     engine.reset_user_stop_for_session("sess-1");
-    let st3 = engine
-        .start(&StartRequest {
-            session_id: "sess-1".to_string(),
-            app_id: Some("com.example.notes".to_string()),
-            pid: None,
-            window_id: Some(42),
-            permission_fingerprint: "fp-v2".to_string(),
-            delivery_mode: DeliveryMode::Background,
-            reset_user_stop: false,
-            launch_if_closed: false,
-        })
-        .map_err(|e| e.message)?;
+    let st3 = engine.start(&start_req()).map_err(|e| e.message)?;
     assert!(st3.generation > st2.generation);
     Ok(())
 }
@@ -248,7 +142,7 @@ fn lease_fencing_permission_change_and_user_stop_memory() -> Result<(), String> 
 #[test]
 fn human_activity_yield_aborts_and_returns_fresh_observe() -> Result<(), String> {
     let driver = HarnessDriver::new();
-    let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
     let (lease_id, _, snap_id, target) = start_and_observe(&engine)?;
 
     driver.human_active.store(true, Ordering::SeqCst);
@@ -271,7 +165,7 @@ fn human_activity_yield_aborts_and_returns_fresh_observe() -> Result<(), String>
 #[test]
 fn list_windows_with_unknown_app_id_returns_empty_not_all_windows() -> Result<(), String> {
     let driver = HarnessDriver::new();
-    let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
     let all = engine
         .list_windows(&computah::WindowsRequest { lease_id: None, app_id: None, pid: None })
         .map_err(|e| e.message)?;

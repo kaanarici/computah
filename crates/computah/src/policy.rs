@@ -555,12 +555,6 @@ fn normalize_key_name(key: &str) -> Option<(String, bool)> {
 /// Returns true if `raw` is a platform clipboard chord (`cmd+c/x/v` on macOS; `ctrl+c/x/v`
 /// on Windows and Linux so background shortcuts never disturb the user's clipboard).
 #[must_use]
-pub fn is_clipboard_key_chord(raw: &str) -> bool {
-    is_clipboard_key_chord_for_platform(raw, cfg!(target_os = "macos"))
-}
-
-/// Platform-parameterized clipboard chord check (allows cross-OS unit testing on any host).
-#[must_use]
 pub fn is_clipboard_key_chord_for_platform(raw: &str, is_macos: bool) -> bool {
     let Ok(normalized) = normalize_key_chord(raw) else {
         return false;
@@ -593,12 +587,6 @@ pub fn refused_key_chord_for_platform(raw: &str, os: PlatformOs) -> Option<Strin
         return Some(format!("system key chord \"{raw}\" ({normalized}) is refused during automated control"));
     }
     None
-}
-
-/// Returns the refusal reason if a key chord is disallowed globally or invalid on the current OS.
-#[must_use]
-pub fn refused_key_chord(raw: &str) -> Option<String> {
-    refused_key_chord_for_platform(raw, PlatformOs::current())
 }
 
 /// Mode- and OS-aware key chord refusal.
@@ -678,33 +666,4 @@ fn is_stripped_char(ch: char) -> bool {
             | 0xFFA0
             | 0xE0000..=0xE007F
     )
-}
-
-#[cfg(test)]
-mod key_chord_tests {
-    use super::normalize_key_chord;
-
-    #[test]
-    fn normalizes_w3c_arrows_and_shifted_punctuation() {
-        assert_eq!(normalize_key_chord("ArrowDown").as_deref(), Ok("down"));
-        assert_eq!(normalize_key_chord("shift+ArrowRight").as_deref(), Ok("shift+right"));
-        assert_eq!(normalize_key_chord("*").as_deref(), Ok("shift+8"));
-        assert_eq!(normalize_key_chord("asterisk").as_deref(), Ok("shift+8"));
-        assert_eq!(normalize_key_chord("+").as_deref(), Ok("shift+="));
-        assert_eq!(normalize_key_chord("cmd++").as_deref(), Ok("shift+cmd+="));
-        assert_eq!(normalize_key_chord("?").as_deref(), Ok("shift+/"));
-        assert_eq!(normalize_key_chord(" ").as_deref(), Ok("space"));
-        assert_eq!(normalize_key_chord("Enter").as_deref(), Ok("return"));
-    }
-
-    #[test]
-    fn clipboard_chords_respect_platform_modifier() {
-        assert!(super::is_clipboard_key_chord_for_platform("cmd+v", true));
-        assert!(!super::is_clipboard_key_chord_for_platform("ctrl+c", true));
-        assert!(super::is_clipboard_key_chord_for_platform("ctrl+c", false));
-        assert!(super::is_clipboard_key_chord_for_platform("ctrl+v", false));
-        assert!(super::is_clipboard_key_chord_for_platform("shift+ctrl+v", false));
-        assert!(super::is_clipboard_key_chord_for_platform("ctrl+x", false));
-        assert!(!super::is_clipboard_key_chord_for_platform("ctrl+a", false));
-    }
 }

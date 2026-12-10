@@ -5,24 +5,64 @@
 //! - Transient surfaces never overwriting `lease.window_id`
 //! - `RootKind::Menu` screenshot pinning (`WindowMoved` on mismatched capture bounds)
 //! - Default `SurfaceDriver::observe_surface_tree` fail-closed refusal on non-Window surfaces
-//! - End-to-end `engine.act` Background `Paste` pre-journal refusal with empty journal + unchanged pasteboard
+//! - End-to-end `engine.act` Background `Paste` refusal before any marker + unchanged pasteboard
 
 mod common;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-#[cfg(target_os = "macos")]
-use computah::MemoryJournal;
 use computah::policy::{blocked_menu_item_reason, blocked_menu_item_reason_in_mode};
-use computah::{AxFlags, AxNode, format_node_line, summarize_elements};
 use computah::{
-    ActRequest, ActionContext, ActionEffect, ActionKind, ActionTarget, AppInfo, AxTree, CapturedImage, ComputerEngine,
-    DeliveryMode, DriverError, ElementTarget, ForegroundRequest, MouseButton, ObserveRequest, ObserveSurface,
-    PermissionStatus, PlatformCapabilities, Rect, RefusalCode, RootKind, StartRequest, SurfaceDriver, WindowInfo,
+    ActRequest, ActionContext, ActionKind, ActionReceipt, ActionTarget, AxTree, CapturedImage, ComputerEngine,
+    DeliveryMode, DriverError, ElementSummary, ElementTarget, ForegroundRequest, MouseButton, ObserveRequest,
+    ObserveSurface, Rect, RefusalCode, RootKind, StartRequest, SurfaceDriver,
 };
+use computah::{AxFlags, AxNode, format_node_line, summarize_elements};
 
 use common::HarnessDriver;
+
+/// (role, flags, has bounds, verbs it must advertise, verbs it must not; "*" = none at all)
+type VerbRow = (&'static str, AxFlags, bool, &'static [&'static str], &'static [&'static str]);
+
+fn start(session: &str) -> StartRequest {
+    StartRequest {
+        session_id: session.to_string(),
+        app_id: Some("com.example.notes".to_string()),
+        pid: None,
+        window_id: Some(42),
+        permission_fingerprint: "fp-v1".to_string(),
+        delivery_mode: DeliveryMode::Background,
+        reset_user_stop: false,
+        launch_if_closed: false,
+    }
+}
+
+fn act(
+    engine: &ComputerEngine,
+    lease: (&str, u64),
+    snapshot_id: &str,
+    mode: DeliveryMode,
+    kind: ActionKind,
+) -> ActionReceipt {
+    engine.act(&ActRequest {
+        lease_id: lease.0.to_string(),
+        snapshot_id: snapshot_id.to_string(),
+        generation: Some(lease.1),
+        permission_fingerprint: Some("fp-v1".to_string()),
+        delivery_mode: Some(mode),
+        tool_call_id: None,
+        kind,
+    })
+}
+
+fn click(target: ActionTarget) -> ActionKind {
+    ActionKind::Click { target, button: MouseButton::Left, click_count: 1, modifiers: Vec::new() }
+}
+
+fn target(e: &ElementSummary) -> ElementTarget {
+    ElementTarget { element_id: e.element_id, element_token: e.element_token.clone() }
+}
 
 fn ax_node(id: u32, parent_id: Option<u32>, depth: usize, role: &str, label: &str) -> AxNode {
     AxNode {
@@ -39,34 +79,6 @@ fn ax_node(id: u32, parent_id: Option<u32>, depth: usize, role: &str, label: &st
         secondary_actions: Vec::new(),
         children: Vec::new(),
     }
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn wheel_can_target_content_instead_of_only_the_scroll_container() {
-    let text = ax_node(1, None, 0, "AXStaticText", "Document paragraph");
-    let unsupported = AxNode {
-        flags: AxFlags { enabled: false, ..AxFlags::default() },
-        ..ax_node(2, None, 0, "AXStaticText", "Unavailable paragraph")
-    };
-    let protected = AxNode {
-        flags: AxFlags { enabled: true, secure: true, ..AxFlags::default() },
-        ..ax_node(3, None, 0, "AXSecureTextField", "Protected field")
-    };
-    let tree = AxTree {
-        window_id: 17,
-        root_kind: RootKind::Window,
-        title: "Document".to_string(),
-        bounds: Rect { x: 0.0, y: 0.0, width: 120.0, height: 120.0 },
-        nodes: vec![text, unsupported, protected],
-        focused_id: None,
-        traversal_complete: true,
-        incomplete_reason: None,
-    };
-    let nodes = summarize_elements(&tree);
-    assert!(nodes[0].bounds.is_none());
-    assert!(nodes[0].verbs.iter().any(|verb| verb == "scroll"));
-    assert!(nodes[1].verbs.is_empty() && nodes[2].verbs.is_empty());
 }
 
 fn menu_item(id: u32, label: &str, shortcut: Option<&str>) -> AxNode {
@@ -96,26 +108,14 @@ impl MenuAndSurfaceDriver {
 }
 
 impl SurfaceDriver for MenuAndSurfaceDriver {
+    crate::delegate!(
+        inner: capabilities, permissions, list_apps, list_windows, verify_app_identity, observe_tree, perform_action, enter_foreground
+    );
     fn platform_name(&self) -> &'static str {
         "menu-surface-test"
     }
     fn minimum_os(&self) -> &'static str {
         "1"
-    }
-    fn supported_os(&self) -> bool {
-        true
-    }
-    fn capabilities(&self) -> PlatformCapabilities {
-        self.inner.capabilities()
-    }
-    fn permissions(&self) -> PermissionStatus {
-        self.inner.permissions()
-    }
-    fn list_apps(&self) -> Result<Vec<AppInfo>, DriverError> {
-        self.inner.list_apps()
-    }
-    fn list_windows(&self, p: Option<u32>) -> Result<Vec<WindowInfo>, DriverError> {
-        self.inner.list_windows(p)
     }
     fn window_bounds(&self, p: u32, w: u64) -> Result<Option<Rect>, DriverError> {
         if w == 99 {
@@ -123,14 +123,8 @@ impl SurfaceDriver for MenuAndSurfaceDriver {
         }
         self.inner.window_bounds(p, w)
     }
-    fn verify_app_identity(&self, a: &AppInfo) -> Result<(), RefusalCode> {
-        self.inner.verify_app_identity(a)
-    }
     fn human_interacted_since(&self, _: u32, _: u64, _: u64) -> bool {
         self.human_active.load(Ordering::SeqCst)
-    }
-    fn observe_tree(&self, p: u32, w: Option<u64>, wh: bool, m: usize, s: &str) -> Result<AxTree, DriverError> {
-        self.inner.observe_tree(p, w, wh, m, s)
     }
     fn observe_surface_tree(
         &self,
@@ -171,11 +165,7 @@ impl SurfaceDriver for MenuAndSurfaceDriver {
                     ),
                     menu_item(3, "Copy", None),
                     menu_item(4, "Empty Trash", None),
-                    menu_item(
-                        5,
-                        "Custom Action",
-                        Some(if cfg!(target_os = "macos") { "Super_L+V" } else { "Ctrl+V" }),
-                    ),
+                    menu_item(5, "Custom Action", Some(if cfg!(target_os = "macos") { "Super_L+V" } else { "Ctrl+V" })),
                     menu_item(6, "Lock Screen", None),
                     menu_item(7, "Save As…", Some("Shift_L+Super_L+S")),
                 ],
@@ -204,12 +194,6 @@ impl SurfaceDriver for MenuAndSurfaceDriver {
         let _ = ctx;
         Ok(())
     }
-    fn perform_action(&self, ctx: &ActionContext<'_>) -> ActionEffect {
-        self.inner.perform_action(ctx)
-    }
-    fn enter_foreground(&self, f: &str, r: &str) -> Result<(), DriverError> {
-        self.inner.enter_foreground(f, r)
-    }
     fn leave_foreground(&self, f: &str) {
         self.inner.leave_foreground(f);
     }
@@ -221,7 +205,7 @@ impl SurfaceDriver for MenuAndSurfaceDriver {
 }
 
 #[test]
-fn macos_roles_without_bounds_have_honest_verbs_and_unclipped_sensitive_redaction() {
+fn element_verbs_table() {
     let long_sensitive = format!("{} one-time code", "a".repeat(140));
     let tree = AxTree {
         root_kind: RootKind::Window,
@@ -274,6 +258,46 @@ fn macos_roles_without_bounds_have_honest_verbs_and_unclipped_sensitive_redactio
     assert!(summaries[5].verbs.contains(&"type".to_string()), "settable Windows control must advertise type");
     assert!(summaries[6].secondary_actions.is_empty(), "disabled node must not advertise secondary actions");
     assert!(!format_node_line(&tree.nodes[6]).contains("Secondary Actions:"), "markdown must hide disabled actions");
+
+    let on = || AxFlags { enabled: true, ..AxFlags::default() };
+    let mut rows: Vec<VerbRow> = vec![
+        ("AXDisclosureTriangle", AxFlags { expanded: Some(false), ..on() }, true, &["expand", "collapse"], &[]),
+        ("AXDisclosureTriangle", on(), true, &[], &["expand", "collapse"]),
+        ("AXWebArea", on(), true, &["scroll"], &[]),
+        ("AXDocument", on(), true, &["scroll"], &[]),
+        ("AXTextArea", on(), true, &["scroll"], &[]),
+        ("document", AxFlags { settable: true, ..on() }, true, &["type", "press"], &[]),
+        ("document", on(), true, &[], &["type"]),
+    ];
+    if cfg!(target_os = "macos") {
+        // The wheel can target content, not only the scroll container.
+        rows.push(("AXStaticText", on(), false, &["scroll"], &[]));
+        rows.push(("AXStaticText", AxFlags::default(), false, &[], &["*"]));
+        rows.push(("AXSecureTextField", AxFlags { secure: true, ..on() }, false, &[], &["*"]));
+    }
+    let bounds = Rect { x: 0.0, y: 32.0, width: 800.0, height: 568.0 };
+    let nodes = rows
+        .iter()
+        .zip(1..)
+        .map(|((role, flags, has_bounds, _, _), id)| AxNode {
+            flags: flags.clone(),
+            bounds: has_bounds.then_some(bounds),
+            ..ax_node(id, None, 0, role, "Row")
+        })
+        .collect();
+    let summaries = summarize_elements(&AxTree { nodes, ..tree });
+    for ((role, _, _, want, deny), s) in rows.iter().zip(&summaries) {
+        for verb in *want {
+            assert!(s.verbs.iter().any(|v| v == verb), "{role} must advertise {verb}: {:?}", s.verbs);
+        }
+        for verb in *deny {
+            assert!(
+                !s.verbs.iter().any(|v| v == verb || *verb == "*"),
+                "{role} must not advertise {verb}: {:?}",
+                s.verbs
+            );
+        }
+    }
 }
 
 #[test]
@@ -294,34 +318,12 @@ fn menu_items_enforce_blocked_policy_transient_surfaces_preserve_lease_window_an
     assert!(blocked_menu_item_reason("AXMenuItem", "Save As…", Some("Shift_L+Super_L+S")).is_none());
 
     let driver = MenuAndSurfaceDriver::new(false);
-    let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
-    let started = engine
-        .start(&StartRequest {
-            session_id: "menu-policy".to_string(),
-            app_id: Some("com.example.notes".to_string()),
-            pid: None,
-            window_id: Some(42),
-            permission_fingerprint: "fp-v1".to_string(),
-            delivery_mode: DeliveryMode::Background,
-            reset_user_stop: false,
-            launch_if_closed: false,
-        })
-        .map_err(|e| e.message)?;
+    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+    let started = engine.start(&start("menu-policy")).map_err(|e| e.message)?;
 
     // 1. Default driver implementation refuses non-Window surfaces fail-closed.
-    let raw_engine = ComputerEngine::with_memory_journal(HarnessDriver::new() as Arc<dyn SurfaceDriver>);
-    let raw_started = raw_engine
-        .start(&StartRequest {
-            session_id: "default-surf".to_string(),
-            app_id: Some("com.example.notes".to_string()),
-            pid: None,
-            window_id: Some(42),
-            permission_fingerprint: "fp-v1".to_string(),
-            delivery_mode: DeliveryMode::Background,
-            reset_user_stop: false,
-            launch_if_closed: false,
-        })
-        .map_err(|e| e.message)?;
+    let raw_engine = ComputerEngine::new(HarnessDriver::new() as Arc<dyn SurfaceDriver>);
+    let raw_started = raw_engine.start(&start("default-surf")).map_err(|e| e.message)?;
     let unsupported = raw_engine.observe(&ObserveRequest {
         lease_id: raw_started.lease_id,
         generation: Some(raw_started.generation),
@@ -369,20 +371,13 @@ fn menu_items_enforce_blocked_policy_transient_surfaces_preserve_lease_window_an
             ..ObserveRequest::default()
         })
         .map_err(|e| e.message)?;
-    let point_on_menu = engine.act(&ActRequest {
-        lease_id: started.lease_id.clone(),
-        snapshot_id: bar.snapshot_id.clone(),
-        generation: Some(started.generation),
-        permission_fingerprint: Some("fp-v1".to_string()),
-        delivery_mode: Some(DeliveryMode::Background),
-        tool_call_id: None,
-        kind: ActionKind::Click {
-            target: ActionTarget::Point { x: 100.0, y: 100.0 },
-            button: MouseButton::Left,
-            click_count: 1,
-            modifiers: Vec::new(),
-        },
-    });
+    let point_on_menu = act(
+        &engine,
+        (&started.lease_id, started.generation),
+        &bar.snapshot_id,
+        DeliveryMode::Background,
+        click(ActionTarget::Point { x: 100.0, y: 100.0 }),
+    );
     assert_eq!(point_on_menu.effect.refusal_code(), Some(RefusalCode::InvalidAction));
 
     for global_blocked_id in [2u32, 4, 6] {
@@ -391,23 +386,13 @@ fn menu_items_enforce_blocked_policy_transient_surfaces_preserve_lease_window_an
     }
     for bg_blocked_id in [2u32, 3, 4, 5, 6] {
         let el = bar.elements.iter().find(|e| e.element_id == bg_blocked_id).ok_or("missing menu item")?;
-        let receipt = engine.act(&ActRequest {
-            lease_id: started.lease_id.clone(),
-            snapshot_id: bar.snapshot_id.clone(),
-            generation: Some(started.generation),
-            permission_fingerprint: Some("fp-v1".to_string()),
-            delivery_mode: Some(DeliveryMode::Background),
-            tool_call_id: None,
-            kind: ActionKind::Click {
-                target: ActionTarget::Element(ElementTarget {
-                    element_id: el.element_id,
-                    element_token: el.element_token.clone(),
-                }),
-                button: MouseButton::Left,
-                click_count: 1,
-                modifiers: Vec::new(),
-            },
-        });
+        let receipt = act(
+            &engine,
+            (&started.lease_id, started.generation),
+            &bar.snapshot_id,
+            DeliveryMode::Background,
+            click(ActionTarget::Element(target(el))),
+        );
         assert_eq!(
             receipt.effect.refusal_code(),
             Some(RefusalCode::BlockedKeyChord),
@@ -426,59 +411,34 @@ fn menu_items_enforce_blocked_policy_transient_surfaces_preserve_lease_window_an
         })
         .map_err(|e| e.message)?;
     let quit_el = bar.elements.iter().find(|e| e.element_id == 2).ok_or("missing Quit")?;
-    let fg_quit = engine.act(&ActRequest {
-        lease_id: started.lease_id.clone(),
-        snapshot_id: bar.snapshot_id.clone(),
-        generation: Some(started.generation),
-        permission_fingerprint: Some("fp-v1".to_string()),
-        delivery_mode: Some(DeliveryMode::Foreground),
-        tool_call_id: None,
-        kind: ActionKind::Click {
-            target: ActionTarget::Element(ElementTarget {
-                element_id: quit_el.element_id,
-                element_token: quit_el.element_token.clone(),
-            }),
-            button: MouseButton::Left,
-            click_count: 1,
-            modifiers: Vec::new(),
-        },
-    });
+    let fg_quit = act(
+        &engine,
+        (&started.lease_id, started.generation),
+        &bar.snapshot_id,
+        DeliveryMode::Foreground,
+        click(ActionTarget::Element(target(quit_el))),
+    );
     assert_eq!(fg_quit.effect.refusal_code(), Some(RefusalCode::BlockedKeyChord));
     let copy_el = bar.elements.iter().find(|e| e.element_id == 3).ok_or("missing Copy")?;
-    let fg_copy = engine.act(&ActRequest {
-        lease_id: started.lease_id.clone(),
-        snapshot_id: bar.snapshot_id.clone(),
-        generation: Some(started.generation),
-        permission_fingerprint: Some("fp-v1".to_string()),
-        delivery_mode: Some(DeliveryMode::Foreground),
-        tool_call_id: None,
-        kind: ActionKind::Click {
-            target: ActionTarget::Element(ElementTarget {
-                element_id: copy_el.element_id,
-                element_token: copy_el.element_token.clone(),
-            }),
-            button: MouseButton::Left,
-            click_count: 1,
-            modifiers: Vec::new(),
-        },
-    });
+    let fg_copy = act(
+        &engine,
+        (&started.lease_id, started.generation),
+        &bar.snapshot_id,
+        DeliveryMode::Foreground,
+        click(ActionTarget::Element(target(copy_el))),
+    );
     assert!(fg_copy.effect.refusal_code().is_none(), "foreground Copy menu item must be allowed");
 
     // 4. Unadvertised secondary action is refused with InvalidAction.
     let benign = bar.elements.iter().find(|e| e.element_id == 7).ok_or("missing Save As")?;
     assert!(benign.verbs.contains(&"click".to_string()));
-    let bad_sec = engine.act(&ActRequest {
-        lease_id: started.lease_id.clone(),
-        snapshot_id: bar.snapshot_id,
-        generation: Some(started.generation),
-        permission_fingerprint: Some("fp-v1".to_string()),
-        delivery_mode: Some(DeliveryMode::Background),
-        tool_call_id: None,
-        kind: ActionKind::SecondaryAction {
-            target: ElementTarget { element_id: benign.element_id, element_token: benign.element_token.clone() },
-            action_name: "AXShowMenu".to_string(),
-        },
-    });
+    let bad_sec = act(
+        &engine,
+        (&started.lease_id, started.generation),
+        &bar.snapshot_id,
+        DeliveryMode::Background,
+        ActionKind::SecondaryAction { target: target(benign), action_name: "AXShowMenu".to_string() },
+    );
     assert_eq!(bad_sec.effect.refusal_code(), Some(RefusalCode::InvalidAction));
 
     // 5. Transient Sheet returning window_id 99 must NOT overwrite lease.window_id (42) or indicator,
@@ -495,23 +455,13 @@ fn menu_items_enforce_blocked_policy_transient_surfaces_preserve_lease_window_an
     assert_eq!(sheet.window_id, 99);
     driver.human_active.store(true, Ordering::SeqCst);
     let sheet_el = sheet.elements.first().ok_or("missing sheet element")?;
-    let user_active = engine.act(&ActRequest {
-        lease_id: started.lease_id.clone(),
-        snapshot_id: sheet.snapshot_id,
-        generation: Some(started.generation),
-        permission_fingerprint: Some("fp-v1".to_string()),
-        delivery_mode: Some(DeliveryMode::Background),
-        tool_call_id: None,
-        kind: ActionKind::Click {
-            target: ActionTarget::Element(ElementTarget {
-                element_id: sheet_el.element_id,
-                element_token: sheet_el.element_token.clone(),
-            }),
-            button: MouseButton::Left,
-            click_count: 1,
-            modifiers: Vec::new(),
-        },
-    });
+    let user_active = act(
+        &engine,
+        (&started.lease_id, started.generation),
+        &sheet.snapshot_id,
+        DeliveryMode::Background,
+        click(ActionTarget::Element(target(sheet_el))),
+    );
     driver.human_active.store(false, Ordering::SeqCst);
     assert_eq!(user_active.effect.refusal_code(), Some(RefusalCode::UserActive));
     assert!(user_active.fresh_observe.is_none(), "transient UserActive must not trigger Window rebind");
@@ -535,25 +485,13 @@ fn menu_items_enforce_blocked_policy_transient_surfaces_preserve_lease_window_an
 
 #[cfg(target_os = "macos")]
 #[test]
-fn background_paste_through_engine_act_refuses_before_journal_and_preserves_pasteboard() -> Result<(), String> {
+fn background_paste_through_engine_act_refuses_before_marker_and_preserves_pasteboard() -> Result<(), String> {
     use computah::platform::macos::paste::pasteboard_change_count;
 
     let before = pasteboard_change_count().ok_or("macOS general pasteboard changeCount must be readable")?;
-    let journal = Arc::new(MemoryJournal::default());
     let driver = MenuAndSurfaceDriver::new(true);
-    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>, journal.clone());
-    let started = engine
-        .start(&StartRequest {
-            session_id: "paste-journal".to_string(),
-            app_id: Some("com.example.notes".to_string()),
-            pid: None,
-            window_id: Some(42),
-            permission_fingerprint: "fp-v1".to_string(),
-            delivery_mode: DeliveryMode::Background,
-            reset_user_stop: false,
-            launch_if_closed: false,
-        })
-        .map_err(|e| e.message)?;
+    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+    let started = engine.start(&start("paste-journal")).map_err(|e| e.message)?;
     let obs = engine
         .observe(&ObserveRequest {
             lease_id: started.lease_id.clone(),
@@ -562,24 +500,23 @@ fn background_paste_through_engine_act_refuses_before_journal_and_preserves_past
             ..ObserveRequest::default()
         })
         .map_err(|e| e.message)?;
-    let target = obs.elements.iter().find(|e| e.element_id == 2).ok_or("missing text field")?;
-    let receipt = engine.act(&ActRequest {
-        lease_id: started.lease_id,
-        snapshot_id: obs.snapshot_id,
-        generation: Some(started.generation),
-        permission_fingerprint: Some("fp-v1".to_string()),
-        delivery_mode: Some(DeliveryMode::Background),
-        tool_call_id: Some("bg-paste-1".to_string()),
-        kind: ActionKind::Paste {
-            text: "hello".to_string(),
-            target: Some(ElementTarget { element_id: target.element_id, element_token: target.element_token.clone() }),
-        },
-    });
+    let text_field = obs.elements.iter().find(|e| e.element_id == 2).ok_or("missing text field")?;
+    let snapshot_id = obs.snapshot_id;
+    let paste = ActionKind::Paste { text: "hello".to_string(), target: Some(target(text_field)) };
+    let receipt = act(&engine, (&started.lease_id, started.generation), &snapshot_id, DeliveryMode::Background, paste);
     assert_eq!(receipt.effect.refusal_code(), Some(RefusalCode::BackgroundUnavailable));
     assert!(receipt.non_replayable_id.is_none(), "preflight refusal must precede non-replayable marker");
-    assert!(journal.snapshot().is_empty(), "journal must remain completely empty");
     assert_eq!(driver.inner.dispatched(), 0);
     assert_eq!(pasteboard_change_count(), Some(before), "NSPasteboard.changeCount must never bump");
+
+    // A target-less background paste also refuses in native preflight before touching NSPasteboard.
+    let paste = ActionKind::Paste { text: "hello".to_string(), target: None };
+    let targetless =
+        act(&engine, (&started.lease_id, started.generation), &snapshot_id, DeliveryMode::Background, paste);
+    assert_eq!(targetless.effect.refusal_code(), Some(RefusalCode::BackgroundUnavailable));
+    assert!(targetless.non_replayable_id.is_none());
+    assert_eq!(driver.inner.dispatched(), 0);
+    assert_eq!(pasteboard_change_count(), Some(before), "target-less paste must never bump changeCount");
     Ok(())
 }
 
@@ -613,69 +550,11 @@ fn empty_trash_chords_blocked_while_editing_chords_allowed() {
 }
 
 #[test]
-fn expand_collapse_advertised_only_with_expanded_flag_and_validated() -> Result<(), String> {
-    let expanded_flags = AxFlags { enabled: true, expanded: Some(false), ..AxFlags::default() };
-    let no_expanded_flags = AxFlags { enabled: true, expanded: None, ..AxFlags::default() };
-    let tree = AxTree {
-        root_kind: RootKind::Window,
-        window_id: 42,
-        title: "Notes".to_string(),
-        bounds: Rect { x: 0.0, y: 0.0, width: 640.0, height: 480.0 },
-        focused_id: None,
-        traversal_complete: true,
-        incomplete_reason: None,
-        nodes: vec![
-            AxNode {
-                id: 1,
-                parent_id: None,
-                depth: 0,
-                role: "AXDisclosureTriangle".to_string(),
-                label: "Folder".to_string(),
-                value: None,
-                value_total_chars: None,
-                bounds: Some(Rect { x: 10.0, y: 10.0, width: 20.0, height: 20.0 }),
-                flags: expanded_flags,
-                children: Vec::new(),
-                secondary_actions: Vec::new(),
-                shortcut: None,
-            },
-            AxNode {
-                id: 2,
-                parent_id: None,
-                depth: 0,
-                role: "AXDisclosureTriangle".to_string(),
-                label: "Opaque".to_string(),
-                value: None,
-                value_total_chars: None,
-                bounds: Some(Rect { x: 10.0, y: 40.0, width: 20.0, height: 20.0 }),
-                flags: no_expanded_flags,
-                children: Vec::new(),
-                secondary_actions: Vec::new(),
-                shortcut: None,
-            },
-        ],
-    };
-    let elems = summarize_elements(&tree);
-    assert!(elems[0].verbs.contains(&"expand".to_string()));
-    assert!(elems[0].verbs.contains(&"collapse".to_string()));
-    assert!(!elems[1].verbs.contains(&"expand".to_string()));
-    assert!(!elems[1].verbs.contains(&"collapse".to_string()));
-
+fn unadvertised_expand_and_check_are_refused_before_dispatch() -> Result<(), String> {
     // Verify engine rejects unadvertised SetExpanded / SetChecked with InvalidAction and 0 dispatches.
     let driver = MenuAndSurfaceDriver::new(false);
-    let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
-    let started = engine
-        .start(&StartRequest {
-            session_id: "stateful-val".to_string(),
-            app_id: Some("com.example.notes".to_string()),
-            pid: None,
-            window_id: Some(42),
-            permission_fingerprint: "fp-v1".to_string(),
-            delivery_mode: DeliveryMode::Background,
-            reset_user_stop: false,
-            launch_if_closed: false,
-        })
-        .map_err(|e| e.message)?;
+    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+    let started = engine.start(&start("stateful-val")).map_err(|e| e.message)?;
     let obs = engine
         .observe(&ObserveRequest {
             lease_id: started.lease_id.clone(),
@@ -685,31 +564,21 @@ fn expand_collapse_advertised_only_with_expanded_flag_and_validated() -> Result<
         })
         .map_err(|e| e.message)?;
     let text_el = obs.elements.iter().find(|e| e.element_id == 2).ok_or("missing text field")?;
-    let bad_exp = engine.act(&ActRequest {
-        lease_id: started.lease_id.clone(),
-        snapshot_id: obs.snapshot_id.clone(),
-        generation: Some(started.generation),
-        permission_fingerprint: Some("fp-v1".to_string()),
-        delivery_mode: Some(DeliveryMode::Background),
-        tool_call_id: None,
-        kind: ActionKind::SetExpanded {
-            target: ElementTarget { element_id: text_el.element_id, element_token: text_el.element_token.clone() },
-            expanded: true,
-        },
-    });
+    let bad_exp = act(
+        &engine,
+        (&started.lease_id, started.generation),
+        &obs.snapshot_id,
+        DeliveryMode::Background,
+        ActionKind::SetExpanded { target: target(text_el), expanded: true },
+    );
     assert_eq!(bad_exp.effect.refusal_code(), Some(RefusalCode::InvalidAction));
-    let bad_chk = engine.act(&ActRequest {
-        lease_id: started.lease_id,
-        snapshot_id: obs.snapshot_id,
-        generation: Some(started.generation),
-        permission_fingerprint: Some("fp-v1".to_string()),
-        delivery_mode: Some(DeliveryMode::Background),
-        tool_call_id: None,
-        kind: ActionKind::SetChecked {
-            target: ElementTarget { element_id: text_el.element_id, element_token: text_el.element_token.clone() },
-            checked: true,
-        },
-    });
+    let bad_chk = act(
+        &engine,
+        (&started.lease_id, started.generation),
+        &obs.snapshot_id,
+        DeliveryMode::Background,
+        ActionKind::SetChecked { target: target(text_el), checked: true },
+    );
     assert_eq!(bad_chk.effect.refusal_code(), Some(RefusalCode::InvalidAction));
     assert_eq!(driver.inner.dispatched(), 0, "unadvertised stateful verbs must never reach driver");
     Ok(())

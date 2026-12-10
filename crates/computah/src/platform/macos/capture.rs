@@ -537,7 +537,12 @@ fn hit_window_at_point(x: f64, y: f64, below_backdrop: Option<&mut BackdropSlot>
                 continue;
             }
             let layer = cf_number_i64(cf_dict_get(dict, "kCGWindowLayer")).unwrap_or(0);
-            if layer < 0 || is_cursor_overlay_window(layer, cf_string_to_rust(cf_dict_get(dict, "kCGWindowOwnerName")).as_deref()) {
+            let Some(pid) = cf_number_i64(cf_dict_get(dict, "kCGWindowOwnerPID")).and_then(|v| u32::try_from(v).ok())
+            else {
+                continue;
+            };
+            let owner = cf_string_to_rust(cf_dict_get(dict, "kCGWindowOwnerName"));
+            if layer < 0 || is_cursor_window(layer, owner.as_deref(), || process_path(pid)) {
                 continue;
             }
             let alpha = cf_number_f64(cf_dict_get(dict, "kCGWindowAlpha")).unwrap_or(1.0);
@@ -550,10 +555,6 @@ fn hit_window_at_point(x: f64, y: f64, below_backdrop: Option<&mut BackdropSlot>
             if bounds.width < 1.0 || bounds.height < 1.0 || !bounds.contains(x, y) {
                 continue;
             }
-            let Some(pid) = cf_number_i64(cf_dict_get(dict, "kCGWindowOwnerPID")).and_then(|v| u32::try_from(v).ok())
-            else {
-                continue;
-            };
             let Some(wid) = cf_number_i64(cf_dict_get(dict, "kCGWindowNumber")).and_then(|v| u64::try_from(v).ok())
             else {
                 continue;
@@ -584,12 +585,24 @@ fn hit_window_at_point(x: f64, y: f64, below_backdrop: Option<&mut BackdropSlot>
     backdrop
 }
 
-/// WindowServer exposes the hardware pointer cursor as a tiny top-layer window
-/// (`kCGCursorWindowLevel == 2_147_483_630`, owner `"Window Server"`). Skipping it prevents
-/// foreground clicks from failing as "covered" when the cursor happens to rest on the target point.
+/// Cursor windows that never take input, so a hit test must look through them:
+/// - the hardware pointer, a tiny top-layer window owned by `"Window Server"`
+///   (`kCGCursorWindowLevel == 2_147_483_630`);
+/// - the agent cursor overlay (`computah --cursor-overlay`, cursor_overlay.rs): click-through
+///   windows at its level owned by a process running this same binary.
+///
+/// Without this, a cursor resting on the target point makes a click look covered.
 #[must_use]
-fn is_cursor_overlay_window(layer: i64, owner_name: Option<&str>) -> bool {
-    layer >= 2_147_483_600 && owner_name == Some("Window Server")
+fn is_cursor_window(layer: i64, owner_name: Option<&str>, owner_path: impl FnOnce() -> Option<String>) -> bool {
+    if layer >= 2_147_483_600 {
+        return owner_name == Some("Window Server");
+    }
+    layer == super::cursor_overlay::WINDOW_LEVEL as i64 && own_exe_path().is_some_and(|own| owner_path().as_deref() == Some(own))
+}
+
+fn own_exe_path() -> Option<&'static str> {
+    static OWN: OnceLock<Option<String>> = OnceLock::new();
+    OWN.get_or_init(|| process_path(std::process::id())).as_deref()
 }
 
 fn classify_system_backdrop_path(path: &str) -> Option<SystemBackdropKind> {
@@ -1369,12 +1382,18 @@ mod tests {
     use crate::protocol::Rect;
 
     #[test]
-    fn cursor_overlay_window_filter_skips_window_server_cursor_only() {
-        assert!(super::is_cursor_overlay_window(2_147_483_630, Some("Window Server")));
-        assert!(!super::is_cursor_overlay_window(0, Some("Window Server")));
-        assert!(!super::is_cursor_overlay_window(1000, Some("SecurityAgent")));
-        assert!(!super::is_cursor_overlay_window(2_147_483_630, Some("OtherApp")));
-        assert!(!super::is_cursor_overlay_window(2_147_483_630, None));
+    fn hit_test_looks_through_pointer_and_agent_cursor_windows_only() {
+        let own = || super::own_exe_path().map(str::to_string);
+        let other = || Some("/Applications/Other.app/Contents/MacOS/other".to_string());
+        let overlay = super::super::cursor_overlay::WINDOW_LEVEL as i64;
+        assert!(super::is_cursor_window(2_147_483_630, Some("Window Server"), || None));
+        assert!(!super::is_cursor_window(0, Some("Window Server"), || None));
+        assert!(!super::is_cursor_window(2_147_483_630, Some("OtherApp"), || None));
+        assert!(!super::is_cursor_window(2_147_483_630, None, || None));
+        assert!(super::is_cursor_window(overlay, Some("computah"), own));
+        assert!(!super::is_cursor_window(overlay, Some("SecurityAgent"), other));
+        assert!(!super::is_cursor_window(overlay, None, || None));
+        assert!(!super::is_cursor_window(0, Some("computah"), own));
     }
 
     #[test]

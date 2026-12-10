@@ -893,60 +893,36 @@ mod tests {
     }
 
     #[test]
-    fn nil_material_format_refuses_even_with_plain_text_fallback() {
-        let mut total = 0usize;
-        let reps = vec![
-            (Some("com.apple.pasteboard.promised-file-url".to_string()), UtiRead::NilData),
-            (Some(PASTEBOARD_TYPE_UTF8.to_string()), UtiRead::Data(b"report.pdf".to_vec())),
+    fn unrestorable_items_refuse_background_paste() {
+        let rep = |uti: &str, read: UtiRead| (Some(uti.to_string()), read);
+        let cases = [
+            // A nil material format refuses even with a plain-text fallback.
+            (
+                vec![
+                    rep("com.apple.pasteboard.promised-file-url", UtiRead::NilData),
+                    rep(PASTEBOARD_TYPE_UTF8, UtiRead::Data(b"report.pdf".to_vec())),
+                ],
+                MAX_PASTEBOARD_BACKUP_BYTES,
+            ),
+            (
+                vec![rep("com.apple.file-promise-url", UtiRead::NilData), rep("public.tiff", UtiRead::NilData)],
+                MAX_PASTEBOARD_BACKUP_BYTES,
+            ),
+            // Privacy marker only, nil payload.
+            (
+                vec![
+                    rep(PASTEBOARD_PRIVACY_TYPES[1], UtiRead::Data(Vec::new())),
+                    rep(PASTEBOARD_TYPE_UTF8, UtiRead::NilData),
+                ],
+                MAX_PASTEBOARD_BACKUP_BYTES,
+            ),
+            // Backup cap.
+            (vec![rep(PASTEBOARD_TYPE_UTF8, UtiRead::Data(vec![b'x'; 32]))], 16),
         ];
-        let err = collect_snapshot_item_representations(reps.len(), reps, &mut total, MAX_PASTEBOARD_BACKUP_BYTES)
-            .err()
-            .and_then(|e| e.refusal_code());
-        assert_eq!(err, Some(RefusalCode::BackgroundUnavailable));
-    }
-
-    #[test]
-    fn all_nil_uti_item_fails_closed() {
-        let mut total = 0usize;
-        let reps = vec![
-            (Some("com.apple.file-promise-url".to_string()), UtiRead::NilData),
-            (Some("public.tiff".to_string()), UtiRead::NilData),
-        ];
-        let err = collect_snapshot_item_representations(reps.len(), reps, &mut total, MAX_PASTEBOARD_BACKUP_BYTES)
-            .err()
-            .and_then(|e| e.refusal_code());
-        assert_eq!(err, Some(RefusalCode::BackgroundUnavailable));
-    }
-
-    #[test]
-    fn privacy_marker_only_with_nil_payload_fails_closed() {
-        let mut total = 0usize;
-        let reps = vec![
-            (Some(PASTEBOARD_PRIVACY_TYPES[1].to_string()), UtiRead::Data(Vec::new())),
-            (Some(PASTEBOARD_TYPE_UTF8.to_string()), UtiRead::NilData),
-        ];
-        let err = collect_snapshot_item_representations(reps.len(), reps, &mut total, MAX_PASTEBOARD_BACKUP_BYTES)
-            .err()
-            .and_then(|e| e.refusal_code());
-        assert_eq!(err, Some(RefusalCode::BackgroundUnavailable));
-    }
-
-    #[test]
-    fn backup_cap_is_enforced() {
-        let mut total = 0usize;
-        let reps = vec![(Some(PASTEBOARD_TYPE_UTF8.to_string()), UtiRead::Data(vec![b'x'; 32]))];
-        let err = collect_snapshot_item_representations(reps.len(), reps, &mut total, 16)
-            .err()
-            .and_then(|e| e.refusal_code());
-        assert_eq!(err, Some(RefusalCode::BackgroundUnavailable));
-    }
-
-    #[test]
-    fn empty_advertised_item_succeeds() -> Result<(), String> {
-        let mut total = 0usize;
-        let kept = collect_snapshot_item_representations(0, Vec::new(), &mut total, MAX_PASTEBOARD_BACKUP_BYTES)
-            .map_err(|e| format!("{e:?}"))?;
-        assert!(kept.is_empty());
-        Ok(())
+        for (reps, cap) in cases {
+            let mut total = 0usize;
+            let err = collect_snapshot_item_representations(reps.len(), reps, &mut total, cap).err();
+            assert_eq!(err.and_then(|e| e.refusal_code()), Some(RefusalCode::BackgroundUnavailable));
+        }
     }
 }

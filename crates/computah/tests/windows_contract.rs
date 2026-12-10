@@ -17,18 +17,17 @@ mod tree {
 mod logic;
 
 use logic::{
-    CHROMIUM_WARMUP_BACKOFF_MS, CHROMIUM_WARMUP_BUDGET_MS, GENERIC_WINDOWS_RUNTIMES, REBIND_MAX_CENTER_DISTANCE_PX,
-    RebindCandidate, RebindTarget, UNPAINTED_BGRA, WIN_WS_CAPTION, WIN_WS_DLGFRAME, WIN_WS_EX_NOACTIVATE,
-    WIN_WS_EX_TOOLWINDOW, WIN_WS_POPUP, WindowCandidate, WindowRootParentKind, WindowStyleInfo,
-    background_type_text_next_value, build_windows_apps, can_accept_container_ancestor_hit,
-    can_dispatch_semantic_click, can_fallback_semantic_click_for_chrome_obstruction, chromium_needs_warmup,
-    classify_window_style, clickable_window_bounds, composite_bgra_overlay, evaluate_value_pattern_readback,
-    has_populated_document, hwnd_matches_target, is_generic_windows_runtime, is_overlay_popup_candidate,
-    is_tiny_ghost_window, is_uia_container_control_type, normalize_uia_name, option_label_matches,
-    point_in_rect_with_tolerance, point_to_screen_pixel, rect_intersection, resolve_windows_app_query,
-    select_default_window, select_fallback_observe_window, select_observe_window, select_rebind_candidate,
-    splice_char_range, splice_text_pattern_selection, strip_pid_suffix, visible_point_in_window,
-    window_root_identity_valid, windows_exe_file_and_stem, windows_launch_command,
+    CHROMIUM_WARMUP_BACKOFF_MS, CHROMIUM_WARMUP_BUDGET_MS, REBIND_MAX_CENTER_DISTANCE_PX, RebindCandidate,
+    RebindTarget, UNPAINTED_BGRA, WIN_WS_CAPTION, WIN_WS_DLGFRAME, WIN_WS_EX_NOACTIVATE, WIN_WS_EX_TOOLWINDOW,
+    WIN_WS_POPUP, WindowCandidate, WindowRootParentKind, WindowStyleInfo, background_type_text_next_value,
+    build_windows_apps, can_accept_container_ancestor_hit, can_dispatch_semantic_click,
+    can_fallback_semantic_click_for_chrome_obstruction, chromium_needs_warmup, classify_window_style,
+    clickable_window_bounds, composite_bgra_overlay, evaluate_value_pattern_readback, has_populated_document,
+    hwnd_matches_target, is_generic_windows_runtime, is_overlay_popup_candidate, is_tiny_ghost_window,
+    is_uia_container_control_type, normalize_uia_name, option_label_matches, point_in_rect_with_tolerance,
+    point_to_screen_pixel, rect_intersection, select_default_window, select_fallback_observe_window,
+    select_observe_window, select_rebind_candidate, splice_char_range, splice_text_pattern_selection, strip_pid_suffix,
+    visible_point_in_window, window_root_identity_valid, windows_exe_file_and_stem, windows_launch_command,
 };
 
 fn win(window_id: u64, pid: u32, title: &str, layer: i32, focused: bool, bounds: Rect) -> WindowInfo {
@@ -44,6 +43,53 @@ fn win(window_id: u64, pid: u32, title: &str, layer: i32, focused: bool, bounds:
         on_screen: true,
         layer,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn style_info<'a>(
+    layer: i32,
+    title: &'a str,
+    class_name: &'a str,
+    style: u32,
+    ex_style: u32,
+    bounds: Rect,
+    focused: bool,
+    owner_disabled: bool,
+) -> WindowStyleInfo<'a> {
+    WindowStyleInfo { layer, title, class_name, style, ex_style, bounds, focused, owner_disabled }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cand(
+    control_type: i32,
+    name: &str,
+    automation_id: &str,
+    bounds: Option<Rect>,
+    is_password: bool,
+    is_offscreen: bool,
+    is_input_role: bool,
+    is_writable_value: bool,
+) -> RebindCandidate {
+    RebindCandidate {
+        control_type,
+        name: name.to_string(),
+        automation_id: automation_id.to_string(),
+        bounds,
+        is_password,
+        is_offscreen,
+        is_input_role,
+        is_writable_value,
+    }
+}
+
+fn rtarget(
+    control_type: i32,
+    name: &str,
+    automation_id: &str,
+    bounds: Option<Rect>,
+    is_password: bool,
+) -> RebindTarget {
+    RebindTarget { control_type, name: name.to_string(), automation_id: automation_id.to_string(), bounds, is_password }
 }
 
 fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
@@ -73,11 +119,7 @@ fn ax_node(id: u32, role: &str, children: Vec<u32>) -> AxNode {
 
 #[test]
 fn generic_runtime_hosts_disambiguate_single_and_multi_instance_by_pid_and_title() {
-    for rt in GENERIC_WINDOWS_RUNTIMES {
-        assert!(is_generic_windows_runtime(rt), "expected generic runtime: {rt}");
-        assert!(is_generic_windows_runtime(&format!("C:\\Apps\\{rt}")));
-        assert!(is_generic_windows_runtime(&rt.to_ascii_uppercase()));
-    }
+    assert!(is_generic_windows_runtime("C:\\Apps\\ELECTRON.EXE"), "path and case insensitive");
     assert!(!is_generic_windows_runtime("notepad.exe"));
     assert!(!is_generic_windows_runtime("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"));
     assert!(!is_generic_windows_runtime("ApplicationFrameHost.exe"));
@@ -95,11 +137,6 @@ fn generic_runtime_hosts_disambiguate_single_and_multi_instance_by_pid_and_title
     assert_eq!(single_apps[0].app_id, "electron.exe#4100");
     assert_eq!(single_apps[0].name, "Acme Workspace");
     assert!(single_apps[0].active);
-
-    // Query resolution accepts `<exe>#<pid>`, window-title name, and unambiguous plain `<exe>`.
-    assert_eq!(resolve_windows_app_query(&single_apps, "electron.exe#4100").map(|a| a.pid), Some(4100));
-    assert_eq!(resolve_windows_app_query(&single_apps, "Acme Workspace").map(|a| a.pid), Some(4100));
-    assert_eq!(resolve_windows_app_query(&single_apps, "electron.exe").map(|a| a.pid), Some(4100));
 
     // Multiple Electron + Python + standard + UWP processes on one desktop.
     let multi_wins = vec![
@@ -122,21 +159,24 @@ fn generic_runtime_hosts_disambiguate_single_and_multi_instance_by_pid_and_title
     });
 
     assert_eq!(apps.len(), 7);
-    assert_eq!(resolve_windows_app_query(&apps, "electron.exe#5001").map(|a| a.name.as_str()), Some("Alpha Reader"));
-    assert_eq!(resolve_windows_app_query(&apps, "electron.exe#5002").map(|a| a.name.as_str()), Some("Beta Notes"));
-    assert_eq!(resolve_windows_app_query(&apps, "Alpha Reader").map(|a| a.pid), Some(5001));
-    assert_eq!(resolve_windows_app_query(&apps, "Beta Notes").map(|a| a.pid), Some(5002));
-    // Plain `electron.exe` is ambiguous across 2 running instances -> refuses cleanly (`None`).
-    assert!(resolve_windows_app_query(&apps, "electron.exe").is_none());
-    // Untitled `pythonw.exe` falls back cleanly to `<exe>` for `name` while keeping `#pid` `app_id`.
-    let py = resolve_windows_app_query(&apps, "pythonw.exe#5003");
-    assert_eq!(py.map(|a| a.name.as_str()), Some("pythonw.exe"));
-    assert_eq!(resolve_windows_app_query(&apps, "pythonw.exe").map(|a| a.pid), Some(5003));
-    // Standard `.exe` and UWP apps keep their exact existing IDs.
-    assert_eq!(resolve_windows_app_query(&apps, "notepad.exe").map(|a| a.app_id.as_str()), Some("notepad.exe"));
-    assert_eq!(resolve_windows_app_query(&apps, "chrome.exe").map(|a| a.app_id.as_str()), Some("chrome.exe"));
-    assert_eq!(resolve_windows_app_query(&apps, "uwp:calculator").map(|a| a.name.as_str()), Some("Calculator"));
-    assert_eq!(resolve_windows_app_query(&apps, "uwp:settings").map(|a| a.name.as_str()), Some("Settings"));
+    assert!(apps.iter().any(|a| a.app_id == "pythonw.exe#5003" && a.name == "pythonw.exe"));
+
+    // Colliding non-generic executables also get `#pid` and the window title; a single one stays plain.
+    let colliding_wins = vec![
+        win(1, 501, "Inbox — Mail", 0, true, rect(0.0, 0.0, 1000.0, 700.0)),
+        win(2, 502, "Team Chat", 0, false, rect(100.0, 50.0, 1000.0, 700.0)),
+        win(3, 600, "Notes.txt - Notepad", 0, false, rect(200.0, 100.0, 800.0, 600.0)),
+    ];
+    let colliding = build_windows_apps(&colliding_wins, |pid| match pid {
+        501 => Some((r"C:\Apps\custom-shell.exe".to_string(), 10)),
+        502 => Some((r"C:\Apps\custom-shell.exe".to_string(), 20)),
+        600 => Some((r"C:\Windows\notepad.exe".to_string(), 30)),
+        _ => None,
+    });
+    assert_eq!(colliding.len(), 3);
+    assert!(colliding.iter().any(|a| a.app_id == "custom-shell.exe#501" && a.name == "Inbox — Mail"));
+    assert!(colliding.iter().any(|a| a.app_id == "custom-shell.exe#502" && a.name == "Team Chat"));
+    assert!(colliding.iter().any(|a| a.app_id == "notepad.exe" && a.name == "notepad"));
 
     // Launch command preserves UWP AUMIDs, standard `.exe`, and strips `#pid` suffixes cleanly.
     assert_eq!(
@@ -234,17 +274,21 @@ fn bgra_overlay_compositor_handles_gdi_clipping_negative_offsets_alpha_and_dpi()
 
     // 4. Completely off-canvas or mismatched buffer lengths are safe no-ops.
     assert_eq!(
-        composite_bgra_overlay(&mut dpi_base, (4, 4), rect(0.0, 0.0, 2.0, 2.0), &dpi_ov, (2, 2), rect(10.0, 10.0, 1.0, 1.0)),
+        composite_bgra_overlay(
+            &mut dpi_base,
+            (4, 4),
+            rect(0.0, 0.0, 2.0, 2.0),
+            &dpi_ov,
+            (2, 2),
+            rect(10.0, 10.0, 1.0, 1.0)
+        ),
         0
     );
     // 5. Painter's order stacking (dialog then tooltip) + straight-alpha blending.
     let mut stack_base = vec![0u8; 4 * 4 * 4];
     let dialog_ov = [100u8, 100, 100, 255].repeat(4 * 4);
     let tooltip_ov = [0u8, 0, 200, 128].repeat(2 * 2); // straight alpha (200 > 128)
-    assert_eq!(
-        composite_bgra_overlay(&mut stack_base, (4, 4), base_bounds, &dialog_ov, (4, 4), base_bounds),
-        16
-    );
+    assert_eq!(composite_bgra_overlay(&mut stack_base, (4, 4), base_bounds, &dialog_ov, (4, 4), base_bounds), 16);
     assert_eq!(
         composite_bgra_overlay(&mut stack_base, (4, 4), base_bounds, &tooltip_ov, (2, 2), rect(101.0, 101.0, 2.0, 2.0)),
         4
@@ -280,31 +324,31 @@ fn owned_modal_dialogs_surface_over_obscured_parents_while_filtering_ghosts_and_
     let bg_modal_candidates = vec![
         candidate_from_style(
             200,
-            WindowStyleInfo {
-                layer: 1,
-                title: "Confirm Save",
-                class_name: "#32770",
-                style: WIN_WS_CAPTION | WIN_WS_DLGFRAME,
-                ex_style: 0,
-                bounds: rect(300.0, 250.0, 420.0, 220.0),
-                focused: false,
-                owner_disabled: true,
-            },
+            style_info(
+                1,
+                "Confirm Save",
+                "#32770",
+                WIN_WS_CAPTION | WIN_WS_DLGFRAME,
+                0,
+                rect(300.0, 250.0, 420.0, 220.0),
+                false,
+                true,
+            ),
             true,
             0,
         ),
         candidate_from_style(
             100,
-            WindowStyleInfo {
-                layer: 0,
-                title: "Main Document",
-                class_name: "Chrome_WidgetWin_1",
-                style: WIN_WS_CAPTION,
-                ex_style: 0,
-                bounds: rect(0.0, 0.0, 1280.0, 800.0),
-                focused: false,
-                owner_disabled: false,
-            },
+            style_info(
+                0,
+                "Main Document",
+                "Chrome_WidgetWin_1",
+                WIN_WS_CAPTION,
+                0,
+                rect(0.0, 0.0, 1280.0, 800.0),
+                false,
+                false,
+            ),
             false,
             1,
         ),
@@ -317,46 +361,19 @@ fn owned_modal_dialogs_surface_over_obscured_parents_while_filtering_ghosts_and_
     let nested_modals = vec![
         candidate_from_style(
             300,
-            WindowStyleInfo {
-                layer: 1,
-                title: "Overwrite?",
-                class_name: "#32770",
-                style: WIN_WS_DLGFRAME,
-                ex_style: 0,
-                bounds: rect(350.0, 300.0, 340.0, 160.0),
-                focused: false,
-                owner_disabled: true,
-            },
+            style_info(1, "Overwrite?", "#32770", WIN_WS_DLGFRAME, 0, rect(350.0, 300.0, 340.0, 160.0), false, true),
             true,
             0,
         ),
         candidate_from_style(
             200,
-            WindowStyleInfo {
-                layer: 1,
-                title: "Save As",
-                class_name: "#32770",
-                style: WIN_WS_CAPTION,
-                ex_style: 0,
-                bounds: rect(250.0, 200.0, 600.0, 420.0),
-                focused: false,
-                owner_disabled: true,
-            },
+            style_info(1, "Save As", "#32770", WIN_WS_CAPTION, 0, rect(250.0, 200.0, 600.0, 420.0), false, true),
             false,
             1,
         ),
         candidate_from_style(
             100,
-            WindowStyleInfo {
-                layer: 0,
-                title: "Editor",
-                class_name: "AppMain",
-                style: WIN_WS_CAPTION,
-                ex_style: 0,
-                bounds: rect(0.0, 0.0, 1280.0, 800.0),
-                focused: false,
-                owner_disabled: false,
-            },
+            style_info(0, "Editor", "AppMain", WIN_WS_CAPTION, 0, rect(0.0, 0.0, 1280.0, 800.0), false, false),
             false,
             2,
         ),
@@ -367,91 +384,64 @@ fn owned_modal_dialogs_surface_over_obscured_parents_while_filtering_ghosts_and_
     let noisy_candidates = vec![
         candidate_from_style(
             201,
-            WindowStyleInfo {
-                layer: 1,
-                title: "",
-                class_name: "tooltips_class32",
-                style: WIN_WS_POPUP,
-                ex_style: 0,
-                bounds: rect(200.0, 200.0, 180.0, 30.0),
-                focused: false,
-                owner_disabled: false,
-            },
+            style_info(1, "", "tooltips_class32", WIN_WS_POPUP, 0, rect(200.0, 200.0, 180.0, 30.0), false, false),
             true,
             0,
         ),
         candidate_from_style(
             202,
-            WindowStyleInfo {
-                layer: 1,
-                title: "",
-                class_name: "ComboLBox",
-                style: WIN_WS_POPUP,
-                ex_style: 0,
-                bounds: rect(200.0, 240.0, 200.0, 140.0),
-                focused: false,
-                owner_disabled: false,
-            },
+            style_info(1, "", "ComboLBox", WIN_WS_POPUP, 0, rect(200.0, 240.0, 200.0, 140.0), false, false),
             true,
             1,
         ),
         candidate_from_style(
             203,
-            WindowStyleInfo {
-                layer: 1,
-                title: "Tools",
-                class_name: "FloatingBar",
-                style: WIN_WS_POPUP,
-                ex_style: WIN_WS_EX_TOOLWINDOW,
-                bounds: rect(10.0, 10.0, 140.0, 90.0),
-                focused: false,
-                owner_disabled: false,
-            },
+            style_info(
+                1,
+                "Tools",
+                "FloatingBar",
+                WIN_WS_POPUP,
+                WIN_WS_EX_TOOLWINDOW,
+                rect(10.0, 10.0, 140.0, 90.0),
+                false,
+                false,
+            ),
             true,
             2,
         ),
         candidate_from_style(
             204,
-            WindowStyleInfo {
-                layer: 1,
-                title: "Notification",
-                class_name: "ToastClass",
-                style: WIN_WS_POPUP,
-                ex_style: WIN_WS_EX_NOACTIVATE,
-                bounds: rect(900.0, 600.0, 320.0, 110.0),
-                focused: false,
-                owner_disabled: false,
-            },
+            style_info(
+                1,
+                "Notification",
+                "ToastClass",
+                WIN_WS_POPUP,
+                WIN_WS_EX_NOACTIVATE,
+                rect(900.0, 600.0, 320.0, 110.0),
+                false,
+                false,
+            ),
             true,
             3,
         ),
         candidate_from_style(
             205,
-            WindowStyleInfo {
-                layer: 1,
-                title: "",
-                class_name: "GhostHelper",
-                style: WIN_WS_POPUP,
-                ex_style: 0,
-                bounds: rect(0.0, 0.0, 40.0, 40.0),
-                focused: false,
-                owner_disabled: false,
-            },
+            style_info(1, "", "GhostHelper", WIN_WS_POPUP, 0, rect(0.0, 0.0, 40.0, 40.0), false, false),
             true,
             4,
         ),
         candidate_from_style(
             100,
-            WindowStyleInfo {
-                layer: 0,
-                title: "Main App",
-                class_name: "Chrome_WidgetWin_1",
-                style: WIN_WS_CAPTION,
-                ex_style: 0,
-                bounds: rect(0.0, 0.0, 1280.0, 800.0),
-                focused: true,
-                owner_disabled: false,
-            },
+            style_info(
+                0,
+                "Main App",
+                "Chrome_WidgetWin_1",
+                WIN_WS_CAPTION,
+                0,
+                rect(0.0, 0.0, 1280.0, 800.0),
+                true,
+                false,
+            ),
             true,
             5,
         ),
@@ -462,31 +452,22 @@ fn owned_modal_dialogs_surface_over_obscured_parents_while_filtering_ghosts_and_
     let modeless_behind = vec![
         candidate_from_style(
             100,
-            WindowStyleInfo {
-                layer: 0,
-                title: "Main App",
-                class_name: "AppMain",
-                style: WIN_WS_CAPTION,
-                ex_style: 0,
-                bounds: rect(0.0, 0.0, 1280.0, 800.0),
-                focused: true,
-                owner_disabled: false,
-            },
+            style_info(0, "Main App", "AppMain", WIN_WS_CAPTION, 0, rect(0.0, 0.0, 1280.0, 800.0), true, false),
             true,
             0,
         ),
         candidate_from_style(
             200,
-            WindowStyleInfo {
-                layer: 1,
-                title: "Find & Replace",
-                class_name: "#32770",
-                style: WIN_WS_CAPTION,
-                ex_style: 0,
-                bounds: rect(200.0, 200.0, 360.0, 180.0),
-                focused: false,
-                owner_disabled: false,
-            },
+            style_info(
+                1,
+                "Find & Replace",
+                "#32770",
+                WIN_WS_CAPTION,
+                0,
+                rect(200.0, 200.0, 360.0, 180.0),
+                false,
+                false,
+            ),
             true,
             1,
         ),
@@ -497,31 +478,31 @@ fn owned_modal_dialogs_surface_over_obscured_parents_while_filtering_ghosts_and_
     let unfocused_toolkit_modal = vec![
         candidate_from_style(
             210,
-            WindowStyleInfo {
-                layer: 1,
-                title: "Confirm Action",
-                class_name: "Chrome_WidgetWin_1",
-                style: WIN_WS_POPUP,
-                ex_style: 0,
-                bounds: rect(300.0, 250.0, 400.0, 240.0),
-                focused: false,
-                owner_disabled: false,
-            },
+            style_info(
+                1,
+                "Confirm Action",
+                "Chrome_WidgetWin_1",
+                WIN_WS_POPUP,
+                0,
+                rect(300.0, 250.0, 400.0, 240.0),
+                false,
+                false,
+            ),
             true,
             0,
         ),
         candidate_from_style(
             100,
-            WindowStyleInfo {
-                layer: 0,
-                title: "Main App",
-                class_name: "Chrome_WidgetWin_1",
-                style: WIN_WS_CAPTION,
-                ex_style: 0,
-                bounds: rect(0.0, 0.0, 1280.0, 800.0),
-                focused: false,
-                owner_disabled: false,
-            },
+            style_info(
+                0,
+                "Main App",
+                "Chrome_WidgetWin_1",
+                WIN_WS_CAPTION,
+                0,
+                rect(0.0, 0.0, 1280.0, 800.0),
+                false,
+                false,
+            ),
             true,
             1,
         ),
@@ -547,34 +528,10 @@ fn stale_element_rebind_matches_role_name_bounds_and_fails_closed_on_security_or
     assert_eq!(normalize_uia_name("  Save\t Changes\n "), "save changes");
 
     // 1. Rebinds cleanly after DOM re-render shifted position slightly (< 120px) and changed whitespace/case.
-    let target = RebindTarget {
-        control_type: BUTTON,
-        name: "Submit Order".to_string(),
-        automation_id: String::new(),
-        bounds: Some(rect(400.0, 300.0, 120.0, 36.0)),
-        is_password: false,
-    };
+    let target = rtarget(BUTTON, "Submit Order", "", Some(rect(400.0, 300.0, 120.0, 36.0)), false);
     let candidates = vec![
-        RebindCandidate {
-            control_type: EDIT,
-            name: "Submit Order".to_string(),
-            automation_id: String::new(),
-            bounds: Some(rect(400.0, 300.0, 120.0, 36.0)),
-            is_password: false,
-            is_offscreen: false,
-            is_input_role: true,
-            is_writable_value: true,
-        },
-        RebindCandidate {
-            control_type: BUTTON,
-            name: "  submit   order ".to_string(),
-            automation_id: String::new(),
-            bounds: Some(rect(410.0, 330.0, 120.0, 36.0)),
-            is_password: false,
-            is_offscreen: false,
-            is_input_role: false,
-            is_writable_value: false,
-        },
+        cand(EDIT, "Submit Order", "", Some(rect(400.0, 300.0, 120.0, 36.0)), false, false, true, true),
+        cand(BUTTON, "  submit   order ", "", Some(rect(410.0, 330.0, 120.0, 36.0)), false, false, false, false),
     ];
     assert_eq!(select_rebind_candidate(&target, &candidates), Some(1));
 
@@ -592,42 +549,38 @@ fn stale_element_rebind_matches_role_name_bounds_and_fails_closed_on_security_or
     let pw_candidate = vec![RebindCandidate { is_password: true, ..candidates[1].clone() }];
     assert_eq!(select_rebind_candidate(&target, &pw_candidate), None);
 
-    let sensitive_target = RebindTarget {
-        control_type: EDIT,
-        name: "Credit Card Number".to_string(),
-        automation_id: String::new(),
-        bounds: Some(rect(200.0, 200.0, 240.0, 30.0)),
-        is_password: false,
-    };
-    let sensitive_cand = vec![RebindCandidate {
-        control_type: EDIT,
-        name: "Credit Card Number".to_string(),
-        automation_id: String::new(),
-        bounds: Some(rect(200.0, 200.0, 240.0, 30.0)),
-        is_password: false,
-        is_offscreen: false,
-        is_input_role: true,
-        is_writable_value: true,
-    }];
+    let sensitive_target = rtarget(EDIT, "Credit Card Number", "", Some(rect(200.0, 200.0, 240.0, 30.0)), false);
+    let sensitive_cand =
+        vec![cand(EDIT, "Credit Card Number", "", Some(rect(200.0, 200.0, 240.0, 30.0)), false, false, true, true)];
     assert_eq!(select_rebind_candidate(&sensitive_target, &sensitive_cand), None);
 
     // 4. Duplicate "Delete" buttons: picks clearly closest tight match, fails closed when ambiguous.
-    let del_target = RebindTarget {
-        control_type: BUTTON,
-        name: "Delete".to_string(),
-        automation_id: String::new(),
-        bounds: Some(rect(500.0, 100.0, 80.0, 30.0)),
-        is_password: false,
-    };
+    let del_target = rtarget(BUTTON, "Delete", "", Some(rect(500.0, 100.0, 80.0, 30.0)), false);
     let clear_winner = vec![
-        RebindCandidate { bounds: Some(rect(500.0, 108.0, 80.0, 30.0)), name: "Delete".into(), ..candidates[1].clone() },
-        RebindCandidate { bounds: Some(rect(500.0, 180.0, 80.0, 30.0)), name: "Delete".into(), ..candidates[1].clone() },
+        RebindCandidate {
+            bounds: Some(rect(500.0, 108.0, 80.0, 30.0)),
+            name: "Delete".into(),
+            ..candidates[1].clone()
+        },
+        RebindCandidate {
+            bounds: Some(rect(500.0, 180.0, 80.0, 30.0)),
+            name: "Delete".into(),
+            ..candidates[1].clone()
+        },
     ];
     assert_eq!(select_rebind_candidate(&del_target, &clear_winner), Some(0));
 
     let ambiguous = vec![
-        RebindCandidate { bounds: Some(rect(500.0, 120.0, 80.0, 30.0)), name: "Delete".into(), ..candidates[1].clone() },
-        RebindCandidate { bounds: Some(rect(500.0, 128.0, 80.0, 30.0)), name: "Delete".into(), ..candidates[1].clone() },
+        RebindCandidate {
+            bounds: Some(rect(500.0, 120.0, 80.0, 30.0)),
+            name: "Delete".into(),
+            ..candidates[1].clone()
+        },
+        RebindCandidate {
+            bounds: Some(rect(500.0, 128.0, 80.0, 30.0)),
+            name: "Delete".into(),
+            ..candidates[1].clone()
+        },
     ];
     assert_eq!(select_rebind_candidate(&del_target, &ambiguous), None);
 
@@ -637,26 +590,12 @@ fn stale_element_rebind_matches_role_name_bounds_and_fails_closed_on_security_or
     assert_eq!(select_rebind_candidate(&auto_target, &wrong_auto), None);
 
     // 6. Unlabeled control requires tight geometric overlap (<= 12px and IoU >= 0.5) and never jumps to a named control.
-    let unlabeled_target = RebindTarget {
-        control_type: EDIT,
-        name: String::new(),
-        automation_id: String::new(),
-        bounds: Some(rect(100.0, 100.0, 200.0, 32.0)),
-        is_password: false,
-    };
-    let tight_unlabeled = vec![RebindCandidate {
-        control_type: EDIT,
-        name: String::new(),
-        automation_id: String::new(),
-        bounds: Some(rect(104.0, 102.0, 200.0, 32.0)),
-        is_password: false,
-        is_offscreen: false,
-        is_input_role: true,
-        is_writable_value: true,
-    }];
+    let unlabeled_target = rtarget(EDIT, "", "", Some(rect(100.0, 100.0, 200.0, 32.0)), false);
+    let tight_unlabeled = vec![cand(EDIT, "", "", Some(rect(104.0, 102.0, 200.0, 32.0)), false, false, true, true)];
     assert_eq!(select_rebind_candidate(&unlabeled_target, &tight_unlabeled), Some(0));
 
-    let shifted_unlabeled = vec![RebindCandidate { bounds: Some(rect(130.0, 100.0, 200.0, 32.0)), ..tight_unlabeled[0].clone() }];
+    let shifted_unlabeled =
+        vec![RebindCandidate { bounds: Some(rect(130.0, 100.0, 200.0, 32.0)), ..tight_unlabeled[0].clone() }];
     assert_eq!(select_rebind_candidate(&unlabeled_target, &shifted_unlabeled), None);
 
     let named_hijack = vec![RebindCandidate { name: "Other Field".to_string(), ..tight_unlabeled[0].clone() }];
@@ -727,28 +666,6 @@ fn combobox_option_matching_and_value_pattern_readback_enforce_fail_closed_contr
 }
 
 #[test]
-fn colliding_non_generic_executables_disambiguate_by_pid_and_title_while_single_stays_plain() {
-    let windows = vec![
-        win(1, 501, "Inbox — Mail", 0, true, rect(0.0, 0.0, 1000.0, 700.0)),
-        win(2, 502, "Team Chat", 0, false, rect(100.0, 50.0, 1000.0, 700.0)),
-        win(3, 600, "Notes.txt - Notepad", 0, false, rect(200.0, 100.0, 800.0, 600.0)),
-    ];
-    let apps = build_windows_apps(&windows, |pid| match pid {
-        501 => Some((r"C:\Apps\custom-shell.exe".to_string(), 10)),
-        502 => Some((r"C:\Apps\custom-shell.exe".to_string(), 20)),
-        600 => Some((r"C:\Windows\notepad.exe".to_string(), 30)),
-        _ => None,
-    });
-    assert_eq!(apps.len(), 3);
-    assert!(apps.iter().any(|a| a.app_id == "custom-shell.exe#501" && a.name == "Inbox — Mail"));
-    assert!(apps.iter().any(|a| a.app_id == "custom-shell.exe#502" && a.name == "Team Chat"));
-    assert!(apps.iter().any(|a| a.app_id == "notepad.exe" && a.name == "notepad"));
-    assert_eq!(resolve_windows_app_query(&apps, "Team Chat").map(|a| a.pid), Some(502));
-    assert_eq!(resolve_windows_app_query(&apps, "custom-shell.exe"), None);
-    assert_eq!(resolve_windows_app_query(&apps, "custom-shell.exe#501").map(|a| a.pid), Some(501));
-}
-
-#[test]
 fn splice_char_range_handles_unicode_selection_and_rejects_out_of_bounds() {
     assert_eq!(splice_char_range("Alpha 🚀 beta gamma", 8, 12, "OMEGA").as_deref(), Some("Alpha 🚀 OMEGA gamma"));
     assert_eq!(splice_char_range("hello", 5, 5, "!").as_deref(), Some("hello!"));
@@ -765,46 +682,28 @@ fn splice_char_range_handles_unicode_selection_and_rejects_out_of_bounds() {
 fn observe_window_falls_back_after_modal_dismissal_and_stays_strict_when_explicit() {
     let main_win = candidate_from_style(
         100,
-        WindowStyleInfo {
-            layer: 0,
-            title: "Main App",
-            class_name: "AppMain",
-            style: WIN_WS_CAPTION,
-            ex_style: 0,
-            bounds: rect(0.0, 0.0, 1280.0, 800.0),
-            focused: true,
-            owner_disabled: false,
-        },
+        style_info(0, "Main App", "AppMain", WIN_WS_CAPTION, 0, rect(0.0, 0.0, 1280.0, 800.0), true, false),
         true,
         0,
     );
     let second_main = candidate_from_style(
         101,
-        WindowStyleInfo {
-            layer: 0,
-            title: "Secondary Window",
-            class_name: "AppMain",
-            style: WIN_WS_CAPTION,
-            ex_style: 0,
-            bounds: rect(80.0, 80.0, 1024.0, 720.0),
-            focused: false,
-            owner_disabled: false,
-        },
+        style_info(0, "Secondary Window", "AppMain", WIN_WS_CAPTION, 0, rect(80.0, 80.0, 1024.0, 720.0), false, false),
         true,
         1,
     );
     let modal_win = candidate_from_style(
         200,
-        WindowStyleInfo {
-            layer: 1,
-            title: "Confirm",
-            class_name: "#32770",
-            style: WIN_WS_CAPTION | WIN_WS_DLGFRAME,
-            ex_style: 0,
-            bounds: rect(300.0, 250.0, 400.0, 220.0),
-            focused: true,
-            owner_disabled: true,
-        },
+        style_info(
+            1,
+            "Confirm",
+            "#32770",
+            WIN_WS_CAPTION | WIN_WS_DLGFRAME,
+            0,
+            rect(300.0, 250.0, 400.0, 220.0),
+            true,
+            true,
+        ),
         true,
         0,
     );
@@ -926,20 +825,14 @@ fn container_ancestor_pointer_hit_and_semantic_click_enforce_security_and_occlus
 #[test]
 fn background_type_text_splices_text_pattern_selection_and_preserves_non_empty_refusal() {
     // RichEdit trailing `\r` in DocumentRange vs ValuePattern without `\r` splices cleanly without corrupting value.
-    assert_eq!(
-        splice_text_pattern_selection(Some("hello\r"), Some("hello"), 5, 0, "!").as_deref(),
-        Some("hello!")
-    );
+    assert_eq!(splice_text_pattern_selection(Some("hello\r"), Some("hello"), 5, 0, "!").as_deref(), Some("hello!"));
     // CRLF in DocumentRange vs LF in ValuePattern splices using DocumentRange's exact offsets.
     assert_eq!(
         splice_text_pattern_selection(Some("line1\r\nline2"), Some("line1\nline2"), 7, 5, "updated").as_deref(),
         Some("line1\r\nupdated")
     );
     // Fallback to ValuePattern when DocumentRange text is unavailable.
-    assert_eq!(
-        splice_text_pattern_selection(None, Some("alpha beta"), 6, 4, "gamma").as_deref(),
-        Some("alpha gamma")
-    );
+    assert_eq!(splice_text_pattern_selection(None, Some("alpha beta"), 6, 4, "gamma").as_deref(), Some("alpha gamma"));
 
     // Background type_text accepts surgical selection splice on non-empty field and direct write on empty field.
     assert_eq!(
@@ -957,31 +850,22 @@ fn background_type_text_splices_text_pattern_selection_and_preserves_non_empty_r
 fn mid_observe_modal_close_retry_and_window_root_identity_stay_strict_on_cross_pid_and_explicit_pins() {
     let main_win = candidate_from_style(
         100,
-        WindowStyleInfo {
-            layer: 0,
-            title: "Main App",
-            class_name: "Chrome_WidgetWin_1",
-            style: WIN_WS_CAPTION,
-            ex_style: 0,
-            bounds: rect(0.0, 0.0, 1280.0, 800.0),
-            focused: false,
-            owner_disabled: false,
-        },
+        style_info(0, "Main App", "Chrome_WidgetWin_1", WIN_WS_CAPTION, 0, rect(0.0, 0.0, 1280.0, 800.0), false, false),
         false,
         1,
     );
     let closing_modal = candidate_from_style(
         200,
-        WindowStyleInfo {
-            layer: 1,
-            title: "Dialog",
-            class_name: "#32770",
-            style: WIN_WS_CAPTION | WIN_WS_DLGFRAME,
-            ex_style: 0,
-            bounds: rect(300.0, 250.0, 400.0, 220.0),
-            focused: true,
-            owner_disabled: true,
-        },
+        style_info(
+            1,
+            "Dialog",
+            "#32770",
+            WIN_WS_CAPTION | WIN_WS_DLGFRAME,
+            0,
+            rect(300.0, 250.0, 400.0, 220.0),
+            true,
+            true,
+        ),
         true,
         0,
     );
@@ -997,36 +881,12 @@ fn mid_observe_modal_close_retry_and_window_root_identity_stay_strict_on_cross_p
 
     // Window root identity:
     // 1. Direct same-PID HWND match -> valid.
-    assert!(window_root_identity_valid(
-        200,
-        true,
-        true,
-        Some(200),
-        true,
-        Some(200),
-        WindowRootParentKind::Other,
-    ));
+    assert!(window_root_identity_valid(200, true, true, Some(200), true, Some(200), WindowRootParentKind::Other,));
     // 2. Same-PID child HWND whose GA_ROOT equals target_hwnd -> valid.
-    assert!(window_root_identity_valid(
-        200,
-        true,
-        true,
-        Some(205),
-        true,
-        Some(200),
-        WindowRootParentKind::Other,
-    ));
+    assert!(window_root_identity_valid(200, true, true, Some(205), true, Some(200), WindowRootParentKind::Other,));
     // 3. Custom provider / owned dialog omitting NativeWindowHandle (null/0) with verified same-PID
     //    Desktop or GW_OWNER parent -> valid without false SurfaceIdentityUnproven rejection.
-    assert!(window_root_identity_valid(
-        200,
-        true,
-        true,
-        None,
-        false,
-        None,
-        WindowRootParentKind::DesktopOrNone,
-    ));
+    assert!(window_root_identity_valid(200, true, true, None, false, None, WindowRootParentKind::DesktopOrNone,));
     assert!(window_root_identity_valid(
         200,
         true,
@@ -1074,24 +934,8 @@ fn mid_observe_modal_close_retry_and_window_root_identity_stay_strict_on_cross_p
         Some(200),
         WindowRootParentKind::DesktopOrNone,
     ));
-    assert!(!window_root_identity_valid(
-        200,
-        true,
-        true,
-        None,
-        false,
-        None,
-        WindowRootParentKind::Other,
-    ));
-    assert!(!window_root_identity_valid(
-        0,
-        true,
-        true,
-        Some(0),
-        true,
-        Some(0),
-        WindowRootParentKind::DesktopOrNone,
-    ));
+    assert!(!window_root_identity_valid(200, true, true, None, false, None, WindowRootParentKind::Other,));
+    assert!(!window_root_identity_valid(0, true, true, Some(0), true, Some(0), WindowRootParentKind::DesktopOrNone,));
 }
 
 #[test]
@@ -1153,23 +997,9 @@ fn chromium_button_chrome_obstruction_virtual_desktop_clip_and_offscreen_rebind_
     assert!(!can_fallback_semantic_click_for_chrome_obstruction(false, true, true, true, false, PANE));
 
     // 4. Stale rebind handles offscreen-observed named buttons and fold buttons while failing closed on ambiguity/security.
-    let offscreen_observed = RebindTarget {
-        control_type: BUTTON,
-        name: "Export Report".to_string(),
-        automation_id: String::new(),
-        bounds: None,
-        is_password: false,
-    };
-    let offscreen_cand = RebindCandidate {
-        control_type: BUTTON,
-        name: "Export Report".to_string(),
-        automation_id: String::new(),
-        bounds: Some(rect(100.0, 950.0, 140.0, 36.0)),
-        is_password: false,
-        is_offscreen: true,
-        is_input_role: false,
-        is_writable_value: false,
-    };
+    let offscreen_observed = rtarget(BUTTON, "Export Report", "", None, false);
+    let offscreen_cand =
+        cand(BUTTON, "Export Report", "", Some(rect(100.0, 950.0, 140.0, 36.0)), false, true, false, false);
     assert_eq!(select_rebind_candidate(&offscreen_observed, std::slice::from_ref(&offscreen_cand)), Some(0));
     // Duplicate offscreen buttons with same name -> ambiguous -> fails closed.
     assert_eq!(select_rebind_candidate(&offscreen_observed, &[offscreen_cand.clone(), offscreen_cand.clone()]), None);
@@ -1178,9 +1008,6 @@ fn chromium_button_chrome_obstruction_virtual_desktop_clip_and_offscreen_rebind_
     let unlabeled_cand = RebindCandidate { name: String::new(), ..offscreen_cand.clone() };
     assert_eq!(select_rebind_candidate(&unlabeled_offscreen, &[unlabeled_cand]), None);
     // Fold button with onscreen observed bounds whose candidate has is_offscreen=true within 120px -> rebinds cleanly.
-    let fold_target = RebindTarget {
-        bounds: Some(rect(100.0, 900.0, 140.0, 36.0)),
-        ..offscreen_observed
-    };
+    let fold_target = RebindTarget { bounds: Some(rect(100.0, 900.0, 140.0, 36.0)), ..offscreen_observed };
     assert_eq!(select_rebind_candidate(&fold_target, &[offscreen_cand]), Some(0));
 }

@@ -23,7 +23,6 @@ use crate::platform::planner::LinuxEnvSnapshot;
 /// Startup environment values read exactly once at the helper entry boundary.
 #[derive(Debug, Clone, Default)]
 pub struct StartupEnv {
-    pub journal_dir: Option<PathBuf>,
     pub foreground_lock_path: Option<PathBuf>,
     pub foreground_lock_wait_ms: Option<u64>,
     pub ocr_timeout_ms: Option<u64>,
@@ -51,7 +50,6 @@ impl StartupEnv {
         let at_spi_bus_address = std::env::var("AT_SPI_BUS_ADDRESS").ok();
 
         let non_empty = |key: &str| std::env::var(key).ok().filter(|s| !s.trim().is_empty());
-        let journal_dir = non_empty("COMPUTAH_JOURNAL_DIR").map(PathBuf::from);
         let foreground_lock_path = non_empty("COMPUTAH_FOREGROUND_LOCK").map(PathBuf::from);
         let foreground_lock_wait_ms = non_empty("COMPUTAH_FOREGROUND_WAIT_MS").and_then(|s| s.parse::<u64>().ok());
         let ocr_timeout_ms = non_empty("COMPUTAH_OCR_TIMEOUT_MS").and_then(|s| s.parse::<u64>().ok());
@@ -67,7 +65,6 @@ impl StartupEnv {
         let user_profile = std::env::var("USERPROFILE").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from);
 
         Self {
-            journal_dir,
             foreground_lock_path,
             foreground_lock_wait_ms,
             ocr_timeout_ms,
@@ -94,37 +91,6 @@ impl StartupEnv {
                 has_screencast_portal: false,
             },
         }
-    }
-
-    /// Resolve a real persistent OS state directory for the crash-safe write-ahead journal.
-    #[must_use]
-    pub fn resolve_journal_dir(&self) -> PathBuf {
-        if let Some(dir) = &self.journal_dir {
-            return dir.clone();
-        }
-        #[cfg(target_os = "macos")]
-        if let Some(home) = &self.home_dir {
-            return home.join("Library").join("Application Support").join("Computah").join("journal");
-        }
-        #[cfg(target_os = "linux")]
-        {
-            if let Some(xdg) = &self.xdg_state_home {
-                return xdg.join("computah").join("journal");
-            }
-            if let Some(home) = &self.home_dir {
-                return home.join(".local").join("state").join("computah").join("journal");
-            }
-        }
-        #[cfg(target_os = "windows")]
-        {
-            if let Some(local) = &self.local_app_data {
-                return local.join("Computah").join("journal");
-            }
-            if let Some(profile) = &self.user_profile {
-                return profile.join("AppData").join("Local").join("Computah").join("journal");
-            }
-        }
-        std::env::temp_dir().join("computah-journal")
     }
 
     /// Resolve the shared user-scoped OS lockfile path for cross-agent foreground coordination.

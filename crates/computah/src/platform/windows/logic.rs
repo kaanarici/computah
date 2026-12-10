@@ -200,36 +200,6 @@ where
     apps
 }
 
-/// Resolve a user/caller query against Windows `AppInfo` entries, supporting:
-/// 1. Exact `app_id` match (`electron.exe#4242`, `notepad.exe`, `uwp:calculator`)
-/// 2. Exact `name` match (window-title-derived name for generic runtimes, stem for standard apps)
-/// 3. Unambiguous plain `<exe>` match against `<exe>#<pid>` entries (refusing when ambiguous
-///    across multiple running instances of the same runtime).
-#[allow(dead_code, reason = "pure-Rust Windows app query contract helper verified in windows_contract")]
-pub(crate) fn resolve_windows_app_query<'a>(apps: &'a [AppInfo], query: &str) -> Option<&'a AppInfo> {
-    let q = query.trim();
-    if q.is_empty() {
-        return None;
-    }
-    if let Some(found) = apps.iter().find(|a| a.app_id.eq_ignore_ascii_case(q)) {
-        return Some(found);
-    }
-    let by_name: Vec<&AppInfo> = apps.iter().filter(|a| a.name.eq_ignore_ascii_case(q)).collect();
-    if by_name.len() == 1 {
-        return Some(by_name[0]);
-    }
-    if !q.contains('#') {
-        let by_base: Vec<&AppInfo> = apps
-            .iter()
-            .filter(|a| strip_pid_suffix(&a.app_id).eq_ignore_ascii_case(q))
-            .collect();
-        if by_base.len() == 1 {
-            return Some(by_base[0]);
-        }
-    }
-    None
-}
-
 // ---------------------------------------------------------------------------
 // 2. Popup overlay classification & BGRA composition math
 // ---------------------------------------------------------------------------

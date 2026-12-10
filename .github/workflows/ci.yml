@@ -39,11 +39,39 @@ jobs:
         working-directory: sdk/python
         run: |
           COMPUTAH_BIN=../../target/release/computah python3 -m unittest discover -v
+      - name: Grant TCC to the runner's process chain (SIP is off on hosted runners)
+        run: |
+          db="/Library/Application Support/com.apple.TCC/TCC.db"
+          clients="$PWD/target/release/computah $(command -v node) $(command -v python3) /usr/bin/osascript"
+          pid=$$
+          while [ "$pid" -gt 1 ]; do
+            clients="$clients $(ps -o comm= -p "$pid")"
+            pid=$(ps -o ppid= -p "$pid" | tr -d ' ')
+          done
+          for c in $clients; do
+            for svc in kTCCServiceAccessibility kTCCServiceScreenCapture kTCCServicePostEvent kTCCServiceAppleEvents; do
+              sudo sqlite3 "$db" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, indirect_object_identifier, flags, last_modified) VALUES ('$svc', '$c', 1, 2, 4, 1, 'UNUSED', 0, strftime('%s','now'));" || true
+            done
+          done
+          target/release/computah --self-test || true
+      - name: Live macOS tests that need the TCC grant
+        run: |
+          # The background focus test needs an on-screen window that isn't frontmost; a fresh runner has none.
+          open -a TextEdit && sleep 2 && osascript -e 'tell application "TextEdit" to make new document' && open -a Finder && sleep 1
+          cargo test --test macos_live -- --ignored --test-threads=1
+      - name: Bug scenarios (scenarios/, real fixture apps)
+        env:
+          REPRO_VERBOSE: "1"
+        run: |
+          tests/fixtures/macos/build.sh
+          node scenarios/repro.mjs run
 
   linux:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: LOC budget and removed-code locks
+        run: scripts/loc-budget.sh
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy
@@ -53,7 +81,7 @@ jobs:
       - name: Install Xvfb, AT-SPI2, and GTK3 test dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq xvfb dbus-x11 at-spi2-core libatk-adaptor python3-gi gir1.2-gtk-3.0 openbox x11-utils
+          sudo apt-get install -y -qq xvfb dbus-x11 at-spi2-core libatk-adaptor python3-gi python3-gi-cairo gir1.2-gtk-3.0 openbox xfwm4 x11-utils
       - name: Rust clippy, tests & release build
         run: |
           cargo clippy --all-targets -- -D warnings
@@ -101,6 +129,12 @@ jobs:
               sleep 0.25
             done
             APP_PID=$APP_PID node tests/e2e/linux-live.mjs
+            # The ignored linux_driver tests run under an uncomposited xfwm4 (their tooltip capture needs it).
+            kill "$APP_PID" "$OB_PID" 2>/dev/null || true
+            xfwm4 --compositor=off >/tmp/openbox.log 2>&1 &
+            OB_PID=$!
+            sleep 1
+            cargo test --test linux_driver -- --ignored --test-threads=1
           '
       - name: MCP typecheck, build & tests
         working-directory: mcp
@@ -113,6 +147,33 @@ jobs:
         working-directory: sdk/python
         run: |
           COMPUTAH_BIN=../../target/release/computah python3 -m unittest discover -v
+      - name: Bug scenarios (scenarios/, real fixture apps on Xvfb + AT-SPI2)
+        env:
+          REPRO_VERBOSE: "1"
+        run: |
+          dbus-run-session -- bash -c '
+            set -euo pipefail
+            export DISPLAY=:99 GTK_MODULES=gail:atk-bridge NO_AT_BRIDGE=0 GDK_BACKEND=x11
+            unset WAYLAND_DISPLAY
+            Xvfb :99 -screen 0 1440x900x24 -ac +extension Composite +extension RANDR >/tmp/xvfb.log 2>&1 &
+            for _ in $(seq 1 30); do xdpyinfo -display :99 >/dev/null 2>&1 && break; sleep 0.2; done
+            openbox >/tmp/openbox.log 2>&1 &
+            for l in /usr/libexec/at-spi-bus-launcher /usr/lib/at-spi2-core/at-spi-bus-launcher; do
+              if [ -x "$l" ]; then "$l" --launch-immediately >/tmp/atspi.log 2>&1 & break; fi
+            done
+            sleep 0.5
+            node scenarios/repro.mjs run
+          '
+
+  scenario-guard:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Scenario ids are permanent and their oracles frozen
+        run: node scenarios/repro.mjs guard --base origin/${{ github.base_ref }}
 
   windows:
     runs-on: windows-latest
@@ -162,3 +223,12 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $env:COMPUTAH_BIN = (Resolve-Path ..\..\target\release\computah.exe).Path
           python -m unittest discover -v
+      - name: Bug scenarios (scenarios/, real fixture apps)
+        shell: pwsh
+        env:
+          REPRO_VERBOSE: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          tests/fixtures/windows/build.ps1
+          node scenarios/repro.mjs run

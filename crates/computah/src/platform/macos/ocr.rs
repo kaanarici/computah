@@ -323,13 +323,9 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(1), "timeout should return promptly");
         started_rx.recv_timeout(Duration::from_secs(1)).map_err(|e| e.to_string())?;
         let _unblocked = release_tx.send(());
-        Ok(())
-    }
-
-    #[test]
-    fn ocr_deadline_returns_value_when_worker_finishes_in_time() {
         assert_eq!(run_with_deadline(Duration::from_secs(2), || 42_u32), Some(42));
         assert_eq!(run_with_deadline(Duration::ZERO, || 42_u32), None);
+        Ok(())
     }
 
     #[test]

@@ -8,9 +8,7 @@
 
 use std::io::{self, Write};
 use std::process::ExitCode;
-use std::sync::Arc;
 
-use computah::{AtomicFileJournal, NonReplayableJournal};
 use computah::platform::{StartupEnv, create_native_driver};
 use computah::{ComputerEngine, DEFAULT_IDLE_EXIT_SECS, NdjsonServer, ServerMessage};
 
@@ -122,8 +120,7 @@ fn main() -> ExitCode {
     }
 
     let driver = create_native_driver(&env);
-    let journal: Arc<dyn NonReplayableJournal> = Arc::new(AtomicFileJournal::new(env.resolve_journal_dir()));
-    let engine = ComputerEngine::new(driver, journal);
+    let engine = ComputerEngine::new(driver);
 
     if positional.first().copied() == Some("--self-test") {
         let report = engine.self_test();

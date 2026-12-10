@@ -1,13 +1,8 @@
-//! Falsifying tests and quantitative byte-reduction / latency benchmarks for the
-//! id-keyed AX tree renderer, budget enforcement, query projection, and diff engine.
+//! Falsifying tests for the id-keyed AX tree renderer, budget enforcement, query projection, and diff engine.
 
-use std::time::Instant;
-
-use computah::{DIFF_CONTEXT_CHARS, NO_CHANGES_NOTICE, diff_trees, format_id_ranges};
-use computah::{
-    EMPTY_TREE_NOTICE, MAX_QUERY_DESCENDANTS, TREE_INCOMPLETE_NOTICE, project_query, render_tree,
-};
 use computah::{AxFlags, AxNode, AxTree, Rect, RootKind, TreeOutputMode};
+use computah::{DIFF_CONTEXT_CHARS, NO_CHANGES_NOTICE, diff_trees, format_id_ranges};
+use computah::{EMPTY_TREE_NOTICE, MAX_QUERY_DESCENDANTS, TREE_INCOMPLETE_NOTICE, project_query, render_tree};
 
 fn build_synthetic_tree(list_items: u32, mutate_idx: Option<(u32, &str)>) -> AxTree {
     let bounds = Rect { x: 0.0, y: 0.0, width: 1280.0, height: 800.0 };
@@ -236,36 +231,4 @@ fn diff_handles_changed_spans_collapsed_removals_reorders_and_fallback() {
     }
     let d_fb = diff_trees(&render_tree(&small1, 32_768), &render_tree(&small2_all_changed, 32_768));
     assert_eq!(d_fb.mode, TreeOutputMode::FullFallback);
-}
-
-#[test]
-fn benchmark_ax_tree_diff_byte_reduction_and_throughput() {
-    // 500-node realistic desktop tree (~45 KiB raw, rendered under 64 KiB whole budget).
-    let base = build_synthetic_tree(500, None);
-    let mutated = build_synthetic_tree(500, Some((250, "Thread #0240: URGENT Deploy approved")));
-
-    let t_render = Instant::now();
-    let r_base = render_tree(&base, 65_536);
-    let r_mut = render_tree(&mutated, 65_536);
-    let render_us = t_render.elapsed().as_micros();
-
-    let iters = 200u32;
-    let t_diff = Instant::now();
-    let mut last_diff = diff_trees(&r_base, &r_mut);
-    for _ in 1..iters {
-        last_diff = diff_trees(&r_base, &r_mut);
-    }
-    let avg_diff_us = t_diff.elapsed().as_micros() / u128::from(iters);
-
-    assert_eq!(last_diff.mode, TreeOutputMode::Diff);
-    assert_eq!(last_diff.stats.changed_lines, 1);
-    let reduction = last_diff.stats.byte_reduction_pct();
-    assert!(reduction >= 98.0, "expected >=98% byte reduction on 1-node update in 500-node tree, got {reduction:.2}%");
-    // Even under unoptimized debug build, 500-node diff must finish well under 15 ms!
-    assert!(avg_diff_us < 15_000, "expected <15ms per 500-node diff, got {avg_diff_us}us");
-
-    eprintln!(
-        "[bench:ax-diff] nodes={} full_bytes={} diff_bytes={} reduction={:.2}% render_2x_us={} avg_diff_us={}",
-        r_mut.shown_nodes, last_diff.stats.full_bytes, last_diff.stats.output_bytes, reduction, render_us, avg_diff_us
-    );
 }

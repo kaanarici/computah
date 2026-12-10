@@ -1,0 +1,82 @@
+name: Perf
+
+# Latency numbers are only measured on idle dedicated machines, never on shared GitHub runners:
+#   claims: cheap check on any runner that README numbers match committed receipts.
+#   linux:  paired base-vs-candidate run on a Boat CI VM (`runs-on: boat-large`), the job's own machine.
+#   macos:  paired run on a Revyl M5 Pro cloud Mac, driven from a small runner via the Revyl CLI.
+# The paired jobs run only on manual dispatch until a boat-large runner and the REVYL_API_KEY secret exist;
+# agents run scripts/perf.sh before landing. Both paired jobs fail on a regression (rule in bench/README.md) and upload the sealed receipt.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Base ref to compare against
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  claims:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+      - run: node bench/claims.mjs
+
+  linux:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: boat-large
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Paired perf (candidate vs base)
+        env:
+          PERF_MACHINE: boat-ci-linux-large
+        run: |
+          git fetch origin "${{ inputs.base || github.base_ref || 'main' }}"
+          scripts/perf.sh here --base FETCH_HEAD --cand HEAD
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: perf-linux
+          path: bench/results/
+
+  macos:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+      - name: Paired perf on a Revyl M5 Pro (candidate vs base)
+        env:
+          REVYL_API_KEY: ${{ secrets.REVYL_API_KEY }}
+          REVYL_BIN: revyl
+        run: |
+          pip install --quiet revyl
+          git fetch origin "${{ inputs.base || github.base_ref || 'main' }}"
+          scripts/perf.sh revyl --base FETCH_HEAD --cand HEAD
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: perf-macos
+          path: bench/results/

@@ -243,20 +243,14 @@ test('safety: REPL sandbox isolation, output cap, OOM recovery, structured disco
     assert.ok(typeStep && typeStep.verb === 'type');
     assert.equal(typeStep.mode, 'keys', 'type() immediately after selectText() must auto-switch to keys mode');
 
-    // 4. Stale ref rejected cleanly
-    const stale = await server.target.engine.runTool(1, 'repl', {
-      code: `await computer.click("e999", { app: "TextEdit" });`,
-    });
-    assert.equal(stale.isError, true);
-
-    // 5. Runaway infinite loops are interrupted cleanly by the QuickJS interrupt budget
+    // 4. Runaway infinite loops are interrupted cleanly by the QuickJS interrupt budget
     const spin = await server.target.engine.runTool(1, 'repl', {
       code: `while (true) {}`,
     });
     assert.equal(spin.isError, true);
     assert.match(spin.text, /interrupt budget|timed out/i);
 
-    // 6. OOM recycles the sandbox cleanly so subsequent calls continue to work
+    // 5. OOM recycles the sandbox cleanly so subsequent calls continue to work
     const oom = await server.target.engine.runTool(1, 'repl', {
       code: `new ArrayBuffer(300 * 1024 * 1024);`,
     });

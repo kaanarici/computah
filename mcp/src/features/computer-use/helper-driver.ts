@@ -1,7 +1,5 @@
-import { execFile } from 'node:child_process';
 import { Effect, Layer } from 'effect';
 import type { Json } from '../../contracts/json.ts';
-import { childEnv } from '../../domain/child-env.ts';
 import {
   Driver,
   DriverError,
@@ -423,103 +421,25 @@ export function parseHelperPermissions(raw: Json): Permissions {
   };
 }
 
-type Launcher = (file: string, args: readonly string[], timeoutMs?: number) => Promise<void>;
-export type HelperDriverOptions = {
-  readonly launch?: Launcher;
-  readonly sleep?: (ms: number) => Promise<void>;
-  readonly now?: () => number;
-};
-
 const LAUNCH_WAIT_MS = 15_000;
-const LAUNCH_POLL_MS = 250;
-const LAUNCHABLE_BUNDLE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9.-]*$/;
-const isLaunchableBundleId = (id: string): boolean =>
-  id.length <= 255 && id.includes('.') && LAUNCHABLE_BUNDLE_ID_RE.test(id);
 
-const execLauncher: Launcher = (file, args, timeoutMs = LAUNCH_WAIT_MS) =>
-  new Promise((resolve, reject) =>
-    execFile(file, [...args], { env: childEnv(), timeout: Math.max(1, timeoutMs) }, (error) =>
-      error ? reject(error) : resolve(),
-    ),
-  );
-
-async function openClosedApp(
-  supervisor: HelperSupervisor,
-  targetApp: string,
-  lease: LeaseOptions,
-  launch: Launcher | undefined,
-  sleep: (ms: number) => Promise<void>,
-  now: () => number,
-): Promise<void> {
+/** Rust `start { launch_if_closed }` launches the app (on macOS: `/usr/bin/open -g -b`, then focus returns to the user). */
+async function openClosedApp(supervisor: HelperSupervisor, targetApp: string, lease: LeaseOptions): Promise<void> {
   const helperPid = supervisor.pid;
-  const assertHelperAlive = () => {
-    if (!supervisor.running || (helperPid !== undefined && supervisor.pid !== helperPid)) {
-      throw new DriverError({ message: `Helper disconnected while launching ${targetApp}.` });
-    }
-  };
-  const deadline = now() + LAUNCH_WAIT_MS;
-  const launchTimeout = () => new DriverError({ message: `${targetApp} did not start within ${LAUNCH_WAIT_MS / 1_000} s` });
-  const remainingMs = () => {
-    const rem = deadline - now();
-    if (rem <= 0) throw launchTimeout();
-    return rem;
-  };
-  const checkRunning = async (): Promise<boolean> => {
-    assertHelperAlive();
-    const apps = parseHelperApps(
-      await supervisor.request('apps', {}, undefined, {
-        deadlineMs: deadline,
-        ...(helperPid !== undefined ? { expectedPid: helperPid } : {}),
-      }),
-    );
-    assertHelperAlive();
-    if (deadline - now() <= 0) throw launchTimeout();
-    return apps.some((a) => a.running && normalizeAppId(a.id) === normalizeAppId(targetApp));
-  };
+  const pinned = { deadlineMs: Date.now() + LAUNCH_WAIT_MS, ...(helperPid !== undefined ? { expectedPid: helperPid } : {}) };
   let helperLease: ActiveLease | undefined;
-  let keepHelperLease = false;
   try {
-    try {
-      helperLease = await supervisor.startLease({
-        ...lease,
-        launchIfClosed: true,
-        deadlineMs: deadline,
-        ...(helperPid !== undefined ? { expectedPid: helperPid } : {}),
-      });
-    } catch (err) {
-      assertHelperAlive();
-      if (!(err instanceof DriverError) || (err.code !== undefined && err.code !== 'driver_error')) throw err;
-    }
-    if (await checkRunning()) {
-      keepHelperLease = true;
-      return;
-    }
-  } finally {
-    if (helperLease && !keepHelperLease) {
-      await supervisor
-        .stopLease(helperLease.leaseId, {
-          timeoutMs: Math.max(1, Math.min(1_000, Math.max(1, deadline - now()))),
-          ...(helperPid !== undefined ? { expectedPid: helperPid } : {}),
-        })
-        .catch(() => undefined);
-    }
+    helperLease = await supervisor.startLease({ ...lease, launchIfClosed: true, ...pinned });
+  } catch (err) {
+    if (!(err instanceof DriverError) || (err.code !== undefined && err.code !== 'driver_error')) throw err;
   }
-  assertHelperAlive();
-  if (!launch) throw new DriverError({ message: `${targetApp} is not running` });
-  if (!isLaunchableBundleId(targetApp)) {
-    throw new DriverError({ code: 'invalid_action', message: `"${targetApp}" is not a valid bundle identifier for background launch` });
+  if (!supervisor.running || (helperPid !== undefined && supervisor.pid !== helperPid)) {
+    throw new DriverError({ message: `Helper disconnected while launching ${targetApp}.` });
   }
-  await launch('/usr/bin/open', ['-g', '-b', targetApp], remainingMs());
-  let waited = 0;
-  while (!(await checkRunning())) {
-    const remaining = Math.min(deadline - now(), LAUNCH_WAIT_MS - waited);
-    if (remaining <= 0) throw launchTimeout();
-    const step = Math.min(LAUNCH_POLL_MS, remaining);
-    await sleep(step);
-    waited += step;
-  }
-  assertHelperAlive();
-  await supervisor.startLease({ ...lease, deadlineMs: deadline, ...(helperPid !== undefined ? { expectedPid: helperPid } : {}) });
+  const apps = parseHelperApps(await supervisor.request('apps', {}, undefined, pinned));
+  if (apps.some((a) => a.running && normalizeAppId(a.id) === normalizeAppId(targetApp))) return;
+  if (helperLease) await supervisor.stopLease(helperLease.leaseId, { timeoutMs: 1_000, ...(helperPid !== undefined ? { expectedPid: helperPid } : {}) }).catch(() => undefined);
+  throw new DriverError({ message: `${targetApp} is not running` });
 }
 
 function pinnedActParams(step: Step) {
@@ -550,10 +470,7 @@ function pinnedActParams(step: Step) {
   };
 }
 
-export function makeHelperDriver(supervisor: HelperSupervisor, options: HelperDriverOptions = {}): Layer.Layer<Driver> {
-  const launch = options.launch ?? (process.platform === 'darwin' ? execLauncher : undefined);
-  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  const now = options.now ?? (() => Date.now());
+export function makeHelperDriver(supervisor: HelperSupervisor): Layer.Layer<Driver> {
   const toEffect = <T>(work: () => Promise<T>): Effect.Effect<T, DriverError> =>
     Effect.tryPromise({
       try: work,
@@ -611,7 +528,7 @@ export function makeHelperDriver(supervisor: HelperSupervisor, options: HelperDr
           await supervisor.startLease(lease);
           return;
         }
-        await openClosedApp(supervisor, targetApp, lease, launch, sleep, now);
+        await openClosedApp(supervisor, targetApp, lease);
       }),
     read: (targetApp, surface: Surface, meta) =>
       toEffect(async () =>

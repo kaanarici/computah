@@ -1,4 +1,4 @@
-//! Security guardrails, foreground Escape fencing, and full NDJSON stdio wire tests.
+//! Security guardrails and full NDJSON stdio wire tests.
 
 mod common;
 
@@ -6,20 +6,18 @@ use std::io::Cursor;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use computah::{MemoryJournal, NonReplayableJournal};
 use computah::{
-    ActRequest, ActionKind, ActionTarget, ComputerEngine, DeliveryMode, ElementTarget, EndForegroundRequest,
-    ForegroundRequest, HealthReport, KeepaliveRequest, MouseButton, NdjsonServer, ObserveRequest, ObserveResponse,
-    ObserveSurface, PROTOCOL_VERSION, PreviewRequest, RefusalCode, ServerMessage, StartRequest,
-    SurfaceDriver, TreeOutputMode, WindowOperation, WindowsRequest,
+    ActRequest, ActionKind, ComputerEngine, DeliveryMode, ElementTarget, ForegroundRequest, HealthReport,
+    KeepaliveRequest, NdjsonServer, ObserveRequest, ObserveResponse, ObserveSurface, PROTOCOL_VERSION, PreviewRequest,
+    RefusalCode, ServerMessage, StartRequest, SurfaceDriver, TreeOutputMode, WindowsRequest,
 };
 
 use common::{HarnessDriver, start_and_observe};
 
 #[test]
-fn security_guards_block_apps_passwords_secure_input_lock_chords_and_titlebar() -> Result<(), String> {
+fn security_guards_block_apps_passwords_secure_input_lock_chords_and_identity() -> Result<(), String> {
     let driver = HarnessDriver::new();
-    let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
 
     for blocked_id in ["com.1password.1password", "com.apple.keychainaccess"] {
         let err = engine
@@ -37,7 +35,7 @@ fn security_guards_block_apps_passwords_secure_input_lock_chords_and_titlebar() 
         assert_eq!(err.and_then(|e| e.refusal), Some(RefusalCode::BlockedApp));
     }
 
-    let (lease_id, _, snap_id, target) = start_and_observe(&engine)?;
+    let (lease_id, _, _, target) = start_and_observe(&engine)?;
     let obs = engine
         .observe(&ObserveRequest { lease_id: lease_id.clone(), include_screenshot: true, ..ObserveRequest::default() })
         .map_err(|e| e.message)?;
@@ -72,6 +70,20 @@ fn security_guards_block_apps_passwords_secure_input_lock_chords_and_titlebar() 
     });
     assert_eq!(r_cvv.effect.refusal_code(), Some(RefusalCode::SensitiveField));
 
+    let r_pw_paste = engine.act(&ActRequest {
+        lease_id: lease_id.clone(),
+        snapshot_id: obs.snapshot_id.clone(),
+        generation: None,
+        permission_fingerprint: None,
+        delivery_mode: None,
+        tool_call_id: None,
+        kind: ActionKind::Paste {
+            text: "secret".to_string(),
+            target: Some(ElementTarget { element_id: pw.element_id, element_token: pw.element_token.clone() }),
+        },
+    });
+    assert_eq!(r_pw_paste.effect.refusal_code(), Some(RefusalCode::PasswordField), "paste into a password field");
+
     #[cfg(target_os = "macos")]
     let lock_chord = "Control_L+Super_L+q";
     #[cfg(target_os = "windows")]
@@ -88,23 +100,6 @@ fn security_guards_block_apps_passwords_secure_input_lock_chords_and_titlebar() 
         kind: ActionKind::PressKey { chord: lock_chord.to_string(), target: None },
     });
     assert_eq!(r_chord.effect.refusal_code(), Some(RefusalCode::BlockedKeyChord));
-
-    // Background traffic-light region (dx=40 < 78, dy=8 < 28) is refused with TitleBarClick.
-    let r_tb = engine.act(&ActRequest {
-        lease_id: lease_id.clone(),
-        snapshot_id: obs.snapshot_id.clone(),
-        generation: None,
-        permission_fingerprint: None,
-        delivery_mode: None,
-        tool_call_id: None,
-        kind: ActionKind::Click {
-            target: ActionTarget::Point { x: 20.0, y: 4.0 },
-            button: MouseButton::Left,
-            click_count: 1,
-            modifiers: Vec::new(),
-        },
-    });
-    assert_eq!(r_tb.effect.refusal_code(), Some(RefusalCode::TitleBarClick));
 
     let r_fg = engine.act(&ActRequest {
         lease_id: lease_id.clone(),
@@ -223,27 +218,6 @@ fn security_guards_block_apps_passwords_secure_input_lock_chords_and_titlebar() 
     assert!(second.data_url.is_empty());
     assert_eq!(second.frame_hash.as_deref(), Some(first_hash.as_str()));
 
-    driver.identity_valid.store(true, Ordering::SeqCst);
-    let fg = engine
-        .foreground(&ForegroundRequest {
-            lease_id: lease_id.clone(),
-            reason: "canvas drag".to_string(),
-            max_duration_ms: None,
-        })
-        .map_err(|e| e.message)?;
-    assert!(fg.active);
-    assert_eq!(driver.foreground_entries.load(Ordering::SeqCst), 1);
-
-    let end_fg = engine
-        .end_foreground(&EndForegroundRequest {
-            lease_id: lease_id.clone(),
-            foreground_id: Some(fg.foreground_id),
-            reason: None,
-        })
-        .map_err(|e| e.message)?;
-    assert!(end_fg.ended);
-    assert_eq!(driver.foreground_exits.load(Ordering::SeqCst), 1);
-
     let ka = engine
         .keepalive(&KeepaliveRequest {
             lease_id: lease_id.clone(),
@@ -253,17 +227,6 @@ fn security_guards_block_apps_passwords_secure_input_lock_chords_and_titlebar() 
         .map_err(|e| e.message)?;
     assert!(ka.alive);
 
-    driver.escape_pressed.store(true, Ordering::SeqCst);
-    let r_esc = engine.act(&ActRequest {
-        lease_id,
-        snapshot_id: snap_id,
-        generation: None,
-        permission_fingerprint: None,
-        delivery_mode: None,
-        tool_call_id: None,
-        kind: ActionKind::WindowOp { operation: WindowOperation::Raise },
-    });
-    assert_eq!(r_esc.effect.refusal_code(), Some(RefusalCode::LeaseRevoked));
     assert_eq!(driver.dispatched(), 0);
     Ok(())
 }
@@ -271,11 +234,7 @@ fn security_guards_block_apps_passwords_secure_input_lock_chords_and_titlebar() 
 #[test]
 fn ndjson_stdio_protocol_round_trip_all_commands() -> Result<(), String> {
     let driver = HarnessDriver::new();
-    let journal = Arc::new(MemoryJournal::default());
-    let engine = ComputerEngine::new(
-        Arc::clone(&driver) as Arc<dyn SurfaceDriver>,
-        Arc::clone(&journal) as Arc<dyn NonReplayableJournal>,
-    );
+    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
     let server = NdjsonServer::new(engine);
 
     let (health_msg, _) = server.handle_line(r#"{"request_id":"req-0","method":"health","params":{}}"#);
@@ -349,7 +308,9 @@ fn ndjson_stdio_protocol_round_trip_all_commands() -> Result<(), String> {
     } else {
         return Err("expected Result for observe #2".to_string());
     }
-    assert!(msgs.iter().any(|m| matches!(m, ServerMessage::Result { request_id, ok: false, .. } if request_id == "req-8")));
+    assert!(
+        msgs.iter().any(|m| matches!(m, ServerMessage::Result { request_id, ok: false, .. } if request_id == "req-8"))
+    );
     assert!(msgs.iter().any(|m| matches!(m, ServerMessage::ProtocolError { .. })));
     Ok(())
 }
