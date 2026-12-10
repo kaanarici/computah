@@ -357,7 +357,11 @@ export function planCall(ctx: PlanContext, p: Params) {
       if (p.expect !== undefined && readWindowId(res.planned.read?.windowId) === undefined) {
         return yield* fail('invalid', { message: 'Read the intended window before using expect' });
       }
-      if (p.windowId !== undefined && readWindowId(res.planned.read?.windowId) !== readWindowId(p.windowId)) {
+      if (
+        p.windowId !== undefined &&
+        !(p.action === 'set_frame' && !res.planned.read) &&
+        readWindowId(res.planned.read?.windowId) !== readWindowId(p.windowId)
+      ) {
         return yield* fail('invalid', {
           message: 'The action ref or screenshot does not belong to the specified window. Read that window again.',
         });
