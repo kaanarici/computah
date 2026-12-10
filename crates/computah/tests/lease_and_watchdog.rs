@@ -10,7 +10,6 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use computah::{AtomicFileJournal, MemoryJournal, NonReplayableJournal};
 use computah::platform::planner::{
     LinuxDispatchPlan, LinuxEnvSnapshot, LinuxSurfaceIdentity, WindowsDispatchPlan, WindowsTargetMeta,
     classify_linux_backend, plan_linux_action, plan_windows_action, should_yield_to_human,
@@ -31,7 +30,7 @@ use common::{HarnessDriver, start_and_observe};
 #[test]
 fn regression_query_projection_never_poisons_diff_baseline() -> Result<(), String> {
     let d = HarnessDriver::new();
-    let e = ComputerEngine::with_memory_journal(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
+    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
     let st = e
         .start(&StartRequest {
             session_id: "s".to_string(),
@@ -121,7 +120,7 @@ fn regression_escape_stops_actual_foreground_lease_not_unrelated_caller() -> Res
             hidden: false,
         });
     }
-    let e = ComputerEngine::with_memory_journal(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
+    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
     let a = e
         .start(&StartRequest {
             session_id: "A".to_string(),
@@ -220,7 +219,7 @@ fn regression_escape_stops_actual_foreground_lease_not_unrelated_caller() -> Res
 #[test]
 fn regression_foreground_watchdog_and_heartbeat_auto_release() -> Result<(), String> {
     let d = HarnessDriver::new();
-    let e = ComputerEngine::with_memory_journal(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
+    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
     let (lease_id, _, _, _) = start_and_observe(&e)?;
 
     let fg = e
@@ -345,7 +344,7 @@ fn regression_failed_observe_keeps_committed_snapshot_handles_and_evicts_cleanly
         acted_on_walk: AtomicU32::new(0),
         released_count: AtomicUsize::new(0),
     });
-    let e = ComputerEngine::with_memory_journal(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
+    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
     let (lease, _gen, snap1, el) = start_and_observe(&e)?;
 
     // Observe #2 fails during capture; walk #2 slot MUST be released without touching snap1's walk #1 handles!
@@ -407,7 +406,7 @@ fn regression_blocklist_non_app_binaries_signing_ids_and_privacy_filters() -> Re
 
     // Privacy filtering: `list_apps` & `list_windows` exclude blocked apps.
     let d = HarnessDriver::new();
-    let e = ComputerEngine::with_memory_journal(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
+    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
     let visible_apps = e.list_apps().map_err(|err| err.message)?;
     assert!(visible_apps.iter().all(|a| blocked_app_info_reason(a).is_none()));
     assert!(!visible_apps.iter().any(|a| a.app_id.contains("1password") || a.app_id.contains("keychainaccess")));
@@ -426,19 +425,13 @@ fn regression_blocklist_non_app_binaries_signing_ids_and_privacy_filters() -> Re
     Ok(())
 }
 
-/// Journal markers include random boot nonce + PID and NEVER overwrite prior runs.
+/// `non_replayable_id`s include a random boot nonce + PID, so they never repeat across restarts.
 #[test]
-fn regression_journal_markers_never_overwrite_across_restarts() -> Result<(), String> {
-    let dir = std::env::temp_dir().join(format!("lc-journal-regress-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
-
+fn regression_non_replayable_ids_are_unique_across_restarts() -> Result<(), String> {
     let mut ids = Vec::new();
     for run in 0..2 {
         let d = HarnessDriver::new();
-        let e = ComputerEngine::new(
-            Arc::clone(&d) as Arc<dyn SurfaceDriver>,
-            Arc::new(AtomicFileJournal::new(dir.clone())),
-        );
+        let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
         let (lease, _g, snap, el) = start_and_observe(&e)?;
         let r = e.act(&ActRequest {
             lease_id: lease,
@@ -449,43 +442,9 @@ fn regression_journal_markers_never_overwrite_across_restarts() -> Result<(), St
             tool_call_id: Some(format!("tool-run{run}")),
             kind: ActionKind::SetValue { target: el, value: "v".to_string() },
         });
-        let id = r.non_replayable_id.ok_or_else(|| "missing non_replayable_id".to_string())?;
-        ids.push(id);
+        ids.push(r.non_replayable_id.ok_or_else(|| "missing non_replayable_id".to_string())?);
     }
-
     assert_ne!(ids[0], ids[1], "boot nonce + PID must make marker IDs unique across restarts");
-    let mut persisted = Vec::new();
-    for entry in std::fs::read_dir(&dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if name.starts_with("journal-") && name.ends_with(".jsonl") {
-            let content = std::fs::read_to_string(entry.path()).map_err(|e| e.to_string())?;
-            for line in content.lines() {
-                if !line.trim().is_empty() {
-                    let marker: computah::NonReplayableMarker =
-                        serde_json::from_str(line).map_err(|e| e.to_string())?;
-                    persisted.push(marker);
-                }
-            }
-        }
-    }
-    let marker0 = persisted
-        .iter()
-        .find(|m| m.marker_id == ids[0])
-        .ok_or_else(|| format!("run-0 marker {} missing from journal segments", ids[0]))?;
-    let marker1 = persisted
-        .iter()
-        .find(|m| m.marker_id == ids[1])
-        .ok_or_else(|| format!("run-1 marker {} missing from journal segments", ids[1]))?;
-    assert_eq!(marker0.tool_call_id, "tool-run0", "run-0 marker must remain intact");
-    assert_eq!(marker1.tool_call_id, "tool-run1", "run-1 marker must be stored separately");
-
-    // Direct duplicate persist MUST be refused exclusively.
-    let journal = AtomicFileJournal::new(dir.clone());
-    assert!(journal.persist(marker0).is_err(), "AtomicFileJournal must refuse overwriting existing marker");
-
-    drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
 
@@ -493,7 +452,7 @@ fn regression_journal_markers_never_overwrite_across_restarts() -> Result<(), St
 #[test]
 fn regression_bounded_stdin_rejects_4mib_line_and_recovers() -> Result<(), String> {
     let d = HarnessDriver::new();
-    let server = NdjsonServer::new(ComputerEngine::with_memory_journal(Arc::clone(&d) as Arc<dyn SurfaceDriver>));
+    let server = NdjsonServer::new(ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>));
 
     let mut payload = Vec::with_capacity(4 * 1024 * 1024 + 128);
     payload.extend_from_slice(br#"{"request_id":"huge","method":"status","params":{"pad":""#);
@@ -558,7 +517,7 @@ fn updating_app_permissions_fences_only_the_addressed_session() -> Result<(), St
             hidden: false,
         });
     }
-    let server = NdjsonServer::new(ComputerEngine::with_memory_journal(driver as Arc<dyn SurfaceDriver>));
+    let server = NdjsonServer::new(ComputerEngine::new(driver as Arc<dyn SurfaceDriver>));
     let request = |method, params| -> Result<serde_json::Value, String> {
         let (message, _) =
             server.handle_line(&serde_json::json!({"request_id":"r","method":method,"params":params}).to_string());
@@ -591,7 +550,7 @@ fn updating_app_permissions_fences_only_the_addressed_session() -> Result<(), St
 #[test]
 fn regression_reset_user_stop_and_snake_case_self_test() -> Result<(), String> {
     let d = HarnessDriver::new();
-    let e = ComputerEngine::with_memory_journal(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
+    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
     let report = e.self_test();
     let raw = serde_json::to_value(&report).map_err(|err| err.to_string())?;
     assert_eq!(raw.get("protocol_version").and_then(serde_json::Value::as_u64), Some(u64::from(PROTOCOL_VERSION)));
@@ -627,7 +586,7 @@ fn regression_reset_user_stop_and_snake_case_self_test() -> Result<(), String> {
 }
 
 /// Target-scoped yield, click button/count/modifier preservation, role/action sanitization,
-/// and pre-journal refusal for unimplemented ops.
+/// and pre-dispatch refusal for unimplemented ops.
 #[test]
 fn regression_scoped_yield_planner_click_metadata_sanitization_and_preflight() -> Result<(), String> {
     let win_bounds = Rect { x: 100.0, y: 100.0, width: 600.0, height: 400.0 };
@@ -720,7 +679,7 @@ fn regression_scoped_yield_planner_click_metadata_sanitization_and_preflight() -
     assert!(!line.contains('\n'), "role/action newlines must be stripped");
     assert!(!line.contains('\u{202E}'), "BiDi RLO must be stripped");
 
-    // Pre-journal refusal: preflight_action refusing an unsupported WindowOp writes ZERO journal markers!
+    // Pre-dispatch refusal: preflight_action refusing an unsupported WindowOp allocates no marker.
     struct PreflightRefuseDriver(Arc<HarnessDriver>);
     impl SurfaceDriver for PreflightRefuseDriver {
         fn platform_name(&self) -> &'static str {
@@ -776,11 +735,7 @@ fn regression_scoped_yield_planner_click_metadata_sanitization_and_preflight() -
         }
     }
 
-    let journal = Arc::new(MemoryJournal::default());
-    let eng = ComputerEngine::new(
-        Arc::new(PreflightRefuseDriver(HarnessDriver::new())),
-        Arc::clone(&journal) as Arc<dyn NonReplayableJournal>,
-    );
+    let eng = ComputerEngine::new(Arc::new(PreflightRefuseDriver(HarnessDriver::new())));
     let (lease, _, snap, _) = start_and_observe(&eng)?;
     let r = eng.act(&ActRequest {
         lease_id: lease,
@@ -792,7 +747,6 @@ fn regression_scoped_yield_planner_click_metadata_sanitization_and_preflight() -
         kind: ActionKind::WindowOp { operation: WindowOperation::Raise },
     });
     assert_eq!(r.effect.refusal_code(), Some(RefusalCode::UnsupportedPlatform));
-    assert!(r.non_replayable_id.is_none());
-    assert!(journal.snapshot().is_empty(), "must not persist journal marker for refused unimplemented WindowOp");
+    assert!(r.non_replayable_id.is_none(), "must not allocate a marker for a refused unimplemented WindowOp");
     Ok(())
 }

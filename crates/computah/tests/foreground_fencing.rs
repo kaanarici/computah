@@ -65,7 +65,7 @@ fn same_lease_reacquire_is_idempotent_same_session_hands_off_and_cross_session_i
         apps.push(app("com.example.other", 5001));
         apps.push(app("com.example.peer", 5001));
     }
-    let e = ComputerEngine::with_memory_journal(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
+    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
     let (lease, _, _, _) = start_and_observe(&e)?;
     let first = e.foreground(&fg(&lease, None)).map_err(|err| err.message)?;
     // Re-acquiring foreground for the same lease is idempotent: reuses the existing native lock
@@ -115,7 +115,7 @@ fn late_escape_stops_only_its_own_reservation_owner_and_spares_the_new_watchdog(
         apps.push(app("com.example.other", 5001));
         apps.push(app("com.example.peer", 5001));
     }
-    let e = ComputerEngine::with_memory_journal(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
+    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
     let a = e.start(&start("A", "com.example.notes", false)).map_err(|err| err.message)?;
     let b = e.start(&start("B", "com.example.other", false)).map_err(|err| err.message)?;
     let fg_a = e.foreground(&fg(&a.lease_id, None)).map_err(|err| err.message)?;
@@ -139,7 +139,7 @@ fn late_escape_stops_only_its_own_reservation_owner_and_spares_the_new_watchdog(
 fn watchdog_fires_at_the_reservation_expiry_not_a_full_duration_after_engage() -> Result<(), String> {
     let d = HarnessDriver::new();
     d.enter_delay_ms.store(250, Ordering::SeqCst);
-    let e = ComputerEngine::with_memory_journal(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
+    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
     let (lease, _, _, _) = start_and_observe(&e)?;
     // Reserved for 500 ms; the native lock takes 250 ms of that to engage (250 ms slack for slow CI).
     let res = e.foreground(&fg(&lease, Some(500))).map_err(|err| err.message)?;
@@ -152,7 +152,7 @@ fn watchdog_fires_at_the_reservation_expiry_not_a_full_duration_after_engage() -
 #[test]
 fn preview_discards_pixels_when_sharing_is_revoked_mid_capture() -> Result<(), String> {
     let d = HarnessDriver::new();
-    let e = ComputerEngine::with_memory_journal(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
+    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
     let (lease, _, _, _) = start_and_observe(&e)?;
     if let Ok(mut g) = d.stop_sharing_during_capture.lock() {
         *g = Some(lease.clone());
@@ -172,7 +172,7 @@ fn off_window_element_center_never_reaches_the_driver() -> Result<(), String> {
         // Scrolled far below the 100..700 window: its cached center is outside the window.
         node.bounds = Some(Rect { x: 140.0, y: 2_000.0, width: 240.0, height: 30.0 });
     }
-    let e = ComputerEngine::with_memory_journal(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
+    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
     let (lease, generation, snap, el) = start_and_observe(&e)?;
     let receipt = e.act(&ActRequest {
         lease_id: lease,
@@ -235,7 +235,7 @@ fn paste_and_clipboard_chords_are_blocked_in_background_in_any_modifier_order() 
 #[test]
 fn launch_if_closed_refuses_blocked_apps_before_launching_anything() {
     let d = HarnessDriver::new();
-    let e = ComputerEngine::with_memory_journal(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
+    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
     for (id, code) in [("com.1password.1password", RefusalCode::BlockedApp), ("-n", RefusalCode::InvalidAction)] {
         let res = e.start(&start("S", id, true));
         assert_eq!(res.err().and_then(|err| err.refusal), Some(code), "{id}");
@@ -251,7 +251,7 @@ fn launch_if_closed_launches_in_background_then_leases_once_running() -> Result<
         // Appears only after two more `list_apps` polls.
         *closed = Some((app("com.example.closed", 6001), 2));
     }
-    let e = ComputerEngine::with_memory_journal(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
+    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
     let res = e.start(&start("S", "com.example.closed", true)).map_err(|err| err.message)?;
     assert_eq!(d.launched.lock().map(|g| g.clone()).unwrap_or_default(), vec!["com.example.closed".to_string()]);
     assert_eq!((res.app.app_id.as_str(), res.app.pid), ("com.example.closed", 6001));
@@ -287,7 +287,7 @@ fn launch_if_closed_launches_in_background_then_leases_once_running() -> Result<
 #[test]
 fn background_override_on_foreground_owner_attaches_to_foreground_escape_fence() -> Result<(), String> {
     let d = HarnessDriver::new();
-    let e = ComputerEngine::with_memory_journal(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
+    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
     let (lease, generation, snap, _) = start_and_observe(&e)?;
     let fg_res = e.foreground(&fg(&lease, Some(2_000))).map_err(|err| err.message)?;
     let receipt = e.act(&ActRequest {

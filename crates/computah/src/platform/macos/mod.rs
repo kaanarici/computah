@@ -738,7 +738,7 @@ impl SurfaceDriver for MacOsDriver {
 
     fn preflight_action(&self, ctx: &ActionContext<'_>) -> Result<(), DriverError> {
         // Never touch the shared system NSPasteboard in background mode (even snapshot+restore
-        // mutates changeCount and briefly replaces the user's clipboard); refuse before journaling
+        // mutates changeCount and briefly replaces the user's clipboard); refuse before dispatch
         // so callers use `type_text` or explicitly take `foreground()`.
         if ctx.delivery_mode == DeliveryMode::Background && matches!(ctx.kind, ActionKind::Paste { .. }) {
             return Err(DriverError::refused(
@@ -747,7 +747,7 @@ impl SurfaceDriver for MacOsDriver {
             ));
         }
         // Targeted keyboard/paste actions whose retained AX handle is gone cannot be pinned:
-        // refuse before journaling or touching the pasteboard.
+        // refuse before dispatch or touching the pasteboard.
         if matches!(ctx.kind, ActionKind::TypeText { .. } | ActionKind::PressKey { .. } | ActionKind::Paste { .. })
             && let Some(summary) = ctx.resolved_element
         {

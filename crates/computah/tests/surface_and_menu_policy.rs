@@ -5,15 +5,13 @@
 //! - Transient surfaces never overwriting `lease.window_id`
 //! - `RootKind::Menu` screenshot pinning (`WindowMoved` on mismatched capture bounds)
 //! - Default `SurfaceDriver::observe_surface_tree` fail-closed refusal on non-Window surfaces
-//! - End-to-end `engine.act` Background `Paste` pre-journal refusal with empty journal + unchanged pasteboard
+//! - End-to-end `engine.act` Background `Paste` refusal before any marker + unchanged pasteboard
 
 mod common;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-#[cfg(target_os = "macos")]
-use computah::MemoryJournal;
 use computah::policy::{blocked_menu_item_reason, blocked_menu_item_reason_in_mode};
 use computah::{AxFlags, AxNode, format_node_line, summarize_elements};
 use computah::{
@@ -294,7 +292,7 @@ fn menu_items_enforce_blocked_policy_transient_surfaces_preserve_lease_window_an
     assert!(blocked_menu_item_reason("AXMenuItem", "Save As…", Some("Shift_L+Super_L+S")).is_none());
 
     let driver = MenuAndSurfaceDriver::new(false);
-    let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
     let started = engine
         .start(&StartRequest {
             session_id: "menu-policy".to_string(),
@@ -309,7 +307,7 @@ fn menu_items_enforce_blocked_policy_transient_surfaces_preserve_lease_window_an
         .map_err(|e| e.message)?;
 
     // 1. Default driver implementation refuses non-Window surfaces fail-closed.
-    let raw_engine = ComputerEngine::with_memory_journal(HarnessDriver::new() as Arc<dyn SurfaceDriver>);
+    let raw_engine = ComputerEngine::new(HarnessDriver::new() as Arc<dyn SurfaceDriver>);
     let raw_started = raw_engine
         .start(&StartRequest {
             session_id: "default-surf".to_string(),
@@ -535,13 +533,12 @@ fn menu_items_enforce_blocked_policy_transient_surfaces_preserve_lease_window_an
 
 #[cfg(target_os = "macos")]
 #[test]
-fn background_paste_through_engine_act_refuses_before_journal_and_preserves_pasteboard() -> Result<(), String> {
+fn background_paste_through_engine_act_refuses_before_marker_and_preserves_pasteboard() -> Result<(), String> {
     use computah::platform::macos::paste::pasteboard_change_count;
 
     let before = pasteboard_change_count().ok_or("macOS general pasteboard changeCount must be readable")?;
-    let journal = Arc::new(MemoryJournal::default());
     let driver = MenuAndSurfaceDriver::new(true);
-    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>, journal.clone());
+    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
     let started = engine
         .start(&StartRequest {
             session_id: "paste-journal".to_string(),
@@ -577,7 +574,6 @@ fn background_paste_through_engine_act_refuses_before_journal_and_preserves_past
     });
     assert_eq!(receipt.effect.refusal_code(), Some(RefusalCode::BackgroundUnavailable));
     assert!(receipt.non_replayable_id.is_none(), "preflight refusal must precede non-replayable marker");
-    assert!(journal.snapshot().is_empty(), "journal must remain completely empty");
     assert_eq!(driver.inner.dispatched(), 0);
     assert_eq!(pasteboard_change_count(), Some(before), "NSPasteboard.changeCount must never bump");
     Ok(())
@@ -663,7 +659,7 @@ fn expand_collapse_advertised_only_with_expanded_flag_and_validated() -> Result<
 
     // Verify engine rejects unadvertised SetExpanded / SetChecked with InvalidAction and 0 dispatches.
     let driver = MenuAndSurfaceDriver::new(false);
-    let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
     let started = engine
         .start(&StartRequest {
             session_id: "stateful-val".to_string(),

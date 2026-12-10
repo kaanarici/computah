@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use computah::diff_trees;
 use computah::{ActionContext, DriverError};
-use computah::{AtomicFileJournal, MAX_RETAINED_SNAPSHOTS_PER_WINDOW};
+use computah::MAX_RETAINED_SNAPSHOTS_PER_WINDOW;
 use computah::{AsyncEvent, ProtocolError, SelfTestReport};
 use computah::{MAX_LABEL_CHARS, MAX_VALUE_CHARS, project_query, render_tree, summarize_elements};
 use computah::{
@@ -487,46 +487,17 @@ fn fd_count() -> isize {
     check(isize::try_from(check(fs::read_dir(path)).map(check).count()))
 }
 
-fn journal_usage(dir: &Path) -> (usize, u64, u64) {
-    let mut count = 0;
-    let mut bytes = 0;
-    let mut oldest = u64::MAX;
-    for entry in check(fs::read_dir(dir)).map(check) {
-        let name = entry.file_name();
-        if name == "journal.lock" {
-            assert_eq!(check(entry.metadata()).len(), 0);
-            continue;
-        }
-        let segment = name
-            .to_str()
-            .and_then(|s| s.strip_prefix("journal-"))
-            .and_then(|s| s.strip_suffix(".jsonl"))
-            .unwrap_or_else(|| panic!("unexpected journal file {name:?}"));
-        oldest = oldest.min(check(segment.parse()));
-        let len = check(entry.metadata()).len();
-        assert!((1..=512 * 1024).contains(&len), "invalid journal segment size {len}");
-        count += 1;
-        bytes += len;
-    }
-    assert!((1..=4).contains(&count), "journal holds {count} segments");
-    assert!(bytes <= 4 * 512 * 1024, "journal holds {bytes} bytes");
-    (count, bytes, oldest)
-}
-
 #[test]
-fn live_mixed_rpc_soak_bounds_snapshots_fds_and_journal() {
+fn live_mixed_rpc_soak_bounds_snapshots_and_fds() {
     let _exclusive_fds = FD_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let scratch = Scratch::new();
-    let dir = scratch.0.join("journal");
     let driver = Arc::new(Driver::default());
-    let engine = ComputerEngine::new(driver.clone(), Arc::new(AtomicFileJournal::new(dir.clone())));
+    let engine = ComputerEngine::new(driver.clone());
     let padding = "x".repeat(4096);
     #[cfg(unix)]
     let before = fd_count();
     let mut live = Live::new(engine);
     let begun = Instant::now();
-    let (mut peak_slots, mut peak_segments, mut peak_bytes) = (0, 0, 0);
-    let mut initial_segment = None;
+    let mut peak_slots = 0;
     for cycle in 0..100 {
         let lease = start(&mut live, PID);
         let fg = foreground(&mut live, &lease);
@@ -579,10 +550,6 @@ fn live_mixed_rpc_soak_bounds_snapshots_fds_and_journal() {
             matches!(live.events.as_slice(), [AsyncEvent::ForegroundEnded { foreground_id, .. }] if *foreground_id == fg)
         );
         live.events.clear();
-        let (count, bytes, oldest) = journal_usage(&dir);
-        initial_segment.get_or_insert(oldest);
-        peak_segments = peak_segments.max(count);
-        peak_bytes = peak_bytes.max(bytes);
     }
     let elapsed = begun.elapsed();
     let rpc_count = live.sequence;
@@ -590,7 +557,6 @@ fn live_mixed_rpc_soak_bounds_snapshots_fds_and_journal() {
     assert_eq!(rpc_count, expected_rpcs);
     assert_eq!(driver.actions.load(Relaxed), 600);
     assert_eq!(peak_slots, MAX_RETAINED_SNAPSHOTS_PER_WINDOW);
-    assert!(journal_usage(&dir).2 > initial_segment.unwrap_or(u64::MAX), "never exercised segment eviction");
     #[cfg(unix)]
     let after = fd_count();
     #[cfg(unix)]
@@ -603,7 +569,7 @@ fn live_mixed_rpc_soak_bounds_snapshots_fds_and_journal() {
     #[cfg(unix)]
     assert!(closed - before <= 4, "open FD count after shutdown grew from {before} to {closed}");
     eprintln!(
-        "soak: {rpc_count} RPCs in {:.3}s ({:.0} RPC/s), peak {peak_slots} slots, {peak_segments} segments, {peak_bytes} journal bytes",
+        "soak: {rpc_count} RPCs in {:.3}s ({:.0} RPC/s), peak {peak_slots} slots",
         elapsed.as_secs_f64(),
         rpc_count as f64 / elapsed.as_secs_f64()
     );
@@ -614,7 +580,7 @@ fn live_mixed_rpc_soak_bounds_snapshots_fds_and_journal() {
 #[test]
 fn driver_panics_are_structured_and_do_not_zombify_live_server() {
     let driver = Arc::new(Driver::default());
-    let engine = ComputerEngine::with_memory_journal(driver.clone());
+    let engine = ComputerEngine::new(driver.clone());
     let mut live = Live::new(engine);
     let lease = start(&mut live, PID);
     let mut snap = live.call("observe", observe(&lease, json!({})));
@@ -661,7 +627,7 @@ fn driver_panics_are_structured_and_do_not_zombify_live_server() {
 #[test]
 fn capture_panic_does_not_leak_previously_walked_snapshot_handles() {
     let driver = Arc::new(Driver::default());
-    let mut live = Live::new(ComputerEngine::with_memory_journal(driver.clone()));
+    let mut live = Live::new(ComputerEngine::new(driver.clone()));
     let lease = start(&mut live, PID);
     driver.fault.store(Fault::Capture as u8, Relaxed);
     let id = live.send("observe", observe(&lease, json!({"include_screenshot": true})));
@@ -677,7 +643,7 @@ fn capture_panic_does_not_leak_previously_walked_snapshot_handles() {
 #[test]
 fn control_storm_stays_live_with_blocked_driver_and_stdout() {
     let driver = Arc::new(Driver::default());
-    let engine = ComputerEngine::with_memory_journal(driver.clone());
+    let engine = ComputerEngine::new(driver.clone());
     let mut live = Live::new(engine);
     for blocked in [Fault::Act, Fault::Walk] {
         let primary = start(&mut live, PID);
@@ -754,7 +720,7 @@ fn control_storm_stays_live_with_blocked_driver_and_stdout() {
 #[test]
 fn fifty_releases_cannot_disable_a_released_and_reacquired_pid() {
     let driver = Arc::new(Driver::default());
-    let engine = ComputerEngine::with_memory_journal(driver.clone());
+    let engine = ComputerEngine::new(driver.clone());
     let mut live = Live::new(engine);
     let mut lease = start(&mut live, PID);
     for cycle in 0..50 {
@@ -791,7 +757,7 @@ fn fifty_releases_cannot_disable_a_released_and_reacquired_pid() {
 #[test]
 fn shutdown_follows_completed_data_receipts_and_waits_for_in_flight_work() {
     let driver = Arc::new(Driver::default());
-    let engine = ComputerEngine::with_memory_journal(driver.clone());
+    let engine = ComputerEngine::new(driver.clone());
     let mut live = Live::new(engine);
     let lease = start(&mut live, PID);
     let snap = live.call("observe", observe(&lease, json!({})));
@@ -935,7 +901,7 @@ fn oversized_multibyte_fields_do_not_overrun_minimum_byte_budget() {
 #[test]
 fn malformed_and_oversized_ndjson_recover_at_next_line() {
     let driver = Arc::new(Driver::default());
-    let mut live = Live::new(ComputerEngine::with_memory_journal(driver));
+    let mut live = Live::new(ComputerEngine::new(driver));
     let mut oversized = request("must-not-dispatch", "health", Value::Null);
     oversized.pop();
     oversized.resize(4 * 1024 * 1024 + 1, b' ');
@@ -985,7 +951,6 @@ impl Standalone {
                 .env("HOME", home)
                 .env("USERPROFILE", home)
                 .env("LOCALAPPDATA", home)
-                .env("COMPUTAH_JOURNAL_DIR", home.join("journal"))
                 .env("COMPUTAH_IDLE_EXIT_SECS", "0")
                 .current_dir(home)
                 .stdin(Stdio::piped())

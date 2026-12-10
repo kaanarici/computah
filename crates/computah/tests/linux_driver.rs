@@ -830,7 +830,7 @@ Gtk.main()
         assert!(sw.max(sh) == 320 && count(&srgb, is_blue) == 0);
 
         // 3. Engine lease + AT-SPI2 observe.
-        let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver));
+        let engine = ComputerEngine::new(Arc::clone(&driver));
         let start = engine
             .start(&StartRequest {
                 session_id: "linux-e2e".to_string(),
@@ -1592,7 +1592,7 @@ Gtk.main()
             thread::sleep(Duration::from_millis(150));
         }
 
-        let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver));
+        let engine = ComputerEngine::new(Arc::clone(&driver));
         let start = engine
             .start(&StartRequest {
                 session_id: "linux-esc-sigkill".to_string(),
@@ -2021,7 +2021,7 @@ Gtk.main()
         let pid = app.pid();
 
         let driver: Arc<dyn SurfaceDriver> = create_native_driver(&StartupEnv::capture());
-        let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver));
+        let engine = ComputerEngine::new(Arc::clone(&driver));
         let deadline = Instant::now() + Duration::from_secs(8);
         while driver.list_windows(Some(pid)).map_err(|e| e.message)?.iter().all(|w| w.window_id != app_xid) {
             if Instant::now() >= deadline {
@@ -2161,7 +2161,7 @@ Gtk.main()
         let pid = app.pid();
 
         let driver: Arc<dyn SurfaceDriver> = create_native_driver(&StartupEnv::capture());
-        let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver));
+        let engine = ComputerEngine::new(Arc::clone(&driver));
         let deadline = Instant::now() + Duration::from_secs(8);
         while driver.list_windows(Some(pid)).map_err(|e| e.message)?.len() < 2 {
             if Instant::now() >= deadline {
@@ -2305,7 +2305,7 @@ Gtk.main()
         let pid = app.pid();
 
         let driver: Arc<dyn SurfaceDriver> = create_native_driver(&StartupEnv::capture());
-        let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver));
+        let engine = ComputerEngine::new(Arc::clone(&driver));
         let deadline = Instant::now() + Duration::from_secs(8);
         while driver.list_windows(Some(pid)).map_err(|e| e.message)?.iter().all(|w| w.window_id != app_xid) {
             if Instant::now() >= deadline {
@@ -2417,7 +2417,7 @@ Gtk.main()
         };
         println!("Chromium window ready: pid={pid} xid={:#x} title={:?}", win.window_id, win.title);
 
-        let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver));
+        let engine = ComputerEngine::new(Arc::clone(&driver));
         let start = engine
             .start(&StartRequest {
                 session_id: "linux-chromium-wake-proof".into(),

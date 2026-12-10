@@ -125,7 +125,7 @@ fn paste_action_preserves_cmd_v_block_and_cross_os_zero_focus_steal_planners() -
 
     // Engine accepts `ActionKind::Paste` on normal text fields, refuses password/CVV targets!
     let d = HarnessDriver::new();
-    let e = ComputerEngine::with_memory_journal(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
+    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
     let (lease, lease_gen, snap, normal_el) = start_and_observe(&e)?;
 
     let ok_receipt = e.act(&ActRequest {
@@ -289,7 +289,7 @@ fn os_sharing_stopped_callback_revokes_lease_and_emits_sharing_stopped_event() -
         cb: Mutex::new(None),
         stopped_leases: Mutex::new(Vec::new()),
     });
-    let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
     let (lease_id, _, _, _) = start_and_observe(&engine)?;
 
     // Simulate SCStreamError.userStopped (-3817) firing from macOS's native Stop Sharing pill.

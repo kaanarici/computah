@@ -167,7 +167,7 @@ fn drag(lease: &str, generation: u64, snap: &str, mode: Option<DeliveryMode>) ->
 #[test]
 fn sharing_stopped_mid_action_trips_fence_and_never_returns_success() -> Result<(), String> {
     let d = RaceDriver::new();
-    let e = ComputerEngine::with_memory_journal(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
+    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
     let (lease, generation, snap, _) = start_and_observe(&e)?;
     if let Ok(mut g) = d.revoke_during_action.lock() {
         *g = Some(lease.clone());
@@ -184,7 +184,7 @@ fn sharing_stopped_mid_action_trips_fence_and_never_returns_success() -> Result<
 #[test]
 fn escape_mid_foreground_action_trips_fence_and_releases_lock() -> Result<(), String> {
     let d = RaceDriver::new();
-    let e = ComputerEngine::with_memory_journal(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
+    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
     let (lease, generation, snap, _) = start_and_observe(&e)?;
     let fg = e
         .foreground(&ForegroundRequest { lease_id: lease.clone(), reason: "drag".to_string(), max_duration_ms: None })
@@ -204,7 +204,7 @@ fn escape_mid_foreground_action_trips_fence_and_releases_lock() -> Result<(), St
 #[test]
 fn background_fence_is_not_tripped_by_unrelated_foreground_release() -> Result<(), String> {
     let d = RaceDriver::new();
-    let e = ComputerEngine::with_memory_journal(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
+    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
     let (lease, generation, snap, _) = start_and_observe(&e)?;
     let receipt = e.act(&drag(&lease, generation, &snap, None));
     assert!(!d.fence_seen_revoked.load(Ordering::SeqCst));
@@ -215,7 +215,7 @@ fn background_fence_is_not_tripped_by_unrelated_foreground_release() -> Result<(
 #[test]
 fn sharing_stopped_during_foreground_engage_never_leaks_native_lock() -> Result<(), String> {
     let d = RaceDriver::new();
-    let e = ComputerEngine::with_memory_journal(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
+    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
     let (lease, _, _, _) = start_and_observe(&e)?;
     if let Ok(mut g) = d.revoke_during_enter.lock() {
         *g = Some(lease.clone());
@@ -236,7 +236,7 @@ fn sharing_stopped_during_foreground_engage_never_leaks_native_lock() -> Result<
 #[test]
 fn paste_without_target_is_allowed_while_sensitive_targets_stay_refused() -> Result<(), String> {
     let d = HarnessDriver::new();
-    let e = ComputerEngine::with_memory_journal(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
+    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
     let (lease, generation, snap, _) = start_and_observe(&e)?;
     // Authorized target-less paste dispatches to the currently focused non-secure element.
     let receipt = e.act(&ActRequest {
@@ -272,7 +272,7 @@ fn paste_without_target_is_allowed_while_sensitive_targets_stay_refused() -> Res
 #[test]
 fn replacing_a_lease_stops_the_replaced_lease_indicator() -> Result<(), String> {
     let d = RaceDriver::new();
-    let e = ComputerEngine::with_memory_journal(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
+    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
     let start = |reset| StartRequest {
         session_id: "sess-1".to_string(),
         app_id: Some("com.example.notes".to_string()),
@@ -517,7 +517,7 @@ fn p0_4_observe_surface_deserializes_forwards_and_isolates_diff_baselines() -> R
     assert_eq!(default_req.surface, ObserveSurface::Window);
 
     let driver = Arc::new(SurfaceCaptureDriver { inner: HarnessDriver::new(), surfaces: Mutex::new(Vec::new()) });
-    let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
     let started = engine
         .start(&StartRequest {
             session_id: "surf-1".to_string(),

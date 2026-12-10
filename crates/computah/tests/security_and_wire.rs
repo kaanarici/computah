@@ -6,7 +6,6 @@ use std::io::Cursor;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use computah::{MemoryJournal, NonReplayableJournal};
 use computah::{
     ActRequest, ActionKind, ActionTarget, ComputerEngine, DeliveryMode, ElementTarget, EndForegroundRequest,
     ForegroundRequest, HealthReport, KeepaliveRequest, MouseButton, NdjsonServer, ObserveRequest, ObserveResponse,
@@ -19,7 +18,7 @@ use common::{HarnessDriver, start_and_observe};
 #[test]
 fn security_guards_block_apps_passwords_secure_input_lock_chords_and_titlebar() -> Result<(), String> {
     let driver = HarnessDriver::new();
-    let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
 
     for blocked_id in ["com.1password.1password", "com.apple.keychainaccess"] {
         let err = engine
@@ -271,11 +270,7 @@ fn security_guards_block_apps_passwords_secure_input_lock_chords_and_titlebar() 
 #[test]
 fn ndjson_stdio_protocol_round_trip_all_commands() -> Result<(), String> {
     let driver = HarnessDriver::new();
-    let journal = Arc::new(MemoryJournal::default());
-    let engine = ComputerEngine::new(
-        Arc::clone(&driver) as Arc<dyn SurfaceDriver>,
-        Arc::clone(&journal) as Arc<dyn NonReplayableJournal>,
-    );
+    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
     let server = NdjsonServer::new(engine);
 
     let (health_msg, _) = server.handle_line(r#"{"request_id":"req-0","method":"health","params":{}}"#);

@@ -267,7 +267,7 @@ impl SurfaceDriver for MultiDisplayDriver {
 #[test]
 fn move_window_across_mixed_scale_and_negative_coord_displays_then_read_click_and_type() -> Result<(), String> {
     let driver = MultiDisplayDriver::new();
-    let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
 
     let displays = engine.list_displays().map_err(|e| e.message)?;
     assert_eq!(displays.len(), 3);

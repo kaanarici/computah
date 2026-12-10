@@ -22,7 +22,7 @@ use common::{HarnessDriver, start_and_observe};
 #[test]
 fn screenshot_then_read_preserves_calibration_and_resets_when_window_moves() -> Result<(), String> {
     let driver = HarnessDriver::new();
-    let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
     let (lease_id, generation, snap_shot, _) = start_and_observe(&engine)?;
 
     // `start_and_observe` ran with `include_screenshot: true` on an 800x600 window -> 400x300 image (scale 2.0).
@@ -83,7 +83,7 @@ fn screenshot_then_read_preserves_calibration_and_resets_when_window_moves() -> 
 #[test]
 fn read_then_screenshot_preserves_ax_elements_and_inherits_native_handles() -> Result<(), String> {
     let driver = HarnessDriver::new();
-    let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
     let (lease_id, generation, _, _) = start_and_observe(&engine)?;
 
     let read_obs = engine
@@ -153,7 +153,7 @@ fn read_then_screenshot_preserves_ax_elements_and_inherits_native_handles() -> R
 #[test]
 fn snapshot_ring_evicts_after_four_and_stop_releases_all_remaining_handles() -> Result<(), String> {
     let driver = HarnessDriver::new();
-    let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
     let (lease_id, generation, snap1, target) = start_and_observe(&engine)?;
 
     let mut snaps = vec![snap1];
@@ -211,7 +211,7 @@ fn snapshot_ring_evicts_after_four_and_stop_releases_all_remaining_handles() -> 
 #[test]
 fn foreground_allows_traffic_light_clicks_while_background_blocks_only_traffic_lights() -> Result<(), String> {
     let driver = HarnessDriver::new();
-    let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
     let (lease_id, generation, snap_id, _) = start_and_observe(&engine)?;
 
     // Background click in traffic lights (x=20 -> dx=40 < 78, y=6 -> dy=12 < 28) is refused.

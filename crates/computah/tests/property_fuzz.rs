@@ -381,7 +381,7 @@ fn fuzz_diff_trees_size_and_unicode_invariants() {
 fn fuzz_engine_lease_snapshot_security_invariants() {
     let mut rng = Rng(0xC0DE_5AFE_0006);
     let driver = HarnessDriver::new();
-    let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
 
     let mut active_lease: Option<String> = None;
     let mut live_snaps: Vec<(String, ElementTarget, ElementTarget, ElementTarget)> = Vec::new();

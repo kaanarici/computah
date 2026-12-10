@@ -286,25 +286,6 @@ pub(super) fn violation_to_error(v: LeaseViolation) -> DriverError {
     DriverError::refused(v.code, v.reason)
 }
 
-pub(super) fn action_label(kind: &ActionKind) -> &'static str {
-    match kind {
-        ActionKind::Click { .. } => "click",
-        ActionKind::Hover { .. } => "hover",
-        ActionKind::SetValue { .. } => "set_value",
-        ActionKind::SelectOption { .. } => "select_option",
-        ActionKind::TypeText { .. } => "type_text",
-        ActionKind::Paste { .. } => "paste",
-        ActionKind::PressKey { .. } => "press_key",
-        ActionKind::Scroll { .. } => "scroll",
-        ActionKind::Drag { .. } => "drag",
-        ActionKind::SecondaryAction { .. } => "secondary_action",
-        ActionKind::SetChecked { .. } => "set_checked",
-        ActionKind::SetExpanded { .. } => "set_expanded",
-        ActionKind::SelectText { .. } => "select_text",
-        ActionKind::WindowOp { .. } => "window_op",
-    }
-}
-
 pub(super) fn refuse(
     req: &ActRequest,
     generation: u64,

@@ -153,7 +153,6 @@ pub enum RefusalCode {
     PasswordField,
     LeaseRevoked,
     ScreenLocked,
-    NonReplayableWriteFailed,
     BlockedKeyChord,
     SensitiveField,
     TitleBarClick,

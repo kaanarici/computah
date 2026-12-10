@@ -363,7 +363,7 @@ fn live_macos_skylight_vs_sck_capture_ax_20_vs_22_and_zero_focus_steal_benchmark
 
     let env = StartupEnv::capture();
     let driver = create_native_driver(&env);
-    let engine = ComputerEngine::with_memory_journal(driver);
+    let engine = ComputerEngine::new(driver);
 
     let apps = engine.list_apps().map_err(|e| e.message)?;
     let wins = engine.list_windows(&WindowsRequest::default()).map_err(|e| e.message)?;
@@ -627,11 +627,7 @@ fn live_macos_skylight_vs_sck_capture_ax_20_vs_22_and_zero_focus_steal_benchmark
 
 #[test]
 fn live_macos_ndjson_stdio_fast_apps_and_shutdown() -> Result<(), String> {
-    let journal_dir = std::env::temp_dir().join(format!("computah-live-ndjson-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&journal_dir));
-
     let mut child = Command::new(bin_path())
-        .env("COMPUTAH_JOURNAL_DIR", &journal_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -676,6 +672,5 @@ fn live_macos_ndjson_stdio_fast_apps_and_shutdown() -> Result<(), String> {
         other => return Err(format!("unexpected shutdown response: {other:?}")),
     }
     assert!(child.wait().map_err(|e| e.to_string())?.success());
-    drop(std::fs::remove_dir_all(&journal_dir));
     Ok(())
 }

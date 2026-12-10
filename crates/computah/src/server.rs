@@ -1746,7 +1746,7 @@ mod tests {
             })),
             ..BlockingActionDriver::new()
         };
-        let engine = ComputerEngine::with_memory_journal(Arc::new(driver));
+        let engine = ComputerEngine::new(Arc::new(driver));
         let foreground_lease = start_mock_lease(&engine, "com.example.slow")?;
         let shutdown_lease = start_mock_lease(&engine, "com.example.other")?;
         for _ in 0..2 {
@@ -1810,7 +1810,7 @@ mod tests {
     #[test]
     fn shutdown_returns_on_timeout_even_when_stdout_never_unblocks() -> Result<(), String> {
         let driver = BlockingActionDriver { large_capture: true, ..BlockingActionDriver::new() };
-        let engine = ComputerEngine::with_memory_journal(Arc::new(driver));
+        let engine = ComputerEngine::new(Arc::new(driver));
         let lease = start_mock_lease(&engine, "com.example.slow")?;
         let (input, rx) = mpsc::channel();
         let (tx, _output) = mpsc::channel();
@@ -1853,7 +1853,7 @@ mod tests {
 
         let (stopped_tx, stopped_rx) = mpsc::channel();
         let driver = BlockingActionDriver { stopped: Some(stopped_tx), ..BlockingActionDriver::new() };
-        let engine = ComputerEngine::with_memory_journal(Arc::new(driver));
+        let engine = ComputerEngine::new(Arc::new(driver));
         let lease = start_mock_lease(&engine, "com.example.slow")?;
         let (input, rx) = mpsc::channel();
         let (finished, result) = mpsc::channel();
@@ -1886,7 +1886,7 @@ mod tests {
 {"request_id":"ok","method":"apps"}
 "#;
         let (tx, output) = mpsc::channel();
-        NdjsonServer::new(ComputerEngine::with_memory_journal(driver))
+        NdjsonServer::new(ComputerEngine::new(driver))
             .with_idle_exit_secs(0)
             .run_stdio_live(&input[..], ChannelLineWriter::new(tx))
             .map_err(|err| err.to_string())?;
@@ -1915,7 +1915,7 @@ mod tests {
             })),
             ..BlockingActionDriver::new()
         };
-        let engine = ComputerEngine::with_memory_journal(Arc::new(driver));
+        let engine = ComputerEngine::new(Arc::new(driver));
         assert_eq!(engine.active_lease_count(), 0);
         let (input, rx) = mpsc::channel();
         let (tx, output) = mpsc::channel();
@@ -1992,7 +1992,7 @@ mod tests {
         let driver = Arc::new(BlockingActionDriver::new());
         driver.panic_in_apps.store(true, Ordering::Release);
         driver.panic_in_permissions.store(true, Ordering::Release);
-        let server = NdjsonServer::new(ComputerEngine::with_memory_journal(driver)).with_idle_exit_secs(0);
+        let server = NdjsonServer::new(ComputerEngine::new(driver)).with_idle_exit_secs(0);
         let (input, rx) = mpsc::channel();
         let (tx, output) = mpsc::channel();
         let server_thread =
@@ -2021,7 +2021,7 @@ mod tests {
     #[test]
     fn repeated_query_projections_keep_full_window_refs() -> Result<(), String> {
         use crate::protocol::{ObserveRequest, TreeOutputMode};
-        let server = NdjsonServer::new(ComputerEngine::with_memory_journal(Arc::new(BlockingActionDriver::new())));
+        let server = NdjsonServer::new(ComputerEngine::new(Arc::new(BlockingActionDriver::new())));
         let lease = server
             .engine()
             .start(
@@ -2053,7 +2053,7 @@ mod tests {
         let entered = Arc::clone(&driver.entered);
         let unblocked_by_fence = Arc::clone(&driver.unblocked_by_fence);
 
-        let engine = ComputerEngine::with_memory_journal(driver);
+        let engine = ComputerEngine::new(driver);
         let server = NdjsonServer::new(engine).with_idle_exit_secs(0);
 
         let (stdin_tx, stdin_rx) = mpsc::channel::<Vec<u8>>();
@@ -2168,7 +2168,7 @@ mod tests {
         use std::os::unix::net::UnixStream;
 
         let driver = Arc::new(BlockingActionDriver::new());
-        let engine = ComputerEngine::with_memory_journal(driver);
+        let engine = ComputerEngine::new(driver);
         let server = NdjsonServer::new(engine).with_idle_exit_secs(1);
 
         let sock_path = std::env::temp_dir().join(format!(
@@ -2415,7 +2415,7 @@ mod tests {
         use std::sync::mpsc;
 
         let driver = Arc::new(BlockingActionDriver::new());
-        let engine = ComputerEngine::with_memory_journal(driver);
+        let engine = ComputerEngine::new(driver);
         let server = NdjsonServer::new(engine).with_idle_exit_secs(1);
 
         let sock_path = std::env::temp_dir().join(format!(
@@ -2516,7 +2516,7 @@ mod tests {
         std::fs::write(&regular_file, b"keep me").map_err(|e| e.to_string())?;
 
         let driver = Arc::new(BlockingActionDriver::new());
-        let server = NdjsonServer::new(ComputerEngine::with_memory_journal(driver)).with_idle_exit_secs(1);
+        let server = NdjsonServer::new(ComputerEngine::new(driver)).with_idle_exit_secs(1);
         let err = server.run_unix_socket_daemon(&regular_file, None).err().ok_or("expected AlreadyExists error")?;
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read_to_string(&regular_file).map_err(|e| e.to_string())?, "keep me");
@@ -2533,7 +2533,7 @@ mod tests {
             let input = br#"{"request_id":"a","method":"apps"}
 {"request_id":"b","method":"apps"}
 "#;
-            NdjsonServer::new(ComputerEngine::with_memory_journal(driver))
+            NdjsonServer::new(ComputerEngine::new(driver))
                 .with_idle_exit_secs(0)
                 .run_stdio_live(&input[..], ChannelLineWriter::new(tx))
                 .map_err(|e| e.to_string())?;
@@ -2573,7 +2573,7 @@ mod tests {
         drop(std::fs::remove_file(&sock_path));
         let daemon_sock = sock_path.clone();
         let daemon_thread = thread::spawn(move || {
-            NdjsonServer::new(ComputerEngine::with_memory_journal(Arc::new(driver)))
+            NdjsonServer::new(ComputerEngine::new(Arc::new(driver)))
                 .with_idle_exit_secs(1)
                 .run_unix_socket_daemon(&daemon_sock, None)
         });
@@ -2621,7 +2621,7 @@ mod tests {
     #[test]
     fn read_text_preserves_newlines_pages_and_refuses_secure_or_stale_targets() -> Result<(), String> {
         let driver = Arc::new(BlockingActionDriver::new());
-        let server = NdjsonServer::new(ComputerEngine::with_memory_journal(driver));
+        let server = NdjsonServer::new(ComputerEngine::new(driver));
         let (start_msg, _) = server.dispatch_request(
             "s1".into(),
             "start",
