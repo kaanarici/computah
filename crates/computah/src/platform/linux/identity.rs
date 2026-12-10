@@ -291,9 +291,9 @@ pub(super) fn resolve_app_info_with_pkg(
     // When AT-SPI2 merely echoes the raw binary basename (e.g. `soffice` / `soffice.bin`), prefer
     // the more specific `WM_CLASS` component name (e.g. `libreoffice-calc`) for display matching
     // while keeping `app_id` pinned to `exe_name` for non-generic native executables.
-    let strip_bin_ext = |s: &str| {
+    fn strip_bin_ext(s: &str) -> &str {
         s.strip_suffix(".bin").or_else(|| s.strip_suffix(".BIN")).unwrap_or(s)
-    };
+    }
     let atspi_is_raw_exe = specific_atspi
         .as_deref()
         .zip(exe_name.as_deref())
