@@ -631,6 +631,7 @@ export async function createComputerMcpServer(options: ComputerMcpOptions = {}):
   const target: Target = {
     engine: mcpEngine,
     instructions: COMPUTER_MCP_INSTRUCTIONS,
+    onClientName: (name: string) => ownedSupervisor?.setAgentName?.(name),
   };
   let closing: Promise<void> | undefined;
 

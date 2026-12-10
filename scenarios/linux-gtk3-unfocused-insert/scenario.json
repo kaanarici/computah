@@ -1,0 +1,9 @@
+{
+  "id": "linux-gtk3-unfocused-insert",
+  "class": "unfocused GTK3 text insertion offset",
+  "os": "linux",
+  "fixture": "insert",
+  "status": "pass",
+  "expected": "background key typing into an unfocused GTK3 entry appends at the end",
+  "strictWitness": true
+}

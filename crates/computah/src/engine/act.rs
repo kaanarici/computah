@@ -9,7 +9,7 @@ use crate::protocol::{ActRequest, DeliveryMode, ObserveRequest, ObserveSurface};
 use crate::receipt::{ActionEffect, ActionReceipt, RefusalCode};
 
 use super::ComputerEngine;
-use super::validate::{action_label, elapsed_ms, refuse, validate_action_targets};
+use super::validate::{elapsed_ms, refuse, validate_action_targets};
 
 impl ComputerEngine {
     pub fn act(&self, req: &ActRequest) -> ActionReceipt {
@@ -228,36 +228,9 @@ impl ComputerEngine {
             );
         }
 
-        let marker = match self.inner.leases.lock() {
-            Ok(guard) => guard.build_non_replayable_marker(
-                &lease,
-                &snapshot.snapshot_id,
-                req.tool_call_id.as_deref(),
-                action_label(&req.kind),
-            ),
-            Err(_) => {
-                return refuse(
-                    req,
-                    lease.generation,
-                    mode,
-                    RefusalCode::NonReplayableWriteFailed,
-                    "failed to allocate non-replayable marker",
-                    started,
-                    None,
-                );
-            }
+        let Ok(marker_id) = self.inner.leases.lock().map(|guard| guard.non_replayable_id(&lease)) else {
+            return refuse(req, lease.generation, mode, RefusalCode::LeaseRevoked, "lease lock poisoned", started, None);
         };
-        if let Err(err) = self.inner.journal.persist(&marker) {
-            return refuse(
-                req,
-                lease.generation,
-                mode,
-                RefusalCode::NonReplayableWriteFailed,
-                format!("native input refused: non-replayable marker write failed ({err})"),
-                started,
-                None,
-            );
-        }
 
         let mut effect = self.inner.driver.perform_action(&ctx);
         if fence.is_revoked() && effect.refusal_code().is_none() {
@@ -284,7 +257,7 @@ impl ComputerEngine {
             generation: lease.generation,
             delivery_mode: mode,
             effect,
-            non_replayable_id: Some(marker.marker_id),
+            non_replayable_id: Some(marker_id),
             elapsed_ms: elapsed_ms(started),
             fresh_observe: None,
         }

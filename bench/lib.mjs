@@ -1,11 +1,68 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import os from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
-export const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
+export const HARNESS_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
+// COMPUTAH_ROOT points the harness at another checkout's build, so paired runs measure
+// two builds with one identical harness.
+export const REPO_ROOT = resolve(process.env.COMPUTAH_ROOT ?? HARNESS_ROOT);
 export const MCP_CLI = join(REPO_ROOT, 'mcp', 'dist', 'host', 'computer-use-mcp-cli.js');
 export const NATIVE_BIN = join(REPO_ROOT, 'target', 'release', process.platform === 'win32' ? 'computah.exe' : 'computah');
+
+export function gitInfo(root = REPO_ROOT) {
+  // Paired runs measure `git archive` trees (no .git); the runner passes the commit in.
+  if (process.env.COMPUTAH_SHA) return { sha: process.env.COMPUTAH_SHA, dirty: false };
+  const git = (...a) =>
+    execFileSync('git', ['-C', root, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }).trim();
+  try {
+    return { sha: git('rev-parse', 'HEAD'), dirty: git('status', '--porcelain').length > 0 };
+  } catch {
+    return { sha: null, dirty: null };
+  }
+}
+
+export function machineInfo() {
+  return {
+    // Who measured: set by scripts/perf-remote.sh (e.g. revyl-m5-pro, boat-linux-large). "local" is never publishable.
+    kind: process.env.PERF_MACHINE ?? 'local',
+    chip: os.cpus()[0]?.model ?? 'unknown',
+    cpus: os.cpus().length,
+    memGB: Math.round(os.totalmem() / 2 ** 30),
+    platform: process.platform,
+    arch: process.arch,
+    osRelease: os.release(),
+    osVersion: os.version(),
+    node: process.version,
+  };
+}
+
+/** Waits until the 1-minute load average drops under `max` (default: a quarter of the cores). */
+export async function waitForIdle({ max = Math.max(1.5, os.cpus().length / 4), timeoutMs = 600_000 } = {}) {
+  const t0 = Date.now();
+  while (os.loadavg()[0] > max && Date.now() - t0 < timeoutMs) await new Promise((r) => setTimeout(r, 5000));
+  const load1 = Number(os.loadavg()[0].toFixed(2));
+  return { idle: load1 <= max, load1, max, waitedMs: Date.now() - t0 };
+}
+
+function canonical(v) {
+  if (Array.isArray(v)) return `[${v.map(canonical).join(',')}]`;
+  if (v && typeof v === 'object')
+    return `{${Object.keys(v).filter((k) => v[k] !== undefined).sort().map((k) => `${JSON.stringify(k)}:${canonical(v[k])}`).join(',')}}`;
+  return JSON.stringify(v);
+}
+
+/** SHA-256 over the canonical receipt minus its own `sha256` field; catches hand edits. */
+export function receiptHash(receipt) {
+  const { sha256: _, ...rest } = receipt;
+  return createHash('sha256').update(canonical(rest)).digest('hex');
+}
+
+export function seal(receipt) {
+  return { ...receipt, sha256: receiptHash(receipt) };
+}
 
 export function percentile(values, p) {
   if (values.length === 0) return 0;
@@ -26,11 +83,85 @@ export function summarize(samples) {
   };
 }
 
-/** Persistent low-overhead macOS witness checking frontmost app PID/name + pointer coordinates.
- *  Supports both point `snapshot()` and continuous 50 Hz `watch(fn)` to catch transient focus flickers. */
-export function startMacWitness() {
-  if (process.platform !== 'darwin') {
+export const round2 = (n) => Number(n.toFixed(2));
+
+/** Persistent low-overhead focus + pointer witness: macOS (AppKit/CoreGraphics) or Linux X11
+ *  (_NET_ACTIVE_WINDOW's _NET_WM_PID + XQueryPointer). Samples at 50 Hz during `watch(fn)` so
+ *  transient focus flickers are caught, not just before/after. `kind` is null where no witness exists. */
+const LINUX_SAMPLER = [
+  'import sys, json, time, threading, ctypes, ctypes.util',
+  'from ctypes import c_void_p, c_ulong, c_int, c_uint, byref, POINTER',
+  'x = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")',
+  'x.XOpenDisplay.restype = c_void_p; x.XOpenDisplay.argtypes = [ctypes.c_char_p]',
+  'x.XDefaultRootWindow.restype = c_ulong; x.XDefaultRootWindow.argtypes = [c_void_p]',
+  'x.XInternAtom.restype = c_ulong; x.XInternAtom.argtypes = [c_void_p, ctypes.c_char_p, c_int]',
+  'x.XQueryPointer.argtypes = [c_void_p, c_ulong] + [POINTER(c_ulong)] * 2 + [POINTER(c_int)] * 4 + [POINTER(c_uint)]',
+  'x.XGetWindowProperty.argtypes = [c_void_p, c_ulong, c_ulong, ctypes.c_long, ctypes.c_long, c_int, c_ulong, POINTER(c_ulong), POINTER(c_int), POINTER(c_ulong), POINTER(c_ulong), POINTER(POINTER(ctypes.c_ubyte))]',
+  'x.XFree.argtypes = [c_void_p]',
+  // Xlib's default error handler exits the process; a window closing between two calls (BadWindow) is normal.
+  'ERR = ctypes.CFUNCTYPE(c_int, c_void_p, c_void_p)(lambda d, e: 0)',
+  'x.XSetErrorHandler(ERR)',
+  'dpy = x.XOpenDisplay(None)',
+  'if not dpy: sys.exit("witness: cannot open X display")',
+  'root = x.XDefaultRootWindow(dpy)',
+  'A_ACTIVE = x.XInternAtom(dpy, b"_NET_ACTIVE_WINDOW", 0); A_PID = x.XInternAtom(dpy, b"_NET_WM_PID", 0)',
+  'def prop(win, atom):',
+  '    t, f, n, a, data = c_ulong(), c_int(), c_ulong(), c_ulong(), POINTER(ctypes.c_ubyte)()',
+  '    if x.XGetWindowProperty(dpy, win, atom, 0, 1, 0, 0, byref(t), byref(f), byref(n), byref(a), byref(data)) != 0 or not data: return 0',
+  '    v = ctypes.cast(data, POINTER(c_ulong))[0] if n.value else 0',
+  '    x.XFree(data)',
+  '    return v',
+  'def sample():',
+  '    r, ch, rx, ry, wx, wy, m = c_ulong(), c_ulong(), c_int(), c_int(), c_int(), c_int(), c_uint()',
+  '    x.XQueryPointer(dpy, root, byref(r), byref(ch), byref(rx), byref(ry), byref(wx), byref(wy), byref(m))',
+  '    win = prop(root, A_ACTIVE)',
+  '    pid = prop(win, A_PID) if win else 0',
+  '    return {"pid": int(pid or win), "window": int(win), "x": float(rx.value), "y": float(ry.value)}',
+];
+
+// The front app is the owner of the frontmost on-screen layer-0 window (CGWindowList, live).
+// NSWorkspace.frontmostApplication is NOT used: in a process without a run loop it is cached at the
+// first call and never changes, which made earlier versions of this witness blind to focus steals.
+const MAC_SAMPLER = [
+  'import sys, json, time, threading, ctypes',
+  'from ctypes import c_void_p, c_double, c_int, c_long, c_uint32, Structure, byref',
+  'class CGPoint(Structure): _fields_ = [("x", c_double), ("y", c_double)]',
+  'cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")',
+  'cg.CGEventCreate.argtypes = [c_void_p]; cg.CGEventCreate.restype = c_void_p',
+  'cg.CGEventGetLocation.argtypes = [c_void_p]; cg.CGEventGetLocation.restype = CGPoint',
+  'cg.CGWindowListCopyWindowInfo.restype = c_void_p; cg.CGWindowListCopyWindowInfo.argtypes = [c_uint32, c_uint32]',
+  'cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")',
+  'cf.CFRelease.argtypes = [c_void_p]',
+  'cf.CFArrayGetCount.restype = c_long; cf.CFArrayGetCount.argtypes = [c_void_p]',
+  'cf.CFArrayGetValueAtIndex.restype = c_void_p; cf.CFArrayGetValueAtIndex.argtypes = [c_void_p, c_long]',
+  'cf.CFDictionaryGetValue.restype = c_void_p; cf.CFDictionaryGetValue.argtypes = [c_void_p, c_void_p]',
+  'cf.CFNumberGetValue.argtypes = [c_void_p, c_int, c_void_p]',
+  'K_LAYER = c_void_p.in_dll(cg, "kCGWindowLayer"); K_PID = c_void_p.in_dll(cg, "kCGWindowOwnerPID")',
+  'def num(d, k):',
+  '    v = cf.CFDictionaryGetValue(d, k); out = c_int(0)',
+  '    if v: cf.CFNumberGetValue(v, 3, byref(out))',
+  '    return out.value',
+  'def front_pid():',
+  '    arr = cg.CGWindowListCopyWindowInfo(1 | 16, 0)',
+  '    if not arr: return -1',
+  '    try:',
+  '        for i in range(cf.CFArrayGetCount(arr)):',
+  '            d = cf.CFArrayGetValueAtIndex(arr, i)',
+  '            if num(d, K_LAYER) == 0: return num(d, K_PID)',
+  '    finally: cf.CFRelease(arr)',
+  '    return -1',
+  'def sample():',
+  '    ev = cg.CGEventCreate(None)',
+  '    pt = cg.CGEventGetLocation(ev) if ev else CGPoint(0, 0)',
+  '    if ev: cf.CFRelease(ev)',
+  '    return {"pid": front_pid(), "x": round(pt.x, 1), "y": round(pt.y, 1)}',
+];
+
+export function startWitness() {
+  const sampler = { darwin: MAC_SAMPLER, linux: LINUX_SAMPLER }[process.platform];
+  if (!sampler || (process.platform === 'linux' && !process.env.DISPLAY)) {
     return {
+      kind: null,
       async snapshot() {
         return null;
       },
@@ -39,47 +170,13 @@ export function startMacWitness() {
         return { value, focusStole: false, cursorMoved: false, samples: 0 };
       },
       async selfTest() {
-        return {
-          passed: true,
-          skipped: true,
-          reason: `macOS witness unavailable on ${process.platform}`,
-        };
+        return { passed: false, skipped: true, reason: `no witness on ${process.platform}` };
       },
       close() {},
     };
   }
   const py = [
-    'import sys, json, time, threading, ctypes',
-    'from ctypes import c_void_p, c_double, Structure',
-    'class CGPoint(Structure): _fields_ = [("x", c_double), ("y", c_double)]',
-    'cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")',
-    'cg.CGEventCreate.argtypes = [c_void_p]; cg.CGEventCreate.restype = c_void_p',
-    'cg.CGEventGetLocation.argtypes = [c_void_p]; cg.CGEventGetLocation.restype = CGPoint',
-    'cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")',
-    'cf.CFRelease.argtypes = [c_void_p]',
-    'objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")',
-    'objc.objc_getClass.restype = c_void_p; objc.objc_getClass.argtypes = [ctypes.c_char_p]',
-    'objc.sel_registerName.restype = c_void_p; objc.sel_registerName.argtypes = [ctypes.c_char_p]',
-    'msg = ctypes.CFUNCTYPE(c_void_p, c_void_p, c_void_p)(("objc_msgSend", objc))',
-    'msg_int = ctypes.CFUNCTYPE(ctypes.c_int, c_void_p, c_void_p)(("objc_msgSend", objc))',
-    'msg_cstr = ctypes.CFUNCTYPE(ctypes.c_char_p, c_void_p, c_void_p)(("objc_msgSend", objc))',
-    'ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")',
-    'NSWorkspace = objc.objc_getClass(b"NSWorkspace")',
-    'sel_shared = objc.sel_registerName(b"sharedWorkspace")',
-    'sel_front = objc.sel_registerName(b"frontmostApplication")',
-    'sel_pid = objc.sel_registerName(b"processIdentifier")',
-    'sel_bid = objc.sel_registerName(b"bundleIdentifier")',
-    'sel_utf8 = objc.sel_registerName(b"UTF8String")',
-    'def sample():',
-    '    ev = cg.CGEventCreate(None)',
-    '    pt = cg.CGEventGetLocation(ev) if ev else CGPoint(0, 0)',
-    '    if ev: cf.CFRelease(ev)',
-    '    ws = msg(NSWorkspace, sel_shared)',
-    '    app = msg(ws, sel_front) if ws else None',
-    '    pid = msg_int(app, sel_pid) if app else -1',
-    '    bid_ns = msg(app, sel_bid) if app else None',
-    '    bid = msg_cstr(bid_ns, sel_utf8).decode("utf-8", "replace") if bid_ns else ""',
-    '    return {"pid": pid, "bundleId": bid, "x": round(pt.x, 1), "y": round(pt.y, 1)}',
+    ...sampler,
     'stop_ev = threading.Event()',
     'worker = None',
     'state = {"base": None, "focusStole": False, "cursorMoved": False, "samples": 0}',
@@ -132,7 +229,12 @@ export function startMacWitness() {
 
   const proc = spawn('python3', ['-c', py], { stdio: ['pipe', 'pipe', 'pipe'] });
   let buf = '';
+  let stderr = '';
   const waiters = [];
+  proc.stderr.on('data', (c) => (stderr += c));
+  proc.on('exit', (code) => {
+    for (const w of waiters.splice(0)) w.reject(new Error(`witness exited (${code}): ${stderr.trim()}`));
+  });
   proc.stdout.on('data', (chunk) => {
     buf += chunk.toString('utf8');
     let nl;
@@ -145,10 +247,12 @@ export function startMacWitness() {
   });
   const send = (cmd) =>
     new Promise((resolve, reject) => {
+      if (proc.exitCode !== null) return reject(new Error(`witness exited (${proc.exitCode}): ${stderr.trim()}`));
       waiters.push({ resolve, reject });
       proc.stdin.write(`${cmd}\n`);
     });
   return {
+    kind: `${process.platform}-50hz`,
     snapshot() {
       return send('snap');
     },
@@ -188,8 +292,8 @@ export function startMacWitness() {
   };
 }
 
-export async function selfTestMacWitness() {
-  const witness = startMacWitness();
+export async function selfTestWitness() {
+  const witness = startWitness();
   try {
     return await witness.selfTest();
   } finally {
@@ -246,7 +350,11 @@ export function startNativeClient(binary = NATIVE_BIN, timeoutMs = 30_000) {
 }
 
 export function startMcpClient(extraArgs = [], timeoutMs = 30_000) {
-  const proc = spawn(process.execPath, [MCP_CLI, ...extraArgs], { stdio: ['pipe', 'pipe', 'pipe'] });
+  // Pin the driver binary so a stray computah on PATH or beside node can never be measured instead.
+  const proc = spawn(process.execPath, [MCP_CLI, ...extraArgs], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, COMPUTAH_BIN: NATIVE_BIN },
+  });
   let buf = '';
   let seq = 0;
   const pending = new Map();
@@ -308,7 +416,7 @@ export function startMcpClient(extraArgs = [], timeoutMs = 30_000) {
 
 const isDirectEntry = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
 if (isDirectEntry && process.argv.includes('--self-test')) {
-  const res = await selfTestMacWitness();
+  const res = await selfTestWitness();
   process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
   if (!res.passed) process.exitCode = 1;
 }

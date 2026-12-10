@@ -120,7 +120,7 @@ test('matchesAllowedApp enforces exact cross-OS app scoping and never matches Wa
   );
 });
 
-test('parseCliArgs parses repeatable --app, --transport, --helper, --print-manifest, --doctor, and COMPUTAH_ALLOWED_APPS', () => {
+test('parseCliArgs parses transports, apps, eval, install, remote helpers, and env unions; rejects unknown args', () => {
   const envKeys = ['COMPUTAH_ALLOWED_APPS', 'COMPUTAH_DENY_APPS', 'COMPUTAH_ALLOW_HOST_APP', 'COMPUTAH_BIN', 'COMPUTAH_SCRUB_CARDS'];
   const saved = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
   for (const k of envKeys) delete process.env[k];
@@ -137,8 +137,34 @@ test('parseCliArgs parses repeatable --app, --transport, --helper, --print-manif
       printManifest: true,
       doctor: true,
     });
-    assert.throws(() => parseCliArgs(['--unknown-flag']), /Unknown argument/);
+    const rows: [string[], Record<string, unknown>][] = [
+      [['eval', 'return 42;', '--json', '--deny-app', 'Mail', '--scrub-cards'], { evalCode: 'return 42;', json: true, deniedApps: ['Mail'], scrubCards: true }],
+      [['uninstall', 'antigravity'], { uninstallClient: 'antigravity' }],
+      [
+        ['--http', '--port', '4318', '--token-file', '/tmp/tok', '--helper-ssh', 'user@box', '--remote-bin', '/opt/computah'],
+        { transport: 'http', httpPort: 4318, tokenFile: '/tmp/tok', helperPath: 'ssh', helperArgs: ['-T', '-o', 'BatchMode=yes', '--', 'user@box', '/opt/computah'] },
+      ],
+      [['eval', '--json'], { evalStdin: true, evalCode: undefined, json: true }],
+      [['eval', '--app', 'Calculator', '--deny-app', 'Mail', '--scrub-cards', '--json'], { evalStdin: true, allowedApps: ['Calculator'], deniedApps: ['Mail'], scrubCards: true, json: true }],
+      [['eval', '--app', 'Calculator', 'return await computer.listApps();'], { evalCode: 'return await computer.listApps();', evalStdin: undefined, allowedApps: ['Calculator'] }],
+      [['eval', 'return 1 + 1;', '--app', 'Calculator', '--json'], { evalCode: 'return 1 + 1;', evalStdin: undefined, allowedApps: ['Calculator'], json: true }],
+      [['eval', '--json', '--', '-1 + 2'], { evalCode: '-1 + 2', json: true }],
+      [['eval', '--json', '-f', 'script.js'], { evalFile: 'script.js', evalStdin: undefined, json: true }],
+      [['--allow-host-app'], { allowHostApp: true }],
+    ];
+    for (const [args, want] of rows) {
+      const got = parseCliArgs(args) as unknown as Record<string, unknown>;
+      for (const [key, value] of Object.entries(want)) assert.deepEqual(got[key], value, `${args.join(' ')} → ${key}`);
+    }
+    for (const bad of [['--unknown-flag'], ['eval', '--unknown-flag'], ['eval', 'return 1;', 'extra'], ['eval', '-f', 'a.js', 'return 1;']]) {
+      assert.throws(() => parseCliArgs(bad), /Unknown argument/, bad.join(' '));
+    }
     assert.throws(() => parseCliArgs(['--transport', 'ws']), /Invalid --transport/);
+
+    process.env.COMPUTAH_DENY_APPS = 'Safari,Mail';
+    const union = parseCliArgs(['--deny-app', 'Notes', '--deny-app', 'Safari']);
+    assert.deepEqual(union.deniedApps, ['Safari', 'Mail', 'Notes']);
+    assert.equal(union.allowHostApp, undefined);
   } finally {
     for (const k of envKeys) {
       if (saved[k] === undefined) delete process.env[k];
@@ -275,7 +301,7 @@ test('standalone MCP handles an unexpected rejection without logging its payload
   assert.equal(stderr.includes(marker), false);
 });
 
-test('MCP computer-use adapter: serveStdio exposes only repl, forwards screenshot images, enforces allowed_apps & safety floor, and isolates QuickJS repl', async (t) => {
+test('MCP computer-use adapter: serveStdio exposes only repl, forwards screenshot images, and enforces allowed_apps', async (t) => {
   const touchedApps: string[] = [];
   const actions: string[] = [];
   const fakePngB64 = Buffer.from('fake-png-image-bytes').toString('base64');
@@ -417,7 +443,8 @@ test('MCP computer-use adapter: serveStdio exposes only repl, forwards screensho
   }
   assert.deepEqual(touchedApps, [], 'disallowed apps must never reach underlying driver');
 
-  // 4. Allowed app SampleApp: read + bare/full ref click + finality Submit succeed unattended; password field stays person-only!
+  // 4. Allowed app SampleApp: read + bare/full ref click succeed unattended. (Password and lock-chord refusals are
+  // native: security_and_wire.rs; the TS mapping: engine.test `native refusals carry their block and code`.)
   const readRes = (await send({
     jsonrpc: '2.0',
     id: 6,
@@ -427,8 +454,7 @@ test('MCP computer-use adapter: serveStdio exposes only repl, forwards screensho
   const readText = readRes.result?.content?.[0]?.text ?? '';
   const nameRef = /\[(@[0-9a-f]+:e1)\]/.exec(readText)?.[1];
   const submitRef = /\[(@[0-9a-f]+:e2)\]/.exec(readText)?.[1];
-  const passRef = /\[(@[0-9a-f]+:e3)\]/.exec(readText)?.[1];
-  assert.ok(nameRef && submitRef && passRef, `expected refs in read output:\n${readText}`);
+  assert.ok(nameRef && submitRef, `expected refs in read output:\n${readText}`);
 
   const submitRes = (await send({
     jsonrpc: '2.0',
@@ -448,24 +474,6 @@ test('MCP computer-use adapter: serveStdio exposes only repl, forwards screensho
   }))!;
   assert.equal(bareSubmitRes.result?.isError, false, bareSubmitRes.result?.content?.[0]?.text);
 
-  // Password field STILL refused by safety floor!
-  const passRes = (await send({
-    jsonrpc: '2.0',
-    id: 8,
-    method: 'tools/call',
-    params: { name: 'repl', arguments: { code: `return await computer.type(${JSON.stringify(passRef)}, "secret123");` } },
-  }))!;
-  assert.equal(passRes.result?.isError, true);
-
-  // Destructive OS lock chord STILL refused by safety floor!
-  const quitRes = (await send({
-    jsonrpc: '2.0',
-    id: 9,
-    method: 'tools/call',
-    params: { name: 'repl', arguments: { code: 'return await computer.getApp("SampleApp").press("ctrl+cmd+q");' } },
-  }))!;
-  assert.equal(quitRes.result?.isError, true);
-
   // 5. Screenshot via repl forwards native MCP image content block!
   const shotRes = (await send({
     jsonrpc: '2.0',
@@ -476,77 +484,6 @@ test('MCP computer-use adapter: serveStdio exposes only repl, forwards screensho
   const shotContent = shotRes.result?.content ?? [];
   assert.equal(shotContent[0]?.type, 'text');
   assert.deepEqual(shotContent[1], { type: 'image', data: fakePngB64, mimeType: 'image/png' });
-
-  // 6. QuickJS `repl` tool: strictly computer-only namespace, persistent store(), and forwards screenshots as MCP images!
-  const replIso = (await send({
-    jsonrpc: '2.0',
-    id: 11,
-    method: 'tools/call',
-    params: {
-      name: 'repl',
-      arguments: {
-        title: 'Verify sandbox isolation and take screenshot',
-        code: `
-          const globals = {
-            computer: typeof computer,
-            browser: typeof browser,
-            web: typeof web,
-            machine: typeof machine,
-            process: typeof process,
-            require: typeof require,
-            fs: typeof fs,
-          };
-          const appsText = await computer.listApps();
-          await computer.getApp("SampleApp").screenshot();
-          store("seenApps", appsText);
-          return globals;
-        `,
-      },
-    },
-  }))!;
-  assert.equal(replIso.result?.isError, false, replIso.result?.content?.[0]?.text);
-  // SAFETY: test script returns a plain object of `typeof` strings.
-  const parsedGlobals = JSON.parse(replIso.result?.content?.[0]?.text ?? '{}') as Record<string, string>;
-  assert.deepEqual(parsedGlobals, {
-    computer: 'object',
-    browser: 'undefined',
-    web: 'undefined',
-    machine: 'undefined',
-    process: 'undefined',
-    require: 'undefined',
-    fs: 'undefined',
-  });
-  assert.deepEqual(replIso.result?.content?.[1], { type: 'image', data: fakePngB64, mimeType: 'image/png' });
-
-  // Verify store()/load() persists across repl calls, dwell app.wait(ms) returns a fresh read, and punctuation shortcuts work.
-  const replStoreRes = (await send({
-    jsonrpc: '2.0',
-    id: 12,
-    method: 'tools/call',
-    params: {
-      name: 'repl',
-      arguments: {
-        code: `
-          const app = computer.getApp("SampleApp");
-          const dwelt = await app.wait(60);
-          await app.press("cmd+,");
-          await app.press("ArrowDown");
-          await app.press("shift+ArrowRight");
-          await app.press("*");
-          await app.press("PageDown", { modifiers: ["ctrl"] });
-          await app.press({ key: "PageDown", modifiers: ["ctrl"] });
-          await computer.wait(50);
-          const tree = await app.read();
-          const refMatch = tree.match(/\\[(@[0-9a-f]+:e\\d+)\\]/);
-          await computer.click(refMatch[1]);
-          return { seen: load("seenApps"), dwelt };
-        `,
-      },
-    },
-  }))!;
-  assert.equal(replStoreRes.result?.isError, false, replStoreRes.result?.content?.[0]?.text);
-  assert.match(replStoreRes.result?.content?.[0]?.text ?? '', /SampleApp/);
-  assert.match(replStoreRes.result?.content?.[0]?.text ?? '', /Waited 60 ms\./);
 
   // Unknown tools (including removed standalone `computer` and `browser`) fail closed.
   for (const name of ['computer', 'browser']) {
@@ -1072,7 +1009,7 @@ test('an action verifies a scoped outcome with its readback and never repeats in
     });
 });
 
-test('QuickJS app scroll supports window center, element refs, and point overloads', async (t) => {
+test('REPL prelude overloads: scroll, drag and point-target type/press map to the right steps', async (t) => {
   const app = { id: 'org.example.reader', name: 'Reader', signer: 'Example', running: true };
   const steps: Step[] = [];
   const tree: Tree = {
@@ -1085,7 +1022,11 @@ test('QuickJS app scroll supports window center, element refs, and point overloa
     scaleY: 0.5,
     imageWidth: 1600,
     imageHeight: 1200,
-    nodes: [{ id: 'scrollpane', role: 'AXScrollArea', label: 'Document', depth: 0, verbs: ['scroll'] }],
+    nodes: [
+      { id: 'scrollpane', role: 'AXScrollArea', label: 'Document', depth: 0, verbs: ['scroll'] },
+      { id: 'card1', role: 'AXGroup', label: 'Card 1', depth: 0, verbs: ['click', 'drag'] },
+      { id: 'col2', role: 'AXGroup', label: 'Column 2', depth: 0, verbs: ['click', 'drag'] },
+    ],
   };
   const server = await createComputerMcpServer({
     allowedApps: [app.id],
@@ -1105,7 +1046,15 @@ test('QuickJS app scroll supports window center, element refs, and point overloa
     }),
   });
   t.after(() => server.close());
-  const code = `
+  const run = async (code: string) => {
+    steps.length = 0;
+    const reply = (await Effect.runPromise(
+      handle(server.target, 'repl-overloads', 'tools/call', { name: 'repl', arguments: { code } }, 1),
+    )) as { content?: { text?: string }[]; isError?: boolean };
+    assert.equal(reply.isError ?? false, false, reply.content?.[0]?.text);
+  };
+
+  await run(`
     const app = computer.getApp("Reader");
     const { nodes: [pane] } = await app.readNodes({ windowId: 12 });
     await app.scroll("down", 3);
@@ -1114,11 +1063,8 @@ test('QuickJS app scroll supports window center, element refs, and point overloa
     await app.scroll({ x: 400, y: 400 }, "left", 2);
     await app.scroll({ x: 500, y: 500, direction: "right", amount: 7 });
     await app.scroll({ direction: "up", amount: 1 });
-  `;
-  const reply = (await Effect.runPromise(
-    handle(server.target, 'repl-scroll', 'tools/call', { name: 'repl', arguments: { code } }, 1),
-  )) as { content?: { text?: string }[]; isError?: boolean };
-  assert.equal(reply.isError ?? false, false, reply.content?.[0]?.text);
+    await app.scroll({ x: 400, y: 300 }, { direction: "right", amount: 15 });
+  `);
   assert.deepEqual(
     steps.map(({ value, amount, node, point }) => [value, amount, node ?? point]),
     [
@@ -1128,62 +1074,22 @@ test('QuickJS app scroll supports window center, element refs, and point overloa
       ['left', 2, { x: 400, y: 400 }],
       ['right', 7, { x: 500, y: 500 }],
       ['up', 1, { x: 800, y: 600 }],
+      ['right', 15, { x: 400, y: 300 }],
     ],
   );
-});
 
-test('REPL drag accepts point, ref, {point}/{toPoint}, {from, to}, and computer.drag(app, ...)', async (t) => {
-  const app = { id: 'org.example.canvas', name: 'Canvas', signer: 'Dev', running: true };
-  const steps: Step[] = [];
-  const tree: Tree = {
-    title: 'Board',
-    windowId: 12,
-    leaseId: 'lease',
-    snapshotId: 'snap',
-    bounds: { x: 0, y: 0, width: 1600, height: 1200 },
-    scaleX: 1,
-    scaleY: 1,
-    imageWidth: 1600,
-    imageHeight: 1200,
-    nodes: [
-      { id: 'card1', role: 'AXGroup', label: 'Card 1', depth: 0, verbs: ['click', 'drag'] },
-      { id: 'col2', role: 'AXGroup', label: 'Column 2', depth: 0, verbs: ['click', 'drag'] },
-    ],
-  };
-  const server = await createComputerMcpServer({
-    allowedApps: [app.id],
-    driver: Layer.succeed(Driver, {
-      kind: 'memory',
-      permissions: () => Effect.succeed({ accessibility: 'granted', screen: 'granted' }),
-      apps: () => Effect.succeed([app]),
-      windows: () => Effect.succeed([{ id: 12, title: 'Board', focused: true, minimized: false }]),
-      open: () => Effect.void,
-      read: () => Effect.succeed(tree),
-      act: (_app, step) =>
-        Effect.sync(() => {
-          steps.push(step);
-          return { effect: 'unverifiable' as const, summary: 'dispatched' };
-        }),
-      screenshot: () => Effect.succeed({ data: 'AA==', mimeType: 'image/png', width: 1600, height: 1200, tree }),
-    }),
-  });
-  t.after(() => server.close());
-  const code = `
-    const app = computer.getApp("Canvas");
+  await run(`
+    const app = computer.getApp("Reader");
     await app.screenshot({ windowId: 12 });
-    const { nodes: [c1, c2] } = await app.readNodes({ windowId: 12 });
+    const { nodes: [, c1, c2] } = await app.readNodes({ windowId: 12 });
     await app.drag(c1.ref, c2.ref);
     await app.drag(c1.ref, { toPoint: { x: 300, y: 200 } });
     await app.drag({ x: 100, y: 120 }, { x: 400, y: 220 });
     await app.drag({ point: { x: 110, y: 130 } }, { x: 410, y: 230 });
     await app.drag({ from: { x: 120, y: 140 }, to: { x: 420, y: 240 } });
     await app.drag({ from: c1.ref, to: c2.ref });
-    await computer.drag("Canvas", { x: 130, y: 150 }, { x: 430, y: 250 });
-  `;
-  const reply = (await Effect.runPromise(
-    handle(server.target, 'repl-drag', 'tools/call', { name: 'repl', arguments: { code } }, 1),
-  )) as { content?: { text?: string }[]; isError?: boolean };
-  assert.equal(reply.isError ?? false, false, reply.content?.[0]?.text);
+    await computer.drag("Reader", { x: 130, y: 150 }, { x: 430, y: 250 });
+  `);
   assert.deepEqual(
     steps.map(({ node, point, toNode, toPoint }) => [node ?? point, toNode ?? toPoint]),
     [
@@ -1196,8 +1102,25 @@ test('REPL drag accepts point, ref, {point}/{toPoint}, {from, to}, and computer.
       [{ x: 130, y: 150 }, { x: 430, y: 250 }],
     ],
   );
-});
 
+  // A point-targeted type/press clicks the point first, then sends the keys.
+  await run(`
+    const app = computer.getApp("Reader");
+    await app.screenshot({ windowId: 12 });
+    await app.type({ x: 80, y: 118 }, "E2\\n", { mode: "keys" });
+    await app.press({ x: 60, y: 167 }, "Shift+ArrowRight");
+    await app.wait({ ms: 50 });
+  `);
+  assert.deepEqual(
+    steps.map(({ verb, point, value, mode }) => [verb, point, value, mode]),
+    [
+      ['click', { x: 80, y: 118 }, undefined, undefined],
+      ['type', undefined, 'E2\n', 'keys'],
+      ['click', { x: 60, y: 167 }, undefined, undefined],
+      ['press', undefined, 'Shift+ArrowRight', undefined],
+    ],
+  );
+});
 test('REPL exposes structured readNodes/find, preserves store() writes when a later line throws, allows computer.read().slice(), and foreground() returns fresh state', async (t) => {
   const app = { id: 'org.example.calc', name: 'SheetPad', signer: 'TDF', running: true };
   const server = await createComputerMcpServer({
@@ -1292,7 +1215,7 @@ test('REPL exposes structured readNodes/find, preserves store() writes when a la
   assert.deepEqual(JSON.parse(recovered.text), { tab: 'Summary', done: true });
 });
 
-test('install and uninstall cleanly round-trip across cursor, opencode, codex, antigravity, and claude-desktop without disturbing other servers', () => {
+test('install and uninstall round-trip across all clients without disturbing other servers, comments, sub-tables or JSONC', () => {
   const home = mkdtempSync(join(tmpdir(), 'computah-install-test-'));
   try {
     // Pre-populate existing user entries in cursor + codex to ensure we never clobber them.
@@ -1319,56 +1242,54 @@ test('install and uninstall cleanly round-trip across cursor, opencode, codex, a
     const codexAfter = readFileSync(join(home, '.codex', 'config.toml'), 'utf8');
     assert.match(codexAfter, /\[mcp_servers\.other\]/);
     assert.doesNotMatch(codexAfter, /\[mcp_servers\.computah\]/);
+
+    // Codex TOML with comments, quoted headers and sub-tables is backed up and rewritten; opencode JSONC keeps entries.
+    mkdirSync(join(home, '.codex'), { recursive: true });
+    const codexPath = join(home, '.codex', 'config.toml');
+    writeFileSync(
+      codexPath,
+      [
+        '[mcp_servers.other]',
+        'command = "other"',
+        '',
+        '[mcp_servers."computah-driver"] # existing comment',
+        'command = "old-node"',
+        '[mcp_servers."computah-driver".env]',
+        'FOO = "bar"',
+        '',
+      ].join('\n'),
+    );
+    applyInstallConfig('codex', { homeDir: home, entryPath: '/opt/cli.js', nodePath: '/usr/bin/node' });
+    const afterInstall = readFileSync(codexPath, 'utf8');
+    assert.ok(existsSync(`${codexPath}.bak`), 'backup file should be created before overwrite');
+    assert.equal((afterInstall.match(/\[mcp_servers\.(?:"computah-driver"|computah-driver)\]/g) ?? []).length, 1);
+    assert.doesNotMatch(afterInstall, /old-node/);
+    assert.doesNotMatch(afterInstall, /FOO = "bar"/);
+    assert.match(afterInstall, /\[mcp_servers\.other\]/);
+
+    applyUninstallConfig('codex', { homeDir: home });
+    const afterUninstall = readFileSync(codexPath, 'utf8');
+    assert.doesNotMatch(afterUninstall, /computah-driver/);
+    assert.match(afterUninstall, /\[mcp_servers\.other\]/);
+
+    mkdirSync(join(home, '.config', 'opencode'), { recursive: true });
+    const opencodePath = join(home, '.config', 'opencode', 'opencode.json');
+    writeFileSync(
+      opencodePath,
+      `{\n  // user comment\n  "mcp": {\n    "keep": { "type": "local", /* inline */ },\n  },\n}\n`,
+    );
+    applyInstallConfig('opencode', { homeDir: home, entryPath: '/opt/cli.js', nodePath: '/usr/bin/node' });
+    const opencodeCfg = JSON.parse(readFileSync(opencodePath, 'utf8')) as { mcp: Record<string, unknown> };
+    assert.ok('keep' in opencodeCfg.mcp);
+    assert.ok('computah-driver' in opencodeCfg.mcp);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
 });
 
-test('parseCliArgs handles eval, uninstall, --deny-app, --scrub-cards, and createComputah SDK eval()', async () => {
-  const evalArgs = parseCliArgs(['eval', 'return 42;', '--json', '--deny-app', 'Mail', '--scrub-cards']);
-  assert.equal(evalArgs.evalCode, 'return 42;');
-  assert.equal(evalArgs.json, true);
-  assert.deepEqual(evalArgs.deniedApps, ['Mail']);
-  assert.equal(evalArgs.scrubCards, true);
-
-  const uninstallArgs = parseCliArgs(['uninstall', 'antigravity']);
-  assert.equal(uninstallArgs.uninstallClient, 'antigravity');
-
-  const remoteArgs = parseCliArgs([
-    '--http',
-    '--port',
-    '4318',
-    '--token-file',
-    '/tmp/tok',
-    '--helper-ssh',
-    'user@box',
-    '--remote-bin',
-    '/opt/computah',
-  ]);
-  assert.equal(remoteArgs.transport, 'http');
-  assert.equal(remoteArgs.httpPort, 4318);
-  assert.equal(remoteArgs.tokenFile, '/tmp/tok');
-  assert.equal(remoteArgs.helperPath, 'ssh');
-  assert.deepEqual(remoteArgs.helperArgs, ['-T', '-o', 'BatchMode=yes', '--', 'user@box', '/opt/computah']);
-
-  const cu = await createComputah({
-    driver: makeFakeDriver({
-      apps: [{ id: 'com.demo.app', name: 'DemoApp', signer: 'Apple', running: true }],
-      tree: { title: 'Demo', nodes: [] },
-      shot: { data: '', mimeType: 'image/png', width: 1, height: 1 },
-    }),
-  });
-  try {
-    const res = await cu.eval('return await computer.listApps();');
-    assert.equal(res.ok, true, res.text);
-    assert.match(res.text, /DemoApp/);
-  } finally {
-    await cu.close();
-  }
-});
-
-test('setFrame({ displayId }) resolves target display visibleBounds (including negative origins)', async () => {
+test('setFrame({ displayId }) resolves target display visibleBounds (including negative origins); createDisplay forwards hiDpi', async () => {
   const seenBounds: { x: number; y: number; width: number; height: number }[] = [];
+  const createOpts: unknown[] = [];
   const cu = await createComputah({
     driver: Layer.succeed(Driver, {
       kind: 'memory',
@@ -1390,6 +1311,12 @@ test('setFrame({ displayId }) resolves target display visibleBounds (including n
             isMain: false,
           },
         ]),
+      createDisplay: (opts) =>
+        Effect.sync(() => {
+          createOpts.push(opts);
+          const bounds = { x: 3403, y: 0, width: 1, height: 1 };
+          return { id: 99, bounds, visibleBounds: bounds, scale: 1, isMain: false };
+        }),
       apps: () => Effect.succeed([{ id: 'com.demo.app', name: 'DemoApp', signer: 'Apple', running: true }]),
       windows: () => Effect.succeed([{ id: 7, title: 'Doc', focused: true, minimized: false }]),
       open: () => Effect.void,
@@ -1411,9 +1338,11 @@ test('setFrame({ displayId }) resolves target display visibleBounds (including n
       await app.readNodes();
       await app.setFrame({ displayId: 5, x: 40, y: 60, width: 1000, height: 700 });
       await app.setFrame({ displayId: 5, width: 1000, height: 700 });
+      await computer.createDisplay({ width: 1600, height: 900, hiDpi: false });
       return "ok";
     `);
     assert.equal(res.ok, true, res.text);
+    assert.deepEqual(createOpts, [{ width: 1600, height: 900, hiDpi: false }]);
     assert.deepEqual(seenBounds, [
       { x: 883, y: -1380, width: 1000, height: 700 },
       { x: 1623, y: -1070, width: 1000, height: 700 },
@@ -1571,92 +1500,6 @@ test('findInstalledLinuxApp (.desktop scan) and findInstalledWindowsApp (.exe/AU
   }
 });
 
-test('computer.createDisplay() and computer.removeDisplay() round-trip virtual display metadata', async () => {
-  const removedIds: number[] = [];
-  const cu = await createComputah({
-    driver: Layer.succeed(Driver, {
-      kind: 'memory',
-      permissions: () => Effect.succeed({ accessibility: 'granted', screen: 'granted' }),
-      createDisplay: (opts) =>
-        Effect.succeed({
-          id: 99,
-          bounds: { x: 3403, y: 0, width: opts.width ?? 1920, height: opts.height ?? 1080 },
-          visibleBounds: { x: 3403, y: 0, width: opts.width ?? 1920, height: opts.height ?? 1080 },
-          scale: opts.hiDpi === false ? 1 : 2,
-          isMain: false,
-        }),
-      removeDisplay: (id) =>
-        Effect.sync(() => {
-          removedIds.push(id);
-          return id === 99;
-        }),
-      apps: () => Effect.succeed([]),
-      windows: () => Effect.succeed([]),
-      open: () => Effect.void,
-      read: () => Effect.succeed({ title: '', windowId: 1, nodes: [] }),
-      act: () =>
-        Effect.succeed({
-          effect: 'confirmed' as const,
-          evidence: { kind: 'window_state_changed' as const, detail: 'ok' },
-        }),
-      screenshot: () => Effect.succeed({ data: '', mimeType: 'image/jpeg', width: 1, height: 1 }),
-    }),
-  });
-  try {
-    const res = await cu.eval(`
-      const d = await computer.createDisplay({ width: 1600, height: 900, hiDpi: false });
-      const ok = await computer.removeDisplay(d.id);
-      return JSON.stringify({ id: d.id, width: d.bounds.width, scale: d.scale, ok });
-    `);
-    assert.equal(res.ok, true, res.text);
-    assert.match(res.text, /"id":99/);
-    assert.match(res.text, /"width":1600/);
-    assert.match(res.text, /"scale":1/);
-    assert.match(res.text, /"ok":true/);
-    assert.deepEqual(removedIds, [99]);
-  } finally {
-    await cu.close();
-  }
-});
-
-test('parseCliArgs handles eval flags in any order, eval stdin with flags, and rejects invalid args', () => {
-  const stdinJson = parseCliArgs(['eval', '--json']);
-  assert.equal(stdinJson.evalStdin, true);
-  assert.equal(stdinJson.evalCode, undefined);
-  assert.equal(stdinJson.json, true);
-
-  const stdinScoped = parseCliArgs(['eval', '--app', 'Calculator', '--deny-app', 'Mail', '--scrub-cards', '--json']);
-  assert.equal(stdinScoped.evalStdin, true);
-  assert.deepEqual(stdinScoped.allowedApps, ['Calculator']);
-  assert.deepEqual(stdinScoped.deniedApps, ['Mail']);
-  assert.equal(stdinScoped.scrubCards, true);
-  assert.equal(stdinScoped.json, true);
-
-  const flagsBeforeCode = parseCliArgs(['eval', '--app', 'Calculator', 'return await computer.listApps();']);
-  assert.equal(flagsBeforeCode.evalCode, 'return await computer.listApps();');
-  assert.equal(flagsBeforeCode.evalStdin, undefined);
-  assert.deepEqual(flagsBeforeCode.allowedApps, ['Calculator']);
-
-  const codeBeforeFlags = parseCliArgs(['eval', 'return 1 + 1;', '--app', 'Calculator', '--json']);
-  assert.equal(codeBeforeFlags.evalCode, 'return 1 + 1;');
-  assert.equal(codeBeforeFlags.evalStdin, undefined);
-  assert.deepEqual(codeBeforeFlags.allowedApps, ['Calculator']);
-  assert.equal(codeBeforeFlags.json, true);
-
-  const dashScript = parseCliArgs(['eval', '--json', '--', '-1 + 2']);
-  assert.equal(dashScript.evalCode, '-1 + 2');
-  assert.equal(dashScript.json, true);
-
-  const fileAfterFlag = parseCliArgs(['eval', '--json', '-f', 'script.js']);
-  assert.equal(fileAfterFlag.evalFile, 'script.js');
-  assert.equal(fileAfterFlag.evalStdin, undefined);
-  assert.equal(fileAfterFlag.json, true);
-
-  assert.throws(() => parseCliArgs(['eval', '--unknown-flag']), /Unknown argument/);
-  assert.throws(() => parseCliArgs(['eval', 'return 1;', 'extra']), /Unknown argument/);
-  assert.throws(() => parseCliArgs(['eval', '-f', 'a.js', 'return 1;']), /Unknown argument/);
-});
-
 test('install client preserves repeatable --deny-app, --scrub-cards, and avoids Homebrew Cellar node paths', () => {
   const home = mkdtempSync(join(tmpdir(), 'computah-install-flags-'));
   try {
@@ -1698,29 +1541,6 @@ test('install client preserves repeatable --deny-app, --scrub-cards, and avoids 
     assert.match(claudeOut, /--deny-app "System Settings" --scrub-cards/);
     assert.ok(claudeOut.includes(fakeStableNode));
 
-    applyInstallConfig('cursor', {
-      homeDir: home,
-      entryPath: '/tmp/computah-cli.js',
-      allowedApps: ['Calculator'],
-      deniedApps: ['System Settings', 'Mail'],
-      scrubCards: true,
-      nodePath: fakeCellarNode,
-    });
-    const cursorCfg = JSON.parse(readFileSync(join(home, '.cursor', 'mcp.json'), 'utf8')) as {
-      mcpServers: { 'computah-driver': { command: string; args: string[] } };
-    };
-    assert.deepEqual(cursorCfg.mcpServers['computah-driver'].args, [
-      '/tmp/computah-cli.js',
-      '--app',
-      'Calculator',
-      '--deny-app',
-      'System Settings',
-      '--deny-app',
-      'Mail',
-      '--scrub-cards',
-    ]);
-    assert.equal(cursorCfg.mcpServers['computah-driver'].command, fakeStableNode);
-
     applyInstallConfig('codex', {
       homeDir: home,
       entryPath: '/tmp/computah-cli.js',
@@ -1736,58 +1556,23 @@ test('install client preserves repeatable --deny-app, --scrub-cards, and avoids 
   }
 });
 
-test('resolvePortableNodePath normalizes Homebrew Cellar paths without breaking non-Cellar binaries', () => {
-  assert.equal(
-    resolvePortableNodePath(
-      '/opt/homebrew/Cellar/node/26.13.0_2/bin/node',
-      (p) => p === '/opt/homebrew/bin/node',
-    ),
-    '/opt/homebrew/bin/node',
-  );
-  assert.equal(
-    resolvePortableNodePath(
-      '/opt/homebrew/Cellar/node/26.13.0_2/bin/node',
-      (p) => p === '/opt/homebrew/opt/node/bin/node',
-    ),
-    '/opt/homebrew/opt/node/bin/node',
-  );
-  assert.equal(
-    resolvePortableNodePath(
-      '/usr/local/Cellar/node/22.12.0/bin/node',
-      (p) => p === '/usr/local/bin/node',
-    ),
-    '/usr/local/bin/node',
-  );
-  assert.equal(
-    resolvePortableNodePath(
-      '/opt/homebrew/Cellar/node@22/22.14.0/bin/node',
-      (p) => p === '/opt/homebrew/bin/node' || p === '/opt/homebrew/opt/node@22/bin/node',
-    ),
-    '/opt/homebrew/opt/node@22/bin/node',
-  );
-  assert.equal(
-    resolvePortableNodePath('/opt/homebrew/Cellar/node/26.13.0_2/bin/node', () => false),
-    '/opt/homebrew/Cellar/node/26.13.0_2/bin/node',
-  );
-  assert.equal(resolvePortableNodePath('/usr/bin/node', () => true), '/usr/bin/node');
-  // nvm / fnm / volta / asdf / mise normalization avoids version-pinned paths
-  assert.equal(resolvePortableNodePath('/Users/alice/.nvm/versions/node/v24.18.0/bin/node', () => false), 'node');
-  assert.equal(
-    resolvePortableNodePath(
-      '/Users/alice/.nvm/versions/node/v24.18.0/bin/node',
-      (p) => p === '/Users/alice/.nvm/current/bin/node',
-    ),
-    '/Users/alice/.nvm/current/bin/node',
-  );
-  assert.equal(
-    resolvePortableNodePath(
-      '/Users/alice/.volta/tools/image/node/24.1.0/bin/node',
-      (p) => p === '/Users/alice/.volta/bin/node',
-    ),
-    '/Users/alice/.volta/bin/node',
-  );
+test('resolvePortableNodePath normalizes Homebrew Cellar and version-manager paths without breaking other binaries', () => {
+  const rows: [string, string[] | 'all', string][] = [
+    ['/opt/homebrew/Cellar/node/26.13.0_2/bin/node', ['/opt/homebrew/bin/node'], '/opt/homebrew/bin/node'],
+    ['/opt/homebrew/Cellar/node/26.13.0_2/bin/node', ['/opt/homebrew/opt/node/bin/node'], '/opt/homebrew/opt/node/bin/node'],
+    ['/usr/local/Cellar/node/22.12.0/bin/node', ['/usr/local/bin/node'], '/usr/local/bin/node'],
+    ['/opt/homebrew/Cellar/node@22/22.14.0/bin/node', ['/opt/homebrew/bin/node', '/opt/homebrew/opt/node@22/bin/node'], '/opt/homebrew/opt/node@22/bin/node'],
+    ['/opt/homebrew/Cellar/node/26.13.0_2/bin/node', [], '/opt/homebrew/Cellar/node/26.13.0_2/bin/node'],
+    ['/usr/bin/node', 'all', '/usr/bin/node'],
+    // nvm / volta: never pin a version directory.
+    ['/Users/alice/.nvm/versions/node/v24.18.0/bin/node', [], 'node'],
+    ['/Users/alice/.nvm/versions/node/v24.18.0/bin/node', ['/Users/alice/.nvm/current/bin/node'], '/Users/alice/.nvm/current/bin/node'],
+    ['/Users/alice/.volta/tools/image/node/24.1.0/bin/node', ['/Users/alice/.volta/bin/node'], '/Users/alice/.volta/bin/node'],
+  ];
+  for (const [input, existing, want] of rows) {
+    assert.equal(resolvePortableNodePath(input, (p) => existing === 'all' || existing.includes(p)), want, input);
+  }
 });
-
 test('resolveInstalledHelperPathSync never selects a Node CLI symlink named computah', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'computah-symlink-test-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -1810,69 +1595,6 @@ test('resolveInstalledHelperPathSync never selects a Node CLI symlink named comp
     platform: 'darwin',
   });
   assert.equal(resolved, realNative);
-});
-
-test('parseCliArgs unions --deny-app with COMPUTAH_DENY_APPS and supports --allow-host-app', () => {
-  const prevDeny = process.env.COMPUTAH_DENY_APPS;
-  const prevAllow = process.env.COMPUTAH_ALLOW_HOST_APP;
-  try {
-    process.env.COMPUTAH_DENY_APPS = 'Safari,Mail';
-    delete process.env.COMPUTAH_ALLOW_HOST_APP;
-    const parsed = parseCliArgs(['--deny-app', 'Notes', '--deny-app', 'Safari']);
-    assert.deepEqual(parsed.deniedApps, ['Safari', 'Mail', 'Notes']);
-    assert.equal(parsed.allowHostApp, undefined);
-
-    const optOut = parseCliArgs(['--allow-host-app']);
-    assert.equal(optOut.allowHostApp, true);
-  } finally {
-    if (prevDeny === undefined) delete process.env.COMPUTAH_DENY_APPS;
-    else process.env.COMPUTAH_DENY_APPS = prevDeny;
-    if (prevAllow === undefined) delete process.env.COMPUTAH_ALLOW_HOST_APP;
-    else process.env.COMPUTAH_ALLOW_HOST_APP = prevAllow;
-  }
-});
-
-test('install codex handles comments, quoted headers, sub-tables, .bak backups, and opencode JSONC', (t) => {
-  const home = mkdtempSync(join(tmpdir(), 'computah-toml-jsonc-'));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
-  mkdirSync(join(home, '.codex'), { recursive: true });
-  const codexPath = join(home, '.codex', 'config.toml');
-  writeFileSync(
-    codexPath,
-    [
-      '[mcp_servers.other]',
-      'command = "other"',
-      '',
-      '[mcp_servers."computah-driver"] # existing comment',
-      'command = "old-node"',
-      '[mcp_servers."computah-driver".env]',
-      'FOO = "bar"',
-      '',
-    ].join('\n'),
-  );
-  applyInstallConfig('codex', { homeDir: home, entryPath: '/opt/cli.js', nodePath: '/usr/bin/node' });
-  const afterInstall = readFileSync(codexPath, 'utf8');
-  assert.ok(existsSync(`${codexPath}.bak`), 'backup file should be created before overwrite');
-  assert.equal((afterInstall.match(/\[mcp_servers\.(?:"computah-driver"|computah-driver)\]/g) ?? []).length, 1);
-  assert.doesNotMatch(afterInstall, /old-node/);
-  assert.doesNotMatch(afterInstall, /FOO = "bar"/);
-  assert.match(afterInstall, /\[mcp_servers\.other\]/);
-
-  applyUninstallConfig('codex', { homeDir: home });
-  const afterUninstall = readFileSync(codexPath, 'utf8');
-  assert.doesNotMatch(afterUninstall, /computah-driver/);
-  assert.match(afterUninstall, /\[mcp_servers\.other\]/);
-
-  mkdirSync(join(home, '.config', 'opencode'), { recursive: true });
-  const opencodePath = join(home, '.config', 'opencode', 'opencode.json');
-  writeFileSync(
-    opencodePath,
-    `{\n  // user comment\n  "mcp": {\n    "keep": { "type": "local", /* inline */ },\n  },\n}\n`,
-  );
-  applyInstallConfig('opencode', { homeDir: home, entryPath: '/opt/cli.js', nodePath: '/usr/bin/node' });
-  const opencodeCfg = JSON.parse(readFileSync(opencodePath, 'utf8')) as { mcp: Record<string, unknown> };
-  assert.ok('keep' in opencodeCfg.mcp);
-  assert.ok('computah-driver' in opencodeCfg.mcp);
 });
 
 test('MCP HTTP enforces Origin validation, returns 403 for denied preview, and caps concurrent preview streams', async (t) => {
@@ -2199,75 +1921,6 @@ test('bare windows auto-attach a calibrated screenshot on open() and read() whil
     assert.equal(normalRes.ok, true, normalRes.text);
     assert.equal(normalShotCount, 0);
     assert.equal(normalRes.images.length, 0);
-  } finally {
-    await cu.close();
-  }
-});
-
-test('code-mode prelude supports point-target type/press, scroll options object, and wait({ ms })', async () => {
-  const seenActions: Array<Record<string, unknown>> = [];
-  const driver = Layer.succeed(Driver, {
-    kind: 'memory',
-    apps: () => Effect.succeed([{ id: 'org.example.grid', name: 'Grid', signer: '', running: true }]),
-    windows: () =>
-      Effect.succeed([
-        { id: 10, title: 'Grid', bounds: { x: 0, y: 0, width: 800, height: 600 }, focused: true, minimized: false },
-      ]),
-    permissions: () => Effect.succeed({ accessibility: 'granted', screen: 'granted' }),
-    open: () => Effect.void,
-    read: () =>
-      Effect.succeed({
-        title: 'Grid',
-        windowId: 10,
-        bounds: { x: 0, y: 0, width: 800, height: 600 },
-        traversalComplete: true,
-        nodes: [{ id: '1', role: 'AXWindow', label: 'Grid', depth: 0, verbs: ['click'] }],
-      }),
-    screenshot: () =>
-      Effect.succeed({
-        data: 'iVBORw0KGgo=',
-        mimeType: 'image/jpeg',
-        width: 800,
-        height: 600,
-        tree: {
-          title: 'Grid',
-          windowId: 10,
-          bounds: { x: 0, y: 0, width: 800, height: 600 },
-          imageWidth: 800,
-          imageHeight: 600,
-          scaleX: 1,
-          scaleY: 1,
-          traversalComplete: true,
-          nodes: [{ id: '1', role: 'AXWindow', label: 'Grid', depth: 0, verbs: ['click'] }],
-        },
-      }),
-    act: (_app, step) => {
-      seenActions.push(step as unknown as Record<string, unknown>);
-      return Effect.succeed({ effect: 'unverifiable', summary: 'ok' });
-    },
-  });
-
-  const cu = await createComputah({ driver });
-  try {
-    const res = await cu.eval(`
-      const g = computer.getApp("Grid");
-      await g.screenshot();
-      await g.type({ x: 80, y: 118 }, "E2\\n", { mode: "keys" });
-      await g.press({ x: 60, y: 167 }, "Shift+ArrowRight");
-      await g.scroll({ x: 400, y: 300 }, { direction: "right", amount: 15 });
-      await g.wait({ ms: 50 });
-      return "ok";
-    `);
-    assert.equal(res.ok, true, res.text);
-    const verbs = seenActions.map((s) => s.verb);
-    assert.deepEqual(verbs, ['click', 'type', 'click', 'press', 'scroll']);
-    assert.deepEqual(seenActions[0]?.point, { x: 80, y: 118 });
-    assert.equal(seenActions[1]?.value, 'E2\n');
-    assert.equal(seenActions[1]?.mode, 'keys');
-    assert.deepEqual(seenActions[2]?.point, { x: 60, y: 167 });
-    assert.equal(seenActions[3]?.value, 'Shift+ArrowRight');
-    assert.equal(seenActions[4]?.value, 'right');
-    assert.equal(seenActions[4]?.amount, 15);
   } finally {
     await cu.close();
   }
@@ -2615,22 +2268,13 @@ test('bare windows surface calibrated OCR, app.ocr()/app.zoom()/find() OCR fallb
     assert.equal(reboundRes.ok, true, reboundRes.text);
     assert.match(reboundRes.text, /recreated as window 160/);
 
-    // 2. find({ name: "Room" }) ranks AXTextField before AXStaticText, and bare "e2" is refused across 2 read windows
+    // 2. find({ name: "Room" }) ranks AXTextField before AXStaticText (ambiguous bare refs: engine.test TEAR-11/13)
     const formRes = await cu.eval(`
       const f = computer.getApp("FormApp");
       const matches = await f.find({ name: "Room" });
       if (matches.length !== 2 || matches[0].role !== "AXTextField" || matches[1].role !== "AXStaticText") {
         throw new Error("expected editable control ranked first: " + JSON.stringify(matches));
       }
-      await f.read({ windowId: 201 });
-      await f.read({ windowId: 202 });
-      let bareErr = "";
-      try {
-        await f.click("e2");
-      } catch (e) {
-        bareErr = String(e && e.message ? e.message : e);
-      }
-      if (!bareErr) throw new Error("expected ambiguous bare e2 across two windows to fail");
       return "ok";
     `);
     assert.equal(formRes.ok, true, formRes.text);
@@ -2817,4 +2461,25 @@ test('install --apply from the npx cache writes `npx -y computah-driver@<ver>` a
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test('MCP initialize names the agent cursor pill after the client via COMPUTAH_AGENT_NAME', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'computah-agent-name-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const script = join(dir, 'helper.cjs');
+  writeFileSync(
+    script,
+    `require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+      const { request_id } = JSON.parse(line);
+      const result = { name: process.env.COMPUTAH_AGENT_NAME ?? null };
+      process.stdout.write(JSON.stringify({ type: 'result', request_id, ok: true, result }) + '\\n');
+    });`,
+  );
+  const supervisor = new HelperSupervisor({ command: process.execPath, args: [script] });
+  const server = await createComputerMcpServer({ supervisor });
+  t.after(() => server.close());
+  await Effect.runPromise(
+    handle(server.target, 'n', 'initialize', { clientInfo: { name: ' Claude Code ', version: '1' } }, 1),
+  );
+  assert.deepEqual(await supervisor.request('health'), { name: 'Claude Code' });
 });

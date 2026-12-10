@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import {
   chmodSync,
-  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -758,10 +757,9 @@ test('Rust computah wire contract: apps, start, observe elements, JPEG data_url 
   );
 });
 
-test('open on a closed app: the helper is asked to launch it, else macOS opens it hidden by bundle id, and the lease starts once it runs', async (t) => {
+test('open on a closed app asks Rust to launch it, and passes refusals and failed launches through', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'computah-launch-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const marker = join(dir, 'notes-running');
   const starts = join(dir, 'starts.jsonl');
   const helperScript = writeHelperScript(
     dir,
@@ -771,60 +769,40 @@ test('open on a closed app: the helper is asked to launch it, else macOS opens i
       const readline = require('node:readline');
       const rl = readline.createInterface({ input: process.stdin });
       const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+      const running = new Set(['com.example.running']);
       let seq = 1;
       rl.on('line', (line) => {
         const { request_id, method, params } = JSON.parse(line);
         if (method === 'apps') {
-          const apps = [{ app_id: 'com.example.running', name: 'Running', pid: 7 }];
-          if (fs.existsSync(${JSON.stringify(marker)})) apps.push({ app_id: 'com.example.notes', name: 'Notes', pid: 8 });
-          return send({ type: 'result', request_id, ok: true, result: apps });
+          return send({ type: 'result', request_id, ok: true, result: [...running].map((app_id, i) => ({ app_id, name: app_id, pid: 7 + i })) });
         }
         if (method === 'start') {
           fs.appendFileSync(${JSON.stringify(starts)}, JSON.stringify(params) + '\\n');
-          // This helper cannot launch: a lease on a closed app leaves it closed.
+          if (params.app_id === 'com.apple.Terminal') {
+            return send({ type: 'result', request_id, ok: false, error: { code: 'blocked_app', message: 'Terminal is blocked' } });
+          }
+          if (params.launch_if_closed && params.app_id === 'com.example.notes') running.add(params.app_id);
           return send({ type: 'result', request_id, ok: true, result: { lease_id: 'lease-' + seq++ } });
         }
         send({ type: 'result', request_id, ok: true, result: {} });
       });
     `,
   );
-  const clock = makeFakeClock();
-  const sup = new HelperSupervisor({
-    command: process.execPath,
-    args: [helperScript],
-    timers: clock.driver,
-  });
+  const sup = new HelperSupervisor({ command: process.execPath, args: [helperScript], timers: makeFakeClock().driver });
   t.after(() => sup.close());
-  const launches: (readonly [string, readonly string[]])[] = [];
-  let launchBudget = 0;
-  let polls = 0;
-  const driver = makeHelperDriver(sup, {
-    now: clock.now,
-    launch: async (file, args, timeoutMs) => {
-      launches.push([file, args]);
-      launchBudget = timeoutMs ?? 0;
-      writeFileSync(marker, '');
-    },
-    sleep: async () => {
-      polls++;
-    },
-  });
+  const layer = makeHelperDriver(sup);
   const open = (app: string) =>
+    Effect.runPromise(Effect.gen(function* () { yield* (yield* Driver).open(app, { sessionKey: `s:${app}` }); }).pipe(Effect.provide(layer)));
+  const openFails = (app: string) =>
     Effect.runPromise(
-      Effect.gen(function* () {
-        const d = yield* Driver;
-        yield* d.open(app, { sessionKey: `s:${app}` });
-      }).pipe(Effect.provide(driver)),
+      Effect.gen(function* () { return yield* Effect.flip((yield* Driver).open(app, { sessionKey: `s:${app}` })); }).pipe(Effect.provide(layer)),
     );
 
   await open('com.example.running');
-  assert.deepEqual(launches, [], 'a running app is never launched');
-
   await open('com.example.notes');
-  assert.deepEqual(launches, [['/usr/bin/open', ['-g', '-b', 'com.example.notes']]], 'launched hidden, by bundle id');
-  assert.equal(polls, 0, 'it ran by the first check after the launch');
-  assert.ok(launchBudget >= 15_000, 'the launch budget must outlast the native 12-second cold launch');
-  assert.ok(existsSync(marker));
+  assert.equal((await openFails('com.apple.Terminal')).code, 'blocked_app', 'structured refusals pass through');
+  assert.match((await openFails('com.example.never')).message, /com\.example\.never is not running/);
+
   const sent = readFileSync(starts, 'utf8')
     .trim()
     .split('\n')
@@ -834,91 +812,15 @@ test('open on a closed app: the helper is asked to launch it, else macOS opens i
     [
       ['com.example.running', false],
       ['com.example.notes', true],
-      ['com.example.notes', false],
+      ['com.apple.Terminal', true],
+      ['com.example.never', true],
     ],
-    'the helper was asked to launch first, and the lease started again once the app ran',
   );
-  const leases = sup.activeLeases().filter((l) => l.bundleId === 'com.example.notes');
-  assert.equal(leases.length, 1, 'the lease on the still-closed app was dropped');
-
-  // An app that never starts fails in plain words instead of leasing nothing.
-  const stuck = makeHelperDriver(sup, { launch: async () => {}, sleep: async () => {} });
-  const failed = await Effect.runPromise(
-    Effect.gen(function* () {
-      const d = yield* Driver;
-      return yield* Effect.flip(d.open('com.example.never', { sessionKey: 's:never' }));
-    }).pipe(Effect.provide(stuck)),
+  assert.deepEqual(
+    sup.activeLeases().map((l) => l.bundleId).sort(),
+    ['com.example.notes', 'com.example.running'],
+    'the lease on the app that never started was dropped',
   );
-  assert.ok(failed instanceof DriverError);
-  assert.match(failed.message, /did not start within 15 s/);
-});
-
-test('open on a closed app never swallows structured refusals, user Stop, or invalid bundle ids into /usr/bin/open', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'computah-launch-refuse-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const helperScript = writeHelperScript(
-    dir,
-    'refuse-helper.cjs',
-    `
-      const readline = require('node:readline');
-      const rl = readline.createInterface({ input: process.stdin });
-      const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
-      rl.on('line', (line) => {
-        const { request_id, method, params } = JSON.parse(line);
-        if (method === 'apps') return send({ type: 'result', request_id, ok: true, result: [] });
-        if (method === 'start') {
-          if (params.app_id === 'com.apple.Terminal') {
-            return send({
-              type: 'result',
-              request_id,
-              ok: false,
-              error: { code: 'blocked_app', message: 'Terminal is blocked' },
-            });
-          }
-          if (params.app_id === '-n') {
-            return send({
-              type: 'result',
-              request_id,
-              ok: false,
-              error: { code: 'driver_error', message: 'app -n is not running' },
-            });
-          }
-          return send({ type: 'result', request_id, ok: true, result: { lease_id: 'lease-1' } });
-        }
-        send({ type: 'result', request_id, ok: true, result: {} });
-      });
-    `,
-  );
-  const sup = new HelperSupervisor({
-    command: process.execPath,
-    args: [helperScript],
-    timers: makeFakeClock().driver,
-  });
-  t.after(() => sup.close());
-  const launches: (readonly [string, readonly string[]])[] = [];
-  const driver = makeHelperDriver(sup, {
-    launch: async (file, args) => {
-      launches.push([file, args]);
-    },
-    sleep: async () => {},
-  });
-  const flipOpen = (app: string) =>
-    Effect.runPromise(
-      Effect.gen(function* () {
-        const d = yield* Driver;
-        return yield* Effect.flip(d.open(app, { sessionKey: `s:${app}` }));
-      }).pipe(Effect.provide(driver)),
-    );
-
-  // 1. Structured helper refusal (`blocked_app`) must be rethrown — never falls back to `/usr/bin/open`.
-  const blocked = await flipOpen('com.apple.Terminal');
-  assert.equal(blocked.code, 'blocked_app');
-  assert.deepEqual(launches, [], 'structured refusal must never invoke /usr/bin/open');
-
-  // 2. Invalid bundle id shape (`-n`) must be refused before invoking `/usr/bin/open`.
-  const badId = await flipOpen('-n');
-  assert.equal(badId.code, 'invalid_action');
-  assert.deepEqual(launches, [], 'invalid bundle id must never invoke /usr/bin/open');
 });
 
 test('canonical Rust ObserveResponse elements[] parsing and stale-ref snapshot pinning in makeHelperDriver', async (t) => {

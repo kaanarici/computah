@@ -1,0 +1,43 @@
+{
+  "id": "macos-same-pid-popup",
+  "class": "same-PID popup or tooltip",
+  "os": "darwin",
+  "fixture": "popup",
+  "status": "known-failing",
+  "expected": "a background click on a same-PID borderless popup's button lands in the popup",
+  "strictWitness": true,
+  "recorded": {
+    "result": "fail",
+    "observed": {
+      "windows": [
+        "Fixture Main"
+      ],
+      "popupInFirstRead": false,
+      "click": "not found",
+      "picked": false
+    },
+    "witness": {
+      "cursorMoved": false,
+      "samples": 32,
+      "focusStole": false,
+      "frontPids": [
+        3019
+      ],
+      "frontBefore": {
+        "pid": 3019,
+        "x": -356.4,
+        "y": -118
+      },
+      "frontAfter": {
+        "pid": 3019,
+        "x": -356.4,
+        "y": -118
+      }
+    },
+    "ms": 1718,
+    "build": "aff9a08fc61e",
+    "dirty": false,
+    "os": "darwin 27.0.0",
+    "at": "2026-12-10T20:52:13.469Z"
+  }
+}

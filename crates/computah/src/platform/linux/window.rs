@@ -54,7 +54,7 @@ pub fn frame_request(bounds: Rect) -> Option<(i32, i32, u32, u32)> {
 
 /// Execute `op` on `xid` (owned by `pid`) and report the read-back state as `window_id`.
 pub(super) fn window_op(
-    conn: &XConn,
+    conn: &mut XConn,
     xid: u64,
     pid: u32,
     window_id: u64,
@@ -129,9 +129,24 @@ pub(super) fn window_op(
         }
         WindowOperation::SetFrame { bounds } => set_frame(conn, xid, window_id, before.bounds, *bounds, fence),
     };
-    match result {
-        Ok(eff) | Err(eff) => eff,
+    let (Ok(eff) | Err(eff)) = result;
+    if matches!(eff, ActionEffect::Confirmed { .. }) {
+        match op {
+            WindowOperation::Hide => conn.note_hidden(xid, before.bounds),
+            // WMs re-place a window they re-manage; put one we hid back where it was.
+            WindowOperation::Show | WindowOperation::Restore => {
+                if let Some(was) = conn.take_hidden(xid)
+                    && conn.geometry(xid).is_some_and(|g| g.bounds.moved_beyond(&was, 1.0))
+                    && let Ok(back) | Err(back) = set_frame(conn, xid, window_id, was, was, fence)
+                    && !matches!(back, ActionEffect::Confirmed { .. })
+                {
+                    return back;
+                }
+            }
+            _ => {}
+        }
     }
+    eff
 }
 
 fn raise(
@@ -176,30 +191,25 @@ fn set_frame(
     })?;
     let target = Rect { x: f64::from(x), y: f64::from(y), width: f64::from(w), height: f64::from(h) };
     let label = format!("frame {x},{y} {w}x{h}");
-    let matches = |c: &XConn| {
-        let Some(g) = c.geometry(xid) else {
-            return false;
-        };
-        if !g.bounds.moved_beyond(&target, 1.0) {
-            return true;
-        }
-        if let Some((left, top)) = c.frame_extents_origin(xid) {
-            let reparented = Rect {
-                x: f64::from(x) + f64::from(left),
-                y: f64::from(y) + f64::from(top),
-                width: f64::from(w),
-                height: f64::from(h),
-            };
-            return !g.bounds.moved_beyond(&reparented, 1.0);
-        }
-        false
-    };
+    let matches = |c: &XConn| c.geometry(xid).is_some_and(|g| !g.bounds.moved_beyond(&target, 1.0));
     if matches(conn) {
         return Ok(changed(window_id, label));
     }
-    send(fence, || conn.move_resize(xid, x, y, w, h))?;
-    if settle(conn, matches) {
-        return Ok(changed(window_id, label));
+    // A reparenting WM puts its frame, not the client, at the requested origin (NorthWest gravity),
+    // so aim the frame by `_NET_FRAME_EXTENTS`, then correct once by whatever offset remains.
+    let (left, top) = conn.frame_extents_origin(xid).unwrap_or((0, 0));
+    let (mut req_x, mut req_y) = (x - left, y - top);
+    for _ in 0..2 {
+        send(fence, || conn.move_resize(xid, req_x, req_y, w, h))?;
+        if settle(conn, matches) {
+            return Ok(changed(window_id, label));
+        }
+        let Some(g) = conn.geometry(xid) else { break };
+        if g.bounds.width != target.width || g.bounds.height != target.height {
+            break;
+        }
+        req_x += x - g.bounds.x as i32;
+        req_y += y - g.bounds.y as i32;
     }
     let after = conn.geometry(xid).map(|g| g.bounds).unwrap_or(before);
     Ok(if after.moved_beyond(&before, 1.0) {

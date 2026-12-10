@@ -1,0 +1,38 @@
+{
+  "id": "macos-stale-list-handle",
+  "class": "stale element handle in dynamic lists",
+  "os": "darwin",
+  "fixture": "list",
+  "status": "pass",
+  "expected": "after the list reorders, an old handle to Item B is refused or still clicks Item B",
+  "recorded": {
+    "result": "pass",
+    "observed": {
+      "click": "reported success",
+      "last": "Last: Item B"
+    },
+    "witness": {
+      "cursorMoved": false,
+      "samples": 93,
+      "focusStole": false,
+      "frontPids": [
+        3019
+      ],
+      "frontBefore": {
+        "pid": 3019,
+        "x": -356.4,
+        "y": -118
+      },
+      "frontAfter": {
+        "pid": 3019,
+        "x": -356.4,
+        "y": -118
+      }
+    },
+    "ms": 3796,
+    "build": "aff9a08fc61e",
+    "dirty": false,
+    "os": "darwin 27.0.0",
+    "at": "2026-12-10T20:52:17.688Z"
+  }
+}

@@ -122,6 +122,8 @@ pub(crate) struct XConn {
     damage_event_base: Option<c_int>,
     allow_wm_pid_fallback: bool,
     redirected: HashMap<Window, Redirect>,
+    /// Clients this connection hid; WMs drop withdrawn windows from `_NET_CLIENT_LIST`.
+    hidden: HashMap<Window, Rect>,
 }
 
 // SAFETY: the Display is only used through borrows taken under the driver's `Mutex<XConn>` (or owned by
@@ -245,6 +247,7 @@ impl XConn {
             damage_event_base: None,
             allow_wm_pid_fallback: false,
             redirected: HashMap::new(),
+            hidden: HashMap::new(),
         };
         // Verify the actual connected peer on this live X11 socket via kernel `SO_PEERCRED`.
         conn.peer_is_xvfb = super::identity::is_xvfb_fd(conn.fd());
@@ -783,7 +786,8 @@ impl XConn {
         self.longs(check, self.atoms.wm_check, XA_WINDOW).first() == Some(&check)
     }
 
-    fn pointer_root_child(&self) -> Option<Window> {
+    /// Root child under the pointer (0 when none) and the pointer's root coordinates.
+    fn query_pointer(&self) -> Option<(Window, i32, i32)> {
         if self.is_dead() {
             return None;
         }
@@ -802,7 +806,29 @@ impl XConn {
                 &mut mask,
             )
         };
-        (!self.io_failed() && ok != 0 && child != 0).then_some(child)
+        (!self.io_failed() && ok != 0).then_some((child, rx, ry))
+    }
+
+    fn pointer_root_child(&self) -> Option<Window> {
+        self.query_pointer().map(|(child, ..)| child).filter(|c| *c != 0)
+    }
+
+    pub(crate) fn pointer_position(&self) -> Option<(i32, i32)> {
+        self.query_pointer().map(|(_, x, y)| (x, y))
+    }
+
+    /// Viewable override-redirect `_NET_WM_WINDOW_TYPE_TOOLTIP` windows owned by `pid`.
+    pub(crate) fn same_pid_tooltips(&self, pid: u32) -> Vec<Window> {
+        let (kind, tooltip) = (self.intern("_NET_WM_WINDOW_TYPE"), self.intern("_NET_WM_WINDOW_TYPE_TOOLTIP"));
+        let Some((_, stack)) = self.tree(self.root) else { return Vec::new() };
+        stack
+            .into_iter()
+            .filter(|&c| {
+                self.attributes(c).is_some_and(|a| a.map_state == IS_VIEWABLE && a.override_redirect != 0)
+                    && self.longs(c, kind, XA_ATOM).contains(&tooltip)
+                    && self.window_pid(c) == Some(pid)
+            })
+            .collect()
     }
 
     fn focus_top_level(&self) -> Option<Window> {
@@ -850,8 +876,11 @@ impl XConn {
     }
 
     fn client_ids(&self) -> Vec<Window> {
-        let listed = self.longs(self.root, self.atoms.client_list, XA_WINDOW);
+        let mut listed = self.longs(self.root, self.atoms.client_list, XA_WINDOW);
         if !listed.is_empty() {
+            let hidden: Vec<Window> =
+                self.hidden.keys().copied().filter(|w| !listed.contains(w) && self.attributes(*w).is_some()).collect();
+            listed.extend(hidden);
             return listed;
         }
         let Some((_, kids)) = self.tree(self.root) else { return Vec::new() };
@@ -868,6 +897,15 @@ impl XConn {
         out
     }
 
+    /// Remember `w`'s client bounds when this connection hides it, so a later show can find and restore it.
+    pub(crate) fn note_hidden(&mut self, w: Window, bounds: Rect) {
+        self.hidden.insert(w, bounds);
+    }
+
+    pub(crate) fn take_hidden(&mut self, w: Window) -> Option<Rect> {
+        self.hidden.remove(&w)
+    }
+
     /// Managed client windows (`_NET_CLIENT_LIST`, or root children carrying `WM_STATE`/`_NET_WM_PID`),
     /// pruning closed windows from the composite redirect cache along the way.
     pub(crate) fn clients(&mut self) -> Vec<ClientWindow> {
@@ -875,6 +913,10 @@ impl XConn {
             return Vec::new();
         }
         self.refresh_redirects();
+        let gone: Vec<Window> = self.hidden.keys().copied().filter(|w| self.attributes(*w).is_none()).collect();
+        for w in gone {
+            self.hidden.remove(&w);
+        }
         let focus_top = self.focus_top_level();
         let ids = self.client_ids();
         let clients: Vec<ClientWindow> = ids

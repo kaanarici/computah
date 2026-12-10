@@ -1,166 +1,209 @@
 #!/usr/bin/env node
+// One side of a latency run: native + MCP primitives against a small target app, every sample
+// witnessed for focus steals and pointer moves. Writes a sealed receipt with raw samples.
+//   node bench/primitives.mjs [--n 25] [--strict-cursor] [--out file.json]
+// COMPUTAH_ROOT=<checkout> measures that checkout's build with this harness.
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import { dirname } from 'node:path';
-import { REPO_ROOT, startMacWitness, startMcpClient, startNativeClient, summarize } from './lib.mjs';
-
-function getGitSha() {
-  try {
-    return execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
-      cwd: REPO_ROOT,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 2000,
-    }).trim() || null;
-  } catch {
-    return null;
-  }
-}
+import {
+  gitInfo,
+  machineInfo,
+  round2,
+  seal,
+  startMcpClient,
+  startNativeClient,
+  startWitness,
+  summarize,
+} from './lib.mjs';
 
 const args = process.argv.slice(2);
-const outIdx = args.indexOf('--out');
-const outPath = outIdx >= 0 ? args[outIdx + 1] : undefined;
-const iterations = Number(args.includes('--n') ? args[args.indexOf('--n') + 1] : 10);
-
-const witness = startMacWitness();
-const native = startNativeClient();
-const mcp = startMcpClient(['--app', 'Calculator', '--app', 'TextEdit']);
-
-let focusSteals = 0;
-let cursorMoves = 0;
-
+const opt = (name, fallback) => (args.includes(name) ? args[args.indexOf(name) + 1] : fallback);
+const outPath = opt('--out');
+const iterations = Number(opt('--n', 10));
 const strictCursor = args.includes('--strict-cursor');
 
-async function measureBg(name, fn, n = iterations) {
-  for (let i = 0; i < 2; i++) await fn();
-  const samples = [];
-  let metricFocusSteals = 0;
-  let metricCursorMoves = 0;
-  for (let i = 0; i < n; i++) {
-    const { value: ms, focusStole, cursorMoved } = await witness.watch(fn);
-    if (focusStole) {
-      focusSteals++;
-      metricFocusSteals++;
-    }
-    if (cursorMoved) {
-      cursorMoves++;
-      metricCursorMoves++;
-    }
-    samples.push(ms);
-  }
-  return { name, ...summarize(samples), focusSteals: metricFocusSteals, cursorMoves: metricCursorMoves };
+// Per-OS target: an app to read/click, the node whose text proves a click landed, and which
+// button to press given the current text (so repeated clicks keep changing the text).
+const TARGETS = {
+  darwin: {
+    label: 'Calculator',
+    find: (apps) => apps.find((a) => a.app_id === 'com.apple.calculator'),
+    mcpApp: 'Calculator',
+    open: true,
+    // The display is the first static text with a value ("Edit field" label on macOS 27, unlabeled on 26).
+    effect: `(n) => n.role === "AXStaticText" && n.value != null ? String(n.value) : undefined`,
+    button: `(t) => t === "0" ? ["7"] : ["Clear", "All Clear", "C", "AC"]`,
+  },
+  linux: {
+    label: 'GTK fixture (tests/e2e/linux-gtk-app.py)',
+    find: (apps) => apps.find((a) => a.pid === Number(process.env.APP_PID)),
+    open: false,
+    effect: `(n) => /^Clicks: /.test(n.label ?? "") ? n.label : undefined`,
+    button: `() => ["Increment Counter"]`,
+  },
+};
+const target = TARGETS[process.platform];
+if (!target) {
+  process.stderr.write(`primitives: no benchmark target defined for ${process.platform}\n`);
+  process.exit(2);
 }
 
-try {
-  const initRes = await mcp.init();
-  const results = [];
+const witness = startWitness();
+const native = startNativeClient();
+const checkedNative = async (method, params = {}) => {
+  const res = await native.call(method, params);
+  if (!res.msg?.ok) throw new Error(`native.${method} failed: ${JSON.stringify(res.msg)}`);
+  return res;
+};
 
-  const checkedNative = async (method, params = {}) => {
-    const res = await native.call(method, params);
-    if (!res.msg?.ok) {
-      throw new Error(`native.${method} failed: ${JSON.stringify(res.msg)}`);
+let mcp;
+try {
+  const selfTest = await witness.selfTest();
+  const load = { before: os.loadavg().map(round2) };
+
+  let app = target.find((await checkedNative('apps')).msg.result ?? []);
+  const mcpApp = target.mcpApp ?? app?.name ?? app?.app_id;
+  mcp = startMcpClient(['--app', mcpApp]);
+  const initRes = await mcp.init();
+  const repl = async (code) => {
+    const r = await mcp.repl(code);
+    if (r.isError) throw new Error(r.text);
+    return r.ms;
+  };
+  const APP = JSON.stringify(mcpApp);
+  if (target.open) await repl(`await computer.getApp(${APP}).open(); return "ok";`);
+  app = target.find((await checkedNative('apps')).msg.result ?? []);
+  if (!app) throw new Error(`target ${target.label} not found in native apps()`);
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const finderToFront = () => execFileSync('osascript', ['-e', 'tell application "Finder" to activate']);
+  // Launching can activate the target; hand focus to another app so a steal by the target is visible.
+  if (process.platform === 'darwin' && (await witness.snapshot())?.pid === app.pid) {
+    finderToFront();
+    await sleep(1000);
+  }
+  // Live probe (perf machines only; it moves focus): a real app switch inside watch() must register
+  // as a focus steal, otherwise the witness is blind and the run cannot pass.
+  let liveProbe = null;
+  if (process.env.PERF_MACHINE) {
+    const w = await witness.watch(async () => {
+      if (process.platform === 'darwin') {
+        // Bring the (already open) target itself to the front: exactly the event a steal looks like.
+        execFileSync('osascript', ['-e', `tell application "${mcpApp}" to activate`]);
+        await sleep(800);
+      } else {
+        const gtk = 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk, GLib; w = Gtk.Window(title="perf live probe"); w.show_all(); w.present(); GLib.timeout_add(1200, Gtk.main_quit); Gtk.main()';
+        execFileSync('python3', ['-c', gtk], { stdio: 'ignore' });
+      }
+    });
+    liveProbe = w.focusStole === true;
+    if (process.platform === 'darwin') finderToFront();
+    await sleep(1000);
+  }
+  const frontBefore = await witness.snapshot();
+  if (frontBefore?.pid === app.pid) throw new Error(`${target.label} is frontmost before measuring; focus steals would be invisible`);
+
+  const metrics = {};
+  // Sentinel: paired.mjs --sentinel-ms adds a known delay to the candidate to prove the gate fires.
+  const injectMs = Number(process.env.PERF_INJECT_MS ?? 0);
+  const measure = async (name, inner) => {
+    const fn = injectMs > 0 ? async () => (await inner()) + (await sleep(injectMs), injectMs) : inner;
+    for (let i = 0; i < 2; i++) await fn();
+    const samples = [];
+    let focusSteals = 0;
+    let cursorMoves = 0;
+    for (let i = 0; i < iterations; i++) {
+      const w = await witness.watch(fn);
+      focusSteals += w.focusStole ? 1 : 0;
+      cursorMoves += w.cursorMoved ? 1 : 0;
+      samples.push(round2(w.value));
     }
-    return res.ms;
+    metrics[name] = { name, ...summarize(samples), focusSteals, cursorMoves, samples };
   };
 
-  // Native direct primitives
-  results.push(await measureBg('native.displays', () => checkedNative('displays')));
-  results.push(await measureBg('native.apps', () => checkedNative('apps')));
+  await measure('native.displays', async () => (await checkedNative('displays')).ms);
+  await measure('native.apps', async () => (await checkedNative('apps')).ms);
+  const lease = (await checkedNative('start', { session_id: 'bench-native', app_id: app.app_id })).msg.result?.lease_id;
+  if (!lease) throw new Error('native.start returned no lease_id');
+  await measure('native.windows', async () => (await checkedNative('windows', { lease_id: lease })).ms);
+  await measure('native.observe', async () => (await checkedNative('observe', { lease_id: lease, disable_diffing: true })).ms);
+  await measure('native.screenshot', async () =>
+    (await checkedNative('observe', { lease_id: lease, include_screenshot: true, disable_diffing: true })).ms,
+  );
+  await native.call('stop', { lease_id: lease });
 
-  // Ensure Calculator is open via MCP for read/click/screenshot benchmarks
-  const openCalc = await mcp.repl(`const c = computer.getApp("Calculator"); await c.open(); return (await c.readNodes()).nodes.length;`);
-  if (openCalc.isError) throw new Error(`open Calculator failed: ${openCalc.text}`);
-
-  const appsResp = await native.call('apps');
-  if (!appsResp.msg?.ok) throw new Error(`native.apps failed: ${JSON.stringify(appsResp.msg)}`);
-  const calc = (appsResp.msg.result ?? []).find((a) => a.app_id === 'com.apple.calculator');
-  if (!calc) throw new Error('Calculator not found in native.apps after open()');
-  const leaseResp = await native.call('start', { session_id: 'bench-native', app_id: calc.app_id });
-  if (!leaseResp.msg?.ok) throw new Error(`native.start failed: ${JSON.stringify(leaseResp.msg)}`);
-  const leaseId = leaseResp.msg.result?.lease_id;
-  if (!leaseId) throw new Error('native.start returned no lease_id');
-  results.push(await measureBg('native.windows.calc', () => checkedNative('windows', { lease_id: leaseId })));
-  results.push(
-    await measureBg('native.observe.calc', () => checkedNative('observe', { lease_id: leaseId, disable_diffing: true })),
-  );
-  results.push(
-    await measureBg('native.screenshot.calc', () =>
-      checkedNative('observe', { lease_id: leaseId, include_screenshot: true, disable_diffing: true }),
-    ),
-  );
-  await native.call('stop', { lease_id: leaseId });
-
-  // MCP end-to-end primitives (includes JSON-RPC + QuickJS VM + helper IPC)
-  results.push(
-    await measureBg('mcp.displays', async () => {
-      const r = await mcp.repl('return (await computer.listDisplays()).length;');
-      if (r.isError) throw new Error(r.text);
-      return r.ms;
-    }),
-  );
-  results.push(
-    await measureBg('mcp.readNodes.calc', async () => {
-      const r = await mcp.repl('return (await computer.getApp("Calculator").readNodes()).nodes.length;');
-      if (r.isError) throw new Error(r.text);
-      return r.ms;
-    }),
-  );
-  results.push(
-    await measureBg('mcp.screenshot.calc', async () => {
-      const r = await mcp.repl('await computer.getApp("Calculator").screenshot(); return "ok";');
-      if (r.isError) throw new Error(r.text);
-      return r.ms;
-    }),
-  );
-  results.push(
-    await measureBg('mcp.click_bg.calc', async () => {
-      const r = await mcp.repl(`
-        const c = computer.getApp("Calculator");
-        const { nodes } = await c.readNodes();
-        const clear = nodes.find((n) => n.label === "All Clear" || n.label === "Clear" || n.label === "AC" || n.label === "C");
-        const t0 = Date.now();
-        await c.click(clear);
-        return Date.now() - t0;
-      `);
-      if (r.isError) throw new Error(r.text);
-      return r.ms;
-    }),
+  // MCP numbers are full JSON-RPC round trips, the latency an agent actually waits for.
+  await measure('mcp.displays', () => repl('return (await computer.listDisplays()).length;'));
+  await measure('mcp.readNodes', () => repl(`return (await computer.getApp(${APP}).readNodes()).nodes.length;`));
+  await measure('mcp.screenshot', () => repl(`await computer.getApp(${APP}).screenshot(); return "ok";`));
+  // Background click, end to end: read the tree, click, then re-read until the app shows the effect.
+  // The clock stops only when the click is visible in a fresh read, never on the action receipt.
+  await measure('mcp.click_verified', () =>
+    repl(`
+      const c = computer.getApp(${APP});
+      const effect = ${target.effect};
+      const button = ${target.button};
+      const text = (nodes) => nodes.map(effect).find((v) => v !== undefined);
+      let nodes = (await c.readNodes()).nodes;
+      const before = text(nodes);
+      if (before === undefined) throw new Error("effect node not found");
+      const labels = button(before);
+      const btn = nodes.find((n) => labels.includes(n.label));
+      if (!btn) throw new Error("button not found: " + labels);
+      await c.click(btn);
+      for (let i = 0; i < 100; i++) {
+        nodes = (await c.readNodes()).nodes;
+        if (text(nodes) !== before) return i;
+      }
+      throw new Error("click effect not observed");
+    `),
   );
 
-  await mcp.repl('await computer.stop("Calculator");');
+  const front = await witness.snapshot();
+  if (target.open) await repl(`await computer.stop(${APP});`);
+  load.after = os.loadavg().map(round2);
 
-  const report = {
+  const focusSteals = Object.values(metrics).reduce((s, m) => s + m.focusSteals, 0);
+  const cursorMoves = Object.values(metrics).reduce((s, m) => s + m.cursorMoves, 0);
+  const targetFrontmost = front ? front.pid === app.pid : null;
+  const passed =
+    selfTest.passed === true && liveProbe !== false && targetFrontmost === false && focusSteals === 0 && (!strictCursor || cursorMoves === 0);
+  const report = seal({
+    schema: 'computah.perf/v1',
     suite: 'primitives',
-    platform: process.platform,
-    arch: process.arch,
-    machine: {
-      chip: os.cpus()[0]?.model ?? 'unknown',
-      osRelease: os.release(),
-      osVersion: typeof os.version === 'function' ? os.version() : undefined,
-      loadAvg: os.loadavg().map((n) => Number(n.toFixed(2))),
-      gitSha: getGitSha(),
-    },
+    machine: machineInfo(),
+    git: gitInfo(),
+    target: target.label,
     iterations,
-    strictCursor,
+    injectMs,
     timestamp: new Date().toISOString(),
-    mcpInitMs: Number(initRes.ms.toFixed(2)),
-    invariants: {
+    load,
+    mcpInitMs: round2(initRes.ms),
+    witness: {
+      kind: witness.kind,
+      selfTest: selfTest.passed === true,
+      liveProbe,
+      frontmost: front,
+      targetFrontmost,
+      strictCursor,
       focusSteals,
       cursorMoves,
-      passed: focusSteals === 0 && (!strictCursor || cursorMoves === 0),
+      verdict: passed ? 'pass' : 'fail',
     },
-    metrics: Object.fromEntries(results.map((r) => [r.name, r])),
-  };
+    metrics,
+  });
 
   if (outPath) {
     mkdirSync(dirname(outPath), { recursive: true });
     writeFileSync(outPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
   }
-  process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
-  if (!report.invariants.passed) process.exitCode = 1;
+  const brief = Object.values(metrics).map((m) => `${m.name.padEnd(20)} p50 ${m.p50} ms  p95 ${m.p95} ms  n=${m.n}`);
+  process.stderr.write(`${brief.join('\n')}\nwitness ${report.witness.verdict} (${witness.kind})\n`);
+  if (!outPath) process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+  if (!passed) process.exitCode = 1;
 } finally {
   native.close();
-  mcp.close();
+  mcp?.close();
   witness.close();
 }

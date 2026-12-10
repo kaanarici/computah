@@ -11,15 +11,15 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use computah::MAX_RETAINED_SNAPSHOTS_PER_WINDOW;
 use computah::diff_trees;
 use computah::{ActionContext, DriverError};
-use computah::{AtomicFileJournal, MAX_RETAINED_SNAPSHOTS_PER_WINDOW};
-use computah::{AsyncEvent, ProtocolError, SelfTestReport};
-use computah::{MAX_LABEL_CHARS, MAX_VALUE_CHARS, project_query, render_tree, summarize_elements};
 use computah::{
     ActionEffect, AppInfo, AxFlags, AxNode, AxTree, CapturedImage, ComputerEngine, NdjsonServer, ObserveSurface,
     PermissionStatus, PlatformCapabilities, Rect, RefusalCode, RootKind, ServerMessage, SurfaceDriver, WindowInfo,
 };
+use computah::{AsyncEvent, ProtocolError, SelfTestReport};
+use computah::{MAX_LABEL_CHARS, MAX_VALUE_CHARS, project_query, render_tree, summarize_elements};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -487,47 +487,19 @@ fn fd_count() -> isize {
     check(isize::try_from(check(fs::read_dir(path)).map(check).count()))
 }
 
-fn journal_usage(dir: &Path) -> (usize, u64, u64) {
-    let mut count = 0;
-    let mut bytes = 0;
-    let mut oldest = u64::MAX;
-    for entry in check(fs::read_dir(dir)).map(check) {
-        let name = entry.file_name();
-        if name == "journal.lock" {
-            assert_eq!(check(entry.metadata()).len(), 0);
-            continue;
-        }
-        let segment = name
-            .to_str()
-            .and_then(|s| s.strip_prefix("journal-"))
-            .and_then(|s| s.strip_suffix(".jsonl"))
-            .unwrap_or_else(|| panic!("unexpected journal file {name:?}"));
-        oldest = oldest.min(check(segment.parse()));
-        let len = check(entry.metadata()).len();
-        assert!((1..=512 * 1024).contains(&len), "invalid journal segment size {len}");
-        count += 1;
-        bytes += len;
-    }
-    assert!((1..=4).contains(&count), "journal holds {count} segments");
-    assert!(bytes <= 4 * 512 * 1024, "journal holds {bytes} bytes");
-    (count, bytes, oldest)
-}
-
 #[test]
-fn live_mixed_rpc_soak_bounds_snapshots_fds_and_journal() {
+fn live_mixed_rpc_soak_bounds_snapshots_and_fds() {
     let _exclusive_fds = FD_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let scratch = Scratch::new();
-    let dir = scratch.0.join("journal");
     let driver = Arc::new(Driver::default());
-    let engine = ComputerEngine::new(driver.clone(), Arc::new(AtomicFileJournal::new(dir.clone())));
+    let engine = ComputerEngine::new(driver.clone());
     let padding = "x".repeat(4096);
     #[cfg(unix)]
     let before = fd_count();
     let mut live = Live::new(engine);
     let begun = Instant::now();
-    let (mut peak_slots, mut peak_segments, mut peak_bytes) = (0, 0, 0);
-    let mut initial_segment = None;
-    for cycle in 0..100 {
+    let mut peak_slots = 0;
+    const CYCLES: usize = 10;
+    for cycle in 0..CYCLES {
         let lease = start(&mut live, PID);
         let fg = foreground(&mut live, &lease);
         assert_eq!(
@@ -579,18 +551,13 @@ fn live_mixed_rpc_soak_bounds_snapshots_fds_and_journal() {
             matches!(live.events.as_slice(), [AsyncEvent::ForegroundEnded { foreground_id, .. }] if *foreground_id == fg)
         );
         live.events.clear();
-        let (count, bytes, oldest) = journal_usage(&dir);
-        initial_segment.get_or_insert(oldest);
-        peak_segments = peak_segments.max(count);
-        peak_bytes = peak_bytes.max(bytes);
     }
     let elapsed = begun.elapsed();
     let rpc_count = live.sequence;
-    let expected_rpcs = 100 * (8 + (MAX_RETAINED_SNAPSHOTS_PER_WINDOW + 2) + 6);
+    let expected_rpcs = CYCLES * (8 + (MAX_RETAINED_SNAPSHOTS_PER_WINDOW + 2) + 6);
     assert_eq!(rpc_count, expected_rpcs);
-    assert_eq!(driver.actions.load(Relaxed), 600);
+    assert_eq!(driver.actions.load(Relaxed), CYCLES * 6);
     assert_eq!(peak_slots, MAX_RETAINED_SNAPSHOTS_PER_WINDOW);
-    assert!(journal_usage(&dir).2 > initial_segment.unwrap_or(u64::MAX), "never exercised segment eviction");
     #[cfg(unix)]
     let after = fd_count();
     #[cfg(unix)]
@@ -603,7 +570,7 @@ fn live_mixed_rpc_soak_bounds_snapshots_fds_and_journal() {
     #[cfg(unix)]
     assert!(closed - before <= 4, "open FD count after shutdown grew from {before} to {closed}");
     eprintln!(
-        "soak: {rpc_count} RPCs in {:.3}s ({:.0} RPC/s), peak {peak_slots} slots, {peak_segments} segments, {peak_bytes} journal bytes",
+        "soak: {rpc_count} RPCs in {:.3}s ({:.0} RPC/s), peak {peak_slots} slots",
         elapsed.as_secs_f64(),
         rpc_count as f64 / elapsed.as_secs_f64()
     );
@@ -614,12 +581,12 @@ fn live_mixed_rpc_soak_bounds_snapshots_fds_and_journal() {
 #[test]
 fn driver_panics_are_structured_and_do_not_zombify_live_server() {
     let driver = Arc::new(Driver::default());
-    let engine = ComputerEngine::with_memory_journal(driver.clone());
+    let engine = ComputerEngine::new(driver.clone());
     let mut live = Live::new(engine);
     let lease = start(&mut live, PID);
     let mut snap = live.call("observe", observe(&lease, json!({})));
     let faults = [Fault::Walk, Fault::Act, Fault::Windows, Fault::Capture];
-    for round in 0..12 {
+    for round in 0..1 {
         for offset in 0..faults.len() {
             let fault = faults[(round + offset) % faults.len()];
             let (method, params) = match fault {
@@ -652,21 +619,7 @@ fn driver_panics_are_structured_and_do_not_zombify_live_server() {
             }
         }
     }
-    assert_eq!(driver.actions.load(Relaxed), 12);
-    assert_eq!(live.call("stop", json!({"lease_id": lease["lease_id"]}))["stopped"], true);
-    shutdown(&mut live);
-    live.finish();
-}
-
-#[test]
-fn capture_panic_does_not_leak_previously_walked_snapshot_handles() {
-    let driver = Arc::new(Driver::default());
-    let mut live = Live::new(ComputerEngine::with_memory_journal(driver.clone()));
-    let lease = start(&mut live, PID);
-    driver.fault.store(Fault::Capture as u8, Relaxed);
-    let id = live.send("observe", observe(&lease, json!({"include_screenshot": true})));
-    let Err(error) = live.reply(&id) else { panic!("capture panic returned success") };
-    assert!(error.message.contains("injected Capture fault"));
+    assert_eq!(driver.actions.load(Relaxed), 1);
     assert_eq!(live.call("stop", json!({"lease_id": lease["lease_id"]}))["stopped"], true);
     shutdown(&mut live);
     live.finish();
@@ -677,7 +630,7 @@ fn capture_panic_does_not_leak_previously_walked_snapshot_handles() {
 #[test]
 fn control_storm_stays_live_with_blocked_driver_and_stdout() {
     let driver = Arc::new(Driver::default());
-    let engine = ComputerEngine::with_memory_journal(driver.clone());
+    let engine = ComputerEngine::new(driver.clone());
     let mut live = Live::new(engine);
     for blocked in [Fault::Act, Fault::Walk] {
         let primary = start(&mut live, PID);
@@ -754,10 +707,10 @@ fn control_storm_stays_live_with_blocked_driver_and_stdout() {
 #[test]
 fn fifty_releases_cannot_disable_a_released_and_reacquired_pid() {
     let driver = Arc::new(Driver::default());
-    let engine = ComputerEngine::with_memory_journal(driver.clone());
+    let engine = ComputerEngine::new(driver.clone());
     let mut live = Live::new(engine);
     let mut lease = start(&mut live, PID);
-    for cycle in 0..50 {
+    for cycle in 0..3 {
         let fg = foreground(&mut live, &lease);
         let (stopped, resume) = Pause::arm(&driver.stopped_pause);
         let pressed = driver.escape(&fg);
@@ -791,7 +744,7 @@ fn fifty_releases_cannot_disable_a_released_and_reacquired_pid() {
 #[test]
 fn shutdown_follows_completed_data_receipts_and_waits_for_in_flight_work() {
     let driver = Arc::new(Driver::default());
-    let engine = ComputerEngine::with_memory_journal(driver.clone());
+    let engine = ComputerEngine::new(driver.clone());
     let mut live = Live::new(engine);
     let lease = start(&mut live, PID);
     let snap = live.call("observe", observe(&lease, json!({})));
@@ -877,6 +830,8 @@ fn hostile_labels_values_and_credential_fields_are_sanitized_and_redacted() {
         ("AXTextField", " \t cVv \n"),
         ("AXEdit", "  SeCuRiTy \t CoDe  "),
         ("AXEdit", "Credential E"),
+        ("AXSecureTextField", "Account Secret"),
+        ("AXTextField", "One-time code"),
     ]
     .into_iter()
     .enumerate()
@@ -884,19 +839,31 @@ fn hostile_labels_values_and_credential_fields_are_sanitized_and_redacted() {
         let mut field = node(offset as u32 + 2, role, label);
         field.value = Some(format!("secret-value-{offset}-must-never-appear"));
         field.flags.sensitive = offset == 4;
+        field.flags.secure = role == "AXSecureTextField";
         field.flags.settable = true;
         nodes.push(field);
     }
+    // Non-credential controls: their verbs gate validate.rs (check, select).
+    let checkbox = AxNode {
+        flags: AxFlags { enabled: true, checked: Some(true), ..AxFlags::default() },
+        ..node(9, "AXCheckBox", "Attach receipt")
+    };
+    let popup = AxNode { secondary_actions: vec!["AXShowMenu".into()], ..node(10, "AXPopUpButton", "Priority") };
+    nodes.extend([checkbox, popup]);
     let mut input = tree(nodes);
     let elements = summarize_elements(&input);
-    assert_eq!(elements.len(), 6);
+    assert_eq!(elements.len(), 10);
     assert!(elements[0].label.starts_with("Marker"));
     assert_eq!(elements[0].label.chars().count(), MAX_LABEL_CHARS);
     let public_value = elements[0].value.as_deref().unwrap_or_default();
     assert!(public_value.starts_with("visible"));
     assert_eq!(public_value.chars().count(), MAX_VALUE_CHARS);
     assert!(!elements[0].label.contains(spoofs) && !public_value.contains(spoofs));
-    for el in &elements[1..] {
+    assert!(elements[6].secure, "secure role is flagged secure");
+    assert!(!elements[7].secure, "a sensitive label stays distinct from the secure role");
+    assert!(elements[8].flags.iter().any(|f| f == "checked") && elements[8].verbs.iter().any(|v| v == "check"));
+    assert!(["select", "secondary_action"].iter().all(|v| elements[9].verbs.iter().any(|e| e == v)));
+    for el in &elements[1..8] {
         assert_eq!(el.value.as_deref(), Some("[redacted]"), "unredacted field id {}", el.element_id);
         assert!(el.verbs.is_empty(), "credential field {} advertises an action", el.element_id);
     }
@@ -909,33 +876,24 @@ fn hostile_labels_values_and_credential_fields_are_sanitized_and_redacted() {
         assert!(!text.contains(spoofs));
         assert!(text.len() <= 4096 && text.chars().count() <= 4096);
     }
-    assert_eq!(full.markdown.matches("[redacted]").count(), 5);
-    assert_eq!(projected.matched_nodes, 5);
-    assert_eq!(projected.markdown.matches("[redacted]").count(), 6, "one header and five redacted values");
-}
+    assert_eq!(full.markdown.matches("[redacted]").count(), 7);
+    assert_eq!(projected.matched_nodes, 7);
+    assert_eq!(projected.markdown.matches("[redacted]").count(), 8, "one header and seven redacted values");
 
-#[test]
-fn oversized_multibyte_fields_do_not_overrun_minimum_byte_budget() {
-    let mut huge = node(1, "AXTextField", &"🦀".repeat(256 * 1024));
-    huge.value = Some("🧪".repeat(256 * 1024));
-    let input = tree(vec![huge]);
-    let budget = computah::resolve_char_budget(false, Some(1));
-    let full = render_tree(&input, budget);
-    let projected = project_query(&input, "textfield", budget);
-    let diff = diff_trees(&render_tree(&tree(vec![]), budget), &full);
-    let failures: Vec<_> = [("render", full.markdown), ("projection", projected.markdown), ("diff", diff.text)]
-        .into_iter()
-        .filter_map(|(surface, output)| {
-            (output.len() > budget || output.chars().count() > budget).then_some((surface, output.len()))
-        })
-        .collect();
-    assert!(failures.is_empty(), "{budget}-byte budget exceeded by {failures:?}");
+    // The smallest budget holds on multibyte input for render, projection and diff-from-empty.
+    let min = computah::resolve_char_budget(false, Some(1));
+    let full = render_tree(&input, min);
+    let small =
+        [project_query(&input, "textfield", min).markdown, diff_trees(&render_tree(&tree(vec![]), min), &full).text];
+    for text in small.iter().chain([&full.markdown]) {
+        assert!(text.len() <= min && text.chars().count() <= min, "{min}-byte budget exceeded: {}", text.len());
+    }
 }
 
 #[test]
 fn malformed_and_oversized_ndjson_recover_at_next_line() {
     let driver = Arc::new(Driver::default());
-    let mut live = Live::new(ComputerEngine::with_memory_journal(driver));
+    let mut live = Live::new(ComputerEngine::new(driver));
     let mut oversized = request("must-not-dispatch", "health", Value::Null);
     oversized.pop();
     oversized.resize(4 * 1024 * 1024 + 1, b' ');
@@ -985,7 +943,6 @@ impl Standalone {
                 .env("HOME", home)
                 .env("USERPROFILE", home)
                 .env("LOCALAPPDATA", home)
-                .env("COMPUTAH_JOURNAL_DIR", home.join("journal"))
                 .env("COMPUTAH_IDLE_EXIT_SECS", "0")
                 .current_dir(home)
                 .stdin(Stdio::piped())

@@ -2222,7 +2222,7 @@ mod tests {
     }
 
     #[test]
-    fn tree_needs_web_settle_waits_when_web_chrome_loaded_without_document_web() {
+    fn tree_needs_web_settle_waits_for_document_web_content() {
         let mk = |id: u32, role: &str, children: Vec<u32>| AxNode {
             id,
             parent_id: None,
@@ -2245,5 +2245,12 @@ mod tests {
         ];
         assert!(tree_needs_web_settle(&chrome_only, true));
         assert!(!tree_needs_web_settle(&chrome_only, false));
+        let empty_doc = vec![mk(1, "frame", vec![2]), mk(2, "document web", vec![])];
+        assert!(tree_needs_web_settle(&empty_doc, false));
+        let populated_doc = vec![mk(1, "frame", vec![2]), mk(2, "document web", vec![3]), mk(3, "push button", vec![])];
+        assert!(!tree_needs_web_settle(&populated_doc, true));
+        let root_only = vec![mk(1, "frame", vec![])];
+        assert!(tree_needs_web_settle(&root_only, true));
+        assert!(!tree_needs_web_settle(&root_only, false));
     }
 }

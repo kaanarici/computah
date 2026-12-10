@@ -13,6 +13,62 @@ use computah::{
     Rect, RefusalCode, RootKind, StartRequest, SurfaceDriver, WindowInfo,
 };
 
+/// Inside an `impl SurfaceDriver`, forward the named required methods unchanged to `self.$inner`,
+/// so a test driver spells out only the methods it changes. `supported_os` is always `true`.
+#[macro_export]
+macro_rules! delegate {
+    ($i:tt: $($m:ident),+ $(,)?) => {
+        fn supported_os(&self) -> bool {
+            true
+        }
+        $( $crate::delegate!(@ $i $m); )+
+    };
+    (@ $i:tt platform_name) => { fn platform_name(&self) -> &'static str { self.$i.platform_name() } };
+    (@ $i:tt minimum_os) => { fn minimum_os(&self) -> &'static str { self.$i.minimum_os() } };
+    (@ $i:tt capabilities) => { fn capabilities(&self) -> computah::PlatformCapabilities { self.$i.capabilities() } };
+    (@ $i:tt permissions) => { fn permissions(&self) -> computah::PermissionStatus { self.$i.permissions() } };
+    (@ $i:tt list_apps) => {
+        fn list_apps(&self) -> Result<Vec<computah::AppInfo>, computah::DriverError> { self.$i.list_apps() }
+    };
+    (@ $i:tt list_windows) => {
+        fn list_windows(&self, p: Option<u32>) -> Result<Vec<computah::WindowInfo>, computah::DriverError> {
+            self.$i.list_windows(p)
+        }
+    };
+    (@ $i:tt window_bounds) => {
+        fn window_bounds(&self, p: u32, w: u64) -> Result<Option<computah::Rect>, computah::DriverError> {
+            self.$i.window_bounds(p, w)
+        }
+    };
+    (@ $i:tt verify_app_identity) => {
+        fn verify_app_identity(&self, a: &computah::AppInfo) -> Result<(), computah::RefusalCode> {
+            self.$i.verify_app_identity(a)
+        }
+    };
+    (@ $i:tt human_interacted_since) => {
+        fn human_interacted_since(&self, p: u32, w: u64, s: u64) -> bool { self.$i.human_interacted_since(p, w, s) }
+    };
+    (@ $i:tt observe_tree) => {
+        fn observe_tree(
+            &self, p: u32, w: Option<u64>, wh: bool, m: usize, slot: &str,
+        ) -> Result<computah::AxTree, computah::DriverError> {
+            self.$i.observe_tree(p, w, wh, m, slot)
+        }
+    };
+    (@ $i:tt capture_window) => {
+        fn capture_window(&self, p: u32, w: u64, s: u32) -> Result<computah::CapturedImage, computah::DriverError> {
+            self.$i.capture_window(p, w, s)
+        }
+    };
+    (@ $i:tt perform_action) => {
+        fn perform_action(&self, ctx: &computah::ActionContext<'_>) -> computah::ActionEffect { self.$i.perform_action(ctx) }
+    };
+    (@ $i:tt enter_foreground) => {
+        fn enter_foreground(&self, f: &str, r: &str) -> Result<(), computah::DriverError> { self.$i.enter_foreground(f, r) }
+    };
+    (@ $i:tt leave_foreground) => { fn leave_foreground(&self, f: &str) { self.$i.leave_foreground(f) } };
+}
+
 pub type Point = Option<(f64, f64)>;
 pub type EscapeHook = Arc<dyn Fn(String) + Send + Sync>;
 pub type SharingHook = Arc<dyn Fn(String, String) + Send + Sync>;
@@ -50,6 +106,17 @@ pub struct HarnessDriver {
     pub sharing_cb: Mutex<Option<SharingHook>>,
     /// Lease whose sharing the OS "stops" while a screenshot is being captured.
     pub stop_sharing_during_capture: Mutex<Option<String>>,
+    /// Race hooks: inside `perform_action`, stop sharing for this lease / fire Escape for this foreground_id;
+    /// inside `enter_foreground`, stop sharing for this lease.
+    pub revoke_during_action: Mutex<Option<String>>,
+    pub escape_during_action: Mutex<Option<String>>,
+    pub revoke_during_enter: Mutex<Option<String>>,
+    /// Whether the fence was revoked when the last `perform_action` returned.
+    pub fence_seen_revoked: AtomicBool,
+    /// `foreground_id`s passed to `enter_foreground` / `leave_foreground`, and leases passed to `on_lease_stopped`.
+    pub entered_ids: Mutex<Vec<String>>,
+    pub left_ids: Mutex<Vec<String>>,
+    pub stopped_leases: Mutex<Vec<String>>,
 }
 
 impl HarnessDriver {
@@ -181,11 +248,30 @@ impl HarnessDriver {
             escape_cb: Mutex::new(None),
             sharing_cb: Mutex::new(None),
             stop_sharing_during_capture: Mutex::new(None),
+            revoke_during_action: Mutex::new(None),
+            escape_during_action: Mutex::new(None),
+            revoke_during_enter: Mutex::new(None),
+            fence_seen_revoked: AtomicBool::new(false),
+            entered_ids: Mutex::new(Vec::new()),
+            left_ids: Mutex::new(Vec::new()),
+            stopped_leases: Mutex::new(Vec::new()),
         })
     }
 
     pub fn dispatched(&self) -> usize {
         self.dispatched_actions.load(Ordering::SeqCst)
+    }
+
+    /// Deliver the OS "sharing stopped" callback for `lease_id`.
+    pub fn fire_sharing_stopped(&self, lease_id: String) {
+        let cb = self.sharing_cb.lock().ok().and_then(|g| g.clone());
+        if let Some(cb) = cb {
+            cb(lease_id, "sharing_stopped".to_string());
+        }
+    }
+
+    pub fn list(m: &Mutex<Vec<String>>) -> Vec<String> {
+        m.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
     /// Deliver Escape as the native lock for `foreground_id` would.
@@ -311,6 +397,14 @@ impl SurfaceDriver for HarnessDriver {
         })
     }
     fn perform_action(&self, ctx: &ActionContext<'_>) -> ActionEffect {
+        assert!(!ctx.fence.is_revoked(), "fence must be live when dispatch starts");
+        if let Some(lease_id) = self.revoke_during_action.lock().ok().and_then(|mut g| g.take()) {
+            self.fire_sharing_stopped(lease_id);
+        }
+        if let Some(fg_id) = self.escape_during_action.lock().ok().and_then(|mut g| g.take()) {
+            self.fire_escape(&fg_id);
+        }
+        self.fence_seen_revoked.store(ctx.fence.is_revoked(), Ordering::SeqCst);
         self.dispatched_actions.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut points) = self.dispatched_points.lock() {
             points.push((ctx.resolved_point, ctx.secondary_point));
@@ -328,6 +422,12 @@ impl SurfaceDriver for HarnessDriver {
         }
     }
     fn enter_foreground(&self, foreground_id: &str, _reason: &str) -> Result<(), DriverError> {
+        if let Ok(mut g) = self.entered_ids.lock() {
+            g.push(foreground_id.to_string());
+        }
+        if let Some(lease_id) = self.revoke_during_enter.lock().ok().and_then(|mut g| g.take()) {
+            self.fire_sharing_stopped(lease_id);
+        }
         thread::sleep(Duration::from_millis(self.enter_delay_ms.load(Ordering::SeqCst)));
         self.foreground_entries.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut last) = self.last_foreground.lock() {
@@ -340,8 +440,16 @@ impl SurfaceDriver for HarnessDriver {
             g.push((pid, window_id));
         }
     }
-    fn leave_foreground(&self, _lease_id: &str) {
+    fn leave_foreground(&self, foreground_id: &str) {
         self.foreground_exits.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut g) = self.left_ids.lock() {
+            g.push(foreground_id.to_string());
+        }
+    }
+    fn on_lease_stopped(&self, lease_id: &str) {
+        if let Ok(mut g) = self.stopped_leases.lock() {
+            g.push(lease_id.to_string());
+        }
     }
     fn inherit_snapshot_handles(&self, from_slot: &str, to_slot: &str) {
         if let Ok(mut g) = self.inherited_snapshots.lock() {

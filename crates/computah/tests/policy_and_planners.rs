@@ -2,14 +2,13 @@
 
 use computah::platform::planner::{
     LinuxCaptureMethod, LinuxDispatchPlan, LinuxDisplayBackend, LinuxEnvSnapshot, LinuxSurfaceIdentity,
-    VirtualCompositor, WINDOWS_UIA_CACHE_SPEC, WgcCaptureDecision, WindowsDispatchPlan, WindowsTargetMeta,
-    classify_linux_backend, compute_downscale_dimensions, compute_scale_factors, plan_linux_action, plan_linux_capture,
-    plan_windows_action, plan_windows_capture,
+    VirtualCompositor, WgcCaptureDecision, WindowsDispatchPlan, WindowsTargetMeta, classify_linux_backend,
+    compute_downscale_dimensions, compute_scale_factors, is_windows_background_postable_key, plan_linux_action,
+    plan_linux_capture, plan_windows_action, plan_windows_capture,
 };
 use computah::policy::{
     PlatformOs, blocked_app_reason, is_clipboard_key_chord_for_platform, is_password_node, is_sensitive_field_label,
-    normalize_key_chord, plain_label, refused_key_chord, refused_key_chord_for_platform,
-    refused_key_chord_in_mode_for_platform,
+    normalize_key_chord, refused_key_chord_for_platform, refused_key_chord_in_mode_for_platform,
 };
 use computah::{ActionKind, ActionTarget, DeliveryMode, ElementTarget, MouseButton, Rect, RefusalCode};
 
@@ -39,7 +38,7 @@ fn policy_blocks_sensitive_apps_chords_and_strips_bidi_spoofing() {
 
     assert_eq!(normalize_key_chord("Super_L + Shift_L + a").ok().as_deref(), Some("shift+cmd+a"));
     assert!(refused_key_chord_for_platform("Control+Super_L+q", PlatformOs::MacOs).is_some());
-    assert!(refused_key_chord("Ctrl+Alt+Delete").is_some());
+    assert!(refused_key_chord_for_platform("Ctrl+Alt+Delete", PlatformOs::current()).is_some());
     assert!(refused_key_chord_for_platform("Super_L+q", PlatformOs::MacOs).is_none());
     assert!(refused_key_chord_for_platform("Alt+F4", PlatformOs::Windows).is_none());
     assert!(refused_key_chord_for_platform("Super_L+k", PlatformOs::MacOs).is_none());
@@ -54,6 +53,12 @@ fn policy_blocks_sensitive_apps_chords_and_strips_bidi_spoofing() {
     assert!(refused_key_chord_for_platform("win+d", PlatformOs::Windows).is_some());
     assert!(refused_key_chord_for_platform("win+x", PlatformOs::Windows).is_some());
     assert!(!is_clipboard_key_chord_for_platform("win+x", false));
+    assert!(is_clipboard_key_chord_for_platform("cmd+v", true));
+    assert!(!is_clipboard_key_chord_for_platform("ctrl+c", true));
+    for chord in ["ctrl+c", "ctrl+v", "shift+ctrl+v", "ctrl+x"] {
+        assert!(is_clipboard_key_chord_for_platform(chord, false), "{chord}");
+    }
+    assert!(!is_clipboard_key_chord_for_platform("ctrl+a", false));
     assert!(refused_key_chord_for_platform("super+l", PlatformOs::Linux).is_some());
     assert!(refused_key_chord_for_platform("alt+tab", PlatformOs::Linux).is_some());
     assert!(refused_key_chord_for_platform("ctrl+alt+backspace", PlatformOs::Linux).is_some());
@@ -65,10 +70,6 @@ fn policy_blocks_sensitive_apps_chords_and_strips_bidi_spoofing() {
     assert!(refused_key_chord_in_mode_for_platform("Ctrl+V", DeliveryMode::Foreground, PlatformOs::Windows).is_none());
     assert!(refused_key_chord_in_mode_for_platform("Ctrl+C", DeliveryMode::Background, PlatformOs::MacOs).is_none());
     assert!(refused_key_chord_in_mode_for_platform("Ctrl+C", DeliveryMode::Background, PlatformOs::Linux).is_some());
-
-    // BiDi RLO/LRO spoofing chars stripped cleanly.
-    let spoofed = "Save \u{202E}txt.exe\u{202C}\u{200B}  Draft";
-    assert_eq!(plain_label(spoofed, 80), "Save txt.exe Draft");
 
     assert!(is_password_node("AXSecureTextField", false));
     assert!(is_password_node("AXTextField", true));
@@ -83,13 +84,26 @@ fn policy_blocks_sensitive_apps_chords_and_strips_bidi_spoofing() {
     assert!(is_sensitive_field_label("P\u{0430}ssword"));
     assert!(!is_sensitive_field_label("Search query"));
     assert!(!is_sensitive_field_label("Submit"));
+    // "pin" is sensitive only as a PIN-code field, never as a pin/unpin control.
+    for benign in ["Pin", "Map Pin", "Pin to top", "Pin message", "Unpin tab", "Drop pin"] {
+        assert!(!is_sensitive_field_label(benign), "{benign:?} must not be sensitive");
+    }
+    for pin in [
+        "PIN code",
+        "Enter PIN",
+        "Card PIN",
+        "Security PIN",
+        "4-digit PIN",
+        "ATM PIN",
+        "Verification PIN",
+        "PIN number",
+    ] {
+        assert!(is_sensitive_field_label(pin), "{pin:?} must stay sensitive");
+    }
 }
 
 #[test]
 fn windows_planner_uses_uia_cache_background_invoke_and_never_steals_focus() {
-    assert!(WINDOWS_UIA_CACHE_SPEC.property_ids.len() >= 14);
-    assert!(WINDOWS_UIA_CACHE_SPEC.pattern_ids.len() >= 6);
-
     let bounds = Rect { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 };
     let click = ActionKind::Click {
         target: ActionTarget::Element(ElementTarget { element_id: 11, element_token: "el-11".to_string() }),
@@ -144,6 +158,53 @@ fn windows_planner_uses_uia_cache_background_invoke_and_never_steals_focus() {
         plan_windows_action(&pw, DeliveryMode::Foreground, &click, None),
         WindowsDispatchPlan::Refuse { code: RefusalCode::PasswordField, .. }
     ));
+
+    // Background keys: plain navigation keys PostMessage; modifiers, UWP and password fields stay refused.
+    let plain = WindowsTargetMeta {
+        is_occluded: false,
+        is_uwp_or_winui3: false,
+        element_id: None,
+        supports_invoke: false,
+        ..unsupported.clone()
+    };
+    let enter = ActionKind::PressKey { chord: "Enter".to_string(), target: None };
+    assert_eq!(
+        plan_windows_action(&plain, DeliveryMode::Background, &enter, None),
+        WindowsDispatchPlan::BackgroundWin32PostKey { hwnd: 0x10042, chord: "Enter".to_string() }
+    );
+    assert!(is_windows_background_postable_key("Return") && is_windows_background_postable_key("PageDown"));
+    assert!(!is_windows_background_postable_key("ctrl+c") && !is_windows_background_postable_key("shift+enter"));
+    let ctrl_s = ActionKind::PressKey { chord: "ctrl+s".to_string(), target: None };
+    for (meta, kind, code) in [
+        (plain.clone(), &ctrl_s, RefusalCode::BackgroundUnavailable),
+        (WindowsTargetMeta { is_uwp_or_winui3: true, ..plain.clone() }, &enter, RefusalCode::BackgroundUnavailable),
+        (WindowsTargetMeta { is_password: true, ..plain.clone() }, &enter, RefusalCode::PasswordField),
+    ] {
+        assert!(matches!(
+            plan_windows_action(&meta, DeliveryMode::Background, kind, None),
+            WindowsDispatchPlan::Refuse { code: c, .. } if c == code
+        ));
+    }
+
+    // A plain left double-click on a non-UWP window posts client-relative messages.
+    let dbl_click = ActionKind::Click {
+        target: ActionTarget::Point { x: 200.0, y: 250.0 },
+        button: MouseButton::Left,
+        click_count: 2,
+        modifiers: Vec::new(),
+    };
+    let offset = WindowsTargetMeta { window_bounds: Rect { x: 100.0, y: 100.0, width: 800.0, height: 600.0 }, ..plain };
+    assert_eq!(
+        plan_windows_action(&offset, DeliveryMode::Background, &dbl_click, Some((200.0, 250.0))),
+        WindowsDispatchPlan::BackgroundWin32PostMessage {
+            hwnd: 0x10042,
+            client_x: 100,
+            client_y: 150,
+            button: MouseButton::Left,
+            click_count: 2,
+            modifiers: Vec::new(),
+        }
+    );
 
     // WGC capture detects WindowMoved and scales cleanly.
     let shifted = Rect { x: 20.0, ..bounds };
@@ -310,7 +371,21 @@ fn punctuation_key_chords_normalize_and_are_permitted() {
     assert_eq!(normalize_key_chord("cmd+]").as_deref(), Ok("cmd+]"));
     assert_eq!(normalize_key_chord("cmd+/").as_deref(), Ok("cmd+/"));
     assert_eq!(normalize_key_chord("ctrl+grave").as_deref(), Ok("ctrl+`"));
-    assert!(refused_key_chord("cmd+,").is_none());
+    assert!(refused_key_chord_for_platform("cmd+,", PlatformOs::current()).is_none());
+    // W3C key names and shifted punctuation.
+    for (raw, want) in [
+        ("ArrowDown", "down"),
+        ("shift+ArrowRight", "shift+right"),
+        ("*", "shift+8"),
+        ("asterisk", "shift+8"),
+        ("+", "shift+="),
+        ("cmd++", "shift+cmd+="),
+        ("?", "shift+/"),
+        (" ", "space"),
+        ("Enter", "return"),
+    ] {
+        assert_eq!(normalize_key_chord(raw).as_deref(), Ok(want), "{raw:?}");
+    }
 }
 
 #[test]

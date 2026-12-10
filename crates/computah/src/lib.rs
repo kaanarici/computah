@@ -20,10 +20,7 @@ pub(crate) mod tree;
 pub use diff::{DIFF_CONTEXT_CHARS, NO_CHANGES_NOTICE, diff_trees, format_changed_line, format_id_ranges};
 pub use driver::{ActionContext, DriverError, RevocationFence, SurfaceDriver};
 pub use engine::ComputerEngine;
-pub use lease::{
-    AtomicFileJournal, LeaseManager, LeaseRecord, MAX_RETAINED_SNAPSHOTS_PER_WINDOW, MemoryJournal,
-    NonReplayableJournal, NonReplayableMarker, SnapshotRecord,
-};
+pub use lease::{LeaseManager, LeaseRecord, MAX_RETAINED_SNAPSHOTS_PER_WINDOW, SnapshotRecord};
 pub use platform::{StartupEnv, create_native_driver};
 pub use protocol::{
     ActRequest, ActionKind, ActionTarget, AppInfo, AsyncEvent, CapturedImage, CommandEnvelope, CreateDisplayRequest,

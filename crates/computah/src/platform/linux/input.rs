@@ -27,6 +27,8 @@ const XK_ESCAPE: u64 = 0xff1b;
 const CLICK_GAP: Duration = Duration::from_millis(40);
 const KEY_GAP: Duration = Duration::from_millis(3);
 const REMAP_SETTLE: Duration = Duration::from_millis(15);
+/// Longer than GTK's 500 ms tooltip hover delay.
+const TOOLTIP_SETTLE: Duration = Duration::from_millis(700);
 const STATE_POLL: Duration = Duration::from_millis(40);
 const STATE_DEADLINE: Duration = Duration::from_millis(1200);
 const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_millis(300);
@@ -2413,6 +2415,60 @@ fn post(t: &XTarget<'_>, send: impl FnOnce() -> bool) -> Result<(), ActionEffect
     }
 }
 
+/// Move the pointer to `point`. A same-PID tooltip already showing stays where the pointer was when
+/// it appeared (GTK/Qt keep it while the pointer stays on that widget), so step onto the window's
+/// own frame first to dismiss it, then re-enter at `point` and let the toolkit show the fresh one.
+fn hover(t: &XTarget<'_>, point: Option<(f64, f64)>) -> Result<ActionEffect, ActionEffect> {
+    let (x, y) = checked_point(t, point)?;
+    let exit = (!t.conn.same_pid_tooltips(t.pid).is_empty()).then(|| frame_exit_point(t)).flatten();
+    if let Some((ex, ey)) = exit {
+        post(t, || t.conn.fake_motion(ex, ey))?;
+        wait_for(t.conn, || t.conn.same_pid_tooltips(t.pid).is_empty());
+    }
+    post(t, || t.conn.fake_motion(x, y))?;
+    t.conn.sync();
+    if exit.is_none() {
+        return Ok(ActionEffect::unverifiable(format!("XTest pointer moved to ({x}, {y})")));
+    }
+    wait_for(t.conn, || !t.conn.same_pid_tooltips(t.pid).is_empty());
+    Ok(ActionEffect::unverifiable(format!("XTest pointer re-entered at ({x}, {y}) to refresh a stale tooltip")))
+}
+
+/// Uncovered point on the WM frame just outside the client, when the pointer is inside the client.
+fn frame_exit_point(t: &XTarget<'_>) -> Option<(i32, i32)> {
+    let client = t.conn.geometry(t.xid)?.bounds;
+    let (px, py) = t.conn.pointer_position()?;
+    client.contained_point((f64::from(px), f64::from(py)))?;
+    let top = t.conn.top_level(t.xid).filter(|top| *top != t.xid)?;
+    let f = t.conn.geometry(top)?.bounds;
+    let (c, cx, cy) = (client, client.x + client.width / 2.0, client.y + client.height / 2.0);
+    let (c_right, c_bottom, f_right, f_bottom) = (c.x + c.width, c.y + c.height, f.x + f.width, f.y + f.height);
+    [
+        (cx, (f.y + c.y) / 2.0, c.y - f.y),
+        (cx, (c_bottom + f_bottom) / 2.0, f_bottom - c_bottom),
+        ((f.x + c.x) / 2.0, cy, c.x - f.x),
+        ((c_right + f_right) / 2.0, cy, f_right - c_right),
+    ]
+    .into_iter()
+    .filter(|(.., margin)| *margin >= 1.0)
+    .map(|(x, y, _)| (x.floor() as i32, y.floor() as i32))
+    .find(|&(x, y)| {
+        let probe = Rect { x: f64::from(x), y: f64::from(y), width: 1.0, height: 1.0 };
+        t.conn.occluders(t.xid, probe).is_some_and(|o| o.is_empty())
+    })
+}
+
+fn wait_for(conn: &XConn, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + TOOLTIP_SETTLE;
+    loop {
+        conn.sync();
+        if done() || Instant::now() >= deadline {
+            return;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+}
+
 /// Resolve a target point to root pixels, requiring it inside the live window and unobstructed.
 fn checked_point(t: &XTarget<'_>, point: Option<(f64, f64)>) -> Result<(i32, i32), ActionEffect> {
     let (x, y) = point.ok_or_else(|| refused(RefusalCode::InvalidCoordinate, "action requires an in-window point"))?;
@@ -2539,11 +2595,7 @@ pub(super) fn dispatch_xtest(
     }
     let result = match kind {
         ActionKind::Click { button, click_count, modifiers, .. } => click(t, point, *button, *click_count, modifiers),
-        ActionKind::Hover { .. } => checked_point(t, point).and_then(|(x, y)| {
-            post(t, || t.conn.fake_motion(x, y))?;
-            t.conn.sync();
-            Ok(ActionEffect::unverifiable(format!("XTest pointer moved to ({x}, {y})")))
-        }),
+        ActionKind::Hover { .. } => hover(t, point),
         ActionKind::Drag { .. } => drag(t, point, secondary),
         ActionKind::Scroll { direction, amount, .. } => scroll(t, point, *direction, *amount),
         ActionKind::TypeText { text, newline_mode, .. } => (|| {
@@ -3363,7 +3415,7 @@ pub(super) fn paste_x11(
 #[cfg(test)]
 mod tests {
     use super::{
-        background_insert_offset, default_click_action_priority, format_select_option_missing_value, format_select_option_not_found,
+        background_insert_offset, default_click_action_priority,
         is_background_popup_trigger_role, is_context_menu_action, is_web_document_role,
         scroll_action_names_for_direction, scroll_action_repeat_count, splice_at_offset,
     };
@@ -3391,27 +3443,6 @@ mod tests {
         assert_eq!(splice_at_offset("a😀b", 3, true, "-").as_deref(), Some("a😀-b"));
         assert_eq!(splice_at_offset("a😀b", 2, true, "-"), None);
         assert_eq!(splice_at_offset("ab", 3, false, "-"), None);
-    }
-
-    #[test]
-    fn select_option_error_messages_list_available_options_with_macos_parity() {
-        assert_eq!(
-            format_select_option_missing_value(7, &[]),
-            "select_option requires a non-empty option value"
-        );
-        let opts = vec!["Alpha".to_string(), "Beta".to_string(), "Gamma".to_string()];
-        assert_eq!(
-            format_select_option_missing_value(7, &opts),
-            "select_option requires an option value; available on element [7]: Alpha, Beta, Gamma"
-        );
-        assert_eq!(
-            format_select_option_not_found("Delta", 7, &opts),
-            "option \"Delta\" not found under AT-SPI2 element [7]; available: Alpha, Beta, Gamma"
-        );
-        assert_eq!(
-            format_select_option_not_found("Delta", 7, &[]),
-            "option \"Delta\" not found under AT-SPI2 element [7]"
-        );
     }
 
     #[test]

@@ -289,24 +289,3 @@ pub(super) extern "C" fn sc_error_only_cb(block: *const ObjCBlock<CompletionStat
         state.complete(retained);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{objc_class, objc_sel};
-
-    #[test]
-    fn objc_class_and_selector_lookups_are_cached() -> Result<(), &'static str> {
-        // SAFETY: `NSObject` and `init` exist in the Objective-C runtime on every macOS process.
-        unsafe {
-            let cls1 = objc_class("NSObject").ok_or("NSObject class missing")?;
-            let cls2 = objc_class("NSObject").ok_or("NSObject class missing on second lookup")?;
-            assert_eq!(cls1, cls2);
-            assert!(objc_class("ComputahNonexistentClassForCacheTest").is_none());
-
-            let sel1 = objc_sel("init").ok_or("init selector missing")?;
-            let sel2 = objc_sel("init").ok_or("init selector missing on second lookup")?;
-            assert_eq!(sel1, sel2);
-        }
-        Ok(())
-    }
-}

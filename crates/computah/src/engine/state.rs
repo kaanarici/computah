@@ -6,7 +6,7 @@ use std::thread;
 use std::time::Instant;
 
 use crate::driver::SurfaceDriver;
-use crate::lease::{LeaseManager, NonReplayableJournal};
+use crate::lease::LeaseManager;
 use crate::protocol::AsyncEvent;
 
 pub(super) type EventSink = Arc<dyn Fn(AsyncEvent) + Send + Sync>;
@@ -16,7 +16,6 @@ pub(super) type Watchdog = (String, WatchdogCancel);
 
 pub(super) struct EngineInner {
     pub(super) driver: Arc<dyn SurfaceDriver>,
-    pub(super) journal: Arc<dyn NonReplayableJournal>,
     pub(super) leases: Mutex<LeaseManager>,
     /// Serializes per-PID native lifecycle callbacks (`on_lease_started` / `on_app_unleased`) strictly
     /// outside `leases` so a stale unlease callback can never wipe a newly leased PID.
