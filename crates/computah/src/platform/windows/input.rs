@@ -19,7 +19,7 @@ use crate::protocol::{ActionKind, DeliveryMode, MouseButton, NewlineMode, Rect, 
 use crate::receipt::{ActionEffect, RefusalCode};
 
 use super::contract::{absolute_axis, chord_to_vk, cursor_within_tolerance, refused_windows_chord};
-use super::logic::point_to_screen_pixel;
+use super::logic::{clickable_window_bounds, point_to_screen_pixel};
 use super::uia::{self, WindowRoot, belongs_to_window};
 use super::window;
 
@@ -247,6 +247,19 @@ impl Drop for Session<'_, '_> {
     }
 }
 
+fn virtual_desktop_rect() -> Option<Rect> {
+    // SAFETY: Queries virtual-desktop metrics in the thread's physical-pixel context.
+    let (ox, oy, w, h) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    (w > 0 && h > 0).then_some(Rect { x: f64::from(ox), y: f64::from(oy), width: f64::from(w), height: f64::from(h) })
+}
+
 pub(super) fn screen_point(point: Option<(f64, f64)>, bounds: Rect) -> Delivery<POINT> {
     let pt = point.ok_or_else(invalid_point)?;
     let (x, y) = point_to_screen_pixel(pt, bounds).ok_or_else(invalid_point)?;
@@ -409,6 +422,10 @@ pub(super) fn foreground(
     } else {
         ctx.snapshot.window_bounds
     };
+    let clickable_bounds = match virtual_desktop_rect() {
+        Some(desk) => clickable_window_bounds(effective_bounds, desk),
+        None => Some(effective_bounds),
+    };
     let mut session = Session { hwnd, target_hwnd, ctx, held: Vec::with_capacity(8), delivered: 0 };
     let result = (|| -> Delivery<ActionEffect> {
         require_idle(&[])?;
@@ -416,27 +433,33 @@ pub(super) fn foreground(
         for el in [primary, secondary].into_iter().flatten() {
             root.check(el, None, ctx.delivery_mode)?;
         }
+        let resolve_point_with_scroll =
+            |cached_pt: Option<(f64, f64)>, el: Option<&IUIAutomationElement>| -> Delivery<(POINT, bool)> {
+                let bounds = clickable_bounds.ok_or_else(invalid_point)?;
+                if let Some(el) = el {
+                    let (pt_opt, did_scroll) = uia::resolve_live_element_point_with_scroll(
+                        &root,
+                        el,
+                        bounds,
+                        ctx.delivery_mode,
+                        ctx.fence,
+                    )?;
+                    if let Some(pt) = pt_opt {
+                        return Ok((pt, did_scroll));
+                    }
+                    // SAFETY: Read-only bounding rect query to avoid clicking stale coordinates when live bounds are off-window.
+                    let has_live_bounds = unsafe { el.CurrentBoundingRectangle() }
+                        .ok()
+                        .map(window::rect_from_raw)
+                        .is_some_and(|r| r.width > 0.0 && r.height > 0.0);
+                    if has_live_bounds {
+                        return Err(invalid_point());
+                    }
+                }
+                screen_point(cached_pt, bounds).map(|pt| (pt, false))
+            };
         let resolve_point = |cached_pt: Option<(f64, f64)>, el: Option<&IUIAutomationElement>| -> Delivery<POINT> {
-            if let Some(el) = el {
-                if let Some(pt) = uia::resolve_live_element_point(
-                    &root,
-                    el,
-                    effective_bounds,
-                    ctx.delivery_mode,
-                    ctx.fence,
-                )? {
-                    return Ok(pt);
-                }
-                // SAFETY: Read-only bounding rect query to avoid clicking stale coordinates when live bounds are off-window.
-                let has_live_bounds = unsafe { el.CurrentBoundingRectangle() }
-                    .ok()
-                    .map(window::rect_from_raw)
-                    .is_some_and(|r| r.width > 0.0 && r.height > 0.0);
-                if has_live_bounds {
-                    return Err(invalid_point());
-                }
-            }
-            screen_point(cached_pt, effective_bounds)
+            resolve_point_with_scroll(cached_pt, el).map(|(pt, _)| pt)
         };
         let check_pointer = |point, expected| pointer_control(uia, &root, target_hwnd, ctx, point, expected);
         let verify_focus = |expected: Option<&IUIAutomationElement>| keyboard_control(uia, &root, ctx, expected);
@@ -478,26 +501,83 @@ pub(super) fn foreground(
                 }
                 let mut keys = chord_to_vk(&chord).map_err(invalid_action)?;
                 keys.pop();
-                let point = match resolve_point(ctx.resolved_point, primary) {
-                    Ok(pt) => pt,
-                    Err(err)
-                        if err.refusal_code() == Some(RefusalCode::InvalidCoordinate)
-                            && *button == MouseButton::Left
-                            && *click_count == 1
-                            && modifiers.is_empty() =>
-                    {
+                session.check_window()?;
+                let is_plain_left = *button == MouseButton::Left && *click_count == 1 && modifiers.is_empty();
+                let try_semantic_click = |el: &IUIAutomationElement| -> Option<ActionEffect> {
+                    if !is_plain_left {
+                        return None;
+                    }
+                    let op = uia::semantic_click_op_for_live_element(el)?;
+                    let el_id = ctx.resolved_element.map_or(0, |e| e.element_id);
+                    Some(uia::dispatch(&root, el, el_id, op, ctx.delivery_mode, ctx.fence))
+                };
+                if primary.is_some() {
+                    // Bring the verified window foreground before ScrollIntoView so Chromium/Electron
+                    // compositors process the scroll immediately rather than background-throttling.
+                    activate(&session)?;
+                }
+                let (mut point, did_scroll) = match resolve_point_with_scroll(ctx.resolved_point, primary) {
+                    Ok(resolved) => resolved,
+                    Err(err) if err.refusal_code() == Some(RefusalCode::InvalidCoordinate) => {
                         if let Some(el) = primary
-                            && let Some(op) = uia::semantic_click_op_for_live_element(el)
+                            && let Some(effect) = try_semantic_click(el)
                         {
-                            let el_id = ctx.resolved_element.map_or(0, |e| e.element_id);
-                            return Ok(uia::dispatch(&root, el, el_id, op, ctx.delivery_mode, ctx.fence));
+                            return Ok(effect);
                         }
                         return Err(err);
                     }
                     Err(err) => return Err(err),
                 };
-                activate(&session)?;
-                check_pointer(point, primary)?;
+                if primary.is_none() {
+                    activate(&session)?;
+                }
+                if let Err(mut ptr_err) = check_pointer(point, primary) {
+                    let mut recovered = false;
+                    if ptr_err.refusal_code() == Some(RefusalCode::CoveredTarget)
+                        && let Some(el) = primary
+                        && window::hit_is_in_window_or_owned_popup(target_hwnd, pid, point)
+                    {
+                        if !did_scroll
+                            && let Some(bounds) = clickable_bounds
+                        {
+                            let (scrolled_pt, scrolled) = uia::scroll_into_view_and_resolve_point(
+                                &root,
+                                el,
+                                bounds,
+                                ctx.delivery_mode,
+                                ctx.fence,
+                            )?;
+                            if let Some(next_pt) = scrolled_pt {
+                                point = next_pt;
+                                match check_pointer(point, Some(el)) {
+                                    Ok(()) => recovered = true,
+                                    Err(next_err) => ptr_err = next_err,
+                                }
+                            } else if scrolled
+                                && let Some(effect) = try_semantic_click(el)
+                            {
+                                session.check_foreground()?;
+                                return Ok(effect);
+                            }
+                        }
+                        if !recovered && ptr_err.refusal_code() == Some(RefusalCode::CoveredTarget) && is_plain_left {
+                            let in_win = window::hit_is_in_window_or_owned_popup(target_hwnd, pid, point);
+                            // SAFETY: Read-only UIA hit-test followed by full same-HWND/non-dialog chrome verification.
+                            let hit_opt = if in_win { unsafe { uia.ElementFromPoint(point) }.ok() } else { None };
+                            if let Some(hit) = hit_opt
+                                && let Some(op) = uia::semantic_click_op_for_live_element(el)
+                                && root.is_container_chrome_obstruction(&hit, el, in_win, true, ctx.delivery_mode)
+                            {
+                                session.check_foreground()?;
+                                let el_id = ctx.resolved_element.map_or(0, |e| e.element_id);
+                                return Ok(uia::dispatch(&root, el, el_id, op, ctx.delivery_mode, ctx.fence));
+                            }
+                        }
+                    }
+                    if !recovered {
+                        return Err(ptr_err);
+                    }
+                }
                 session.move_to(point)?;
                 for vk in keys {
                     session.press(Held::Key(VIRTUAL_KEY(vk)))?;

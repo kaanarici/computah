@@ -591,6 +591,68 @@ pub(crate) fn select_observe_window(
     select_default_window(candidates, surface)
 }
 
+/// Pick a one-shot fallback window when an implicitly chosen `failed_window_id` closes or
+/// invalidates mid-observe (for example, an owned modal dialog closing during `ElementFromHandle`).
+/// Always returns `None` when `explicit_window` is true so explicit pins stay strictly fail-closed.
+pub(crate) fn select_fallback_observe_window(
+    candidates: &[WindowCandidate],
+    failed_window_id: u64,
+    explicit_window: bool,
+    surface: ObserveSurface,
+) -> Option<u64> {
+    if explicit_window {
+        return None;
+    }
+    let remaining: Vec<WindowCandidate> =
+        candidates.iter().filter(|c| c.window_id != failed_window_id).cloned().collect();
+    select_default_window(&remaining, surface)
+}
+
+/// Classification of the immediate raw UIA parent of an element returned directly by
+/// `ElementFromHandle(target_hwnd)` when its own `NativeWindowHandle` property is null.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowRootParentKind {
+    /// Raw parent is the UIA desktop root (`GetRootElement`) or absent.
+    DesktopOrNone,
+    /// Raw parent belongs to a verified same-PID window that owns `target_hwnd` (`GW_OWNER`).
+    SamePidOwnerWindow,
+    /// Raw parent is an unrelated window or belongs to a different process.
+    Other,
+}
+
+/// Verify identity of a UIA window root element returned directly by `ElementFromHandle(target_hwnd)`.
+///
+/// - Always fails closed if `target_hwnd` is null, no longer owned by the target PID, or if the
+///   element's live PID does not match the target PID / UWP core PID.
+/// - When the element reports a non-null native HWND, it must belong to the target PID and match
+///   `target_hwnd` directly or via `GetAncestor(native, GA_ROOT)`.
+/// - When a custom UIA provider or owned dialog omits `NativeWindowHandle` (null), accept only if
+///   `target_hwnd` and the element's live PID are verified and its raw UIA parent is either the
+///   Desktop or its verified same-PID `GW_OWNER` window.
+#[allow(clippy::too_many_arguments, reason = "explicit Win32/UIA identity predicates")]
+pub(crate) fn window_root_identity_valid(
+    target_hwnd: u64,
+    target_hwnd_owned_by_pid: bool,
+    element_pid_matches: bool,
+    element_native_hwnd: Option<u64>,
+    element_native_owned_by_pid: bool,
+    element_native_ga_root: Option<u64>,
+    raw_parent_kind: WindowRootParentKind,
+) -> bool {
+    if target_hwnd == 0 || !target_hwnd_owned_by_pid || !element_pid_matches {
+        return false;
+    }
+    match element_native_hwnd.filter(|&h| h != 0) {
+        Some(native) => {
+            element_native_owned_by_pid && (native == target_hwnd || element_native_ga_root == Some(target_hwnd))
+        }
+        None => matches!(
+            raw_parent_kind,
+            WindowRootParentKind::DesktopOrNone | WindowRootParentKind::SamePidOwnerWindow
+        ),
+    }
+}
+
 /// True when a UIA element's root native HWND matches the verified target window HWND, OR (when
 /// `allow_owned_popup` is true) belongs to a verified same-PID owned popup/modal dialog of that
 /// window (`GW_OWNER` chain).
@@ -685,7 +747,7 @@ pub(crate) fn select_rebind_candidate(target: &RebindTarget, candidates: &[Rebin
 
     let mut matched: Vec<(usize, bool, f64)> = Vec::new();
     for (idx, cand) in candidates.iter().enumerate() {
-        if cand.is_password || cand.is_offscreen || cand.control_type != target.control_type {
+        if cand.is_password || cand.control_type != target.control_type {
             continue;
         }
         let cand_raw_name = plain_label(&cand.name, 256);
@@ -709,6 +771,10 @@ pub(crate) fn select_rebind_candidate(target: &RebindTarget, candidates: &[Rebin
             continue;
         }
 
+        if cand.is_offscreen && !has_name && !auto_id_exact {
+            continue;
+        }
+
         let dist = match (target.bounds, cand.bounds) {
             (Some(tb), Some(cb)) => {
                 let d = center_distance(tb, cb);
@@ -717,7 +783,7 @@ pub(crate) fn select_rebind_candidate(target: &RebindTarget, candidates: &[Rebin
                     if d > 12.0 || rect_iou(tb, cb) < 0.5 {
                         continue;
                     }
-                } else if d > REBIND_MAX_CENTER_DISTANCE_PX {
+                } else if !auto_id_exact && d > REBIND_MAX_CENTER_DISTANCE_PX {
                     continue;
                 }
                 d
@@ -937,23 +1003,38 @@ pub(crate) fn point_in_rect_with_tolerance(point: (f64, f64), rect: Rect, tolera
         && point.1 <= rect.y + rect.height + tolerance_px
 }
 
-/// True when a UIA `ControlType` ID is a non-leaf layout container that `ElementFromPoint` may
-/// return instead of a child interactive control when providers do not implement deep fragment hit-testing.
+/// Clip `window_bounds` to `virtual_desktop` so foreground pointer targets stay within the
+/// addressable virtual screen even for maximized windows with offscreen DWM borders or windows
+/// extending past a smaller display.
+pub(crate) fn clickable_window_bounds(window_bounds: Rect, virtual_desktop: Rect) -> Option<Rect> {
+    rect_intersection(window_bounds, virtual_desktop)
+}
+
+/// True when a UIA `ControlType` ID is a non-leaf layout/chrome container that `ElementFromPoint`
+/// may return instead of a child interactive control (or as same-window container chrome).
 pub(crate) fn is_uia_container_control_type(control_type: i32) -> bool {
     matches!(
         control_type,
-        50008 // List
+        50007 // ListItem
+            | 50008 // List
+            | 50017 // StatusBar
             | 50018 // Tab
+            | 50019 // TabItem
             | 50021 // ToolBar
             | 50023 // Tree
+            | 50024 // TreeItem
             | 50025 // Custom
             | 50026 // Group
             | 50028 // DataGrid
+            | 50029 // DataItem
             | 50030 // Document
             | 50032 // Window
             | 50033 // Pane
             | 50034 // Header
+            | 50035 // HeaderItem
             | 50036 // Table
+            | 50037 // TitleBar
+            | 50040 // AppBar
     )
 }
 
@@ -971,7 +1052,33 @@ pub(crate) fn can_accept_container_ancestor_hit(
         && is_uia_container_control_type(hit_control_type)
         && expected_is_enabled
         && !expected_is_offscreen
-        && expected_bounds.is_some_and(|b| point_in_rect_with_tolerance(point, b, 1.0))
+        && expected_bounds.is_some_and(|b| point_in_rect_with_tolerance(point, b, 2.0))
+}
+
+/// Decide whether a plain single left-click whose pointer hit-test failed with `CoveredTarget`
+/// may fall back to semantic UIA dispatch instead of failing closed.
+///
+/// Strictly requires:
+/// - The target supports a live semantic click operation (`Invoke`/`Toggle`/`Select`/etc.)
+/// - The hit point lies inside the verified target window (zero foreign-window / cross-PID occlusion)
+/// - Both hit and target share the same verified native root HWND (never a separate modal HWND)
+/// - Hit passed full same-window `safe_control` checks and is not inside a dialog overlay
+/// - Hit is non-sensitive container chrome (never another interactive sibling control)
+#[allow(clippy::too_many_arguments, reason = "explicit occlusion and security invariants")]
+pub(crate) fn can_fallback_semantic_click_for_chrome_obstruction(
+    has_semantic_click_op: bool,
+    hit_in_verified_window: bool,
+    hit_and_target_same_root_hwnd: bool,
+    hit_is_safe_in_window: bool,
+    hit_or_ancestor_is_dialog: bool,
+    hit_control_type: i32,
+) -> bool {
+    has_semantic_click_op
+        && hit_in_verified_window
+        && hit_and_target_same_root_hwnd
+        && hit_is_safe_in_window
+        && !hit_or_ancestor_is_dialog
+        && is_uia_container_control_type(hit_control_type)
 }
 
 /// True when a plain single left click on a live, enabled, non-password UIA element can be

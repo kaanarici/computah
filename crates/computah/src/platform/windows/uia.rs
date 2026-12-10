@@ -22,14 +22,16 @@ use super::contract::{
     BinaryState, CycleGuard, WindowElementIdTable, is_disconnected_hresult, refused_windows_chord, set_binary_state,
 };
 use super::logic::{
-    RebindCandidate, RebindTarget, background_type_text_next_value, can_accept_container_ancestor_hit,
-    can_dispatch_semantic_click, evaluate_value_pattern_readback, hwnd_matches_target, normalize_uia_name,
-    option_label_matches, point_in_rect_with_tolerance, point_to_screen_pixel, select_rebind_candidate,
-    splice_text_pattern_selection, visible_point_in_window,
+    RebindCandidate, RebindTarget, WindowRootParentKind, background_type_text_next_value,
+    can_accept_container_ancestor_hit, can_dispatch_semantic_click,
+    can_fallback_semantic_click_for_chrome_obstruction, evaluate_value_pattern_readback, hwnd_matches_target,
+    normalize_uia_name, option_label_matches, point_in_rect_with_tolerance, point_to_screen_pixel,
+    select_rebind_candidate, splice_text_pattern_selection, visible_point_in_window, window_root_identity_valid,
 };
 use super::runtime_id;
 use super::window::{
-    find_same_pid_combo_lbox, owned_by, owns_popup, pid_matches, rect_from_raw, uwp_core_window_pid,
+    find_same_pid_combo_lbox, owned_by, owned_by_frame_or_core, owns_popup, pid_matches, rect_from_raw,
+    uwp_core_window_pid,
 };
 
 struct Apartment {
@@ -298,6 +300,120 @@ pub(super) fn belongs_to_window_or_owned_popup(
     belongs_to_window_inner(uia, el, hwnd, pid, true)
 }
 
+/// Verify that a UIA element returned directly by `ElementFromHandle*(hwnd)` validly represents
+/// the live, same-PID native `hwnd` (including custom-provider owned dialogs whose root omits
+/// `NativeWindowHandle`), while remaining strictly fail-closed on closed/recycled or cross-PID HWNDs.
+pub(super) fn verify_window_root(
+    uia: &IUIAutomation,
+    root: &IUIAutomationElement,
+    hwnd: HWND,
+    pid: u32,
+) -> bool {
+    let target_owned = owned_by(hwnd, pid);
+    if !target_owned {
+        return false;
+    }
+    let core_pid = uwp_core_window_pid(hwnd);
+    // SAFETY: Read-only UIA/Win32 queries validating live PID, native HWND, and raw parent identity.
+    unsafe {
+        let el_pid_ok = root
+            .CurrentProcessId()
+            .ok()
+            .and_then(|v| u32::try_from(v).ok())
+            .is_some_and(|p| pid_matches(p, pid, core_pid));
+        if !el_pid_ok {
+            return false;
+        }
+        let Ok(native) = root.CurrentNativeWindowHandle() else {
+            return false;
+        };
+        let (native_id, native_owned, ga_root, parent_kind) = if !native.0.is_null() {
+            let owned = owned_by_frame_or_core(native, pid, core_pid);
+            let ga = GetAncestor(native, GA_ROOT);
+            let ga_id = (!ga.0.is_null()).then_some(ga.0 as usize as u64);
+            (Some(native.0 as usize as u64), owned, ga_id, WindowRootParentKind::Other)
+        } else {
+            let parent_kind = uia
+                .RawViewWalker()
+                .ok()
+                .map_or(WindowRootParentKind::Other, |walker| match walker.GetParentElement(root) {
+                    Err(_) => WindowRootParentKind::DesktopOrNone,
+                    Ok(parent) => {
+                        if uia
+                            .GetRootElement()
+                            .ok()
+                            .is_some_and(|desktop| uia.CompareElements(&desktop, &parent).is_ok_and(|b| b.as_bool()))
+                        {
+                            WindowRootParentKind::DesktopOrNone
+                        } else if let Some(parent_root) = element_root_hwnd(uia, &parent, pid, core_pid)
+                            && owns_popup(parent_root, hwnd, pid)
+                        {
+                            WindowRootParentKind::SamePidOwnerWindow
+                        } else {
+                            WindowRootParentKind::Other
+                        }
+                    }
+                });
+            (None, false, None, parent_kind)
+        };
+        window_root_identity_valid(
+            hwnd.0 as usize as u64,
+            owned_by(hwnd, pid),
+            el_pid_ok,
+            native_id,
+            native_owned,
+            ga_root,
+            parent_kind,
+        )
+    }
+}
+
+/// Resolve the nearest non-null same-PID native HWND hosting `el` (for example `Chrome_RenderWidgetHostHWND`
+/// or the top-level window HWND).
+fn element_nearest_hwnd(
+    walker: &IUIAutomationTreeWalker,
+    el: &IUIAutomationElement,
+    pid: u32,
+    core_pid: Option<u32>,
+) -> Option<HWND> {
+    // SAFETY: Read-only raw ancestor walk verifying same-PID ownership.
+    unsafe {
+        let mut cur = el.clone();
+        for _ in 0..=ANCESTOR_LIMIT {
+            if !cur.CurrentProcessId().ok().is_some_and(|v| pid_matches(v as u32, pid, core_pid)) {
+                return None;
+            }
+            let native = cur.CurrentNativeWindowHandle().ok()?;
+            if !native.0.is_null() {
+                return owned_by_frame_or_core(native, pid, core_pid).then_some(native);
+            }
+            cur = walker.GetParentElement(&cur).ok()?;
+        }
+        None
+    }
+}
+
+/// True when `el` is a live dialog/alertdialog/modal UIA element (native or in-DOM ARIA dialog).
+fn is_dialog_element(el: &IUIAutomationElement) -> bool {
+    // SAFETY: Read-only live UIA property/pattern queries on a verified element.
+    unsafe {
+        if let Ok(aria) = el.CurrentAriaRole()
+            && aria.to_string().split_ascii_whitespace().any(|r| matches!(r, "dialog" | "alertdialog"))
+        {
+            return true;
+        }
+        if el.cast::<IUIAutomationElement9>().ok().and_then(|e| e.CurrentIsDialog().ok()).is_some_and(|b| b.as_bool()) {
+            return true;
+        }
+        el.CurrentControlType().ok() == Some(UIA_WindowControlTypeId)
+            && el
+                .GetCurrentPatternAs::<IUIAutomationWindowPattern>(UIA_WindowPatternId)
+                .ok()
+                .and_then(|p| p.CurrentIsModal().ok())
+                .is_some_and(|b| b.as_bool())
+    }
+}
+
 /// Resolve the top-level native root HWND (`GA_ROOT`) owning `el` for a verified `pid` / UWP `core_pid`.
 pub(super) fn element_root_hwnd(
     uia: &IUIAutomation,
@@ -369,7 +485,7 @@ impl<'a> WindowRoot<'a> {
                 }
                 refuse("cannot resolve the UIA window root")
             })?;
-            if root.CurrentNativeWindowHandle().ok() != Some(hwnd) || !owned_by(hwnd, pid) {
+            if !verify_window_root(uia, &root, hwnd, pid) {
                 return Err(refuse("cannot prove UIA window root ownership"));
             }
             let walker = uia.RawViewWalker().map_err(|_| refuse("cannot read raw UIA ancestors"))?;
@@ -446,8 +562,14 @@ impl<'a> WindowRoot<'a> {
         self.check(hit, None, mode)?;
         // SAFETY: Read-only UIA queries checking container-ancestor hit invariants.
         let allowed = unsafe {
-            let hit_is_ancestor = is_ancestor_of(self.uia, &self.walker, hit, exp);
             let hit_ct = hit.CurrentControlType().map(|ct| ct.0).unwrap_or_default();
+            let hit_native = hit.CurrentNativeWindowHandle().ok().filter(|h| !h.0.is_null());
+            let hit_hosts_expected_hwnd = hit_native.is_some_and(|hn| {
+                let ct = UIA_CONTROLTYPE_ID(hit_ct);
+                (ct == UIA_DocumentControlTypeId || ct == UIA_WindowControlTypeId || ct == UIA_PaneControlTypeId)
+                    && (hn == self.hwnd || Some(hn) == element_nearest_hwnd(&self.walker, exp, self.pid, self.core_pid))
+            });
+            let hit_is_ancestor = hit_hosts_expected_hwnd || is_ancestor_of(self.uia, &self.walker, hit, exp);
             let exp_enabled = exp.CurrentIsEnabled().is_ok_and(|b| b.as_bool());
             let exp_offscreen = !exp.CurrentIsOffscreen().is_ok_and(|b| !b.as_bool());
             let exp_bounds = exp
@@ -465,6 +587,57 @@ impl<'a> WindowRoot<'a> {
             )
         };
         if allowed { Ok(()) } else { Err(err) }
+    }
+
+    /// True when `hit` at an in-window point is strictly non-sensitive, non-dialog container chrome
+    /// inside the exact same native root HWND as `expected` (never a foreign window, separate modal
+    /// dialog HWND, in-DOM dialog overlay, or another interactive control).
+    pub(super) fn is_container_chrome_obstruction(
+        &self,
+        hit: &IUIAutomationElement,
+        expected: &IUIAutomationElement,
+        hit_in_verified_window: bool,
+        has_semantic_click_op: bool,
+        mode: DeliveryMode,
+    ) -> bool {
+        if !hit_in_verified_window || !has_semantic_click_op {
+            return false;
+        }
+        let hit_safe = self.check(hit, None, mode).is_ok();
+        if !hit_safe || self.check(expected, None, mode).is_err() {
+            return false;
+        }
+        let hit_root = element_root_hwnd(self.uia, hit, self.pid, self.core_pid);
+        let exp_root = element_root_hwnd(self.uia, expected, self.pid, self.core_pid);
+        let same_root_hwnd = hit_root.is_some() && hit_root == exp_root;
+        // SAFETY: Read-only UIA queries checking dialog ancestry and container control type.
+        let (hit_or_ancestor_is_dialog, hit_ct) = unsafe {
+            let mut is_dialog = false;
+            let mut cur = hit.clone();
+            for _ in 0..=ANCESTOR_LIMIT {
+                if self.uia.CompareElements(&self.root, &cur).is_ok_and(|b| b.as_bool()) {
+                    break;
+                }
+                if is_dialog_element(&cur) {
+                    is_dialog = true;
+                    break;
+                }
+                let Ok(parent) = self.walker.GetParentElement(&cur) else {
+                    break;
+                };
+                cur = parent;
+            }
+            let hit_ct = hit.CurrentControlType().map(|ct| ct.0).unwrap_or_default();
+            (is_dialog, hit_ct)
+        };
+        can_fallback_semantic_click_for_chrome_obstruction(
+            has_semantic_click_op,
+            hit_in_verified_window,
+            same_root_hwnd,
+            hit_safe,
+            hit_or_ancestor_is_dialog,
+            hit_ct,
+        )
     }
 }
 
@@ -507,8 +680,43 @@ fn safe_control(el: &IUIAutomationElement, mode: DeliveryMode) -> Result<(), Act
     }
 }
 
+fn element_in_verified_window(
+    uia: &IUIAutomation,
+    verified_root: &IUIAutomationElement,
+    el: &IUIAutomationElement,
+    hwnd: HWND,
+    pid: u32,
+) -> bool {
+    if belongs_to_window_or_owned_popup(uia, el, hwnd, pid) {
+        return true;
+    }
+    let core_pid = uwp_core_window_pid(hwnd);
+    // SAFETY: Fallback ancestor walk anchored strictly to the already-verified `verified_root`
+    // (handles custom-provider owned dialogs whose root omits `NativeWindowHandle`).
+    unsafe {
+        let Ok(walker) = uia.RawViewWalker() else {
+            return false;
+        };
+        let mut cur = el.clone();
+        for _ in 0..=ANCESTOR_LIMIT {
+            if !cur.CurrentProcessId().ok().is_some_and(|v| pid_matches(v as u32, pid, core_pid)) {
+                return false;
+            }
+            if uia.CompareElements(verified_root, &cur).is_ok_and(|b| b.as_bool()) {
+                return owned_by(hwnd, pid);
+            }
+            let Ok(parent) = walker.GetParentElement(&cur) else {
+                return false;
+            };
+            cur = parent;
+        }
+        false
+    }
+}
+
 fn verify_resolved_element(
     uia: &IUIAutomation,
+    verified_root: &IUIAutomationElement,
     el: &IUIAutomationElement,
     hwnd: HWND,
     pid: u32,
@@ -521,21 +729,26 @@ fn verify_resolved_element(
     };
     props_match
         && runtime_id::live(el).as_deref() == Some(cached.runtime_id.as_slice())
-        && belongs_to_window_or_owned_popup(uia, el, hwnd, pid)
+        && element_in_verified_window(uia, verified_root, el, hwnd, pid)
 }
 
 const FALLBACK_MAX_QUEUED_NODES: usize = 2_048;
 const REBIND_MAX_CANDIDATES: usize = 256;
+const SUBTREE_FIND_MAX_RESULTS: i32 = 1_024;
 
 fn verify_rebound_element(
     uia: &IUIAutomation,
+    verified_root: &IUIAutomationElement,
     el: &IUIAutomationElement,
     hwnd: HWND,
     pid: u32,
     cached: &CachedWinElement,
     mode: DeliveryMode,
 ) -> bool {
-    if cached.is_password || !belongs_to_window_or_owned_popup(uia, el, hwnd, pid) || safe_control(el, mode).is_err() {
+    if cached.is_password
+        || !element_in_verified_window(uia, verified_root, el, hwnd, pid)
+        || safe_control(el, mode).is_err()
+    {
         return false;
     }
     // SAFETY: Verifies live control type, automation ID, and normalized name against the pinned
@@ -565,23 +778,12 @@ fn verify_rebound_element(
     }
 }
 
-fn find_by_runtime_id_or_rebind_bounded_walk(
-    uia: &IUIAutomation,
-    hwnd: HWND,
-    pid: u32,
-    cached: &CachedWinElement,
-    mode: DeliveryMode,
-    deadline: Instant,
-) -> Option<IUIAutomationElement> {
-    if Instant::now() >= deadline {
-        return None;
-    }
-    // SAFETY: Minimal read-only cache request fetching runtime ID, PID, and semantic rebind
-    // properties for bounded lookup within the pinned HWND.
-    let (cache, root) = unsafe {
-        let request = uia.CreateCacheRequest().ok()?;
-        request.SetTreeFilter(&uia.ControlViewCondition().ok()?).ok()?;
-        request.SetTreeScope(TreeScope(TreeScope_Element.0 | TreeScope_Children.0)).ok()?;
+fn build_rebind_cache_request(uia: &IUIAutomation, scope: TreeScope) -> windows::core::Result<IUIAutomationCacheRequest> {
+    // SAFETY: Read-only UIA cache request for runtime ID, PID, and rebind metadata.
+    unsafe {
+        let request = uia.CreateCacheRequest()?;
+        request.SetTreeFilter(&uia.ControlViewCondition()?)?;
+        request.SetTreeScope(scope)?;
         for prop in [
             UIA_RuntimeIdPropertyId,
             UIA_ProcessIdPropertyId,
@@ -593,12 +795,152 @@ fn find_by_runtime_id_or_rebind_bounded_walk(
             UIA_IsOffscreenPropertyId,
             UIA_ValueIsReadOnlyPropertyId,
         ] {
-            request.AddProperty(prop).ok()?;
+            request.AddProperty(prop)?;
         }
-        request.AddPattern(UIA_ValuePatternId).ok()?;
-        let root = uia.ElementFromHandleBuildCache(hwnd, &request).ok()?;
-        (request, root)
+        request.AddPattern(UIA_ValuePatternId)?;
+        Ok(request)
+    }
+}
+
+fn cached_rebind_candidate(el: &IUIAutomationElement, control_type: UIA_CONTROLTYPE_ID) -> RebindCandidate {
+    // SAFETY: All properties below were requested in `build_rebind_cache_request`.
+    unsafe {
+        let is_password = !el.CachedIsPassword().is_ok_and(|p| !p.as_bool());
+        let is_offscreen = !el.CachedIsOffscreen().is_ok_and(|o| !o.as_bool());
+        let name = el.CachedName().ok().map(|s| s.to_string()).unwrap_or_default();
+        let automation_id = el.CachedAutomationId().ok().map(|s| s.to_string()).unwrap_or_default();
+        let bounds = el
+            .CachedBoundingRectangle()
+            .ok()
+            .map(rect_from_raw)
+            .filter(|r| r.width > 0.0 && r.height > 0.0);
+        let is_writable_value = el
+            .GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .ok()
+            .and_then(|p| p.CachedIsReadOnly().ok())
+            .is_some_and(|ro| !ro.as_bool());
+        RebindCandidate {
+            control_type: control_type.0,
+            name,
+            automation_id,
+            bounds,
+            is_password,
+            is_offscreen,
+            is_input_role: input_role(control_type),
+            is_writable_value,
+        }
+    }
+}
+
+/// Fast single-RPC UIA subtree search filtered by `ControlType == cached.control_type`:
+/// relocates exact `RuntimeId` matches across deep Chromium/Electron DOMs (even past thousands of
+/// wrapper `<div>`s or offscreen scroll offsets) and performs strict fail-closed rebinding when a
+/// dynamic re-render replaced `RuntimeId`.
+///
+/// Returns `Some(found)` when the search completed cleanly (even if `found` is `None`), or `None`
+/// if the provider rejected `FindAllBuildCache` or truncated the result set (allowing BFS fallback).
+fn find_by_control_type_subtree(
+    uia: &IUIAutomation,
+    verified_root: &IUIAutomationElement,
+    hwnd: HWND,
+    pid: u32,
+    cached: &CachedWinElement,
+    mode: DeliveryMode,
+    deadline: Instant,
+) -> Option<Option<IUIAutomationElement>> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let cache = build_rebind_cache_request(uia, TreeScope_Element).ok()?;
+    // SAFETY: Read-only subtree search filtered by exact ControlType with cached element properties.
+    let matches = unsafe {
+        let cond =
+            uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(cached.control_type.0)).ok()?;
+        verified_root.FindAllBuildCache(TreeScope_Subtree, &cond, &cache).ok()?
     };
+    // SAFETY: Length query on the returned COM array.
+    let count = unsafe { matches.Length().ok()? };
+    let core_pid = uwp_core_window_pid(hwnd);
+    let mut visited = CycleGuard::default();
+    let mut rebind_els: Vec<IUIAutomationElement> = Vec::new();
+    let mut rebind_metas: Vec<RebindCandidate> = Vec::new();
+    let mut truncated = count > SUBTREE_FIND_MAX_RESULTS;
+    let limit = count.min(SUBTREE_FIND_MAX_RESULTS);
+
+    for i in 0..limit {
+        if Instant::now() >= deadline {
+            truncated = true;
+            break;
+        }
+        // SAFETY: `i` is within `0..limit` of the returned COM array.
+        let Ok(el) = (unsafe { matches.GetElement(i) }) else {
+            continue;
+        };
+        // SAFETY: `ProcessId` and `RuntimeId` were prefetched in `cache`.
+        let (matches_pid, rid) = unsafe {
+            let matches_pid = el
+                .CachedProcessId()
+                .ok()
+                .and_then(|id| u32::try_from(id).ok())
+                .is_some_and(|p| pid_matches(p, pid, core_pid));
+            let rid = if matches_pid { runtime_id::cached(&el) } else { None };
+            (matches_pid, rid)
+        };
+        if !matches_pid || !visited.enter(rid.as_deref()) {
+            continue;
+        }
+        if !cached.runtime_id.is_empty()
+            && rid.as_deref() == Some(cached.runtime_id.as_slice())
+            && verify_resolved_element(uia, verified_root, &el, hwnd, pid, cached)
+        {
+            return Some(Some(el));
+        }
+        if !cached.is_password {
+            if rebind_els.len() >= REBIND_MAX_CANDIDATES {
+                truncated = true;
+            } else {
+                let meta = cached_rebind_candidate(&el, cached.control_type);
+                rebind_els.push(el);
+                rebind_metas.push(meta);
+            }
+        }
+    }
+
+    if truncated {
+        return None;
+    }
+    if cached.is_password || rebind_metas.is_empty() || Instant::now() >= deadline {
+        return Some(None);
+    }
+    let target = RebindTarget {
+        control_type: cached.control_type.0,
+        name: cached.name.clone(),
+        automation_id: cached.automation_id.clone(),
+        bounds: cached.bounds,
+        is_password: cached.is_password,
+    };
+    let Some(winner) = select_rebind_candidate(&target, &rebind_metas) else {
+        return Some(None);
+    };
+    let el = rebind_els.swap_remove(winner);
+    Some(verify_rebound_element(uia, verified_root, &el, hwnd, pid, cached, mode).then_some(el))
+}
+
+fn find_by_runtime_id_or_rebind_bounded_walk(
+    uia: &IUIAutomation,
+    verified_root: &IUIAutomationElement,
+    hwnd: HWND,
+    pid: u32,
+    cached: &CachedWinElement,
+    mode: DeliveryMode,
+    deadline: Instant,
+) -> Option<IUIAutomationElement> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let cache = build_rebind_cache_request(uia, TreeScope(TreeScope_Element.0 | TreeScope_Children.0)).ok()?;
+    // SAFETY: Minimal read-only cache prefetch rooted at the verified HWND.
+    let root = unsafe { uia.ElementFromHandleBuildCache(hwnd, &cache).ok()? };
     let core_pid = uwp_core_window_pid(hwnd);
     let mut visited = CycleGuard::default();
     let mut remaining = WINDOWS_UIA_CACHE_SPEC.max_nodes;
@@ -624,36 +966,10 @@ fn find_by_runtime_id_or_rebind_bounded_walk(
                     (false, None, None)
                 } else {
                     let rid = runtime_id::cached(&el);
-                    let candidate = if !cached.is_password
+                    let candidate = (!cached.is_password
                         && rebind_els.len() < REBIND_MAX_CANDIDATES
-                        && el.CachedControlType().ok() == Some(cached.control_type)
-                    {
-                        let is_password = !el.CachedIsPassword().is_ok_and(|p| !p.as_bool());
-                        let is_offscreen = !el.CachedIsOffscreen().is_ok_and(|o| !o.as_bool());
-                        let name = el.CachedName().ok().map(|s| s.to_string()).unwrap_or_default();
-                        let automation_id = el.CachedAutomationId().ok().map(|s| s.to_string()).unwrap_or_default();
-                        let bounds = (!is_offscreen)
-                            .then(|| el.CachedBoundingRectangle().ok().map(rect_from_raw))
-                            .flatten()
-                            .filter(|r| r.width > 0.0 && r.height > 0.0);
-                        let is_writable_value = el
-                            .GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                            .ok()
-                            .and_then(|p| p.CachedIsReadOnly().ok())
-                            .is_some_and(|ro| !ro.as_bool());
-                        Some(RebindCandidate {
-                            control_type: cached.control_type.0,
-                            name,
-                            automation_id,
-                            bounds,
-                            is_password,
-                            is_offscreen,
-                            is_input_role: input_role(cached.control_type),
-                            is_writable_value,
-                        })
-                    } else {
-                        None
-                    };
+                        && el.CachedControlType().ok() == Some(cached.control_type))
+                    .then(|| cached_rebind_candidate(&el, cached.control_type));
                     (true, rid, candidate)
                 }
             };
@@ -665,7 +981,7 @@ fn find_by_runtime_id_or_rebind_bounded_walk(
             }
             if !cached.runtime_id.is_empty()
                 && rid.as_deref() == Some(cached.runtime_id.as_slice())
-                && verify_resolved_element(uia, &el, hwnd, pid, cached)
+                && verify_resolved_element(uia, verified_root, &el, hwnd, pid, cached)
             {
                 return Some(el);
             }
@@ -704,7 +1020,7 @@ fn find_by_runtime_id_or_rebind_bounded_walk(
     };
     let winner = select_rebind_candidate(&target, &rebind_metas)?;
     let el = rebind_els.swap_remove(winner);
-    verify_rebound_element(uia, &el, hwnd, pid, cached, mode).then_some(el)
+    verify_rebound_element(uia, verified_root, &el, hwnd, pid, cached, mode).then_some(el)
 }
 
 pub(super) fn resolve_target(
@@ -723,6 +1039,9 @@ pub(super) fn resolve_target(
         }
         stale()
     })?;
+    if !verify_window_root(uia, &root, hwnd, pid) {
+        return Err(stale());
+    }
 
     // Fast path: follow the recorded ControlView child-index path.
     // SAFETY: Resolves the recorded path with the same filter as the cached walk.
@@ -737,18 +1056,22 @@ pub(super) fn resolve_target(
                 }
                 el = current;
             }
-            verify_resolved_element(uia, &el, hwnd, pid, cached).then_some(el)
+            verify_resolved_element(uia, &root, &el, hwnd, pid, cached).then_some(el)
         })()
     };
     if let Some(el) = path_match {
         return Ok(el);
     }
 
-    // Fallback: relocate within the pinned HWND by exact `runtime_id` first, or safely rebind once
-    // by `(control_type, normalized_name, bounds_proximity)` if a dynamic DOM re-render mutated
-    // the `RuntimeId`, under a strict wall-clock deadline and full live security checks.
+    // Fallback 1: single-RPC native UIA subtree lookup by exact ControlType to relocate exact
+    // `runtime_id` matches across deep Chromium/Electron DOMs or safely rebind after re-render.
     let deadline = Instant::now() + FALLBACK_RESOLVE_TIMEOUT;
-    if let Some(el) = find_by_runtime_id_or_rebind_bounded_walk(uia, hwnd, pid, cached, mode, deadline) {
+    if let Some(found) = find_by_control_type_subtree(uia, &root, hwnd, pid, cached, mode, deadline) {
+        return found.ok_or_else(stale);
+    }
+
+    // Fallback 2: bounded BFS fallback if the provider rejected or truncated `FindAllBuildCache`.
+    if let Some(el) = find_by_runtime_id_or_rebind_bounded_walk(uia, &root, hwnd, pid, cached, mode, deadline) {
         return Ok(el);
     }
     Err(stale())
@@ -949,6 +1272,53 @@ pub(super) fn live_element_point(
     }
 }
 
+/// Scroll `el` into view via `ScrollItemPattern::ScrollIntoView()` and poll within a bounded
+/// 350 ms window until its live onscreen point enters `target_bounds` and settles across two
+/// consecutive samples (preventing mid-smooth-scroll pointer misses).
+pub(super) fn scroll_into_view_and_resolve_point(
+    root: &WindowRoot<'_>,
+    el: &IUIAutomationElement,
+    target_bounds: Rect,
+    mode: DeliveryMode,
+    fence: &RevocationFence,
+) -> Result<(Option<POINT>, bool), ActionEffect> {
+    if !try_scroll_into_view(root, el, mode, fence)? {
+        return Ok((live_element_point(el, target_bounds, false), false));
+    }
+    let deadline = Instant::now() + Duration::from_millis(350);
+    let mut last_pt: Option<POINT> = None;
+    loop {
+        fence.check()?;
+        if let Some(pt) = live_element_point(el, target_bounds, true) {
+            if last_pt.is_some_and(|prev| (prev.x - pt.x).abs() <= 2 && (prev.y - pt.y).abs() <= 2) {
+                return Ok((Some(pt), true));
+            }
+            last_pt = Some(pt);
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    Ok((last_pt.or_else(|| live_element_point(el, target_bounds, false)), true))
+}
+
+/// Resolve an in-window screen pixel for a live UIA element, attempting bounded
+/// `ScrollItemPattern::ScrollIntoView()` when the element is currently offscreen or outside
+/// `target_bounds`. Also reports whether `ScrollIntoView()` was executed.
+pub(super) fn resolve_live_element_point_with_scroll(
+    root: &WindowRoot<'_>,
+    el: &IUIAutomationElement,
+    target_bounds: Rect,
+    mode: DeliveryMode,
+    fence: &RevocationFence,
+) -> Result<(Option<POINT>, bool), ActionEffect> {
+    if let Some(pt) = live_element_point(el, target_bounds, true) {
+        return Ok((Some(pt), false));
+    }
+    scroll_into_view_and_resolve_point(root, el, target_bounds, mode, fence)
+}
+
 /// Resolve an in-window screen pixel for a live UIA element, attempting bounded
 /// `ScrollItemPattern::ScrollIntoView()` when the element is currently offscreen or outside
 /// `target_bounds`.
@@ -959,23 +1329,7 @@ pub(super) fn resolve_live_element_point(
     mode: DeliveryMode,
     fence: &RevocationFence,
 ) -> Result<Option<POINT>, ActionEffect> {
-    if let Some(pt) = live_element_point(el, target_bounds, true) {
-        return Ok(Some(pt));
-    }
-    if try_scroll_into_view(root, el, mode, fence)? {
-        let deadline = Instant::now() + Duration::from_millis(120);
-        loop {
-            fence.check()?;
-            if let Some(pt) = live_element_point(el, target_bounds, true) {
-                return Ok(Some(pt));
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        }
-    }
-    Ok(live_element_point(el, target_bounds, false))
+    resolve_live_element_point_with_scroll(root, el, target_bounds, mode, fence).map(|(pt, _)| pt)
 }
 
 /// Pick a semantic UIA click operation for a live, enabled, non-password element when a plain

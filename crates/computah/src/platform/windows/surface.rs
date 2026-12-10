@@ -20,12 +20,12 @@ use crate::tree::AxTree;
 use super::contract::{CycleGuard, WindowElementIdTable};
 use super::logic::{
     CHROMIUM_WARMUP_BACKOFF_MS, CHROMIUM_WARMUP_BUDGET_MS, chromium_needs_warmup, has_populated_document,
-    select_observe_window,
+    select_fallback_observe_window, select_observe_window,
 };
 use super::runtime_id;
 use super::uia::{
     CachedWinElement, TreeWalk, WindowRoot, belongs_to_window, cached_children,
-    element_from_handle_build_cache_resilient, is_disconnected_error, reset_uia, uia_with_cache,
+    element_from_handle_build_cache_resilient, is_disconnected_error, reset_uia, uia_with_cache, verify_window_root,
 };
 use super::window::{self, owns_popup, pid_matches, uwp_core_window_pid, verified_hwnd};
 
@@ -133,7 +133,11 @@ impl Search<'_> {
                     found = Some((el, path));
                 } else {
                     // SAFETY: The process ID was included in the cache request.
-                    if unsafe { el.CachedProcessId() }.ok().and_then(|id| u32::try_from(id).ok()) == Some(self.pid) {
+                    if unsafe { el.CachedProcessId() }
+                        .ok()
+                        .and_then(|id| u32::try_from(id).ok())
+                        .is_some_and(|p| pid_matches(p, self.pid, self.core_pid))
+                    {
                         expand.push((el, path));
                     }
                 }
@@ -247,13 +251,40 @@ pub(super) fn observe(
     super::desktop::require_unlocked()?;
     let candidates: Vec<_> =
         windows.iter().enumerate().filter_map(|(z, w)| window::window_candidate(w, pid, z)).collect();
-    let base = select_observe_window(&candidates, requested, explicit_window, surface)
-        .and_then(|wid| windows.iter().find(|w| w.window_id == wid))
-        .or_else(|| (!explicit_window).then(|| windows.iter().find(|w| w.selectable)).flatten())
+    let initial_base_id = select_observe_window(&candidates, requested, explicit_window, surface)
+        .or_else(|| (!explicit_window).then(|| windows.iter().find(|w| w.selectable).map(|w| w.window_id)).flatten())
         .ok_or_else(|| unproven("no visible, same-PID HWND for the requested surface"))?;
-    let base_hwnd = verified_hwnd(base.window_id, pid)?;
     let (mut uia, mut cache) = uia_with_cache()?;
     let deadline = Instant::now() + Duration::from_millis(if whole { 3000 } else { 1500 });
+
+    let mut acquire_base = |wid: u64| -> Result<(&WindowInfo, HWND, IUIAutomationElement), DriverError> {
+        let win = windows
+            .iter()
+            .find(|w| w.window_id == wid)
+            .ok_or_else(|| unproven("no visible, same-PID HWND for the requested surface"))?;
+        let hwnd = verified_hwnd(win.window_id, pid)?;
+        let root = element_from_handle_build_cache_resilient(&mut uia, &mut cache, hwnd)
+            .map_err(|_| unproven("could not read the same-PID UIA HWND subtree"))?;
+        if !verify_window_root(&uia, &root, hwnd, pid) {
+            return Err(unproven("UIA window root does not match the native HWND"));
+        }
+        Ok((win, hwnd, root))
+    };
+
+    // If an implicitly chosen HWND (e.g. a modal dialog closing mid-observe) invalidates during
+    // `ElementFromHandle`, retry once against the remaining visible windows via `select_default_window`.
+    let (base, base_hwnd, base_root) = match acquire_base(initial_base_id) {
+        Ok(acquired) => acquired,
+        Err(first_err) => {
+            if let Some(fallback_id) =
+                select_fallback_observe_window(&candidates, initial_base_id, explicit_window, surface)
+            {
+                acquire_base(fallback_id)?
+            } else {
+                return Err(first_err);
+            }
+        }
+    };
     let focused = if surface == ObserveSurface::Focused {
         // SAFETY: Read-only UIA focus query, transparently reconnecting once if COM disconnected.
         let el = match unsafe { uia.GetFocusedElement() } {
@@ -282,6 +313,7 @@ pub(super) fn observe(
         focused_id: focused.as_ref().map(|(_, id)| id.as_slice()),
         cycle: CycleGuard::default(),
     };
+    let mut base_root = Some(base_root);
     let mut found = None;
     for win in std::iter::once(base).chain(windows.iter().filter(|w| w.window_id != base.window_id)) {
         let popup = win.window_id != base.window_id;
@@ -298,11 +330,24 @@ pub(super) fn observe(
         if focused.as_ref().is_some_and(|(el, _)| !belongs_to_window(&uia, el, hwnd, pid)) {
             continue;
         }
-        let root = element_from_handle_build_cache_resilient(&mut uia, &mut cache, hwnd)
-            .map_err(|_| unproven("could not read the same-PID UIA HWND subtree"))?;
-        if !belongs_to_window(&uia, &root, hwnd, pid) {
-            return Err(unproven("UIA window root does not match the native HWND"));
-        }
+        let root = if !popup
+            && let Some(preloaded) = base_root.take()
+        {
+            preloaded
+        } else {
+            let root = match element_from_handle_build_cache_resilient(&mut uia, &mut cache, hwnd) {
+                Ok(root) => root,
+                Err(_) if popup => continue,
+                Err(_) => return Err(unproven("could not read the same-PID UIA HWND subtree")),
+            };
+            if !verify_window_root(&uia, &root, hwnd, pid) {
+                if popup {
+                    continue;
+                }
+                return Err(unproven("UIA window root does not match the native HWND"));
+            }
+            root
+        };
         let node = if surface == ObserveSurface::Window {
             Some((root, Vec::new()))
         } else {
@@ -311,7 +356,15 @@ pub(super) fn observe(
             search.find(&cache, root, popup, (style & WS_POPUP.0) != 0 && (style & WS_CAPTION.0) == 0)?
         };
         if let Some((el, path)) = node {
-            if found.is_some() || !belongs_to_window(&uia, &el, hwnd, pid) {
+            let identity_ok = if path.is_empty() {
+                verify_window_root(&uia, &el, hwnd, pid)
+            } else {
+                belongs_to_window(&uia, &el, hwnd, pid)
+                    || WindowRoot::new(&uia, hwnd, pid)
+                        .and_then(|root| root.check(&el, None, DeliveryMode::Foreground))
+                        .is_ok()
+            };
+            if found.is_some() || !identity_ok {
                 return Err(unproven("UIA surface HWND is ambiguous or outside the leased window"));
             }
             found = Some((win, hwnd, el, path));
@@ -373,7 +426,7 @@ pub(super) fn observe(
             }
             let retry_deadline = Instant::now() + Duration::from_secs(2);
             if let Ok(fresh_root) = element_from_handle_build_cache_resilient(&mut uia, &mut cache, hwnd)
-                && belongs_to_window(&uia, &fresh_root, hwnd, pid)
+                && verify_window_root(&uia, &fresh_root, hwnd, pid)
                 && let Some((n2, m2, u2, c2)) =
                     run_walk(&fresh_root, &cache, &mut id_table, &mut Vec::new(), true, retry_deadline)
             {

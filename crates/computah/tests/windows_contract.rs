@@ -19,14 +19,16 @@ mod logic;
 use logic::{
     CHROMIUM_WARMUP_BACKOFF_MS, CHROMIUM_WARMUP_BUDGET_MS, GENERIC_WINDOWS_RUNTIMES, REBIND_MAX_CENTER_DISTANCE_PX,
     RebindCandidate, RebindTarget, UNPAINTED_BGRA, WIN_WS_CAPTION, WIN_WS_DLGFRAME, WIN_WS_EX_NOACTIVATE,
-    WIN_WS_EX_TOOLWINDOW, WIN_WS_POPUP, WindowCandidate, WindowStyleInfo, background_type_text_next_value,
-    build_windows_apps, can_accept_container_ancestor_hit, can_dispatch_semantic_click, chromium_needs_warmup,
-    classify_window_style, composite_bgra_overlay, evaluate_value_pattern_readback, has_populated_document,
-    hwnd_matches_target, is_generic_windows_runtime, is_overlay_popup_candidate, is_tiny_ghost_window,
-    is_uia_container_control_type, normalize_uia_name, option_label_matches, point_in_rect_with_tolerance,
-    point_to_screen_pixel, rect_intersection, resolve_windows_app_query, select_default_window,
-    select_observe_window, select_rebind_candidate, splice_char_range, splice_text_pattern_selection,
-    strip_pid_suffix, visible_point_in_window, windows_exe_file_and_stem, windows_launch_command,
+    WIN_WS_EX_TOOLWINDOW, WIN_WS_POPUP, WindowCandidate, WindowRootParentKind, WindowStyleInfo,
+    background_type_text_next_value, build_windows_apps, can_accept_container_ancestor_hit,
+    can_dispatch_semantic_click, can_fallback_semantic_click_for_chrome_obstruction, chromium_needs_warmup,
+    classify_window_style, clickable_window_bounds, composite_bgra_overlay, evaluate_value_pattern_readback,
+    has_populated_document, hwnd_matches_target, is_generic_windows_runtime, is_overlay_popup_candidate,
+    is_tiny_ghost_window, is_uia_container_control_type, normalize_uia_name, option_label_matches,
+    point_in_rect_with_tolerance, point_to_screen_pixel, rect_intersection, resolve_windows_app_query,
+    select_default_window, select_fallback_observe_window, select_observe_window, select_rebind_candidate,
+    splice_char_range, splice_text_pattern_selection, strip_pid_suffix, visible_point_in_window,
+    window_root_identity_valid, windows_exe_file_and_stem, windows_launch_command,
 };
 
 fn win(window_id: u64, pid: u32, title: &str, layer: i32, focused: bool, bounds: Rect) -> WindowInfo {
@@ -949,4 +951,236 @@ fn background_type_text_splices_text_pattern_selection_and_preserves_non_empty_r
     assert_eq!(background_type_text_next_value(None, Some("existing"), "new"), None);
     // Unknown field value without active selection also fails closed.
     assert_eq!(background_type_text_next_value(None, None, "new"), None);
+}
+
+#[test]
+fn mid_observe_modal_close_retry_and_window_root_identity_stay_strict_on_cross_pid_and_explicit_pins() {
+    let main_win = candidate_from_style(
+        100,
+        WindowStyleInfo {
+            layer: 0,
+            title: "Main App",
+            class_name: "Chrome_WidgetWin_1",
+            style: WIN_WS_CAPTION,
+            ex_style: 0,
+            bounds: rect(0.0, 0.0, 1280.0, 800.0),
+            focused: false,
+            owner_disabled: false,
+        },
+        false,
+        1,
+    );
+    let closing_modal = candidate_from_style(
+        200,
+        WindowStyleInfo {
+            layer: 1,
+            title: "Dialog",
+            class_name: "#32770",
+            style: WIN_WS_CAPTION | WIN_WS_DLGFRAME,
+            ex_style: 0,
+            bounds: rect(300.0, 250.0, 400.0, 220.0),
+            focused: true,
+            owner_disabled: true,
+        },
+        true,
+        0,
+    );
+    let candidates = vec![closing_modal.clone(), main_win.clone()];
+
+    // When implicitly chosen modal (200) closes mid-ElementFromHandle, one-shot fallback picks main (100).
+    assert_eq!(select_fallback_observe_window(&candidates, 200, false, ObserveSurface::Window), Some(100));
+    assert_eq!(select_fallback_observe_window(&candidates, 200, false, ObserveSurface::Menubar), Some(100));
+    // Explicit window pin MUST fail closed (`None`) instead of silently switching windows.
+    assert_eq!(select_fallback_observe_window(&candidates, 200, true, ObserveSurface::Window), None);
+    // No remaining window -> None.
+    assert_eq!(select_fallback_observe_window(&[closing_modal], 200, false, ObserveSurface::Window), None);
+
+    // Window root identity:
+    // 1. Direct same-PID HWND match -> valid.
+    assert!(window_root_identity_valid(
+        200,
+        true,
+        true,
+        Some(200),
+        true,
+        Some(200),
+        WindowRootParentKind::Other,
+    ));
+    // 2. Same-PID child HWND whose GA_ROOT equals target_hwnd -> valid.
+    assert!(window_root_identity_valid(
+        200,
+        true,
+        true,
+        Some(205),
+        true,
+        Some(200),
+        WindowRootParentKind::Other,
+    ));
+    // 3. Custom provider / owned dialog omitting NativeWindowHandle (null/0) with verified same-PID
+    //    Desktop or GW_OWNER parent -> valid without false SurfaceIdentityUnproven rejection.
+    assert!(window_root_identity_valid(
+        200,
+        true,
+        true,
+        None,
+        false,
+        None,
+        WindowRootParentKind::DesktopOrNone,
+    ));
+    assert!(window_root_identity_valid(
+        200,
+        true,
+        true,
+        Some(0),
+        false,
+        None,
+        WindowRootParentKind::SamePidOwnerWindow,
+    ));
+    // 4. Strictly fail-closed on closed/unowned target HWND, cross-PID element, mismatched top-level
+    //    HWND, foreign native HWND, null HWND, or unrelated raw parent.
+    assert!(!window_root_identity_valid(
+        200,
+        false,
+        true,
+        Some(200),
+        true,
+        Some(200),
+        WindowRootParentKind::DesktopOrNone,
+    ));
+    assert!(!window_root_identity_valid(
+        200,
+        true,
+        false,
+        Some(200),
+        true,
+        Some(200),
+        WindowRootParentKind::DesktopOrNone,
+    ));
+    assert!(!window_root_identity_valid(
+        200,
+        true,
+        true,
+        Some(100),
+        true,
+        Some(100),
+        WindowRootParentKind::SamePidOwnerWindow,
+    ));
+    assert!(!window_root_identity_valid(
+        200,
+        true,
+        true,
+        Some(200),
+        false,
+        Some(200),
+        WindowRootParentKind::DesktopOrNone,
+    ));
+    assert!(!window_root_identity_valid(
+        200,
+        true,
+        true,
+        None,
+        false,
+        None,
+        WindowRootParentKind::Other,
+    ));
+    assert!(!window_root_identity_valid(
+        0,
+        true,
+        true,
+        Some(0),
+        true,
+        Some(0),
+        WindowRootParentKind::DesktopOrNone,
+    ));
+}
+
+#[test]
+fn chromium_button_chrome_obstruction_virtual_desktop_clip_and_offscreen_rebind_preserve_security() {
+    const BUTTON: i32 = 50000;
+    const EDIT: i32 = 50004;
+    const HYPERLINK: i32 = 50005;
+    const LIST_ITEM: i32 = 50007;
+    const MENU_ITEM: i32 = 50011;
+    const STATUS_BAR: i32 = 50017;
+    const TAB_ITEM: i32 = 50019;
+    const TOOLBAR: i32 = 50021;
+    const GROUP: i32 = 50026;
+    const DOCUMENT: i32 = 50030;
+    const PANE: i32 = 50033;
+
+    // 1. Virtual-desktop clipping handles maximized DWM borders (-8,-8) and windows extending past the screen.
+    let desktop = rect(0.0, 0.0, 1280.0, 720.0);
+    let maximized = rect(-8.0, -8.0, 1296.0, 736.0);
+    assert_eq!(clickable_window_bounds(maximized, desktop), Some(desktop));
+    let tall_window = rect(0.0, 0.0, 1280.0, 960.0);
+    let Some(clipped) = clickable_window_bounds(tall_window, desktop) else {
+        panic!("expected desktop intersection");
+    };
+    assert_eq!(clipped, desktop);
+    // Button below the 720px monitor edge is excluded from clickable_bounds -> triggers ScrollIntoView / semantic fallback.
+    assert_eq!(visible_point_in_window(rect(200.0, 780.0, 120.0, 36.0), clipped), None);
+    // Completely off-desktop window yields None.
+    assert_eq!(clickable_window_bounds(rect(2000.0, 0.0, 800.0, 600.0), desktop), None);
+
+    // 2. Container ancestor hit accepts ListItem / TabItem / StatusBar while rejecting interactive controls.
+    let btn_rect = rect(200.0, 200.0, 100.0, 32.0);
+    assert!(is_uia_container_control_type(LIST_ITEM));
+    assert!(is_uia_container_control_type(TAB_ITEM));
+    assert!(is_uia_container_control_type(STATUS_BAR));
+    assert!(!is_uia_container_control_type(HYPERLINK));
+    assert!(can_accept_container_ancestor_hit(true, LIST_ITEM, true, false, Some(btn_rect), (250.0, 216.0)));
+    // 1-2px cursor quantization tolerance inside button bounds passes cleanly.
+    assert!(can_accept_container_ancestor_hit(true, DOCUMENT, true, false, Some(btn_rect), (198.5, 216.0)));
+    assert!(!can_accept_container_ancestor_hit(true, DOCUMENT, true, false, Some(btn_rect), (195.0, 216.0)));
+
+    // 3. Semantic click fallback on container-chrome CoveredTarget enforces ALL occlusion & security gates.
+    for chrome_ct in [PANE, DOCUMENT, GROUP, TOOLBAR, LIST_ITEM] {
+        assert!(can_fallback_semantic_click_for_chrome_obstruction(true, true, true, true, false, chrome_ct));
+    }
+    // Foreign window occlusion -> refused.
+    assert!(!can_fallback_semantic_click_for_chrome_obstruction(true, false, true, true, false, PANE));
+    // Separate owned modal dialog HWND -> refused.
+    assert!(!can_fallback_semantic_click_for_chrome_obstruction(true, true, false, true, false, PANE));
+    // Unsafe / password / sensitive control -> refused.
+    assert!(!can_fallback_semantic_click_for_chrome_obstruction(true, true, true, false, false, PANE));
+    // In-DOM / native dialog overlay -> refused.
+    assert!(!can_fallback_semantic_click_for_chrome_obstruction(true, true, true, true, true, GROUP));
+    // Another interactive sibling control on top -> refused.
+    for interactive_ct in [BUTTON, EDIT, HYPERLINK, MENU_ITEM] {
+        assert!(!can_fallback_semantic_click_for_chrome_obstruction(true, true, true, true, false, interactive_ct));
+    }
+    // No semantic click pattern -> refused.
+    assert!(!can_fallback_semantic_click_for_chrome_obstruction(false, true, true, true, false, PANE));
+
+    // 4. Stale rebind handles offscreen-observed named buttons and fold buttons while failing closed on ambiguity/security.
+    let offscreen_observed = RebindTarget {
+        control_type: BUTTON,
+        name: "Export Report".to_string(),
+        automation_id: String::new(),
+        bounds: None,
+        is_password: false,
+    };
+    let offscreen_cand = RebindCandidate {
+        control_type: BUTTON,
+        name: "Export Report".to_string(),
+        automation_id: String::new(),
+        bounds: Some(rect(100.0, 950.0, 140.0, 36.0)),
+        is_password: false,
+        is_offscreen: true,
+        is_input_role: false,
+        is_writable_value: false,
+    };
+    assert_eq!(select_rebind_candidate(&offscreen_observed, std::slice::from_ref(&offscreen_cand)), Some(0));
+    // Duplicate offscreen buttons with same name -> ambiguous -> fails closed.
+    assert_eq!(select_rebind_candidate(&offscreen_observed, &[offscreen_cand.clone(), offscreen_cand.clone()]), None);
+    // Unlabeled offscreen control -> never rebinds.
+    let unlabeled_offscreen = RebindTarget { name: String::new(), ..offscreen_observed.clone() };
+    let unlabeled_cand = RebindCandidate { name: String::new(), ..offscreen_cand.clone() };
+    assert_eq!(select_rebind_candidate(&unlabeled_offscreen, &[unlabeled_cand]), None);
+    // Fold button with onscreen observed bounds whose candidate has is_offscreen=true within 120px -> rebinds cleanly.
+    let fold_target = RebindTarget {
+        bounds: Some(rect(100.0, 900.0, 140.0, 36.0)),
+        ..offscreen_observed
+    };
+    assert_eq!(select_rebind_candidate(&fold_target, &[offscreen_cand]), Some(0));
 }
