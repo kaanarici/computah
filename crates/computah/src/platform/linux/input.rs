@@ -1675,10 +1675,19 @@ pub(super) fn dispatch_xtest(
         ActionKind::Scroll { direction, amount, .. } => scroll(t, point, *direction, *amount),
         ActionKind::TypeText { text, newline_mode, .. } => type_text(t, text, *newline_mode),
         ActionKind::PressKey { chord, .. } => press_chord(t, chord),
-        ActionKind::SetValue { .. } => Err(refused(
-            RefusalCode::BackgroundUnavailable,
-            "element exposes no AT-SPI2 EditableText; use type_text in foreground mode",
-        )),
+        ActionKind::SetValue { value, .. } => (|| {
+            if point.is_some() {
+                click(t, point, MouseButton::Left, 1, &[])?;
+                thread::sleep(Duration::from_millis(30));
+            }
+            press_chord(t, "ctrl+a")?;
+            thread::sleep(Duration::from_millis(20));
+            if value.is_empty() {
+                press_chord(t, "backspace")
+            } else {
+                type_text(t, value, crate::protocol::NewlineMode::Enter)
+            }
+        })(),
         _ => Err(refused(RefusalCode::InvalidAction, "action has no XTest route")),
     };
     match result {

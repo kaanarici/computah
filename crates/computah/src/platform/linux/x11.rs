@@ -719,7 +719,8 @@ impl XConn {
             .unwrap_or_default()
     }
 
-    /// ICCCM `WM_CLASS` application class (`res_class`, preferring non-generic `res_name` when `res_class` is generic).
+    /// ICCCM `WM_CLASS` application class (`res_class`, preferring specific `res_name` when `res_class`
+    /// is a generic runtime or multi-component suite wrapper such as `Soffice`).
     pub(crate) fn wm_class(&self, w: u64) -> Option<String> {
         let (8, bytes) = self.property(w, XA_WM_CLASS, XA_STRING)? else { return None };
         let mut parts = bytes
@@ -728,15 +729,7 @@ impl XConn {
             .filter(|s| !s.is_empty());
         let instance = parts.next();
         let class = parts.next();
-        match (class, instance) {
-            (Some(c), Some(i))
-                if super::identity::is_generic_runtime(&c) && !super::identity::is_generic_runtime(&i) =>
-            {
-                Some(i)
-            }
-            (Some(c), _) => Some(c),
-            (None, i) => i,
-        }
+        choose_wm_class_name(instance, class)
     }
 
     pub(crate) fn transient_for(&self, w: u64) -> Option<u64> {
@@ -1983,5 +1976,22 @@ impl XConn {
         // SAFETY: a ZPixmap XImage owns `bytes_per_line * height` bytes at `data` until destroyed.
         let data = unsafe { std::slice::from_raw_parts(img.data.cast::<u8>(), stride.saturating_mul(h)) };
         decode_zpixmap_rgb(data, w, h, &format).ok_or_else(|| format!("unsupported pixel layout {format:?}"))
+    }
+}
+
+/// Prefer `res_name` over `res_class` when `res_class` is a generic runtime, a multi-app suite
+/// wrapper (`soffice` / `soffice.bin`), or a coarse prefix of a hyphenated component name
+/// (e.g. `("libreoffice-calc", "Soffice")` or `("libreoffice-calc", "libreoffice")`).
+pub(super) fn choose_wm_class_name(instance: Option<String>, class: Option<String>) -> Option<String> {
+    let is_suite_host = |s: &str| {
+        super::identity::is_generic_runtime(s)
+            || matches!(s.to_ascii_lowercase().as_str(), "soffice" | "soffice.bin")
+    };
+    match (class, instance) {
+        (Some(c), Some(i)) if !is_suite_host(&i) && (is_suite_host(&c) || i.to_ascii_lowercase().starts_with(&format!("{}-", c.to_ascii_lowercase()))) => {
+            Some(i)
+        }
+        (Some(c), _) => Some(c),
+        (None, i) => i,
     }
 }

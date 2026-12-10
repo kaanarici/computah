@@ -288,13 +288,16 @@ pub(super) fn resolve_app_info_with_pkg(
     let specific_class = clean_class.as_ref().filter(|n| !is_generic_runtime(n)).cloned();
     let specific_pkg = clean_pkg.as_ref().filter(|n| !is_generic_runtime(n)).cloned();
 
-    // When AT-SPI2 merely echoes the raw binary basename (e.g. `soffice.bin`), prefer the more
-    // specific `WM_CLASS` component name (e.g. `libreoffice-calc`) for display matching while
-    // keeping `app_id` pinned to `exe_name` for non-generic native executables.
+    // When AT-SPI2 merely echoes the raw binary basename (e.g. `soffice` / `soffice.bin`), prefer
+    // the more specific `WM_CLASS` component name (e.g. `libreoffice-calc`) for display matching
+    // while keeping `app_id` pinned to `exe_name` for non-generic native executables.
+    let strip_bin_ext = |s: &str| {
+        s.strip_suffix(".bin").or_else(|| s.strip_suffix(".BIN")).unwrap_or(s)
+    };
     let atspi_is_raw_exe = specific_atspi
         .as_deref()
         .zip(exe_name.as_deref())
-        .is_some_and(|(a, e)| a.eq_ignore_ascii_case(e));
+        .is_some_and(|(a, e)| strip_bin_ext(a).eq_ignore_ascii_case(strip_bin_ext(e)));
 
     let name = specific_pkg
         .clone()
@@ -1173,5 +1176,31 @@ mod tests {
         assert!(!is_safe_linux_app_id("../etc/passwd"));
         assert!(!is_safe_linux_app_id("--evil"));
         assert!(!is_safe_linux_app_id("app;rm -rf /"));
+    }
+
+    #[test]
+    fn soffice_atspi_defers_to_specific_libreoffice_component_wm_class() {
+        let info = super::resolve_app_info(
+            501,
+            Some("/usr/lib/libreoffice/program/soffice.bin".into()),
+            Some("soffice.bin".into()),
+            Some("soffice".into()),
+            Some("libreoffice-calc".into()),
+            false,
+        );
+        assert_eq!(info.app_id, "soffice.bin");
+        assert_eq!(info.name, "libreoffice-calc");
+        assert_eq!(
+            super::super::x11::choose_wm_class_name(Some("libreoffice-calc".into()), Some("Soffice".into())),
+            Some("libreoffice-calc".into())
+        );
+        assert_eq!(
+            super::super::x11::choose_wm_class_name(Some("libreoffice-calc".into()), Some("libreoffice".into())),
+            Some("libreoffice-calc".into())
+        );
+        assert_eq!(
+            super::super::x11::choose_wm_class_name(Some("navigator".into()), Some("Firefox".into())),
+            Some("Firefox".into())
+        );
     }
 }

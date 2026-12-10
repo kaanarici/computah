@@ -910,9 +910,11 @@ impl LinuxDriver {
         };
         let targeted = matches!(
             ctx.kind,
-            ActionKind::TypeText { target: Some(_), .. } | ActionKind::PressKey { target: Some(_), .. }
+            ActionKind::TypeText { target: Some(_), .. }
+                | ActionKind::PressKey { target: Some(_), .. }
+                | ActionKind::SetValue { .. }
         );
-        let editable = matches!(ctx.kind, ActionKind::TypeText { .. });
+        let editable = matches!(ctx.kind, ActionKind::TypeText { .. } | ActionKind::SetValue { .. });
         // Prefer semantic AT-SPI2 EditableText.InsertText for targeted editable TypeText (zero keymap
         // mutation, full Unicode fidelity); fall back cleanly to XTest if unavailable or control keys.
         if let (ActionKind::TypeText { text, target: Some(_), .. }, Some((conn, r))) = (ctx.kind, semantic)
