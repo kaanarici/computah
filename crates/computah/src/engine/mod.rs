@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crate::diff::diff_trees;
 use crate::driver::{DriverError, SurfaceDriver};
 use crate::lease::{
-    ForegroundAcquisition, LeaseManager, LeaseRecord, MemoryJournal, NonReplayableJournal, WINDOW_MOVED_TOLERANCE_PT,
+    ForegroundAcquisition, LeaseManager, LeaseRecord, WINDOW_MOVED_TOLERANCE_PT,
 };
 use crate::policy::blocked_app_info_reason;
 use crate::protocol::{
@@ -69,10 +69,9 @@ pub struct ComputerEngine {
 
 impl ComputerEngine {
     #[must_use]
-    pub fn new(driver: Arc<dyn SurfaceDriver>, journal: Arc<dyn NonReplayableJournal>) -> Self {
+    pub fn new(driver: Arc<dyn SurfaceDriver>) -> Self {
         let inner = Arc::new(EngineInner {
             driver: Arc::clone(&driver),
-            journal,
             leases: Mutex::new(LeaseManager::new()),
             pid_lifecycle: Mutex::new(()),
             event_sink: Mutex::new(None),
@@ -101,11 +100,6 @@ impl ComputerEngine {
             }
         }));
         Self { inner }
-    }
-
-    #[must_use]
-    pub fn with_memory_journal(driver: Arc<dyn SurfaceDriver>) -> Self {
-        Self::new(driver, Arc::new(MemoryJournal::default()))
     }
 
     /// Install a push-event callback invoked asynchronously on Escape or foreground watchdog expiry.

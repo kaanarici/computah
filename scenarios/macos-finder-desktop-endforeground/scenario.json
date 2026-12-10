@@ -1,0 +1,10 @@
+{
+  "id": "macos-finder-desktop-endforeground",
+  "class": "endForeground focus return (Revyl 31f9a7a)",
+  "os": "darwin",
+  "fixture": "list",
+  "status": "known-failing",
+  "expected": "with Finder frontmost and no Finder windows, endForeground() returns frontmost to Finder",
+  "restoresFront": true,
+  "user": "finder-no-windows"
+}

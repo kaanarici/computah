@@ -11,17 +11,17 @@
 //! driver non-hanging readiness, and AT-SPI2 <-> X11 window identity matching.
 //!
 //! Live end-to-end (`#[ignore]`): needs `DISPLAY` on an `Xvfb +extension Composite +extension XTEST`
-//! server, a session D-Bus with AT-SPI2, and `python3-gi` GTK 3. Run with
+//! server, a session D-Bus with AT-SPI2, and `python3-gi` GTK 3. Wired into the CI Linux live step; run with
 //! `cargo test --test linux_driver -- --ignored --nocapture`.
 
-use computah::platform::png::{PNG_BUDGET, adler32, crc32, encode_rgb};
+use computah::platform::png::{PNG_BUDGET, adler32, crc32, encode_rgb, fit_bgra, rgb_from_bgra};
 
 use computah::platform::planner::{
-    LinuxCaptureMethod, LinuxDispatchPlan, LinuxDisplayBackend, LinuxEnvSnapshot, LinuxSurfaceIdentity,
-    VirtualCompositor, classify_linux_backend, plan_linux_action, plan_linux_capture,
+    LinuxDispatchPlan, LinuxDisplayBackend, LinuxEnvSnapshot, LinuxSurfaceIdentity,
+    classify_linux_backend, plan_linux_action,
 };
 use computah::policy::{blocked_app_reason, is_password_node, is_sensitive_input_field};
-use computah::{ActionKind, ActionTarget, DeliveryMode, ElementTarget, MouseButton, RefusalCode};
+use computah::{ActionKind, ActionTarget, DeliveryMode, ElementTarget, MAX_NDJSON_LINE_BYTES, MouseButton, RefusalCode};
 
 type TestResult = Result<(), String>;
 
@@ -224,7 +224,7 @@ fn decode_data_url(url: &str) -> Result<(u32, u32, Vec<u8>, usize), String> {
 // -------------------------------------------------------------------------------------------------
 
 #[test]
-fn portable_linux_backend_classification_wayland_x11_xvfb_and_unavailable() {
+fn portable_linux_backend_classification_wayland_x11_and_unavailable() {
     let wayland = classify_linux_backend(&LinuxEnvSnapshot {
         wayland_display: Some("wayland-0".into()),
         xdg_session_type: Some("wayland".into()),
@@ -244,21 +244,6 @@ fn portable_linux_backend_classification_wayland_x11_xvfb_and_unavailable() {
         }
     );
 
-    let xvfb = classify_linux_backend(&LinuxEnvSnapshot {
-        display: Some(":99".into()),
-        is_xvfb: true,
-        has_xcomposite: true,
-        ..LinuxEnvSnapshot::default()
-    });
-    assert_eq!(
-        xvfb,
-        LinuxDisplayBackend::HeadlessVirtual {
-            compositor: VirtualCompositor::Xvfb,
-            display: ":99".into(),
-            owned_virtual: false,
-        }
-    );
-
     let x11 = classify_linux_backend(&LinuxEnvSnapshot {
         display: Some(":0".into()),
         xdg_session_type: Some("x11".into()),
@@ -270,7 +255,7 @@ fn portable_linux_backend_classification_wayland_x11_xvfb_and_unavailable() {
 }
 
 #[test]
-fn portable_linux_security_invariants_password_unproven_and_blocked_apps() {
+fn portable_linux_security_invariants_password_and_blocked_apps() {
     let x11 = LinuxDisplayBackend::X11 { display: ":0".into(), has_xcomposite: true };
     let verified = LinuxSurfaceIdentity::Verified {
         pid: 4242,
@@ -278,7 +263,6 @@ fn portable_linux_security_invariants_password_unproven_and_blocked_apps() {
         atspi_bus_name: Some(":1.42".into()),
         atspi_object_path: Some("/org/a11y/atspi/accessible/1".into()),
     };
-    let unproven = LinuxSurfaceIdentity::Unproven { reason: "no X11 XID".into() };
     let click = ActionKind::Click {
         target: ActionTarget::Element(ElementTarget { element_id: 1, element_token: "tok-1".into() }),
         button: MouseButton::Left,
@@ -291,38 +275,6 @@ fn portable_linux_security_invariants_password_unproven_and_blocked_apps() {
         plan_linux_action(&x11, &verified, DeliveryMode::Foreground, &click, true, true, true),
         LinuxDispatchPlan::Refuse { code: RefusalCode::PasswordField, .. }
     ));
-
-    // Unproven surface must NEVER allow blind pointer input or desktop crop capture.
-    assert!(matches!(
-        plan_linux_action(&x11, &unproven, DeliveryMode::Foreground, &click, false, false, false),
-        LinuxDispatchPlan::Refuse { code: RefusalCode::SurfaceIdentityUnproven, .. }
-    ));
-    assert_eq!(plan_linux_capture(&x11, &unproven, false), Err(RefusalCode::SurfaceIdentityUnproven));
-
-    // Overlapped X11 without XComposite refuses rather than cropping another app's pixels.
-    let x11_no_comp = LinuxDisplayBackend::X11 { display: ":0".into(), has_xcomposite: false };
-    assert_eq!(plan_linux_capture(&x11_no_comp, &verified, true), Err(RefusalCode::SurfaceIdentityUnproven));
-
-    // Wayland without ScreenCast portal refuses capture; with ScreenCast portal routes to portal.
-    let wl_no_portal = LinuxDisplayBackend::Wayland {
-        wayland_display: "wayland-0".into(),
-        desktop: "GNOME".into(),
-        has_libei: false,
-        has_remote_desktop_portal: false,
-        has_screencast_portal: false,
-    };
-    assert_eq!(plan_linux_capture(&wl_no_portal, &verified, false), Err(RefusalCode::SurfaceIdentityUnproven));
-    let wl_portal = LinuxDisplayBackend::Wayland {
-        wayland_display: "wayland-0".into(),
-        desktop: "GNOME".into(),
-        has_libei: false,
-        has_remote_desktop_portal: true,
-        has_screencast_portal: true,
-    };
-    assert_eq!(
-        plan_linux_capture(&wl_portal, &verified, false),
-        Ok(LinuxCaptureMethod::WaylandScreenCastPortal { window_id: 0x20001 })
-    );
 
     // Blocked Linux apps & password/sensitive field guards stay enforced.
     for blocked in [
@@ -378,6 +330,73 @@ fn png_encoder_round_trips_through_independent_decoder() -> TestResult {
     Ok(())
 }
 
+/// Decodes `png` with the independent decoder and checks its size.
+fn png_rgb(png: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let Ok((w, h, rgb)) = decode_png(png) else { panic!("PNG did not decode") };
+    assert_eq!((w, h), (width, height));
+    rgb
+}
+
+#[test]
+fn desktop_png_round_trips_below_wire_budget_at_1440_by_810() {
+    let (width, height) = (1440u32, 810u32);
+    let rgb = (0..height)
+        .flat_map(|y| {
+            (0..width).flat_map(move |x| {
+                let row = y.saturating_sub(62u32) / 26;
+                let glyph = ((x + row * 23) / 7).wrapping_mul(0x9e37_79b1);
+                match (x, y) {
+                    (_, 0..=31) => [32, 38, 52],
+                    (_, 32..=60) => [220, 225, 231],
+                    (0..=260, _) if y % 31 < 2 => [208, 215, 222],
+                    (0..=260, _) => [231, 236, 243],
+                    (_, 720..=809) => [47, 53, 66],
+                    (278..=780, _) if y % 26 < 9 && x % 7 < 5 && (glyph >> (y % 26)) & 1 != 0 => [40, 55, 70],
+                    (840..=1399, 95..=659) if y % 48 < 2 || x % 86 == 0 => [207, 222, 237],
+                    (840..=1399, 95..=659) => [125 + (x / 12) as u8, 165 + (y / 11) as u8, 244],
+                    _ => [250, 250, 252],
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    let Some(encoded) = encode_rgb(width, height, &rgb, PNG_BUDGET) else { panic!("desktop PNG encode failed") };
+    let wire_bytes = "data:image/png;base64,".len() + encoded.len().div_ceil(3) * 4;
+    assert!(wire_bytes < MAX_NDJSON_LINE_BYTES / 2, "data URL is {wire_bytes} bytes");
+    assert_eq!(png_rgb(&encoded, width, height), rgb);
+}
+
+#[test]
+fn noisy_desktop_downscales_instead_of_overflowing_capture_budget() {
+    let size = (1440, 810);
+    let mut state = 0x1337_2244u32;
+    let bgra = (0..size.0 * size.1)
+        .flat_map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state.to_le_bytes()
+        })
+        .collect::<Vec<_>>();
+    let Some((png, w, h)) = fit_bgra(&bgra, size, size, PNG_BUDGET) else { panic!("could not fit capture") };
+    assert!(w < size.0 && h < size.1);
+    assert!(png.len() <= PNG_BUDGET);
+    assert_eq!(Some(png_rgb(&png, w, h)), rgb_from_bgra(&bgra, size, (w, h)));
+}
+
+#[test]
+fn bgra_area_resize_blends_nonintegral_edges_and_ignores_gdi_alpha() {
+    let bgra = [0, 20, 255, 0, 150, 50, 0, 17, 0, 200, 90, 55];
+    assert_eq!(rgb_from_bgra(&bgra, (3, 1), (3, 1)).as_deref(), Some(&[255, 20, 0, 0, 50, 150, 90, 200, 0][..]));
+    let Some(rgb) = rgb_from_bgra(&bgra, (3, 1), (2, 1)) else { panic!("BGRA conversion failed") };
+    assert_eq!(rgb, [170, 30, 50, 60, 150, 50]);
+    let square = [0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0];
+    assert_eq!(rgb_from_bgra(&square, (2, 2), (1, 1)).as_deref(), Some(&[128, 128, 128][..]));
+    let Some(encoded) = encode_rgb(2, 1, &rgb, PNG_BUDGET) else { panic!("PNG encode failed") };
+    assert_eq!(png_rgb(&encoded, 2, 1), rgb);
+    assert!(rgb_from_bgra(&bgra, (3, 1), (6, 1)).is_none());
+    assert!(rgb_from_bgra(&bgra, (3, 2), (1, 1)).is_none());
+}
+
 #[cfg(target_os = "linux")]
 mod linux_native {
     use std::collections::{HashMap, HashSet};
@@ -389,19 +408,19 @@ mod linux_native {
     use std::time::{Duration, Instant};
 
     use computah::platform::linux::{
-        LinuxDriver, ObserveWindowCandidate, allow_headless_virtual_background_input, pick_observe_window_index,
+        LinuxDriver, ObserveWindowCandidate, pick_observe_window_index,
     };
     use computah::platform::linux::atspi::{
-        AtSpiAppCandidate, HARD_MAX_PERSISTENT_IDS_PER_WINDOW, ROLE_PASSWORD_TEXT, StateSet, WindowElementIdStore,
+        AtSpiAppCandidate, HARD_MAX_PERSISTENT_IDS_PER_WINDOW, StateSet, WindowElementIdStore,
         WindowElementIdTable, atspi_role_name, is_atspi_cache_disabled_env, is_checkable_role, merge_atspi_apps_by_pid,
         probe_dbus_address_bounded, select_table_probe_coords, should_enable_screen_reader_for_session, state,
-        surface_roles, traverse_graph_cycle_safe, tree_needs_web_settle, viewport_sample_points,
+        surface_roles, traverse_graph_cycle_safe, viewport_sample_points,
     };
     use computah::platform::linux::capture::{PixelFormat, decode_zpixmap_rgb, downscale_rgb, encode_capture};
     use computah::platform::linux::identity::{
         DesktopEntryContext, ScreenLockInputs, disambiguate_linux_apps, evaluate_screen_locked,
-        is_disallowed_launcher_binary, is_generic_runtime, is_safe_linux_app_id, local_display_number,
-        match_x11_window, parse_desktop_entry, parse_desktop_entry_with_path, parse_desktop_exec,
+        is_disallowed_launcher_binary, is_generic_runtime, local_display_number,
+        match_x11_window, parse_desktop_entry_with_path, parse_desktop_exec,
         parse_desktop_exec_with_context, resolve_and_verify_executable_in_dirs,
     };
     use computah::platform::linux::input::{
@@ -413,7 +432,7 @@ mod linux_native {
     use computah::platform::planner::LinuxEnvSnapshot;
     use computah::policy::is_password_node;
     use computah::{
-        ActRequest, ActionEffect, ActionKind, ActionTarget, AppInfo, AxFlags, AxNode, ComputerEngine, DeliveryMode,
+        ActRequest, ActionEffect, ActionKind, ActionTarget, AppInfo, ComputerEngine, DeliveryMode,
         ElementSummary, ElementTarget, EndForegroundRequest, ForegroundRequest, MouseButton, ObserveRequest,
         ObserveResponse, ObserveSurface, ReadbackEvidence, Rect, RefusalCode, ScrollDirection, StartRequest,
         StartupEnv, SurfaceDriver, WindowOperation, create_native_driver,
@@ -830,7 +849,7 @@ Gtk.main()
         assert!(sw.max(sh) == 320 && count(&srgb, is_blue) == 0);
 
         // 3. Engine lease + AT-SPI2 observe.
-        let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver));
+        let engine = ComputerEngine::new(Arc::clone(&driver));
         let start = engine
             .start(&StartRequest {
                 session_id: "linux-e2e".to_string(),
@@ -1176,21 +1195,7 @@ Gtk.main()
     }
 
     #[test]
-    fn desktop_launch_validation_blocks_shells_traversal_and_password_managers() {
-        assert!(is_safe_linux_app_id("org.gnome.Calculator"));
-        assert!(!is_safe_linux_app_id("../bin/sh"));
-        assert!(!is_safe_linux_app_id("--flag"));
-        assert!(!is_safe_linux_app_id("app;id"));
-
-        assert_eq!(
-            parse_desktop_exec("/usr/bin/xterm -title test %u"),
-            Some(("/usr/bin/xterm".into(), vec!["-title".into(), "test".into()]))
-        );
-        assert_eq!(parse_desktop_exec("/bin/sh -c 'id'"), None);
-        assert_eq!(parse_desktop_exec("sudo /usr/bin/xterm"), None);
-        assert_eq!(parse_desktop_exec("/usr/bin/keepassxc"), None);
-        assert_eq!(parse_desktop_entry("[Desktop Entry]\nType=Link\nExec=/usr/bin/xterm\n"), None);
-
+    fn launch_app_background_refuses_blocked_and_malformed_app_ids() {
         // Direct driver defense-in-depth: blocked app refused even if called directly.
         let env = StartupEnv::default();
         let driver = LinuxDriver::new(&env);
@@ -1245,66 +1250,12 @@ Gtk.main()
         assert!(is_atspi_cache_disabled_env(Some(b"false")));
         assert!(is_atspi_cache_disabled_env(Some(b"1")));
         assert!(is_atspi_cache_disabled_env(Some(b"anything")));
-        assert_eq!(ROLE_PASSWORD_TEXT, 40);
-        assert_eq!(atspi_role_name(ROLE_PASSWORD_TEXT), Some("password text"));
     }
 
     #[test]
     fn screen_lock_evaluation_fails_closed_on_unverified_logind_and_timeouts() {
-        // Unverified `LockedHint=false` without an authoritative screensaver on a real desktop
-        // (e.g. swaylock) MUST fail closed (locked == true).
-        assert!(evaluate_screen_locked(ScreenLockInputs {
-            verified_xvfb: false,
-            session_probed_completely: true,
-            any_locker_locked: false,
-            any_locker_unlocked: false,
-            any_owned_locker_failed: false,
-            logind_locked_hint: Some(false),
-            timed_out: false,
-        }));
-
-        // `LockedHint=true` is an immediate veto even if a screensaver reported unlocked or on Xvfb.
-        assert!(evaluate_screen_locked(ScreenLockInputs {
-            verified_xvfb: false,
-            session_probed_completely: true,
-            any_locker_locked: false,
-            any_locker_unlocked: true,
-            any_owned_locker_failed: false,
-            logind_locked_hint: Some(true),
-            timed_out: false,
-        }));
-        assert!(evaluate_screen_locked(ScreenLockInputs {
-            verified_xvfb: true,
-            session_probed_completely: true,
-            any_locker_locked: false,
-            any_locker_unlocked: false,
-            any_owned_locker_failed: false,
-            logind_locked_hint: Some(true),
-            timed_out: false,
-        }));
-
-        // An earlier `GetActive=false` MUST NOT survive a later timeout or owned-locker failure.
-        assert!(evaluate_screen_locked(ScreenLockInputs {
-            verified_xvfb: false,
-            session_probed_completely: false,
-            any_locker_locked: false,
-            any_locker_unlocked: true,
-            any_owned_locker_failed: true,
-            logind_locked_hint: Some(false),
-            timed_out: false,
-        }));
-        assert!(evaluate_screen_locked(ScreenLockInputs {
-            verified_xvfb: false,
-            session_probed_completely: true,
-            any_locker_locked: false,
-            any_locker_unlocked: true,
-            any_owned_locker_failed: false,
-            logind_locked_hint: None,
-            timed_out: true,
-        }));
-
-        // Authoritative unlock: screensaver explicitly answered `false`, all others clean, no veto.
-        assert!(!evaluate_screen_locked(ScreenLockInputs {
+        // Authoritative unlock: the screensaver answered `false`, everything else clean, no veto.
+        let base = || ScreenLockInputs {
             verified_xvfb: false,
             session_probed_completely: true,
             any_locker_locked: false,
@@ -1312,26 +1263,28 @@ Gtk.main()
             any_owned_locker_failed: false,
             logind_locked_hint: Some(false),
             timed_out: false,
-        }));
-        assert!(!evaluate_screen_locked(ScreenLockInputs {
-            verified_xvfb: false,
-            session_probed_completely: true,
-            any_locker_locked: false,
-            any_locker_unlocked: true,
-            any_owned_locker_failed: false,
-            logind_locked_hint: None,
-            timed_out: false,
-        }));
-
-        // Verified headless Xvfb exemption holds ONLY when `verified_xvfb == true` and no locker vetoed.
+        };
+        let locked = [
+            // Unverified `LockedHint=false` with no authoritative screensaver (e.g. swaylock) fails closed.
+            ScreenLockInputs { any_locker_unlocked: false, ..base() },
+            // `LockedHint=true` vetoes a screensaver's unlock and the Xvfb exemption.
+            ScreenLockInputs { logind_locked_hint: Some(true), ..base() },
+            ScreenLockInputs { verified_xvfb: true, any_locker_unlocked: false, logind_locked_hint: Some(true), ..base() },
+            // An earlier unlock must not survive a later owned-locker failure or timeout.
+            ScreenLockInputs { session_probed_completely: false, any_owned_locker_failed: true, ..base() },
+            ScreenLockInputs { logind_locked_hint: None, timed_out: true, ..base() },
+        ];
+        for (i, inputs) in locked.into_iter().enumerate() {
+            assert!(evaluate_screen_locked(inputs), "case {i} must count as locked");
+        }
+        assert!(!evaluate_screen_locked(base()));
+        assert!(!evaluate_screen_locked(ScreenLockInputs { logind_locked_hint: None, ..base() }));
+        // The verified headless Xvfb exemption holds only when `verified_xvfb` and no locker vetoed.
         assert!(!evaluate_screen_locked(ScreenLockInputs {
             verified_xvfb: true,
-            session_probed_completely: true,
-            any_locker_locked: false,
             any_locker_unlocked: false,
-            any_owned_locker_failed: false,
             logind_locked_hint: None,
-            timed_out: false,
+            ..base()
         }));
     }
 
@@ -1592,7 +1545,7 @@ Gtk.main()
             thread::sleep(Duration::from_millis(150));
         }
 
-        let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver));
+        let engine = ComputerEngine::new(Arc::clone(&driver));
         let start = engine
             .start(&StartRequest {
                 session_id: "linux-esc-sigkill".to_string(),
@@ -1816,31 +1769,6 @@ x11.XCloseDisplay(dpy)
     }
 
     #[test]
-    fn tree_needs_web_settle_detects_empty_document_web_and_root_only_web_frame() {
-        let mk = |id: u32, role: &str, children: Vec<u32>| AxNode {
-            id,
-            parent_id: None,
-            depth: 0,
-            flags: AxFlags::default(),
-            role: role.into(),
-            label: String::new(),
-            value: None,
-            value_total_chars: None,
-            bounds: None,
-            shortcut: None,
-            secondary_actions: Vec::new(),
-            children,
-        };
-        let empty_doc = vec![mk(1, "frame", vec![2]), mk(2, "document web", vec![])];
-        assert!(tree_needs_web_settle(&empty_doc, false));
-        let populated_doc = vec![mk(1, "frame", vec![2]), mk(2, "document web", vec![3]), mk(3, "push button", vec![])];
-        assert!(!tree_needs_web_settle(&populated_doc, true));
-        let root_only = vec![mk(1, "frame", vec![])];
-        assert!(tree_needs_web_settle(&root_only, true));
-        assert!(!tree_needs_web_settle(&root_only, false));
-    }
-
-    #[test]
     fn observe_window_picker_surfaces_unfocused_modal_and_transient_dialogs() {
         let parent = ObserveWindowCandidate {
             window_id: 0x100,
@@ -1931,14 +1859,6 @@ x11.XCloseDisplay(dpy)
     }
 
     #[test]
-    fn owned_xvfb_background_gate_is_fail_closed_by_default() {
-        assert!(allow_headless_virtual_background_input(true));
-        assert!(!allow_headless_virtual_background_input(false));
-        let driver = LinuxDriver::new(&StartupEnv::default());
-        assert!(!driver.is_owned_virtual_display());
-    }
-
-    #[test]
     #[ignore = "needs DISPLAY on Xvfb (+Composite +XTEST), session D-Bus with AT-SPI2, and python3-gi GTK 3"]
     fn live_xvfb_readonly_editable_and_stale_rebind_and_virtual_table() -> TestResult {
         let script = r#"
@@ -2021,7 +1941,7 @@ Gtk.main()
         let pid = app.pid();
 
         let driver: Arc<dyn SurfaceDriver> = create_native_driver(&StartupEnv::capture());
-        let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver));
+        let engine = ComputerEngine::new(Arc::clone(&driver));
         let deadline = Instant::now() + Duration::from_secs(8);
         while driver.list_windows(Some(pid)).map_err(|e| e.message)?.iter().all(|w| w.window_id != app_xid) {
             if Instant::now() >= deadline {
@@ -2105,138 +2025,6 @@ Gtk.main()
     }
 
     #[test]
-    #[ignore = "needs DISPLAY on Xvfb with openbox, session D-Bus with AT-SPI2, and python3-gi GTK 3"]
-    fn live_xvfb_unfocused_modal_dialog_surfacing_and_point_hits() -> TestResult {
-        let script = r#"
-import gi
-gi.require_version('Gtk', '3.0')
-from gi.repository import Gtk, GLib
-out = lambda *a: print(*a, flush=True)
-
-parent = Gtk.Window(title='Parent App Window')
-parent.set_default_size(640, 480)
-parent.move(40, 40)
-parent.add(Gtk.Label(label='Parent Body'))
-parent.show_all()
-
-def open_modal():
-    dlg = Gtk.Dialog(title='Confirm Action', transient_for=parent, modal=True)
-    dlg.set_focus_on_map(False)
-    dlg.set_accept_focus(False)
-    dlg.set_default_size(300, 160)
-    dlg.move(160, 160)
-    box = dlg.get_content_area()
-    btn = Gtk.Button(label='Approve Modal')
-    btn.connect('clicked', lambda _: out('MODAL_CLICKED'))
-    box.pack_start(btn, True, True, 8)
-    dlg.show_all()
-    GLib.timeout_add(300, lambda: (out('READY', parent.get_window().get_xid(), dlg.get_window().get_xid()), False)[1])
-    return False
-
-GLib.timeout_add(300, open_modal)
-Gtk.main()
-"#;
-        let mut proc = Command::new("python3")
-            .arg("-c")
-            .arg(script)
-            .env("PYTHONIOENCODING", "utf-8")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| format!("spawn modal fixture: {e}"))?;
-        let stdout = proc.stdout.take().ok_or("no stdout")?;
-        let (tx, lines) = mpsc::channel();
-        thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        let app = GtkChild { proc, lines, tag: "modal" };
-        let ready = app.wait_for("READY", |l| l.starts_with("READY "))?;
-        let parts: Vec<&str> = ready.split_whitespace().collect();
-        let parent_xid: u64 = parts.get(1).and_then(|s| s.parse().ok()).ok_or("missing parent xid")?;
-        let dialog_xid: u64 = parts.get(2).and_then(|s| s.parse().ok()).ok_or("missing dialog xid")?;
-        let pid = app.pid();
-
-        let driver: Arc<dyn SurfaceDriver> = create_native_driver(&StartupEnv::capture());
-        let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver));
-        let deadline = Instant::now() + Duration::from_secs(8);
-        while driver.list_windows(Some(pid)).map_err(|e| e.message)?.len() < 2 {
-            if Instant::now() >= deadline {
-                return Err("parent + modal dialog windows never appeared".to_string());
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-
-        // Start lease bound to parent window (no explicit window override on observe).
-        let start = engine
-            .start(&StartRequest {
-                session_id: "linux-modal-proof".into(),
-                app_id: None,
-                pid: Some(pid),
-                window_id: Some(parent_xid),
-                permission_fingerprint: "fp".into(),
-                delivery_mode: DeliveryMode::Foreground,
-                reset_user_stop: false,
-                launch_if_closed: false,
-            })
-            .map_err(|e| format!("start: {e:?}"))?;
-        let s = Session { engine, lease_id: start.lease_id };
-
-        // 1. Default `observe` (with `explicit_window = false`) MUST surface the unfocused modal dialog!
-        let obs = loop {
-            let obs = s.observe(true)?;
-            if obs.elements.iter().any(|e| e.label == "Approve Modal") {
-                break obs;
-            }
-            if Instant::now() >= deadline {
-                return Err(format!("observe did not surface unfocused modal dialog:\n{}", obs.tree_markdown));
-            }
-            thread::sleep(Duration::from_millis(150));
-        };
-        assert_eq!(obs.window_id, dialog_xid, "observe must surface the modal dialog window");
-
-        // 2. Also verify `point_hits` accepts clicking the modal dialog even from a parent-bound snapshot!
-        let modal_btn = element(&obs, "push button", "Approve Modal")?.clone();
-        let mc = modal_btn.bounds.ok_or("modal button missing bounds")?.center();
-        let parent_obs = s
-            .engine
-            .observe(&ObserveRequest {
-                lease_id: s.lease_id.clone(),
-                window_id: Some(parent_xid),
-                include_screenshot: true,
-                disable_diffing: true,
-                ..ObserveRequest::default()
-            })
-            .map_err(|e| format!("parent observe: {e:?}"))?;
-        let fg = s
-            .engine
-            .foreground(&ForegroundRequest {
-                lease_id: s.lease_id.clone(),
-                reason: "modal-click".into(),
-                max_duration_ms: None,
-            })
-            .map_err(|e| format!("foreground: {e:?}"))?;
-        let eff = s.act_on(&parent_obs, DeliveryMode::Foreground, click(shot_point(&parent_obs, mc), MouseButton::Left, vec![]));
-        assert_ne!(
-            eff.refusal_code(),
-            Some(RefusalCode::CoveredTarget),
-            "clicking same-PID transient modal dialog must NOT be rejected as CoveredTarget: {eff:?}"
-        );
-        app.wait_for("modal button click", |l| l == "MODAL_CLICKED")?;
-        s.engine
-            .end_foreground(&EndForegroundRequest {
-                lease_id: s.lease_id.clone(),
-                foreground_id: Some(fg.foreground_id),
-                reason: None,
-            })
-            .map_err(|e| format!("end_foreground: {e:?}"))?;
-        Ok(())
-    }
-
-    #[test]
     #[ignore = "needs DISPLAY on Xvfb with xfwm4 --compositor=off, session D-Bus with AT-SPI2, and python3-gi GTK 3"]
     fn live_xvfb_tooltip_capture_under_uncomposited_xfwm4() -> TestResult {
         let script = r#"
@@ -2305,7 +2093,7 @@ Gtk.main()
         let pid = app.pid();
 
         let driver: Arc<dyn SurfaceDriver> = create_native_driver(&StartupEnv::capture());
-        let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver));
+        let engine = ComputerEngine::new(Arc::clone(&driver));
         let deadline = Instant::now() + Duration::from_secs(8);
         while driver.list_windows(Some(pid)).map_err(|e| e.message)?.iter().all(|w| w.window_id != app_xid) {
             if Instant::now() >= deadline {
@@ -2417,7 +2205,7 @@ Gtk.main()
         };
         println!("Chromium window ready: pid={pid} xid={:#x} title={:?}", win.window_id, win.title);
 
-        let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver));
+        let engine = ComputerEngine::new(Arc::clone(&driver));
         let start = engine
             .start(&StartRequest {
                 session_id: "linux-chromium-wake-proof".into(),

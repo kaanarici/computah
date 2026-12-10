@@ -2,7 +2,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { startMacWitness, startMcpClient } from './lib.mjs';
+import { startWitness, startMcpClient } from './lib.mjs';
 
 const args = process.argv.slice(2);
 const outIdx = args.indexOf('--out');
@@ -13,7 +13,7 @@ if (!Number.isInteger(repeat) || repeat < 1) {
   throw new Error(`Invalid --repeat value: ${args[repeatIdx + 1]} (expected positive integer)`);
 }
 
-const witness = startMacWitness();
+const witness = startWitness();
 const mcp = startMcpClient(['--all-apps']);
 
 const strictCursor = args.includes('--strict-cursor');

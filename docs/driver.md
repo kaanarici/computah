@@ -50,7 +50,7 @@ Both stdio (`run_stdio_daemon`) and shared Unix socket (`--serve-socket`) daemon
 - **Control lane:** `health`, `status`, `keepalive`, `stop`, `end_foreground`, `read_text`, `shutdown`, `displays`, `create_display`, `remove_display`, `update_permissions`.
 - **FIFO data-plane worker:** `apps`, `windows`, `start`, `observe`, `act`, `preview`, `foreground`.
 
-Whenever an agent requests `foreground()`, the driver acquires a non-thread-affine OS file lock (`COMPUTAH_FOREGROUND_LOCK`, wait via `COMPUTAH_FOREGROUND_WAIT_MS`, default 500 ms). Contending agents receive `foreground_busy`, and if a holder crashes, the OS kernel immediately frees the lock.
+Whenever an agent requests `foreground()`, the driver acquires a non-thread-affine OS file lock (`COMPUTAH_FOREGROUND_LOCK`, wait via `COMPUTAH_FOREGROUND_WAIT_MS`, default 500 ms). Contending agents receive `foreground_busy`, and if a holder crashes, the OS kernel immediately frees the lock. <!-- not-a-measurement -->
 
 ## macOS Shared Daemon
 

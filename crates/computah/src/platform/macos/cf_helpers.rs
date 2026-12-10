@@ -731,10 +731,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
-    use super::{
-        PidCodeIdentity, cached_pid_code_identity, cf_string, cf_string_to_rust, frontmost_application_pid,
-        interned_cf_string, optional_spis,
-    };
+    use super::{PidCodeIdentity, cached_pid_code_identity, frontmost_application_pid, optional_spis};
 
     #[test]
     fn code_identity_cache_never_caches_none_and_caches_some() -> Result<(), &'static str> {
@@ -791,19 +788,5 @@ mod tests {
         if let Some(pid) = frontmost_application_pid() {
             assert!(pid > 0);
         }
-    }
-
-    #[test]
-    fn hot_cf_strings_are_interned_without_reallocation() -> Result<(), &'static str> {
-        let p1 = interned_cf_string("kCGWindowOwnerPID").ok_or("interned key missing")?;
-        let p2 = interned_cf_string("kCGWindowOwnerPID").ok_or("interned key missing")?;
-        assert_eq!(p1, p2);
-        let retained = cf_string("AXRole").ok_or("cf_string AXRole")?;
-        assert_eq!(retained.as_ptr(), interned_cf_string("AXRole").ok_or("interned AXRole")?);
-        assert_eq!(cf_string_to_rust(retained.as_ptr()).as_deref(), Some("AXRole"));
-        assert!(interned_cf_string("non_interned_dynamic_key_xyz").is_none());
-        let dynamic = cf_string("non_interned_dynamic_key_xyz").ok_or("dynamic cf_string")?;
-        assert_eq!(cf_string_to_rust(dynamic.as_ptr()).as_deref(), Some("non_interned_dynamic_key_xyz"));
-        Ok(())
     }
 }

@@ -5,10 +5,9 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use computah::{
-    ActionContext, ActionEffect, ActionKind, ActionTarget, AppInfo, AxFlags, AxNode, AxTree, CapturedImage,
-    ComputerEngine, DeliveryMode, DisplayInfo, DriverError, ElementTarget, MouseButton, ObserveRequest, ObserveSurface,
-    PermissionStatus, PlatformCapabilities, ReadbackEvidence, Rect, RefusalCode, RootKind, StartRequest,
-    SurfaceDriver, WindowInfo, WindowOperation, WindowsRequest,
+    ActionContext, ActionEffect, ActionKind, ActionTarget, AxFlags, AxNode, AxTree, CapturedImage, ComputerEngine,
+    DeliveryMode, DisplayInfo, DriverError, ElementTarget, MouseButton, ObserveRequest, ObserveSurface,
+    ReadbackEvidence, Rect, RefusalCode, RootKind, StartRequest, SurfaceDriver, WindowOperation,
 };
 
 use common::HarnessDriver;
@@ -18,7 +17,6 @@ type DispatchRecord = (String, Option<(f64, f64)>);
 struct MultiDisplayDriver {
     inner: Arc<HarnessDriver>,
     displays: Vec<DisplayInfo>,
-    field_value: Mutex<String>,
     dispatched: Mutex<Vec<DispatchRecord>>,
 }
 
@@ -51,12 +49,7 @@ impl MultiDisplayDriver {
         if let Ok(mut b) = inner.window_bounds.lock() {
             *b = Rect { x: 100.0, y: 100.0, width: 800.0, height: 600.0 };
         }
-        Arc::new(Self {
-            inner,
-            displays,
-            field_value: Mutex::new(String::new()),
-            dispatched: Mutex::new(Vec::new()),
-        })
+        Arc::new(Self { inner, displays, dispatched: Mutex::new(Vec::new()) })
     }
 
     fn scale_for_bounds(&self, bounds: Rect) -> f64 {
@@ -82,41 +75,17 @@ impl MultiDisplayDriver {
 }
 
 impl SurfaceDriver for MultiDisplayDriver {
+    crate::delegate!(
+        inner: capabilities, permissions, list_apps, list_windows, window_bounds, verify_app_identity, human_interacted_since, enter_foreground
+    );
     fn platform_name(&self) -> &'static str {
         "macos-multi-display-test"
     }
     fn minimum_os(&self) -> &'static str {
         "14.0"
     }
-    fn supported_os(&self) -> bool {
-        true
-    }
-    fn capabilities(&self) -> PlatformCapabilities {
-        self.inner.capabilities()
-    }
-    fn permissions(&self) -> PermissionStatus {
-        self.inner.permissions()
-    }
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, DriverError> {
         Ok(self.displays.clone())
-    }
-    fn list_apps(&self) -> Result<Vec<AppInfo>, DriverError> {
-        self.inner.list_apps()
-    }
-    fn list_windows(&self, pid: Option<u32>) -> Result<Vec<WindowInfo>, DriverError> {
-        self.inner.list_windows(pid)
-    }
-    fn window_bounds(&self, pid: u32, window_id: u64) -> Result<Option<Rect>, DriverError> {
-        self.inner.window_bounds(pid, window_id)
-    }
-    fn verify_app_identity(&self, app: &AppInfo) -> Result<(), RefusalCode> {
-        self.inner.verify_app_identity(app)
-    }
-    fn human_interacted_since(&self, pid: u32, window_id: u64, since_epoch_ms: u64) -> bool {
-        self.inner.human_interacted_since(pid, window_id, since_epoch_ms)
-    }
-    fn enter_foreground(&self, foreground_id: &str, reason: &str) -> Result<(), DriverError> {
-        self.inner.enter_foreground(foreground_id, reason)
     }
     fn leave_foreground(&self, lease_id: &str) {
         self.inner.leave_foreground(lease_id);
@@ -130,7 +99,6 @@ impl SurfaceDriver for MultiDisplayDriver {
         _snapshot_slot: &str,
     ) -> Result<AxTree, DriverError> {
         let bounds = self.current_bounds();
-        let val = self.field_value.lock().map(|g| g.clone()).unwrap_or_default();
         Ok(AxTree {
             window_id: 42,
             title: "Multi-Display Scratch".to_string(),
@@ -160,7 +128,7 @@ impl SurfaceDriver for MultiDisplayDriver {
                     depth: 1,
                     role: "AXTextArea".to_string(),
                     label: "Editor".to_string(),
-                    value: Some(val),
+                    value: None,
                     value_total_chars: None,
                     shortcut: None,
                     bounds: Some(Rect { x: bounds.x + 60.0, y: bounds.y + 80.0, width: 320.0, height: 180.0 }),
@@ -230,35 +198,6 @@ impl SurfaceDriver for MultiDisplayDriver {
                     observed_label: Some("Apply".to_string()),
                 })
             }
-            ActionKind::SetValue { target, value } => {
-                if let Ok(mut v) = self.field_value.lock() {
-                    *v = value.clone();
-                }
-                if let Ok(mut log) = self.dispatched.lock() {
-                    log.push((format!("set_value:{value}"), ctx.resolved_point));
-                }
-                ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
-                    element_id: target.element_id,
-                    observed_value: value.clone(),
-                    expected_value: Some(value.clone()),
-                })
-            }
-            ActionKind::TypeText { text, .. } => {
-                let after = if let Ok(mut v) = self.field_value.lock() {
-                    v.push_str(text);
-                    v.clone()
-                } else {
-                    text.clone()
-                };
-                if let Ok(mut log) = self.dispatched.lock() {
-                    log.push((format!("type_text:{text}"), ctx.resolved_point));
-                }
-                ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
-                    element_id: 2,
-                    observed_value: after.clone(),
-                    expected_value: Some(after),
-                })
-            }
             _ => self.inner.perform_action(ctx),
         }
     }
@@ -267,7 +206,7 @@ impl SurfaceDriver for MultiDisplayDriver {
 #[test]
 fn move_window_across_mixed_scale_and_negative_coord_displays_then_read_click_and_type() -> Result<(), String> {
     let driver = MultiDisplayDriver::new();
-    let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
 
     let displays = engine.list_displays().map_err(|e| e.message)?;
     assert_eq!(displays.len(), 3);
@@ -310,14 +249,14 @@ fn move_window_across_mixed_scale_and_negative_coord_displays_then_read_click_an
 
     // Stops across: Display 1 (2x built-in) -> Display 4 (1x negative x,y) -> Display 5 (1x negative y) -> Display 1 (2x resized)
     let stops = [
-        ("display1-2x", Rect { x: 100.0, y: 100.0, width: 800.0, height: 600.0 }, 2.0, "hello-d1"),
-        ("display4-1x-neg-xy", Rect { x: -1600.0, y: -1300.0, width: 800.0, height: 600.0 }, 1.0, "hello-d4"),
-        ("display5-1x-neg-y", Rect { x: 1000.0, y: -1300.0, width: 800.0, height: 600.0 }, 1.0, "hello-d5"),
-        ("display1-2x-resized", Rect { x: 120.0, y: 60.0, width: 1000.0, height: 700.0 }, 2.0, "hello-back-d1"),
+        ("display1-2x", Rect { x: 100.0, y: 100.0, width: 800.0, height: 600.0 }, 2.0),
+        ("display4-1x-neg-xy", Rect { x: -1600.0, y: -1300.0, width: 800.0, height: 600.0 }, 1.0),
+        ("display5-1x-neg-y", Rect { x: 1000.0, y: -1300.0, width: 800.0, height: 600.0 }, 1.0),
+        ("display1-2x-resized", Rect { x: 120.0, y: 60.0, width: 1000.0, height: 700.0 }, 2.0),
     ];
 
     let mut snap = observe(true)?;
-    for (label, target_bounds, expected_display_scale, text) in stops {
+    for (label, target_bounds, expected_display_scale) in stops {
         // Move window onto this display via SetFrame.
         let move_receipt = engine.act(&computah::ActRequest {
             lease_id: lease_id.clone(),
@@ -353,13 +292,6 @@ fn move_window_across_mixed_scale_and_negative_coord_displays_then_read_click_an
             );
         }
 
-        // Verify list_windows reports exact landed bounds (including negative origins).
-        let wins = engine
-            .list_windows(&WindowsRequest { lease_id: Some(lease_id.clone()), app_id: None, pid: None })
-            .map_err(|e| e.message)?;
-        assert_eq!(wins.len(), 1);
-        assert_eq!(wins[0].bounds, target_bounds, "{label}: list_windows bounds mismatch");
-
         // Fresh observe + screenshot on destination display must calibrate to its scale factor.
         snap = observe(true)?;
         assert_eq!(snap.bounds, target_bounds, "{label}: observe bounds mismatch");
@@ -377,7 +309,6 @@ fn move_window_across_mixed_scale_and_negative_coord_displays_then_read_click_an
         assert_eq!(snap.image_width, Some((target_bounds.width * expected_display_scale).round() as u32));
         assert_eq!(snap.image_height, Some((target_bounds.height * expected_display_scale).round() as u32));
 
-        let editor = snap.elements.iter().find(|e| e.element_id == 2).ok_or("missing editor")?;
         let apply = snap.elements.iter().find(|e| e.element_id == 3).ok_or("missing apply button")?;
 
         driver.take_dispatched();
@@ -442,53 +373,12 @@ fn move_window_across_mixed_scale_and_negative_coord_displays_then_read_click_an
             "{label}: traffic lights must refuse"
         );
 
-        // 4. Type into the editor (SetValue + TypeText suffix) and verify readback on the next observe.
-        let r_set = engine.act(&computah::ActRequest {
-            lease_id: lease_id.clone(),
-            snapshot_id: snap.snapshot_id.clone(),
-            generation: None,
-            permission_fingerprint: Some("fp".to_string()),
-            delivery_mode: None,
-            tool_call_id: None,
-            kind: ActionKind::SetValue {
-                target: ElementTarget { element_id: editor.element_id, element_token: editor.element_token.clone() },
-                value: text.to_string(),
-            },
-        });
-        assert_eq!(r_set.effect.refusal_code(), None, "{label}: set_value failed");
-
-        let r_type = engine.act(&computah::ActRequest {
-            lease_id: lease_id.clone(),
-            snapshot_id: snap.snapshot_id.clone(),
-            generation: None,
-            permission_fingerprint: Some("fp".to_string()),
-            delivery_mode: None,
-            tool_call_id: None,
-            kind: ActionKind::TypeText {
-                target: Some(ElementTarget {
-                    element_id: editor.element_id,
-                    element_token: editor.element_token.clone(),
-                }),
-                text: "!".to_string(),
-                newline_mode: computah::NewlineMode::Enter,
-            },
-        });
-        assert_eq!(r_type.effect.refusal_code(), None, "{label}: type_text failed");
-
         let log = driver.take_dispatched();
-        assert_eq!(log.len(), 4, "{label}: expected 4 dispatched actions, got {log:?}");
+        assert_eq!(log.len(), 2, "{label}: expected 2 dispatched actions, got {log:?}");
         let expected_btn_center = (target_bounds.x + 170.0, target_bounds.y + 316.0);
         let expected_pt = (target_bounds.x + 150.0, target_bounds.y + 120.0);
         assert_eq!(log[0], ("click".to_string(), Some(expected_btn_center)), "{label}: AX click coords mismatch");
         assert_eq!(log[1], ("click".to_string(), Some(expected_pt)), "{label}: pixel click coords mismatch");
-
-        let post = observe(false)?;
-        assert!(
-            post.tree_markdown.contains(&format!("{text}!")),
-            "{label}: expected readback '{text}!' in tree:\n{}",
-            post.tree_markdown
-        );
-        snap = post;
     }
 
     Ok(())

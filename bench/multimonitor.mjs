@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { performance } from 'node:perf_hooks';
-import { startMacWitness, startMcpClient } from './lib.mjs';
+import { startWitness, startMcpClient } from './lib.mjs';
 
-const witness = startMacWitness();
+const witness = startWitness();
 const mcp = startMcpClient(['--all-apps']);
 
 try {

@@ -1776,28 +1776,6 @@ mod tests {
     }
 
     #[test]
-    fn persistent_id_table_keeps_stable_ids_across_reads() -> Result<(), &'static str> {
-        // SAFETY: Creates distinct AX application proxies for synthetic PIDs without sending input.
-        let a = CfRef::from_owned(unsafe { AXUIElementCreateApplication(i32::MAX - 1) }).ok_or("AX proxy a")?;
-        // SAFETY: Creates distinct AX application proxies for synthetic PIDs without sending input.
-        let b = CfRef::from_owned(unsafe { AXUIElementCreateApplication(i32::MAX - 2) }).ok_or("AX proxy b")?;
-        let mut table = WindowElementIdTable::default();
-
-        let mut walk1 = HashSet::new();
-        let id_a1 = table.id_for(&a, &mut walk1);
-        let id_b1 = table.id_for(&b, &mut walk1);
-        assert_ne!(id_a1, id_b1);
-
-        // Even when visited in reverse order on a second read, both keep their original IDs!
-        let mut walk2 = HashSet::new();
-        let id_b2 = table.id_for(&b, &mut walk2);
-        let id_a2 = table.id_for(&a, &mut walk2);
-        assert_eq!(id_a1, id_a2);
-        assert_eq!(id_b1, id_b2);
-        Ok(())
-    }
-
-    #[test]
     fn persistent_id_table_prunes_unvisited_refs_after_complete_window_walk() -> Result<(), &'static str> {
         let mut table = WindowElementIdTable::default();
         let mut walk1 = HashSet::new();

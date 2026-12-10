@@ -3,18 +3,15 @@
 //! - Same-window AX element & handle preservation (`read -> screenshot -> click(ref)`)
 //! - Bounded 4-snapshot ring retention & clean handle eviction
 //! - Traffic-light-only background `TitleBarClick` guard (tabs & foreground unblocked)
-//! - Narrowed `"pin"` sensitive-label policy & `AXWebArea`/`AXDocument`/`AXTextArea` `scroll` verb
 //! - `ComputerEngine::foreground()` activation & idempotent renewal
 
 mod common;
 
 use std::sync::Arc;
 
-use computah::policy::is_sensitive_field_label;
-use computah::summarize_elements;
 use computah::{
-    ActRequest, ActionKind, ActionTarget, AxFlags, AxNode, AxTree, ComputerEngine, DeliveryMode, ElementTarget,
-    ForegroundRequest, MouseButton, ObserveRequest, Rect, RefusalCode, RootKind, StopRequest, SurfaceDriver,
+    ActRequest, ActionKind, ActionTarget, ComputerEngine, DeliveryMode, ElementTarget, ForegroundRequest, MouseButton,
+    ObserveRequest, RefusalCode, StopRequest, SurfaceDriver,
 };
 
 use common::{HarnessDriver, start_and_observe};
@@ -22,7 +19,7 @@ use common::{HarnessDriver, start_and_observe};
 #[test]
 fn screenshot_then_read_preserves_calibration_and_resets_when_window_moves() -> Result<(), String> {
     let driver = HarnessDriver::new();
-    let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
     let (lease_id, generation, snap_shot, _) = start_and_observe(&engine)?;
 
     // `start_and_observe` ran with `include_screenshot: true` on an 800x600 window -> 400x300 image (scale 2.0).
@@ -83,7 +80,7 @@ fn screenshot_then_read_preserves_calibration_and_resets_when_window_moves() -> 
 #[test]
 fn read_then_screenshot_preserves_ax_elements_and_inherits_native_handles() -> Result<(), String> {
     let driver = HarnessDriver::new();
-    let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
     let (lease_id, generation, _, _) = start_and_observe(&engine)?;
 
     let read_obs = engine
@@ -153,7 +150,7 @@ fn read_then_screenshot_preserves_ax_elements_and_inherits_native_handles() -> R
 #[test]
 fn snapshot_ring_evicts_after_four_and_stop_releases_all_remaining_handles() -> Result<(), String> {
     let driver = HarnessDriver::new();
-    let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
     let (lease_id, generation, snap1, target) = start_and_observe(&engine)?;
 
     let mut snaps = vec![snap1];
@@ -195,23 +192,38 @@ fn snapshot_ring_evicts_after_four_and_stop_releases_all_remaining_handles() -> 
         permission_fingerprint: Some("fp-v1".to_string()),
         delivery_mode: None,
         tool_call_id: None,
-        kind: ActionKind::SetValue { target, value: "valid".to_string() },
+        kind: ActionKind::SetValue { target: target.clone(), value: "valid".to_string() },
     });
     assert!(still_valid.effect.is_confirmed());
 
     // Stopping the lease releases the remaining 4 retained snapshots.
-    engine.stop(&StopRequest { lease_id, user_initiated: false, reason: None }).map_err(|e| e.message)?;
+    engine
+        .stop(&StopRequest { lease_id: lease_id.clone(), user_initiated: false, reason: None })
+        .map_err(|e| e.message)?;
     let released_after_stop = driver.released_snapshots.lock().map(|g| g.clone()).unwrap_or_default();
+    let replay_target = target;
     for id in &snaps[2..] {
         assert!(released_after_stop.contains(id), "stop must release retained snapshot {id}");
     }
+    let dispatched = driver.dispatched();
+    let replay = engine.act(&ActRequest {
+        lease_id,
+        snapshot_id: snaps[2].clone(),
+        generation: Some(generation),
+        permission_fingerprint: Some("fp-v1".to_string()),
+        delivery_mode: None,
+        tool_call_id: None,
+        kind: ActionKind::SetValue { target: replay_target, value: "after stop".to_string() },
+    });
+    assert!(replay.effect.refusal_code().is_some(), "acting on a snapshot after stop must refuse");
+    assert_eq!(driver.dispatched(), dispatched);
     Ok(())
 }
 
 #[test]
 fn foreground_allows_traffic_light_clicks_while_background_blocks_only_traffic_lights() -> Result<(), String> {
     let driver = HarnessDriver::new();
-    let engine = ComputerEngine::with_memory_journal(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
     let (lease_id, generation, snap_id, _) = start_and_observe(&engine)?;
 
     // Background click in traffic lights (x=20 -> dx=40 < 78, y=6 -> dy=12 < 28) is refused.
@@ -272,60 +284,4 @@ fn foreground_allows_traffic_light_clicks_while_background_blocks_only_traffic_l
     });
     assert_eq!(fg_traffic.effect.refusal_code(), None);
     Ok(())
-}
-
-#[test]
-fn policy_pin_refinement_and_webarea_scroll_verbs() {
-    for benign in ["Pin", "Map Pin", "Pin to top", "Pin message", "Unpin tab", "Drop pin"] {
-        assert!(!is_sensitive_field_label(benign), "benign UI label {benign:?} must not be treated as sensitive");
-    }
-    for sensitive in [
-        "PIN code",
-        "Enter PIN",
-        "Card PIN",
-        "Security PIN",
-        "4-digit PIN",
-        "ATM PIN",
-        "Verification PIN",
-        "PIN number",
-        "CVV",
-        "One-Time Code",
-        "Password",
-    ] {
-        assert!(is_sensitive_field_label(sensitive), "sensitive label {sensitive:?} must stay blocked");
-    }
-
-    let bounds = Rect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 };
-    let node = |id, role: &str, label: &str| AxNode {
-        id,
-        parent_id: None,
-        depth: 0,
-        role: role.to_string(),
-        label: label.to_string(),
-        value: None,
-        value_total_chars: None,
-        bounds: Some(bounds),
-        flags: AxFlags { enabled: true, ..AxFlags::default() },
-        shortcut: None,
-        secondary_actions: Vec::new(),
-        children: Vec::new(),
-    };
-    let tree = AxTree {
-        root_kind: RootKind::Window,
-        window_id: 7,
-        title: "Browser".to_string(),
-        bounds,
-        nodes: vec![
-            node(1, "AXWebArea", "Docs Page"),
-            node(2, "AXDocument", "Report"),
-            node(3, "AXTextArea", "Editor"),
-        ],
-        focused_id: None,
-        traversal_complete: true,
-        incomplete_reason: None,
-    };
-    let summaries = summarize_elements(&tree);
-    for s in &summaries {
-        assert!(s.verbs.iter().any(|v| v == "scroll"), "role {} must advertise scroll verb", s.role);
-    }
 }

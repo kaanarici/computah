@@ -1554,35 +1554,9 @@ mod tests {
     }
 
     #[test]
-    fn persistent_ax_transport_failure_stops_after_one_retry() {
-        let mut calls = 0;
-        let result = verify_point_with_recovery(
-            |_| {
-                calls += 1;
-                Err(PointProbeError::Ax("hit-test", K_AX_ERROR_CANNOT_COMPLETE))
-            },
-            || Ok(()),
-        );
-        assert!(matches!(result, Err(ActionEffect::Refused { code: RefusalCode::StaleElement, .. })));
-        assert_eq!(calls, 2);
-    }
-
-    #[test]
-    fn transient_ax_errors_never_map_to_password_or_blocked_chord() {
-        let eff = PointProbeError::Ax("hit-test", K_AX_ERROR_CANNOT_COMPLETE).into_effect();
-        assert_eq!(eff.refusal_code(), Some(RefusalCode::StaleElement));
-        assert_ne!(eff.refusal_code(), Some(RefusalCode::PasswordField));
-        assert_ne!(eff.refusal_code(), Some(RefusalCode::BlockedKeyChord));
-        assert_eq!(MAX_HIT_PARENT_HOPS, 24);
-    }
-
-    #[test]
     fn invalid_ui_element_ax_error_maps_cleanly_to_stale_element_without_retry() {
-        assert_eq!(K_AX_ERROR_INVALID_UI_ELEMENT, -25202);
         let eff = PointProbeError::Ax("attribute batch", K_AX_ERROR_INVALID_UI_ELEMENT).into_effect();
         assert_eq!(eff.refusal_code(), Some(RefusalCode::StaleElement));
-        assert_ne!(eff.refusal_code(), Some(RefusalCode::PasswordField));
-        assert_ne!(eff.refusal_code(), Some(RefusalCode::BlockedKeyChord));
 
         let mut calls = 0;
         let res = verify_point_with_recovery(
@@ -1643,17 +1617,20 @@ mod tests {
         assert_eq!(pw_calls, 2);
         assert_eq!(pw_res.err().and_then(|e| e.refusal_code()), Some(RefusalCode::PasswordField));
 
-        // Persistent mid-probe `-25202` stops after one retry and fails closed as `StaleElement`.
-        let mut persist_calls = 0;
-        let persist_res = verify_point_with_recovery(
-            |_| {
-                persist_calls += 1;
-                Err(PointProbeError::Ax("ancestor walk", K_AX_ERROR_INVALID_UI_ELEMENT))
-            },
-            || Ok(()),
-        );
-        assert_eq!(persist_calls, 2);
-        assert_eq!(persist_res.err().and_then(|e| e.refusal_code()), Some(RefusalCode::StaleElement));
+        // A persistent mid-probe failure (invalid element or AX transport) stops after one retry and fails closed
+        // as `StaleElement`, never as a password or chord refusal.
+        for err in [K_AX_ERROR_INVALID_UI_ELEMENT, K_AX_ERROR_CANNOT_COMPLETE] {
+            let mut persist_calls = 0;
+            let persist_res = verify_point_with_recovery(
+                |_| {
+                    persist_calls += 1;
+                    Err(PointProbeError::Ax("ancestor walk", err))
+                },
+                || Ok(()),
+            );
+            assert_eq!(persist_calls, 2);
+            assert_eq!(persist_res.err().and_then(|e| e.refusal_code()), Some(RefusalCode::StaleElement));
+        }
     }
 
     #[test]

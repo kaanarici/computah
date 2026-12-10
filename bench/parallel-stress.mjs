@@ -16,7 +16,7 @@ import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createComputah } from '../mcp/dist/index.js';
-import { startMacWitness } from './lib.mjs';
+import { startWitness } from './lib.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const BIN = process.env.COMPUTAH_BIN || resolve(ROOT, 'target/release/computah');
@@ -118,7 +118,7 @@ try {
   // Let AppKit finish any cross-monitor backing-scale settle before starting the parallel loop.
   await new Promise((r) => setTimeout(r, 200));
 
-  witness = startMacWitness();
+  witness = startWitness();
   const tStart = performance.now();
 
   const runTextEditAgent = async (client, tag, windowId) => {

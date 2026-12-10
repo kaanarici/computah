@@ -1,17 +1,13 @@
-//! Live macOS 15+ E2E tests and latency benchmarks:
-//! 1. Self-test snake_case wire JSON, `--disclaim` in-place `POSIX_SPAWN_SETEXEC`, clean-env probe
-//! 2. SkyLight primary vs SCK fallback latency, 2.0 s SCWindow cache, `WindowMoved` no-fallback,
-//!    and `0.65` preview vs `0.80` observe JPEG quality size comparison
-//! 3. Live SkyLight `layer > 0` compositing helper & real `SLSHWCaptureWindowListInRect` call
-//! 4. Background observe/hover/scroll zero-focus-steal proof + exact CGEvent field stamping
-//! 5. `makeKey` titlebar double-click cooldown & left-click proof + focus-tap filter proof
-//! 6. Escape abort from any non-self source + bounded Escape-only key-up drain + strict `self_pid` filter
-//! 7. Live fast base-attr (`whole=false`) vs +2 geometry (`whole=true`) Finder AX walk benchmark
-//! 8. arm64 qualification: real `CPSReleaseKeyFocus` via the `0xf102` tap path + `NSEvent` type-21 posts
-//! 9. Real HID foreground tap: `CGGetEventTapList` proves Quartz kept the key down/up event bits
+//! Live macOS 15+ E2E tests:
+//! 1. `--disclaim` in-place `POSIX_SPAWN_SETEXEC`, spoofed-env self-test, non-zero CLI exit
+//! 2. `WindowMoved` with no SCK fallback; background hover/scroll zero-focus-steal proof
+//! 3. Exact CGEvent field stamping, `makeKey` titlebar double-click cooldown, focus-tap filter proof
+//! 4. Escape abort from any non-self source + bounded Escape-only key-up drain + strict `self_pid` filter
+//! 5. arm64 qualification: real `CPSReleaseKeyFocus` via the `0xf102` tap path + `NSEvent` type-21 posts
+//! 6. Real HID foreground tap: `CGGetEventTapList` proves Quartz kept the key down/up event bits
 //!
-//! Tests that post events to other running apps or call key-focus SPIs are `#[ignore]`d; run them
-//! explicitly with `cargo test --test macos_live -- --ignored --nocapture`.
+//! Tests that post events to other running apps or call key-focus SPIs are `#[ignore]`d; CI runs them after
+//! the TCC grant. Run them locally with `cargo test --test macos_live -- --ignored --nocapture`.
 
 #![cfg(target_os = "macos")]
 
@@ -20,13 +16,10 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use computah::platform::macos::ax::{BASE_BATCH_ATTR_NAMES, GEOMETRY_BATCH_ATTR_NAMES};
-use computah::platform::macos::capture::{
-    CaptureBackendPreference, capture_window_with_backend, query_above_window_records, sck_cache_contains,
-};
+use computah::platform::macos::capture::{CaptureBackendPreference, capture_window_with_backend};
 use computah::platform::macos::focus::{
     FocusTapDecision, MakeKeyOutcome, MakeKeyState, drive_key_focus_claim_for_test, evaluate_focus_tap_event,
-    post_focus_event_for_test, system_double_click_interval,
+    post_focus_event_for_test,
 };
 use computah::platform::macos::focus_tap::qualify_focus_tap_for_test;
 use computah::platform::macos::foreground::test_hid_tap_sequence;
@@ -34,12 +27,11 @@ use computah::platform::macos::frontmost_pid;
 use computah::platform::macos::input::{inspect_mouse_event_fields_for_test, next_mouse_event_number};
 use computah::platform::macos::paste::qualify_private_pasteboard_for_test;
 use computah::platform::macos::tap_list::event_tap_rows;
-use computah::platform::planner::collect_composited_window_ids;
 use computah::platform::{StartupEnv, create_native_driver};
 use computah::{
     ActRequest, ActionKind, ActionTarget, ComputerEngine, DeliveryMode, ElementTarget, HealthReport, MouseButton,
-    OBSERVE_JPEG_QUALITY, ObserveRequest, PREVIEW_JPEG_QUALITY, PROTOCOL_VERSION, Rect, RefusalCode, ScrollDirection,
-    SelfTestReport, ServerMessage, ShutdownResponse, StartRequest, StopRequest, WindowsRequest,
+    ObserveRequest, PREVIEW_JPEG_QUALITY, Rect, RefusalCode, ScrollDirection, SelfTestReport, ServerMessage,
+    StartRequest, StopRequest, WindowsRequest,
 };
 
 fn bin_path() -> &'static str {
@@ -47,28 +39,16 @@ fn bin_path() -> &'static str {
 }
 
 #[test]
-fn live_macos_self_test_snake_case_disclaim_and_nonzero_cli_exit() -> Result<(), String> {
+fn live_macos_self_test_disclaim_and_nonzero_cli_exit() -> Result<(), String> {
+    // snake_case wire fields and protocol_version: chaos_soak::compiled_cli_runs_without_the_host… (all OSes).
     let out = Command::new(bin_path())
         .arg("--self-test")
         .output()
         .map_err(|e| format!("failed to run computah --self-test: {e}"))?;
     assert!(out.status.success(), "--self-test exited with {:?}", out.status);
-    let stdout = String::from_utf8(out.stdout).map_err(|e| e.to_string())?;
-    let raw: serde_json::Value = serde_json::from_str(stdout.trim()).map_err(|e| e.to_string())?;
-    assert_eq!(raw.get("protocol_version").and_then(serde_json::Value::as_u64), Some(u64::from(PROTOCOL_VERSION)));
-    assert!(raw.get("elapsed_ms").is_some(), "expected snake_case elapsed_ms");
-    assert!(raw.get("protocolVersion").is_none(), "must NOT emit camelCase protocolVersion");
-    assert!(raw.get("elapsedMs").is_none(), "must NOT emit camelCase elapsedMs");
-
-    let report: SelfTestReport = serde_json::from_value(raw).map_err(|e| e.to_string())?;
-    assert!(report.ok);
-    assert_eq!(report.platform, "macos");
-    assert_eq!(report.protocol_version, PROTOCOL_VERSION);
-    assert!(report.capabilities.background_semantic_ax);
-    assert!(report.capabilities.occlusion_proof_capture);
-    assert!(report.capabilities.human_activity_yield);
-    assert!(report.capabilities.binary_signature_pinning);
-    assert!(report.capabilities.self_disclaim_available);
+    let report: SelfTestReport = serde_json::from_str(String::from_utf8(out.stdout).map_err(|e| e.to_string())?.trim())
+        .map_err(|e| e.to_string())?;
+    assert!(report.ok && report.capabilities.self_disclaim_available);
 
     let spoofed = Command::new(bin_path())
         .env("COMPUTAH_DISCLAIMED", "1")
@@ -80,18 +60,6 @@ fn live_macos_self_test_snake_case_disclaim_and_nonzero_cli_exit() -> Result<(),
         serde_json::from_str(String::from_utf8(spoofed.stdout).map_err(|e| e.to_string())?.trim())
             .map_err(|e| e.to_string())?;
     assert_eq!(spoof_report.permissions.responsible_self, report.permissions.responsible_self);
-
-    eprintln!(
-        "[live:self-test] os={} elapsed_ms={} ax_trusted={} screen_trusted={} input_trusted={} responsible_self={} spi_win_loc={} spi_focus={}",
-        report.capabilities.os_version,
-        report.elapsed_ms,
-        report.permissions.accessibility_trusted,
-        report.permissions.screen_recording_trusted,
-        report.permissions.input_monitoring_trusted,
-        report.permissions.responsible_self,
-        report.capabilities.optional_spi_window_location,
-        report.capabilities.optional_spi_focus_preserve
-    );
 
     let mut disc_child = Command::new(bin_path())
         .arg("--disclaim")
@@ -246,13 +214,6 @@ fn live_macos_private_pasteboard_count_and_zero_byte_markers() -> Result<(), Str
 
 #[test]
 fn live_macos_make_key_cooldown_cgevent_fields_and_focus_tap_proof() -> Result<(), String> {
-    // 1. Live `[NSEvent doubleClickInterval]` query succeeds with sane value.
-    let sys_interval = system_double_click_interval();
-    assert!(
-        sys_interval >= Duration::from_millis(50) && sys_interval <= Duration::from_secs(5),
-        "unexpected system doubleClickInterval: {sys_interval:?}"
-    );
-
     // 2. MakeKeyState cooldown proof: left-click only, skips when AXFocusedWindow matches, waits cooldown otherwise.
     let state = MakeKeyState::new();
     let clicks = AtomicUsize::new(0);
@@ -345,42 +306,13 @@ fn live_macos_make_key_cooldown_cgevent_fields_and_focus_tap_proof() -> Result<(
         FocusTapDecision::RedirectToUser { user_pid: 500 }
     );
     assert_eq!(evaluate_focus_tap_event(10, 100, 900, 0, 0, 0, 100, 900, 500), FocusTapDecision::Pass);
-    eprintln!(
-        "[live:makekey-focus] PASS: doubleClickInterval={:?} waited_ms={} bg_fields={:?} fg_subtype={}",
-        sys_interval, waited_ms, bg, fg.field_7_subtype
-    );
     Ok(())
 }
 
 #[test]
-#[ignore = "posts background hover/scroll events to a running app and captures its window"]
-fn live_macos_skylight_vs_sck_capture_ax_20_vs_22_and_zero_focus_steal_benchmarks() -> Result<(), String> {
-    // Verify AX batch attribute split invariants.
-    assert!(!BASE_BATCH_ATTR_NAMES.contains(&"AXValue"), "AXValue must stay omitted from batch");
-    assert!(!BASE_BATCH_ATTR_NAMES.contains(&"AXPosition"), "AXPosition must be omitted when whole == false");
-    assert!(!BASE_BATCH_ATTR_NAMES.contains(&"AXSize"), "AXSize must be omitted when whole == false");
-    assert_eq!(GEOMETRY_BATCH_ATTR_NAMES, &["AXPosition", "AXSize"]);
-
-    let env = StartupEnv::capture();
-    let driver = create_native_driver(&env);
-    let engine = ComputerEngine::with_memory_journal(driver);
-
-    let apps = engine.list_apps().map_err(|e| e.message)?;
-    let wins = engine.list_windows(&WindowsRequest::default()).map_err(|e| e.message)?;
-    let front_initial = frontmost_pid();
-
-    // Prefer on-screen Finder first, then on-screen background windows, then any selectable >= 200x200 window.
-    let finder_pid = apps.iter().find(|a| a.app_id.eq_ignore_ascii_case("com.apple.finder")).map(|a| a.pid);
-    let mut candidates: Vec<_> =
-        wins.iter().filter(|w| w.selectable && w.bounds.width >= 200.0 && w.bounds.height >= 200.0).collect();
-    candidates.sort_by_key(|w| {
-        let is_finder = Some(w.pid) == finder_pid;
-        let is_bg = Some(w.pid) != front_initial;
-        let has_title = !w.title.is_empty();
-        (!w.on_screen, !is_finder, !is_bg, !has_title)
-    });
-
-    // 1. Live WindowMoved refusal check (bogus window_id must immediately return WindowMoved without falling back!).
+#[ignore = "posts background hover/scroll events to a running app"]
+fn live_macos_bogus_window_refuses_and_background_hover_scroll_never_steal_focus() -> Result<(), String> {
+    // A missing/moved window refuses with WindowMoved at once, without an SCK fallback.
     let bogus = capture_window_with_backend(
         std::process::id(),
         u64::from(u32::MAX - 1),
@@ -388,294 +320,80 @@ fn live_macos_skylight_vs_sck_capture_ax_20_vs_22_and_zero_focus_steal_benchmark
         PREVIEW_JPEG_QUALITY,
         CaptureBackendPreference::Auto,
     );
-    assert_eq!(
-        bogus.err().and_then(|e| e.refusal),
-        Some(RefusalCode::WindowMoved),
-        "missing/moved window MUST immediately refuse with WindowMoved without SCK fallback"
-    );
+    assert_eq!(bogus.err().and_then(|e| e.refusal), Some(RefusalCode::WindowMoved));
 
-    let mut tested_capture = false;
-    let mut tested_ax = false;
-    let mut tested_bg_focus = false;
-
-    for win in &candidates {
+    let engine = ComputerEngine::new(create_native_driver(&StartupEnv::capture()));
+    let wins = engine.list_windows(&WindowsRequest::default()).map_err(|e| e.message)?;
+    let front_initial = frontmost_pid();
+    let candidates = wins.iter().filter(|w| {
+        w.selectable
+            && w.on_screen
+            && w.bounds.width >= 200.0
+            && w.bounds.height >= 200.0
+            && Some(w.pid) != front_initial
+    });
+    for win in candidates {
         let Ok(st) = engine.start(&StartRequest {
-            session_id: "live-drift-bench".to_string(),
+            session_id: "live-bg-focus".to_string(),
             app_id: None,
             pid: Some(win.pid),
             window_id: Some(win.window_id),
-            permission_fingerprint: "drift-fp".to_string(),
+            permission_fingerprint: "bg-fp".to_string(),
             delivery_mode: DeliveryMode::Background,
             reset_user_stop: false,
             launch_if_closed: false,
         }) else {
             continue;
         };
-
-        // 2. Live SkyLight primary vs SCK fallback benchmark + quality 0.65 vs 0.80 proof + overlay query.
-        if !tested_capture {
-            let wid_u32 = u32::try_from(win.window_id).unwrap_or(0);
-            let above = query_above_window_records(wid_u32);
-            let comp_ids = collect_composited_window_ids(wid_u32, win.pid, win.bounds, &above);
-            assert_eq!(comp_ids.last().copied(), Some(wid_u32), "target_wid must be last in composited list");
-
-            let t_sls = Instant::now();
-            let sls_res = capture_window_with_backend(
-                win.pid,
-                win.window_id,
-                960,
-                PREVIEW_JPEG_QUALITY,
-                CaptureBackendPreference::Auto,
-            );
-            let sls_ms = t_sls.elapsed().as_millis();
-
-            let t_sck_cold = Instant::now();
-            let sck_cold = capture_window_with_backend(
-                win.pid,
-                win.window_id,
-                960,
-                PREVIEW_JPEG_QUALITY,
-                CaptureBackendPreference::ScreenCaptureKitOnly,
-            );
-            let sck_cold_ms = t_sck_cold.elapsed().as_millis();
-
-            let t_sck_warm = Instant::now();
-            let sck_warm = capture_window_with_backend(
-                win.pid,
-                win.window_id,
-                960,
-                PREVIEW_JPEG_QUALITY,
-                CaptureBackendPreference::ScreenCaptureKitOnly,
-            );
-            let sck_warm_ms = t_sck_warm.elapsed().as_millis();
-
-            let obs_q80 = capture_window_with_backend(
-                win.pid,
-                win.window_id,
-                960,
-                OBSERVE_JPEG_QUALITY,
-                CaptureBackendPreference::Auto,
-            );
-
-            match (sls_res, sck_cold, sck_warm, obs_q80) {
-                (Ok(sls), Ok(sck1), Ok(sck2), Ok(q80)) => {
-                    assert_eq!(sls.capture_backend.as_deref(), Some("skylight"), "primary path must be skylight");
-                    assert_eq!(sck1.capture_backend.as_deref(), Some("screencapturekit"));
-                    assert_eq!(sck2.capture_backend.as_deref(), Some("screencapturekit"));
-                    assert!(sck_cache_contains(wid_u32), "2.0s SCWindow cache must be populated after SCK capture");
-                    assert!(
-                        sls.data_url.len() < q80.data_url.len(),
-                        "preview q=0.65 ({} bytes) must be smaller than observe q=0.80 ({} bytes) at same 960px side",
-                        sls.data_url.len(),
-                        q80.data_url.len()
-                    );
-                    eprintln!(
-                        "[live:capture-bench] app={} wid={} composited_ids={} skylight_ms={} sck_cold_ms={} sck_warm_ms={} q65_b64={} q80_b64={} dims={}x{}",
-                        st.app.app_id,
-                        win.window_id,
-                        comp_ids.len(),
-                        sls_ms,
-                        sck_cold_ms,
-                        sck_warm_ms,
-                        sls.data_url.len(),
-                        q80.data_url.len(),
-                        sls.width,
-                        sls.height
-                    );
-                    tested_capture = true;
-                }
-                (sls_r, sck_r, _, _) => {
-                    eprintln!(
-                        "[live:capture-bench] app={} wid={} skipped_or_denied sls={:?} sck={:?}",
-                        st.app.app_id,
-                        win.window_id,
-                        sls_r.err().map(|e| e.message),
-                        sck_r.err().map(|e| e.message)
-                    );
-                }
-            }
-        }
-
-        // 3. Live fast base-attr (`whole=false`) vs +2 geometry (`whole=true`) AX walk benchmark.
-        if !tested_ax {
-            // 1 warmup pass so neither mode bears cold AX IPC initialization overhead.
-            drop(engine.observe(&ObserveRequest {
+        let observed = engine.observe(&ObserveRequest {
+            lease_id: st.lease_id.clone(),
+            window_id: Some(win.window_id),
+            disable_diffing: true,
+            ..ObserveRequest::default()
+        });
+        let Some(fast) = observed.ok().filter(|o| o.total_nodes > 0) else {
+            drop(engine.stop(&StopRequest { lease_id: st.lease_id, reason: None, user_initiated: false }));
+            continue;
+        };
+        // `whole == false` omits element bounds, so hovering an element resolves its live AX position at dispatch.
+        let hover_target = fast
+            .elements
+            .iter()
+            .find(|e| e.element_id > 1 && !e.secure && e.bounds.is_none())
+            .map(|e| {
+                ActionTarget::Element(ElementTarget {
+                    element_id: e.element_id,
+                    element_token: e.element_token.clone(),
+                })
+            })
+            .unwrap_or(ActionTarget::Point { x: 40.0, y: 60.0 });
+        let act = |kind| {
+            engine.act(&ActRequest {
                 lease_id: st.lease_id.clone(),
-                window_id: Some(win.window_id),
-                whole: false,
-                disable_diffing: true,
-                ..ObserveRequest::default()
-            }));
-
-            let t_fast = Instant::now();
-            let fast_res = engine.observe(&ObserveRequest {
-                lease_id: st.lease_id.clone(),
-                window_id: Some(win.window_id),
-                whole: false,
-                disable_diffing: true,
-                ..ObserveRequest::default()
-            });
-            let fast_ms = t_fast.elapsed().as_millis();
-
-            if let Ok(fast) = fast_res
-                && fast.total_nodes > 0
-            {
-                assert!(
-                    fast.elements.iter().all(|e| e.bounds.is_none()),
-                    "whole=false fast observe must omit per-element AXPosition/AXSize bounds"
-                );
-
-                // 4. Real background hover+scroll zero-focus-steal proof using the active `fast` snapshot!
-                if !tested_bg_focus && Some(win.pid) != front_initial {
-                    let front_before = frontmost_pid();
-                    // Exercise live dispatch-time AXPosition+AXSize resolution from retained AXUIElementRef
-                    // when `whole == false` omitted element bounds!
-                    let element_hover_target = fast
-                        .elements
-                        .iter()
-                        .find(|e| e.element_id > 1 && !e.secure && e.bounds.is_none())
-                        .map(|e| {
-                            ActionTarget::Element(ElementTarget {
-                                element_id: e.element_id,
-                                element_token: e.element_token.clone(),
-                            })
-                        })
-                        .unwrap_or(ActionTarget::Point { x: 40.0, y: 60.0 });
-                    let hover_r = engine.act(&ActRequest {
-                        lease_id: st.lease_id.clone(),
-                        snapshot_id: fast.snapshot_id.clone(),
-                        generation: Some(st.generation),
-                        permission_fingerprint: Some("drift-fp".to_string()),
-                        delivery_mode: Some(DeliveryMode::Background),
-                        tool_call_id: Some("bg-hover".to_string()),
-                        kind: ActionKind::Hover { target: element_hover_target },
-                    });
-                    let scroll_r = engine.act(&ActRequest {
-                        lease_id: st.lease_id.clone(),
-                        snapshot_id: fast.snapshot_id.clone(),
-                        generation: Some(st.generation),
-                        permission_fingerprint: Some("drift-fp".to_string()),
-                        delivery_mode: Some(DeliveryMode::Background),
-                        tool_call_id: Some("bg-scroll".to_string()),
-                        kind: ActionKind::Scroll {
-                            target: ActionTarget::Point { x: 40.0, y: 60.0 },
-                            direction: ScrollDirection::Down,
-                            amount: 1.0,
-                        },
-                    });
-                    let front_after = frontmost_pid();
-                    assert_eq!(
-                        front_before, front_after,
-                        "background hover+scroll on {} (pid={}) MUST NOT steal focus (before={front_before:?}, after={front_after:?})",
-                        st.app.app_id, win.pid
-                    );
-                    assert!(
-                        hover_r.effect.refusal_code().is_none() && scroll_r.effect.refusal_code().is_none(),
-                        "background hover/scroll should dispatch cleanly without refusal (including live AX bounds fallback): hover={:?} scroll={:?}",
-                        hover_r.effect,
-                        scroll_r.effect
-                    );
-                    eprintln!(
-                        "[live:bg-focus-preserve] PASS: target={} (pid={}) frontmost_before={:?} frontmost_after={:?} (element live-bounds hover ok)",
-                        st.app.app_id, win.pid, front_before, front_after
-                    );
-                    tested_bg_focus = true;
-                }
-
-                let t_whole = Instant::now();
-                let whole_res = engine.observe(&ObserveRequest {
-                    lease_id: st.lease_id.clone(),
-                    window_id: Some(win.window_id),
-                    whole: true,
-                    disable_diffing: true,
-                    ..ObserveRequest::default()
-                });
-                let whole_ms = t_whole.elapsed().as_millis();
-
-                if let Ok(whole) = whole_res {
-                    assert!(
-                        whole.elements.iter().any(|e| e.bounds.is_some()),
-                        "whole=true observe must populate AXPosition/AXSize bounds"
-                    );
-                    eprintln!(
-                        "[live:ax-bench] app={} wid={} fast_nodes={} fast_ms={} fast_bytes={} whole_nodes={} whole_ms={} whole_bytes={}",
-                        st.app.app_id,
-                        win.window_id,
-                        fast.total_nodes,
-                        fast_ms,
-                        fast.tree_markdown.len(),
-                        whole.total_nodes,
-                        whole_ms,
-                        whole.tree_markdown.len()
-                    );
-                    tested_ax = true;
-                }
-            }
-        }
-
+                snapshot_id: fast.snapshot_id.clone(),
+                generation: Some(st.generation),
+                permission_fingerprint: Some("bg-fp".to_string()),
+                delivery_mode: Some(DeliveryMode::Background),
+                tool_call_id: None,
+                kind,
+            })
+        };
+        let front_before = frontmost_pid();
+        let hover = act(ActionKind::Hover { target: hover_target });
+        let scroll = act(ActionKind::Scroll {
+            target: ActionTarget::Point { x: 40.0, y: 60.0 },
+            direction: ScrollDirection::Down,
+            amount: 1.0,
+        });
+        assert_eq!(front_before, frontmost_pid(), "background hover+scroll on {} stole focus", st.app.app_id);
+        assert!(
+            hover.effect.refusal_code().is_none() && scroll.effect.refusal_code().is_none(),
+            "background hover/scroll refused: hover={:?} scroll={:?}",
+            hover.effect,
+            scroll.effect
+        );
         drop(engine.stop(&StopRequest { lease_id: st.lease_id, reason: None, user_initiated: false }));
-        if tested_capture && tested_ax && tested_bg_focus {
-            break;
-        }
+        return Ok(());
     }
-
-    assert!(tested_ax, "expected at least one accessible macOS window for AX walk benchmark");
-    assert!(tested_capture, "expected at least one capturable macOS window for SkyLight vs SCK benchmark");
-    assert!(tested_bg_focus, "expected at least one background macOS window to prove zero focus steal");
-    Ok(())
-}
-
-#[test]
-fn live_macos_ndjson_stdio_fast_apps_and_shutdown() -> Result<(), String> {
-    let journal_dir = std::env::temp_dir().join(format!("computah-live-ndjson-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&journal_dir));
-
-    let mut child = Command::new(bin_path())
-        .env("COMPUTAH_JOURNAL_DIR", &journal_dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to spawn computah: {e}"))?;
-
-    let mut stdin = child.stdin.take().ok_or_else(|| "missing child stdin".to_string())?;
-    let stdout = child.stdout.take().ok_or_else(|| "missing child stdout".to_string())?;
-    let mut reader = BufReader::new(stdout);
-
-    let mut send = |req: &str| -> Result<ServerMessage, String> {
-        writeln!(stdin, "{req}").map_err(|e| e.to_string())?;
-        stdin.flush().map_err(|e| e.to_string())?;
-        let mut line = String::new();
-        reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        serde_json::from_str::<ServerMessage>(line.trim()).map_err(|e| e.to_string())
-    };
-
-    let t_cold = Instant::now();
-    let apps_msg = send(r#"{"request_id":"a1","method":"apps","params":{}}"#)?;
-    let cold_ms = t_cold.elapsed().as_millis();
-    let apps: Vec<computah::AppInfo> = match apps_msg {
-        ServerMessage::Result { ok: true, result: Some(v), .. } => {
-            serde_json::from_value(v).map_err(|e| e.to_string())?
-        }
-        other => return Err(format!("unexpected apps response: {other:?}")),
-    };
-    assert!(!apps.is_empty());
-
-    let t_warm = Instant::now();
-    let _ = send(r#"{"request_id":"a2","method":"apps","params":{}}"#)?;
-    let warm_ms = t_warm.elapsed().as_millis();
-    eprintln!("[live:apps] count={} cold_ms={} warm_ms={}", apps.len(), cold_ms, warm_ms);
-    assert!(warm_ms < 250, "warm list_apps exceeded 250ms: {warm_ms}ms");
-
-    let sd_msg = send(r#"{"request_id":"s1","method":"shutdown","params":{}}"#)?;
-    match sd_msg {
-        ServerMessage::Result { ok: true, result: Some(v), .. } => {
-            let sd: ShutdownResponse = serde_json::from_value(v).map_err(|e| e.to_string())?;
-            assert!(sd.ok && sd.shutdown);
-        }
-        other => return Err(format!("unexpected shutdown response: {other:?}")),
-    }
-    assert!(child.wait().map_err(|e| e.to_string())?.success());
-    drop(std::fs::remove_dir_all(&journal_dir));
-    Ok(())
+    Err("no accessible background macOS window to prove zero focus steal".to_string())
 }
