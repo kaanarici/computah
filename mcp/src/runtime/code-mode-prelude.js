@@ -773,7 +773,11 @@ const { computer } = (function (__tools) {
       return mergeOpts(withRefApp(appId, refOrOpts, base), opts);
     }
     const base = appId ? { action, app: appId } : { action };
-    return mergeOpts(base, refOrOpts);
+    const merged = mergeOpts(base, refOrOpts);
+    if (valueField && value !== undefined && merged[valueField] === undefined) {
+      merged[valueField] = value;
+    }
+    return mergeOpts(merged, opts);
   }
 
   async function resolveSetFrameCall(appId, boundsOrApp, boundsOrOpts, maybeOpts) {
@@ -823,7 +827,11 @@ const { computer } = (function (__tools) {
       return mergeOpts(withRefApp(appId, refOrAppOrOpts, { action: "select_text", ref: refOrAppOrOpts, text: textOrOpts }), opts);
     }
     const base = appId ? { action: "select_text", app: appId } : { action: "select_text" };
-    return mergeOpts(base, refOrAppOrOpts);
+    const merged = mergeOpts(base, refOrAppOrOpts);
+    if (textOrOpts !== undefined && merged.text === undefined) {
+      merged.text = textOrOpts;
+    }
+    return mergeOpts(merged, opts);
   }
 
   function buildReadTextArgs(appId, refOrAppOrOpts, optsOrRef, extraOpts) {
@@ -839,6 +847,41 @@ const { computer } = (function (__tools) {
     }
     const base = appId ? { action: "read_text", app: appId } : { action: "read_text" };
     return mergeOpts(base, target);
+  }
+
+  function extractFindQuery(matcher) {
+    if (typeof matcher === "string") {
+      const q = matcher.trim();
+      return q.length > 0 ? q : null;
+    }
+    if (!matcher || typeof matcher !== "object" || matcher instanceof RegExp) return null;
+    for (const key of ["query", "text", "label", "name", "title", "value"]) {
+      const v = matcher[key];
+      if (typeof v === "string" && v.trim().length > 0) return v.trim();
+    }
+    return null;
+  }
+
+  async function findForApp(appId, matcher, surfaceOrOpts, extraOpts) {
+    const readOpts =
+      surfaceOrOpts === undefined && extraOpts === undefined && matcher && typeof matcher === "object" && !(matcher instanceof RegExp)
+        ? {
+            ...(matcher.windowId !== undefined ? { windowId: matcher.windowId } : {}),
+            ...(matcher.surface !== undefined ? { surface: matcher.surface } : {}),
+          }
+        : surfaceOrOpts;
+    const readArgs = buildReadArgs(appId, readOpts, extraOpts);
+    const data = await readStructured(readArgs);
+    const hits = findMatchingNodesOrOcr(data, matcher);
+    if (hits.length > 0 || readArgs.query !== undefined) return hits;
+    const query = extractFindQuery(matcher);
+    if (!query) return hits;
+    try {
+      const qData = await readStructured({ ...readArgs, query });
+      return findMatchingNodesOrOcr(qData, matcher);
+    } catch {
+      return hits;
+    }
   }
 
   function makeAppHandle(appId) {
@@ -866,15 +909,7 @@ const { computer } = (function (__tools) {
           return callTool("computer", buildReadTextArgs(appId, refOrOpts, opts));
         },
         async find(matcher, surfaceOrOpts, extraOpts) {
-          const readOpts =
-            surfaceOrOpts === undefined && extraOpts === undefined && matcher && typeof matcher === "object" && !(matcher instanceof RegExp)
-              ? {
-                  ...(matcher.windowId !== undefined ? { windowId: matcher.windowId } : {}),
-                  ...(matcher.surface !== undefined ? { surface: matcher.surface } : {}),
-                }
-              : surfaceOrOpts;
-          const data = await readStructured(buildReadArgs(appId, readOpts, extraOpts));
-          return findMatchingNodesOrOcr(data, matcher);
+          return findForApp(appId, matcher, surfaceOrOpts, extraOpts);
         },
         async ocr(opts) {
           const res = await __computerStructured(mergeOpts({ action: "ocr", app: appId }, opts));
@@ -1022,15 +1057,7 @@ const { computer } = (function (__tools) {
       },
       async find(appId, matcher, surfaceOrOpts, extraOpts) {
         rememberApp(appId);
-        const readOpts =
-          surfaceOrOpts === undefined && extraOpts === undefined && matcher && typeof matcher === "object" && !(matcher instanceof RegExp)
-            ? {
-                ...(matcher.windowId !== undefined ? { windowId: matcher.windowId } : {}),
-                ...(matcher.surface !== undefined ? { surface: matcher.surface } : {}),
-              }
-            : surfaceOrOpts;
-        const data = await readStructured(buildReadArgs(appId, readOpts, extraOpts));
-        return findMatchingNodesOrOcr(data, matcher);
+        return findForApp(appId, matcher, surfaceOrOpts, extraOpts);
       },
       async ocr(appId, opts) {
         if (appId && typeof appId === "object") {

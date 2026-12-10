@@ -194,3 +194,96 @@ test('bare refs stay ambiguous after a query read, and calibration never inherit
   assert.equal(latest().imageWidth, undefined, 'drift is measured from the calibrated screenshot, not chained');
 });
 
+test('select/selectText object-ref overloads, find() query fallback, and opened-window note after unverifiable click', async (t) => {
+  let lastStep: { verb: string; value?: string; text?: string } | undefined;
+  let dialogOpen = false;
+  const driver = Layer.succeed(Driver, {
+    kind: 'memory',
+    permissions: () => Effect.succeed({ accessibility: 'granted', screen: 'granted' }),
+    apps: () => Effect.succeed([app]),
+    open: () => Effect.void,
+    windows: () =>
+      Effect.succeed([
+        { id: 1, title: 'Main', bounds: { x: 0, y: 0, width: 800, height: 600 }, focused: !dialogOpen, minimized: false },
+        ...(dialogOpen
+          ? [{ id: 2, title: 'Reconcile', bounds: { x: 100, y: 100, width: 400, height: 300 }, focused: true, minimized: false }]
+          : []),
+      ]),
+    read: (_app, _surface, meta) =>
+      Effect.succeed(
+        meta?.query === 'Offscreen'
+          ? {
+              windowId: 1,
+              title: 'Main',
+              leaseId: 'l1',
+              snapshotId: 's2',
+              nodes: [button('9', 'Offscreen Attachment')],
+            }
+          : {
+              windowId: 1,
+              title: 'Main',
+              leaseId: 'l1',
+              snapshotId: 's1',
+              nodes: [
+                { id: '1', role: 'AXPopUpButton', label: 'Team', value: 'Choose', depth: 1, verbs: ['select'] },
+                { id: '2', role: 'AXTextField', label: 'Note', value: 'hello world', depth: 1, verbs: ['type', 'select_text'] },
+                button('3', 'Open Dialog'),
+              ],
+            },
+      ),
+    screenshot: () => Effect.succeed({ mimeType: 'image/jpeg', data: 'AA==', width: 800, height: 600 }),
+    act: (_app, step) => {
+      lastStep = step as { verb: string; value?: string; text?: string };
+      if (step.verb === 'click') {
+        dialogOpen = true;
+        return Effect.succeed({ effect: 'unverifiable' as const, summary: 'AXPress dispatched' });
+      }
+      return Effect.succeed({
+        effect: 'confirmed' as const,
+        evidence: { kind: 'value_readback' as const, detail: 'ok' },
+      });
+    },
+  });
+  const server = await createComputerMcpServer({ driver });
+  t.after(() => server.close());
+  let reqId = 0;
+  await Effect.runPromise(handle(server.target, 'ergonomics', 'initialize', {}, ++reqId));
+  const repl = async (code: string) => {
+    const reply = (await Effect.runPromise(
+      handle(server.target, 'ergonomics', 'tools/call', { name: 'repl', arguments: { code } }, ++reqId),
+    )) as { content?: { text?: string }[]; isError?: boolean };
+    return { text: reply.content?.[0]?.text ?? '', isError: reply.isError ?? false };
+  };
+
+  const res = await repl(`
+    const a = computer.getApp("Editor");
+    await a.read();
+    await a.select({ ref: "@1:e1" }, "Research");
+    return "ok";
+  `);
+  assert.equal(res.isError, false, res.text);
+  assert.equal(lastStep?.verb, 'select');
+  assert.equal(lastStep?.value, 'Research');
+
+  const st = await repl(`
+    const a = computer.getApp("Editor");
+    await a.selectText({ ref: "@1:e2" }, "hello");
+    return "ok";
+  `);
+  assert.equal(st.isError, false, st.text);
+  assert.equal(lastStep?.verb, 'select_text');
+  assert.equal(lastStep?.text ?? lastStep?.value, 'hello');
+
+  const found = await repl(`
+    const hits = await computer.getApp("Editor").find("Offscreen");
+    return JSON.stringify(hits.map((h) => h.label));
+  `);
+  assert.equal(found.isError, false, found.text);
+  assert.match(found.text, /Offscreen Attachment/);
+
+  const clicked = await repl(`return await computer.getApp("Editor").click({ ref: "@1:e3" });`);
+  assert.equal(clicked.isError, false, clicked.text);
+  assert.match(clicked.text, /Opened window in Editor: id=2 “Reconcile”/);
+});
+
+

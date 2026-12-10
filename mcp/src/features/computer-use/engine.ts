@@ -285,6 +285,7 @@ function otherVisibleWindowsNote(
     if (observedWindowId === undefined) return '';
     const res = yield* Effect.result(useDriver(rt, (d) => d.windows(app.id, meta), allowed));
     if (res._tag !== 'Success') return '';
+    for (const w of res.success) rememberWindowTitle(rt, app.id, w.id, w.title);
     const others = res.success
       .filter(
         (w) =>
@@ -806,7 +807,48 @@ function runSteps(
       };
     }
     if (readback === 'none' && !failure && !paused) {
-      return { text: `${summary}.`, details: { outcomes } };
+      let openedNote = '';
+      const stepVerb = steps.length === 1 ? steps[0]!.step.verb : undefined;
+      if (
+        effect === 'unverifiable' &&
+        (stepVerb === 'click' || stepVerb === 'press') &&
+        rt.windowTitles.size > 0
+      ) {
+        const knownPrefix = `${normalizeAppId(app.id)}:`;
+        const hadKnownForApp = [...rt.windowTitles.keys()].some((k) => k.startsWith(knownPrefix));
+        if (hadKnownForApp) {
+          if (rt.bareApps.has(app.id)) {
+            yield* Effect.sleep('120 millis');
+          }
+          const winRes = yield* Effect.result(useDriver(rt, (d) => d.windows(app.id, meta), allowed));
+          if (winRes._tag === 'Success') {
+            const newlyOpened = winRes.success.filter(
+              (w) =>
+                !w.minimized &&
+                !w.offSpace &&
+                !sameWindowId(w.id, attemptedWindow) &&
+                !rt.windowTitles.has(windowTitleKey(app.id, w.id)) &&
+                (w.title.trim().length > 0
+                  ? w.bounds === undefined || (w.bounds.width >= 48 && w.bounds.height >= 48)
+                  : w.bounds !== undefined && w.bounds.width >= 160 && w.bounds.height >= 80),
+            );
+            for (const w of winRes.success) rememberWindowTitle(rt, app.id, w.id, w.title);
+            if (newlyOpened.length > 0) {
+              const desc = newlyOpened
+                .slice(0, 3)
+                .map((w) => {
+                  const title = w.title.trim();
+                  if (title.length > 0) return `id=${w.id} “${rt.scrubber.scrub(plain(title, 80))}”`;
+                  const dims = w.bounds ? `${Math.round(w.bounds.width)}×${Math.round(w.bounds.height)}` : 'dialog';
+                  return `id=${w.id} (untitled ${dims})`;
+                })
+                .join(', ');
+              openedNote = `\nOpened window in ${app.name}: ${desc} (pass { windowId } to inspect or act on it).`;
+            }
+          }
+        }
+      }
+      return { text: `${summary}.${openedNote}`, details: { outcomes } };
     }
     const afterMeta: CallMeta = {
       ...meta,
