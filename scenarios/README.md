@@ -1,0 +1,39 @@
+# Bug scenarios
+
+A bug is one directory here: a `repl.js` that drives a small fixture app (`tests/fixtures/<os>/`) and
+returns `{ pass, observed }`, plus a `scenario.json` with the class, OS, fixture mode, expected
+behaviour, status and the last recorded run (build SHA, OS, observed, focus/cursor witness). CI runs
+every scenario for its OS on real apps; no prose relay is needed.
+
+```sh
+tests/fixtures/macos/build.sh                      # once per fixture change (macOS)
+node scenarios/repro.mjs new <id> --fixture <mode> --class "<bug class>" --expected "<what should happen>" --script repro.js
+node scenarios/repro.mjs run [ids...] [--record]   # this OS; REPRO_VERBOSE=1 prints observed + witness
+node scenarios/repro.mjs list
+```
+
+`new` runs the script once on this machine and records the result: a failing run lands as
+`known-failing`, a passing one as `pass` (a regression test). `--os <platform> --status <s>` writes a
+scenario for another OS without running it; that OS's CI job gives the first result.
+
+## Contract CI enforces
+
+| status | CI result | means |
+|---|---|---|
+| `pass` | pass | ok |
+| `pass` | fail | regression, CI red |
+| `known-failing` | fail | ok, the bug is still there |
+| `known-failing` | pass | CI red: flip it to `pass` in the fixing PR |
+| any | error | CI red: fixture, setup or runner broke |
+
+The PR guard (`repro guard`, CI job `scenario-guard`) also fails when a scenario vanishes, its
+`repl.js` or oracle fields (`class`, `os`, `fixture`, `expected`, witness flags) change, a `pass`
+becomes `known-failing`, or a `known-failing` id flips to `pass` without the PR title or body naming
+the id, or in the same PR as a `tests/fixtures/` change. So a fix PR names the id, flips its status,
+and CI must turn that scenario green with everything else still holding.
+
+Flags: `--strict-witness` fails a passing run that stole focus or moved the pointer;
+`--restores-front` requires the frontmost app to be the same before and after (and errors if the
+scenario never took frontmost); `--user finder-no-windows` closes every Finder window and activates
+Finder before the run (CI only unless `REPRO_DESKTOP=1`). A script returns `{ setupError }` when a
+precondition fails, which counts as an error rather than a bug result.

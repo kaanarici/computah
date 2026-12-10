@@ -1,0 +1,8 @@
+{
+  "id": "linux-stale-list-handle",
+  "class": "stale element handle in dynamic lists",
+  "os": "linux",
+  "fixture": "list",
+  "status": "pass",
+  "expected": "after the list reorders, an old handle to Item B is refused or still clicks Item B"
+}
