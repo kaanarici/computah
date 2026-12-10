@@ -2023,8 +2023,8 @@ test('bare windows auto-attach a calibrated screenshot on open() and read() whil
     permissions: () => Effect.succeed({ accessibility: 'granted', screen: 'granted' }),
     apps: () =>
       Effect.succeed([
-        { id: 'org.example.bare', name: 'CanvasApp', running: true },
-        { id: 'org.example.normal', name: 'FormApp', running: true },
+        { id: 'org.example.bare', name: 'CanvasApp', signer: 'Test', running: true },
+        { id: 'org.example.normal', name: 'FormApp', signer: 'Test', running: true },
       ]),
     windows: (appId) =>
       Effect.succeed([
