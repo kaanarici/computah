@@ -763,7 +763,7 @@ test('native wire observation coverage and uncertain delivery survive the MCP bo
   const wideId = '14430090400399803774';
   const helper = new HelperSupervisor({
     command: process.execPath,
-    requestTimeoutMs: 500,
+    requestTimeoutMs: 1500,
     args: [
       '-e',
       `
@@ -779,7 +779,7 @@ test('native wire observation coverage and uncertain delivery survive the MCP bo
         else if (method === 'windows') reply([{window_id:'${wideId}',title:'AT-SPI document',selectable:true}]);
         else if (method === 'act') {
           if (!p.tool_call_id) process.exit(2);
-          await new Promise(r => setTimeout(r, 620));
+          await new Promise(r => setTimeout(r, 1750));
           applied++;
           reply({effect:'confirmed',evidence:[{kind:'value_readback',observed:'applied'}]});
         } else if (method === 'observe') {
