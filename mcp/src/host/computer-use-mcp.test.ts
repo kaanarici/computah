@@ -2197,7 +2197,8 @@ test('sibling visible windows are surfaced on read/screenshot and type({ref}, te
       Effect.succeed([
         { id: 10, title: 'Main Ledger', bounds: { x: 0, y: 0, width: 900, height: 700 }, focused: true, minimized: false },
         { id: 22, title: 'Save changes?', bounds: { x: 200, y: 200, width: 320, height: 180 }, focused: false, minimized: false },
-        { id: 23, title: '', bounds: { x: 0, y: 0, width: 500, height: 500 }, focused: false, minimized: false },
+        { id: 26, title: '', bounds: { x: 220, y: 240, width: 530, height: 251 }, focused: false, minimized: false },
+        { id: 23, title: '', bounds: { x: 0, y: 0, width: 40, height: 40 }, focused: false, minimized: false },
         { id: 24, title: 'Minimized', bounds: { x: 0, y: 0, width: 300, height: 200 }, focused: false, minimized: true },
         { id: 25, title: 'Other Space', bounds: { x: 0, y: 0, width: 300, height: 200 }, focused: false, minimized: false, offSpace: true },
       ]),
@@ -2252,13 +2253,69 @@ test('sibling visible windows are surfaced on read/screenshot and type({ref}, te
       return r + "\\n---\\n" + s;
     `);
     assert.equal(res.ok, true, res.text);
-    assert.match(res.text, /Other visible windows in Ledger: id=22 “Save changes\?”/);
+    assert.match(res.text, /Other visible windows in Ledger: id=22 “Save changes\?”, id=26 \(untitled 530×251\)/);
     assert.doesNotMatch(res.text, /Minimized|Other Space|id=23/);
     assert.equal(seenActions[0]?.verb, 'type');
     assert.equal(seenActions[0]?.node, '2');
     assert.equal(seenActions[0]?.value, 'E1\n');
     assert.equal(seenActions[1]?.verb, 'press');
     assert.equal(seenActions[1]?.value, 'Meta+z');
+  } finally {
+    await cu.close();
+  }
+});
+
+test('untargeted keyboard actions rebind cleanly after a transient modal window closes', async () => {
+  let activeWindow = 108;
+  const actSnapshots: Array<string | undefined> = [];
+  const driver = Layer.succeed(Driver, {
+    kind: 'memory',
+    apps: () => Effect.succeed([{ id: 'org.example.calc', name: 'Calc', signer: '', running: true }]),
+    windows: () =>
+      Effect.succeed([
+        { id: 61, title: 'Sheet.ods', bounds: { x: 0, y: 0, width: 900, height: 700 }, focused: true, minimized: false },
+      ]),
+    permissions: () => Effect.succeed({ accessibility: 'granted', screen: 'granted' }),
+    open: () => Effect.void,
+    read: (_app, _surface, meta) => {
+      if (meta?.windowId === 108 && activeWindow !== 108) {
+        return Effect.fail(new DriverError({ message: 'requested window 108 is not present in accessible windows (window_moved)' }));
+      }
+      const wid = activeWindow;
+      return Effect.succeed({
+        title: wid === 108 ? 'Confirmation' : 'Sheet.ods',
+        windowId: wid,
+        leaseId: 'lease-1',
+        snapshotId: `snap-${wid}`,
+        generation: 1,
+        bounds: { x: 0, y: 0, width: 900, height: 700 },
+        traversalComplete: true,
+        nodes: [
+          { id: '1', role: 'AXWindow', label: wid === 108 ? 'Confirmation' : 'Sheet.ods', depth: 0, verbs: ['press'] },
+          { id: '2', role: 'AXButton', label: wid === 108 ? 'Yes' : 'Cell A1', depth: 1, verbs: ['click'] },
+        ],
+      });
+    },
+    screenshot: () => Effect.die('unexpected screenshot'),
+    act: (_app, step) => {
+      actSnapshots.push(step.snapshotPin?.snapshotId);
+      if (step.snapshotPin?.snapshotId === 'snap-108') {
+        activeWindow = 61;
+        return Effect.fail(new DriverError({ message: 'window 108 is no longer present' }));
+      }
+      return Effect.succeed({ effect: 'unverifiable', summary: 'delivered' });
+    },
+  });
+
+  const cu = await createComputah({ driver });
+  try {
+    const res = await cu.eval(`
+      const c = computer.getApp("Calc");
+      await c.read();
+      return await c.press("Control+Home");
+    `);
+    assert.equal(res.ok, true, res.text);
+    assert.deepEqual(actSnapshots, ['snap-108', 'snap-61']);
   } finally {
     await cu.close();
   }

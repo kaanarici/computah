@@ -246,13 +246,19 @@ function otherVisibleWindowsNote(
           !w.minimized &&
           !w.offSpace &&
           !sameWindowId(w.id, observedWindowId) &&
-          w.title.trim().length > 0 &&
-          (w.bounds === undefined || (w.bounds.width >= 48 && w.bounds.height >= 48)),
+          (w.title.trim().length > 0
+            ? w.bounds === undefined || (w.bounds.width >= 48 && w.bounds.height >= 48)
+            : w.bounds !== undefined && w.bounds.width >= 160 && w.bounds.height >= 80),
       )
       .slice(0, 4);
     if (others.length === 0) return '';
     const desc = others
-      .map((w) => `id=${w.id} “${rt.scrubber.scrub(plain(w.title, 80))}”`)
+      .map((w) => {
+        const title = w.title.trim();
+        if (title.length > 0) return `id=${w.id} “${rt.scrubber.scrub(plain(title, 80))}”`;
+        const dims = w.bounds ? `${Math.round(w.bounds.width)}×${Math.round(w.bounds.height)}` : 'dialog';
+        return `id=${w.id} (untitled ${dims})`;
+      })
       .join(', ');
     return `\nOther visible windows in ${app.name}: ${desc} (pass { windowId } to inspect or act on them).`;
   });
@@ -484,9 +490,39 @@ function runSteps(
         s.node?.id === prevSel.nodeId
           ? { ...s.step, mode: 'keys' }
           : s.step;
-      const r = yield* Effect.result(
+      let r = yield* Effect.result(
         useDriver(rt, (d) => d.act(app.id, effectiveStep, { ...meta, actionId: `${callId}:${done + 1}` }), allowed),
       );
+      if (
+        r._tag === 'Failure' &&
+        !(r.failure instanceof Revoked) &&
+        meta.windowId === undefined &&
+        !s.node &&
+        !effectiveStep.point &&
+        /window \d+ is no longer present|not present in accessible windows|window_moved/i.test(r.failure.message)
+      ) {
+        // An implicitly pinned transient dialog just closed; re-observe the live window once and retry
+        // the untargeted window-level keyboard action (never element refs or pixel coordinates).
+        const rebound = yield* Effect.result(
+          readTree(rt, app, 'window', { ...meta, disableDiffing: true }, allowed),
+        );
+        if (rebound._tag === 'Success') {
+          const freshRead = latestWindowReadForApp(rt.reads, app.id, undefined);
+          if (freshRead) {
+            attemptedWindow = freshRead.windowId;
+            const reboundStep: Step = freshRead.snapshotPin
+              ? { ...effectiveStep, snapshotPin: freshRead.snapshotPin }
+              : effectiveStep;
+            r = yield* Effect.result(
+              useDriver(
+                rt,
+                (d) => d.act(app.id, reboundStep, { ...meta, actionId: `${callId}:${done + 1}:rebind` }),
+                allowed,
+              ),
+            );
+          }
+        }
+      }
       if (r._tag === 'Failure' && r.failure instanceof Revoked) {
         failure = 'computer use was withdrawn';
         revoked = true;
@@ -565,7 +601,20 @@ function runSteps(
       ...(attemptedWindow !== undefined ? { windowId: attemptedWindow } : {}),
       ...(paused || failure || readback === 'full' ? { disableDiffing: true } : {}),
     };
-    const after = yield* Effect.result(readTree(rt, app, 'window', afterMeta, allowed));
+    let after = yield* Effect.result(readTree(rt, app, 'window', afterMeta, allowed));
+    if (
+      after._tag === 'Failure' &&
+      !(after.failure instanceof Revoked) &&
+      meta.windowId === undefined &&
+      attemptedWindow !== undefined &&
+      /window \d+ is no longer present|not present in accessible windows|window_moved/i.test(after.failure.message)
+    ) {
+      const { windowId: _dropped, ...fallbackMeta } = afterMeta;
+      after = yield* Effect.result(readTree(rt, app, 'window', fallbackMeta, allowed));
+      if (after._tag === 'Success') {
+        attemptedWindow = latestWindowReadForApp(rt.reads, app.id, undefined)?.windowId;
+      }
+    }
     const afterWid =
       after._tag === 'Success'
         ? (latestWindowReadForApp(rt.reads, app.id, attemptedWindow)?.windowId ?? attemptedWindow)
