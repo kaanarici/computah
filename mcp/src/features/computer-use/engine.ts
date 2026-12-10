@@ -177,6 +177,110 @@ function treeContains(t: Tree, matches: (text: string) => boolean): boolean {
   );
 }
 
+const BARE_CHROME_BUTTON_RE = /^(?:close|minimize|zoom|full\s*screen|maximize|restore)(?:\s+button)?|this button also has an action to zoom the window$/i;
+
+/**
+ * True when a window's AX tree exposes no real in-window controls or content (only the window root,
+ * titlebar chrome buttons, window title text, and/or the app's native menubar) — e.g. GTK3/Quartz,
+ * SDL, Canvas, or custom-rendered windows where an agent needs a calibrated screenshot to act.
+ */
+export function isBareWindowTree(tree: Tree): boolean {
+  if (tree.traversalComplete === false) return false;
+  if (!tree.bounds || tree.bounds.width < 160 || tree.bounds.height < 80) return false;
+  const titleTrimmed = (tree.title ?? '').trim();
+  for (const n of tree.nodes) {
+    const role = (n.role ?? '').trim();
+    const roleLower = role.toLowerCase();
+    if (
+      n.depth === 0 &&
+      (roleLower.includes('window') || roleLower === 'frame' || roleLower === 'dialog' || roleLower === 'panel')
+    ) {
+      continue;
+    }
+    if (
+      roleLower === 'axmenubar' ||
+      roleLower === 'axmenubaritem' ||
+      roleLower === 'axmenu' ||
+      roleLower === 'axmenuitem' ||
+      roleLower === 'menu_bar' ||
+      roleLower === 'menubar' ||
+      roleLower === 'menu_item' ||
+      roleLower === 'menuitem'
+    ) {
+      continue;
+    }
+    const labelTrimmed = (n.label ?? '').trim();
+    if (
+      (roleLower === 'axbutton' || roleLower === 'button' || roleLower === 'push_button') &&
+      (labelTrimmed === '' || BARE_CHROME_BUTTON_RE.test(labelTrimmed))
+    ) {
+      continue;
+    }
+    if (
+      (roleLower === 'axstatictext' || roleLower === 'static_text' || roleLower === 'text') &&
+      titleTrimmed !== '' &&
+      labelTrimmed === titleTrimmed
+    ) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+function attachBareWindowScreenshot(
+  rt: EngineRuntime,
+  app: AppInfo,
+  tree: Tree,
+  meta: CallMeta,
+  allowed: Effect.Effect<boolean>,
+  prefix: string,
+) {
+  return Effect.gen(function* () {
+    const fallbackRecord = () =>
+      recordRead(rt.reads, () => String(++rt.readSeq), app, 'window', tree, (s) => rt.scrubber.scrub(s));
+    if (!isBareWindowTree(tree) || rt.scrubber.isScreenshotPaused()) {
+      const recorded = fallbackRecord();
+      return { text: prefix ? `${prefix}\n${recorded.text}` : recorded.text, details: recorded.details } satisfies ToolResult;
+    }
+    const shotMeta: CallMeta = { ...meta, ...(tree.windowId !== undefined ? { windowId: tree.windowId } : {}) };
+    const shotRes = yield* Effect.result(useDriver(rt, (d) => d.screenshot(app.id, shotMeta), allowed));
+    if (shotRes._tag !== 'Success' || rt.scrubber.isScreenshotPaused()) {
+      const recorded = fallbackRecord();
+      return { text: prefix ? `${prefix}\n${recorded.text}` : recorded.text, details: recorded.details } satisfies ToolResult;
+    }
+    const shot = shotRes.success;
+    const baseTree = shot.tree ?? tree;
+    const calibratedTree: Tree =
+      baseTree.bounds && shot.width > 0 && shot.height > 0
+        ? {
+            ...baseTree,
+            imageWidth: baseTree.imageWidth ?? shot.width,
+            imageHeight: baseTree.imageHeight ?? shot.height,
+            scaleX: baseTree.scaleX ?? baseTree.bounds.width / shot.width,
+            scaleY: baseTree.scaleY ?? baseTree.bounds.height / shot.height,
+          }
+        : baseTree;
+    const observed = recordRead(
+      rt.reads,
+      () => String(++rt.readSeq),
+      app,
+      'window',
+      calibratedTree,
+      (s) => rt.scrubber.scrub(s),
+    );
+    if (rt.scrubber.isScreenshotPaused()) {
+      return { text: prefix ? `${prefix}\n${observed.text}` : observed.text, details: observed.details } satisfies ToolResult;
+    }
+    const heading = `Screenshot of ${app.name}, ${shot.width}×${shot.height}.`;
+    return {
+      text: prefix ? `${prefix}\n${heading}\n${observed.text}` : `${heading}\n${observed.text}`,
+      details: observed.details,
+      images: [{ data: shot.data, mimeType: shot.mimeType }],
+    } satisfies ToolResult;
+  });
+}
+
 function readTree(rt: EngineRuntime, app: AppInfo, surface: Surface, meta: CallMeta, allowed: Effect.Effect<boolean>) {
   return useDriver(rt, (d) => d.read(app.id, surface, meta), allowed).pipe(
     Effect.map((t) =>
@@ -748,10 +852,7 @@ export function createComputerEngine(
               message: opened.last?.message ?? `${app.name} showed no window within ${Math.round(waitMs / 1000)} s`,
             });
           }
-          const recorded = recordRead(rt.reads, () => String(++rt.readSeq), app, 'window', opened.tree, (s) =>
-            rt.scrubber.scrub(s),
-          );
-          return { text: `Opened ${app.name}.\n${recorded.text}`, details: recorded.details } satisfies ToolResult;
+          return yield* attachBareWindowScreenshot(rt, app, opened.tree, meta, allowed, `Opened ${app.name}.`);
         }
 
         if (p.action === 'read_text') {
@@ -816,6 +917,9 @@ export function createComputerEngine(
               surface,
             ).pipe(Effect.mapError(failed));
             if (settled.tree) tree = settled.tree;
+          }
+          if (surface === 'window' && !p.query) {
+            return yield* attachBareWindowScreenshot(rt, app, tree, meta, allowed, '');
           }
           const recorded = recordRead(rt.reads, () => String(++rt.readSeq), app, surface, tree, (s) =>
             rt.scrubber.scrub(s),

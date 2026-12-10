@@ -2014,3 +2014,107 @@ test('app.text preserves newlines, supports from/length paging, refuses password
     await cu.close();
   }
 });
+
+test('bare windows auto-attach a calibrated screenshot on open() and read() while normal AX apps skip it', async () => {
+  let bareShotCount = 0;
+  let normalShotCount = 0;
+  const driver = Layer.succeed(Driver, {
+    kind: 'memory',
+    permissions: () => Effect.succeed({ accessibility: 'granted', screen: 'granted' }),
+    apps: () =>
+      Effect.succeed([
+        { id: 'org.example.bare', name: 'CanvasApp', running: true },
+        { id: 'org.example.normal', name: 'FormApp', running: true },
+      ]),
+    windows: (appId) =>
+      Effect.succeed([
+        {
+          id: appId === 'org.example.bare' ? 10 : 20,
+          title: appId === 'org.example.bare' ? 'Canvas' : 'Form',
+          bounds: { x: 0, y: 0, width: 800, height: 600 },
+          focused: true,
+          minimized: false,
+        },
+      ]),
+    open: () => Effect.void,
+    read: (appId) => {
+      if (appId === 'org.example.bare') {
+        return Effect.succeed({
+          title: 'Canvas',
+          windowId: 10,
+          bounds: { x: 0, y: 0, width: 800, height: 600 },
+          traversalComplete: true,
+          nodes: [
+            { id: '1', role: 'AXWindow', label: 'Canvas', depth: 0, verbs: ['click'] },
+            { id: '2', role: 'AXButton', label: '', depth: 1, verbs: ['click'] },
+            { id: '3', role: 'AXStaticText', label: 'Canvas', depth: 1, verbs: ['click'] },
+            { id: '4', role: 'AXMenuBar', label: '', depth: 0, verbs: [] },
+            { id: '5', role: 'AXMenuBarItem', label: 'File', depth: 1, verbs: ['click'] },
+          ],
+        });
+      }
+      return Effect.succeed({
+        title: 'Form',
+        windowId: 20,
+        bounds: { x: 0, y: 0, width: 800, height: 600 },
+        traversalComplete: true,
+        nodes: [
+          { id: '1', role: 'AXWindow', label: 'Form', depth: 0, verbs: ['click'] },
+          { id: '2', role: 'AXButton', label: 'Submit', depth: 1, verbs: ['click'] },
+        ],
+      });
+    },
+    screenshot: (appId) => {
+      if (appId === 'org.example.bare') {
+        bareShotCount += 1;
+        return Effect.succeed({
+          data: 'iVBORw0KGgo=',
+          mimeType: 'image/jpeg',
+          width: 800,
+          height: 600,
+          tree: {
+            title: 'Canvas',
+            windowId: 10,
+            bounds: { x: 0, y: 0, width: 800, height: 600 },
+            imageWidth: 800,
+            imageHeight: 600,
+            traversalComplete: true,
+            nodes: [
+              { id: '1', role: 'AXWindow', label: 'Canvas', depth: 0, verbs: ['click'] },
+              { id: '2', role: 'AXButton', label: '', depth: 1, verbs: ['click'] },
+              { id: '5', role: 'AXMenuBarItem', label: 'File', depth: 1, verbs: ['click'] },
+            ],
+          },
+        });
+      }
+      normalShotCount += 1;
+      return Effect.succeed({ data: 'iVBORw0KGgo=', mimeType: 'image/jpeg', width: 800, height: 600 });
+    },
+    act: () => Effect.succeed({ effect: 'unverifiable', summary: 'clicked' }),
+  });
+
+  const cu = await createComputah({ driver });
+  try {
+    const bareRes = await cu.eval(`
+      const c = computer.getApp("CanvasApp");
+      const txt = await c.open();
+      await c.click({ x: 120, y: 240 });
+      return txt;
+    `);
+    assert.equal(bareRes.ok, true, bareRes.text);
+    assert.equal(bareShotCount, 1);
+    assert.equal(bareRes.images.length, 1);
+    assert.match(bareRes.text, /Screenshot of CanvasApp, 800×600/);
+
+    const normalRes = await cu.eval(`
+      const f = computer.getApp("FormApp");
+      await f.open();
+      return await f.read();
+    `);
+    assert.equal(normalRes.ok, true, normalRes.text);
+    assert.equal(normalShotCount, 0);
+    assert.equal(normalRes.images.length, 0);
+  } finally {
+    await cu.close();
+  }
+});

@@ -732,11 +732,27 @@ pub(super) fn perform_ax_set_value(
     }
     set_ax_timeout_secs(el, DISPATCH_READ_TIMEOUT_SECS);
     match observed {
-        Some(observed) if observed == value => ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
-            element_id,
-            observed_value: observed,
-            expected_value: Some(value.to_string()),
-        }),
+        Some(observed) if observed == value => {
+            // Focus single-line inputs (e.g. address bars, spreadsheet Name Boxes, search fields)
+            // after confirmed AXSetValue so a follow-up `press("Enter")` submits this field rather
+            // than the previously focused control. Best-effort and strictly in-window (no activation).
+            if check_fence().is_ok()
+                && matches!(
+                    copy_ax_string(el, "AXRole").as_deref(),
+                    Some("AXComboBox" | "AXTextField" | "AXSearchField")
+                )
+                && is_attr_settable(el, "AXFocused")
+                && let Some(focus_attr) = cf_string("AXFocused")
+            {
+                // SAFETY: `el`, `focus_attr`, and `kCFBooleanTrue` are valid live CF objects.
+                let _ = unsafe { AXUIElementSetAttributeValue(el, focus_attr.as_ptr(), kCFBooleanTrue) };
+            }
+            ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                element_id,
+                observed_value: observed,
+                expected_value: Some(value.to_string()),
+            })
+        }
         Some(_) if rc == K_AX_ERROR_CANNOT_COMPLETE => {
             ActionEffect::unverifiable("AXSetValue returned CannotComplete; value may still have been applied")
         }
