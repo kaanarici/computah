@@ -1043,6 +1043,9 @@ impl WindowsDriver {
         if unsafe { IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() } {
             return Err(ActionEffect::refused(RefusalCode::BackgroundUnavailable, "HWND is hidden or minimized"));
         }
+        if let Some(reason) = window::modal_block_reason(hwnd, pid) {
+            return Err(ActionEffect::refused(RefusalCode::CoveredTarget, reason));
+        }
         let cache = |summary: Option<&ElementSummary>| -> Result<Option<CachedWinElement>, ActionEffect> {
             let Some(summary) = summary else { return Ok(None) };
             let want_label = logic::normalize_uia_name(&summary.label);

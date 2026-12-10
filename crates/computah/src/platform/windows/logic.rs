@@ -1406,6 +1406,35 @@ pub(crate) fn should_retry_rebind_after_check(failure: LiveCheckFailure, already
     !already_mutated && failure == LiveCheckFailure::StaleOrDetached
 }
 
+/// Win32 drops physical input aimed at a window disabled by `EnableWindow(FALSE)` (how a modal
+/// dialog blocks its owner), but posted messages, `SendMessage` and UIA patterns bypass that gate.
+/// Background delivery must honour it: refuse when the target HWND or any parent up to its
+/// top-level window (`enabled_chain`, child first) is disabled, naming the open dialog if known.
+#[allow(dead_code, reason = "consumed by windows/window.rs on target_os = windows and tested cross-platform")]
+pub(crate) fn modal_block_reason(enabled_chain: &[bool], modal_title: Option<&str>) -> Option<String> {
+    if !enabled_chain.contains(&false) {
+        return None;
+    }
+    Some(match modal_title.map(|t| plain_label(t, 80)).filter(|t| !t.is_empty()) {
+        Some(title) => format!(
+            "target window is disabled behind the open dialog \u{201c}{title}\u{201d}; observe the app again and answer that dialog first"
+        ),
+        None => "target window is disabled (an open modal dialog blocks its input); observe the app again and handle the dialog first"
+            .to_string(),
+    })
+}
+
+/// Win32 UIA proxies report only a control's own `WS_DISABLED` bit, so controls behind a modal
+/// dialog look actionable. Mark every node of a window snapshot disabled when its HWND is disabled.
+#[allow(dead_code, reason = "consumed by windows/surface.rs on target_os = windows and tested cross-platform")]
+pub(crate) fn mark_nodes_disabled_when_window_disabled(nodes: &mut [crate::tree::AxNode], window_enabled: bool) {
+    if !window_enabled {
+        for node in nodes {
+            node.flags.enabled = false;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -1417,7 +1446,7 @@ mod tests {
         element_needs_scroll_into_view, is_native_win32_checkbox, is_native_win32_combobox_class,
         is_native_win32_edit_class, is_native_win32_pushbutton, is_native_win32_radiobutton, is_uwp_or_winui3_target,
         is_win32_edit_writable_non_password, is_xaml_island_class, lookup_retained_element_meta,
-        point_to_screen_pixel_with_dwm_tolerance, should_restore_background_focus, should_retry_rebind_after_check,
+        mark_nodes_disabled_when_window_disabled, modal_block_reason, point_to_screen_pixel_with_dwm_tolerance, should_restore_background_focus, should_retry_rebind_after_check,
         visible_point_in_window_with_tolerance,
     };
 
@@ -1545,5 +1574,54 @@ mod tests {
         assert!(!should_retry_rebind_after_check(LiveCheckFailure::SecurityRefusal, false));
         assert!(!should_retry_rebind_after_check(LiveCheckFailure::WindowMismatch, false));
         assert!(!should_retry_rebind_after_check(LiveCheckFailure::OtherRefusal, false));
+    }
+
+    #[test]
+    fn modal_block_refuses_only_disabled_windows_and_names_the_dialog() {
+        assert_eq!(modal_block_reason(&[true], Some("Cookie preferences")), None);
+        assert_eq!(modal_block_reason(&[true, true], None), None);
+        assert_eq!(modal_block_reason(&[], None), None);
+
+        let named = modal_block_reason(&[false], Some("Save changes before leaving?")).unwrap_or_default();
+        assert!(named.contains("\u{201c}Save changes before leaving?\u{201d}"), "{named}");
+        assert!(named.contains("answer that dialog first"), "{named}");
+
+        // Disabled parent above an enabled child control still blocks.
+        assert!(modal_block_reason(&[true, false], None).is_some_and(|r| r.contains("modal dialog")));
+        // Blank or control-character titles fall back to the generic reason.
+        for blank in [Some(""), Some("   "), Some("\u{7}"), None] {
+            let reason = modal_block_reason(&[false], blank).unwrap_or_default();
+            assert!(reason.starts_with("target window is disabled (an open modal dialog"), "{reason:?}");
+        }
+        // Long dialog titles are bounded.
+        let long = "x".repeat(500);
+        assert!(modal_block_reason(&[false], Some(&long)).is_some_and(|r| r.len() < 260));
+    }
+
+    #[test]
+    fn disabled_window_marks_every_snapshot_node_disabled() {
+        let node = |id: u32| crate::tree::AxNode {
+            id,
+            parent_id: None,
+            depth: 0,
+            role: "button".to_string(),
+            label: format!("b{id}"),
+            value: None,
+            value_total_chars: None,
+            bounds: None,
+            flags: Default::default(),
+            shortcut: None,
+            secondary_actions: vec!["invoke".to_string()],
+            children: Vec::new(),
+        };
+        let mut nodes = vec![node(1), node(2)];
+        for n in &mut nodes {
+            n.flags.enabled = true;
+            n.flags.settable = true;
+        }
+        mark_nodes_disabled_when_window_disabled(&mut nodes, true);
+        assert!(nodes.iter().all(|n| n.flags.enabled));
+        mark_nodes_disabled_when_window_disabled(&mut nodes, false);
+        assert!(nodes.iter().all(|n| !n.flags.enabled && n.flags.settable));
     }
 }

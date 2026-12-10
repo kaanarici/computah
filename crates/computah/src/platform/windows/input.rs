@@ -9,7 +9,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GetAncestor, GetClientRect, GetCursorPos, GetLastActivePopup, GetSystemMetrics, IsIconic, IsWindowVisible,
     PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WHEEL_DELTA,
-    WM_CANCELMODE, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_CANCELMODE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
 };
 
 use crate::driver::ActionContext;
@@ -1079,11 +1079,6 @@ pub(super) fn background_press_key(
         // SAFETY: Posts primitive virtual-key messages (no pointers) to the verified same-PID HWND.
         unsafe { PostMessageW(Some(target_hwnd), WM_KEYDOWN, WPARAM(usize::from(spec.vk)), lparam_down) }
             .map_err(|_| denied())?;
-        if let Some(ch) = spec.char_code {
-            check_live().map_err(|e| ActionEffect::partial(1, format!("key stopped before WM_CHAR: {e:?}")).unwrap_or(e))?;
-            // SAFETY: Posts primitive character code accompanying WM_KEYDOWN.
-            let _char_posted = unsafe { PostMessageW(Some(target_hwnd), WM_CHAR, WPARAM(usize::from(ch)), lparam_down) };
-        }
         check_live().map_err(|e| ActionEffect::partial(1, format!("key stopped before WM_KEYUP: {e:?}")).unwrap_or(e))?;
         // SAFETY: Balances WM_KEYDOWN posted above to the same HWND.
         unsafe { PostMessageW(Some(target_hwnd), WM_KEYUP, WPARAM(usize::from(spec.vk)), lparam_up) }
