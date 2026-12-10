@@ -251,6 +251,7 @@ fn read_electron_package_name(pid: u32, exe: Option<&str>) -> Option<String> {
 /// Generic runtimes use their specific `WM_CLASS`, AT-SPI2 app name, or immutable Electron `package.json`
 /// name as `app_id` so multiple hosted apps do not collide on one executable name, while `bundle_path`
 /// always remains pinned to kernel `/proc/<pid>/exe`.
+#[cfg(test)]
 pub(super) fn resolve_app_info(
     pid: u32,
     exe: Option<String>,
@@ -1123,11 +1124,11 @@ mod tests {
     }
 
     #[test]
-    fn electron_package_json_yields_immutable_app_identity() {
+    fn electron_package_json_yields_immutable_app_identity() -> std::io::Result<()> {
         let dir = std::env::temp_dir().join(format!("computah-pkg-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("package.json"), r#"{"name":"sample-desk","productName":"Sample Desk"}"#).unwrap();
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("package.json"), r#"{"name":"sample-desk","productName":"Sample Desk"}"#)?;
         let cmdline = format!("/opt/electron/electron\0--no-sandbox\0{}\0", dir.display());
         let parsed = super::read_electron_package_name_from_cmdline(cmdline.as_bytes());
         assert_eq!(parsed.as_deref(), Some("Sample Desk"));
@@ -1142,7 +1143,8 @@ mod tests {
         );
         assert_eq!(info.app_id, "Sample Desk");
         assert_eq!(info.name, "Sample Desk");
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
+        Ok(())
     }
 
     #[test]
