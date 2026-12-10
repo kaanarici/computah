@@ -210,6 +210,7 @@ export function isBareWindowTree(tree: Tree): boolean {
       continue;
     }
     const labelTrimmed = (n.label ?? '').trim();
+    const valueTrimmed = (n.value ?? '').trim();
     if (
       (roleLower === 'axbutton' || roleLower === 'button' || roleLower === 'push_button') &&
       (labelTrimmed === '' || BARE_CHROME_BUTTON_RE.test(labelTrimmed))
@@ -219,7 +220,7 @@ export function isBareWindowTree(tree: Tree): boolean {
     if (
       (roleLower === 'axstatictext' || roleLower === 'static_text' || roleLower === 'text') &&
       titleTrimmed !== '' &&
-      labelTrimmed === titleTrimmed
+      (labelTrimmed === titleTrimmed || (labelTrimmed === '' && valueTrimmed === titleTrimmed))
     ) {
       continue;
     }
