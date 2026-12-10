@@ -396,6 +396,8 @@ export const serveHttp = (target: Target, options: HttpOptions = {}) =>
     const server = yield* Effect.acquireRelease(
       Effect.callback<Server, ListenError>((resume) => {
         const s = createServer((req, res) => {
+          // Close loopback/tunnel sockets after each response so clients that ignore Keep-Alive timeouts (e.g. Bun) never hit ECONNRESET.
+          res.setHeader('connection', 'close');
           const originHeader = Array.isArray(req.headers.origin) ? req.headers.origin[0] : req.headers.origin;
           if (!isAllowedLoopbackOrigin(originHeader)) {
             res.writeHead(403, { 'content-type': 'application/json' }).end(
@@ -478,7 +480,10 @@ export const serveHttp = (target: Target, options: HttpOptions = {}) =>
                 );
               }),
             ),
-          );
+          ).catch(() => {
+            if (!res.headersSent) res.writeHead(500).end();
+            else if (!res.writableEnded) res.end();
+          });
         });
         s.once('error', (cause) => resume(Effect.fail(new ListenError({ cause }))));
         s.listen(port, '127.0.0.1', () => resume(Effect.succeed(s)));

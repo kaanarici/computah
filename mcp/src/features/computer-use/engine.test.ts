@@ -4,7 +4,7 @@ import { Effect, Layer } from 'effect';
 import { handle } from '../../domain/agent-mcp.ts';
 import { createComputerMcpServer } from '../../host/computer-use-mcp.ts';
 import { Driver, DriverError, type ActionOutcome, type AppInfo, type AppWindow, type Node, type Tree } from './driver.ts';
-import { createComputerEngine } from './engine.ts';
+import { createComputerEngine, mayOpenDialog } from './engine.ts';
 import { recordRead, resolveReadRef, type Read } from './render.ts';
 import type { HelperSupervisor } from './supervisor.ts';
 
@@ -287,3 +287,61 @@ test('select/selectText object-ref overloads, find() query fallback, and opened-
 });
 
 
+
+test('opened-window note diffs window ids: renames never fire, late sheets from menu chords do, no "in X in X" (Revyl B5/B9)', async () => {
+  const main = { id: 1, title: 'Untitled', bounds: { x: 0, y: 0, width: 800, height: 600 }, focused: true, minimized: false };
+  const other = { id: 7, title: 'Notes', bounds: { x: 900, y: 0, width: 600, height: 400 }, focused: false, minimized: false };
+  let windows: AppWindow[] = [main, other];
+  let windowCalls = 0;
+  let onWindows: (call: number) => void = () => {};
+  let actResult: ActionOutcome = { effect: 'unverifiable', summary: 'AXPress dispatched' };
+  let onAct = () => {};
+  const tree: Tree = { title: 'Untitled', windowId: 1, traversalComplete: true, leaseId: 'l1', snapshotId: 's1', nodes: [button('1', 'Save')] };
+  const engine = createComputerEngine(
+    Layer.succeed(Driver, {
+      kind: 'memory',
+      permissions: () => Effect.succeed({ accessibility: 'granted', screen: 'granted' }),
+      apps: () => Effect.succeed([app]),
+      windows: () => Effect.sync(() => (onWindows(++windowCalls), windows)),
+      open: () => Effect.void,
+      read: () => Effect.succeed(tree),
+      act: () => Effect.sync(() => (onAct(), actResult)),
+      screenshot: () => Effect.succeed({ data: 'AA==', mimeType: 'image/png', width: 10, height: 10, tree }),
+    }),
+    { findInstalled: async () => undefined },
+  );
+  try {
+    await engine.execute({ action: 'read', app: 'Editor' }, 'r');
+
+    // Save renames window 1 and nothing new appears: no note, even though window 7 was never read before.
+    onAct = () => {
+      windows = [{ ...main, title: 'saved.txt' }, other];
+    };
+    const saved = await engine.execute({ action: 'click', app: 'Editor', ref: 'e1', readback: 'none' }, 'c1');
+    assert.equal(saved.isError ?? false, false, saved.text);
+    assert.doesNotMatch(saved.text, /Opened window/, saved.text);
+    assert.doesNotMatch(saved.text, /in Editor in Editor/, saved.text);
+
+    // cmd+s resolves to "Save…" and the sheet attaches only after the first post-action poll.
+    windows = [main, other];
+    actResult = { effect: 'unverifiable', summary: 'dispatched via AXMenuItem "Save…"' };
+    onAct = () => {
+      const attachAt = windowCalls + 2;
+      onWindows = (call) => {
+        if (call >= attachAt) windows = [main, other, { id: 9, title: '', bounds: { x: 100, y: 22, width: 600, height: 400 }, focused: true, minimized: false }];
+      };
+    };
+    const pressed = await engine.execute({ action: 'press', app: 'Editor', key: 's', modifiers: ['cmd'], readback: 'none' }, 'p1');
+    assert.equal(pressed.isError ?? false, false, pressed.text);
+    assert.match(pressed.text, /^Press cmd\+s in Editor \(dispatched via AXMenuItem "Save…"\)\./, pressed.text);
+    assert.doesNotMatch(pressed.text, /in Editor in Editor/, pressed.text);
+    assert.match(pressed.text, /Opened window in Editor: id=9 \(untitled sheet or dialog 600×400\)/, pressed.text);
+    assert.doesNotMatch(pressed.text, /id=7|id=1\b/, pressed.text);
+  } finally {
+    await engine.close();
+  }
+
+  assert.equal(mayOpenDialog({ what: 'click AXButton “Save As…”' }, ''), true);
+  assert.equal(mayOpenDialog({ what: 'press cmd+s in Editor' }, 'dispatched via AXMenuItem "Save..."'), true);
+  assert.equal(mayOpenDialog({ what: 'press escape in Editor' }, 'key chord delivered'), false);
+});

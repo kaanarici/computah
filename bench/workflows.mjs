@@ -18,7 +18,8 @@ const mcp = startMcpClient(['--all-apps']);
 
 const strictCursor = args.includes('--strict-cursor');
 
-async function runWorkflow(name, fn) {
+// `verify` runs after the witness stops, so a failed check still records how many samples the witness took.
+async function runWorkflow(name, fn, verify = (value) => value) {
   const t0 = performance.now();
   let passed = false;
   let detail = '';
@@ -27,10 +28,10 @@ async function runWorkflow(name, fn) {
   let witnessSamples = 0;
   try {
     const watched = await witness.watch(fn);
-    detail = watched.value;
     focusStole = watched.focusStole;
     cursorMoved = watched.cursorMoved;
     witnessSamples = watched.samples;
+    detail = await verify(watched.value);
     passed = true;
   } catch (err) {
     detail = err instanceof Error ? err.message : String(err);
@@ -38,7 +39,8 @@ async function runWorkflow(name, fn) {
   const ms = Number((performance.now() - t0).toFixed(1));
   return {
     name,
-    passed: passed && !focusStole && (!strictCursor || !cursorMoved),
+    // On macOS a witness that took no samples checked nothing, so the run cannot count as a pass.
+    passed: passed && !focusStole && (!strictCursor || !cursorMoved) && (process.platform !== 'darwin' || witnessSamples > 0),
     ms,
     focusStole,
     cursorMoved,
@@ -163,23 +165,29 @@ try {
           await te.type(area, initial);
           await te.selectText(area, "beta", { prefix: "line: ", suffix: " delta" });
           await te.type(area, "OMEGA");
+          // readNodes() values are single-line previews; text(ref) returns the exact document text.
           const verify = await te.readNodes();
           const areaAfter = verify.nodes.find((n) => /text_?area$/i.test(n.role));
+          if (!areaAfter) throw new Error("TextEdit text_area disappeared after the replacement");
+          const full = await te.text(areaAfter);
+          const value = typeof full === "string" ? full : (full?.details?.text ?? full?.text ?? "");
           await te.press("cmd+w");
           await computer.wait(250);
           const sheet = await te.readNodes("sheet").catch(() => ({ nodes: [] }));
           const del = sheet.nodes.find((n) => /button$/i.test(n.role) && n.label === "Delete");
           if (del) await te.click(del);
           await te.stop();
-          return JSON.stringify({ value: areaAfter?.value ?? "" });
+          return JSON.stringify({ value });
         `);
         if (res.isError) throw new Error(res.text);
-        const parsed = JSON.parse(res.text);
+        return res.text;
+      }, (text) => {
+        const parsed = JSON.parse(text);
         const expected = 'Alpha 🚀 beta gamma\nSecond line: OMEGA delta';
         if (parsed.value !== expected) {
           throw new Error(`Surgical replacement failed: expected ${JSON.stringify(expected)}, got ${JSON.stringify(parsed.value)}`);
         }
-        return 'Unicode + surgical second-occurrence replacement verified';
+        return 'Unicode + surgical second-occurrence replacement verified via text(ref)';
       }),
     );
 

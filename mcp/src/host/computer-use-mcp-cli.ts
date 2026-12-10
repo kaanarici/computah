@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { readFileSync, realpathSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Effect } from 'effect';
 import {
@@ -14,8 +15,51 @@ import {
   installScopeWarning,
   isInstallClient,
   renderInstallInstructions,
+  type ApplyInstallOptions,
   type InstallClient,
+  type InstallOptions,
 } from './install-client.ts';
+
+export const RELEASES_URL = 'https://github.com/kaanarici/computah/releases';
+export const MISSING_DRIVER_HINT = `Download the native driver from ${RELEASES_URL} and set COMPUTAH_BIN=/absolute/path/to/computah (or build from source: cargo build --release)`;
+const PACKAGE_NAME = 'computah-driver';
+
+/** How a client should launch this server: npx (stable across npx cache wipes) and/or a pinned COMPUTAH_BIN. */
+export type InstallLaunch = { readonly npxPackage?: string; readonly helperBin?: string };
+
+export function resolveInstallLaunch(
+  cliPath: string,
+  helperPath: string | undefined,
+  version: string | undefined,
+  cwd: string = process.cwd(),
+): InstallLaunch {
+  const fromNpxCache = /[\\/]_npx[\\/]/.test(cliPath) && version !== undefined;
+  return {
+    ...(fromNpxCache ? { npxPackage: `${PACKAGE_NAME}@${version}` } : {}),
+    ...(helperPath ? { helperBin: resolve(cwd, helperPath) } : {}),
+  };
+}
+
+export function installOptionsWithLaunch<T extends InstallOptions>(options: T, launch: InstallLaunch): T {
+  return {
+    ...options,
+    ...(launch.npxPackage ? { command: 'npx', commandPrefixArgs: ['-y', launch.npxPackage] } : {}),
+    ...(launch.helperBin ? { env: { ...options.env, COMPUTAH_BIN: launch.helperBin } } : {}),
+  };
+}
+
+export function applyInstallWithLaunch(client: InstallClient, options: ApplyInstallOptions, launch: InstallLaunch): string {
+  return applyInstallConfig(client, installOptionsWithLaunch(options, launch));
+}
+
+function packageVersion(): string | undefined {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version?: unknown };
+    return typeof pkg.version === 'string' ? pkg.version : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 type CliArgs = {
   readonly transport: 'stdio' | 'http';
@@ -280,7 +324,7 @@ export async function runDoctor(helperPathOverride: string | undefined, asJson: 
     tccSelfDisclaim: binaryPath ? shouldDisclaimHelper(binaryPath) : false,
   };
   if (!binaryPath) {
-    const missing = ['Build or install the native driver first: cargo build --release'];
+    const missing = [MISSING_DRIVER_HINT];
     report.ok = false;
     report.nextSteps = missing;
     process.stdout.write(asJson ? `${JSON.stringify(report, null, 2)}\n` : formatDoctorHuman(report, missing));
@@ -346,9 +390,15 @@ async function main() {
       ...(args.allowHostApp ? { allowHostApp: true } : {}),
       ...(args.scrubCards ? { scrubCards: true } : {}),
     };
+    const launch = resolveInstallLaunch(
+      realpathSync(fileURLToPath(import.meta.url)),
+      args.helperArgs === undefined ? args.helperPath : undefined,
+      packageVersion(),
+    );
+    const launchOpts = installOptionsWithLaunch(installOpts, launch);
     const out = args.applyInstall
-      ? applyInstallConfig(args.installClient, installOpts)
-      : renderInstallInstructions(args.installClient, installOpts);
+      ? applyInstallConfig(args.installClient, launchOpts)
+      : renderInstallInstructions(args.installClient, launchOpts);
     process.stdout.write(`${out}\n`);
     const warning = installScopeWarning(installOpts);
     if (warning) process.stderr.write(`${warning}\n`);
