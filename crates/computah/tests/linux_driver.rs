@@ -948,7 +948,7 @@ Gtk.main()
                 ActionKind::TypeText {
                     text: text.into(),
                     target: Some(target(&entry)),
-                    newline_mode: computah::protocol::NewlineMode::Enter,
+                    newline_mode: computah::NewlineMode::Enter,
                 },
             )?;
         assert!(
