@@ -464,7 +464,7 @@ const { computer } = (function (__tools) {
             appId,
             refOrKeyOrOpts,
             normalizeArgModifiers({ action: "press", key: keyOrOpts }),
-            maybeOpts,
+            normalizeArgModifiers(maybeOpts),
           );
         }
         const merged = mergeOpts(

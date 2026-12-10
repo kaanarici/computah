@@ -789,9 +789,22 @@ fn capture_window_impl(
         // SAFETY: `cg_image` is a valid live CGImageRef; `CGImageCreateWithImageInRect` returns an owned (+1) CGImageRef.
         let cropped = CfRef::from_owned(unsafe { CGImageCreateWithImageInRect(cg_image.as_mut_ptr(), crop_rect).cast_const() })
             .ok_or_else(|| DriverError::new("failed to crop full-resolution window image"))?;
+        // On 1x displays, narrow column/icon zoom crops (e.g. 40x140) are too small for both
+        // vision models and Apple Vision OCR; upscale cleanly (2x-3x, clamped to `max_side`) while
+        // preserving full-window calibrated coordinates.
+        let crop_w = crop_rect.size.width.round() as u32;
+        let crop_h = crop_rect.size.height.round() as u32;
+        let crop_max = crop_w.max(crop_h).max(1);
+        let zoom_img = if (crop_w < 320 || crop_h < 240) && crop_max < max_side {
+            let factor = if crop_w.min(crop_h) < 120 { 3u32 } else { 2u32 };
+            let (up_w, up_h) = compute_downscale_dimensions(crop_w.saturating_mul(factor), crop_h.saturating_mul(factor), max_side);
+            resize_cg_image(cropped.as_mut_ptr(), up_w, up_h).unwrap_or(cropped)
+        } else {
+            cropped
+        };
         let boxes = if include_ocr {
             super::ocr::recognize_text_in_cg_image_region(
-                cropped.as_mut_ptr(),
+                zoom_img.as_mut_ptr(),
                 clamped.width,
                 clamped.height,
                 clamped.x,
@@ -800,7 +813,7 @@ fn capture_window_impl(
         } else {
             Vec::new()
         };
-        (cropped, Some(clamped), boxes)
+        (zoom_img, Some(clamped), boxes)
     } else {
         let boxes = if include_ocr {
             super::ocr::recognize_text_in_cg_image(cg_image.as_mut_ptr(), full_out_w, full_out_h)
