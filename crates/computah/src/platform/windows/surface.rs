@@ -20,7 +20,7 @@ use crate::tree::AxTree;
 use super::contract::{CycleGuard, WindowElementIdTable};
 use super::logic::{
     CHROMIUM_WARMUP_BACKOFF_MS, CHROMIUM_WARMUP_BUDGET_MS, chromium_needs_warmup, has_populated_document,
-    select_fallback_observe_window, select_observe_window,
+    mark_nodes_disabled_when_window_disabled, select_fallback_observe_window, select_observe_window,
 };
 use super::runtime_id;
 use super::uia::{
@@ -477,6 +477,7 @@ pub(super) fn observe(
     }
 
     super::desktop::require_unlocked()?;
+    mark_nodes_disabled_when_window_disabled(&mut nodes, window::is_enabled(hwnd));
     let title = if surface == ObserveSurface::Window || nodes[0].label.is_empty() {
         win.title.clone()
     } else {

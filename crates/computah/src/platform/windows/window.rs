@@ -216,6 +216,52 @@ pub(super) fn find_same_pid_combo_lbox(hwnd: HWND, pid: u32) -> Vec<HWND> {
     ctx.out
 }
 
+/// Refusal reason when `hwnd` is disabled because a modal dialog blocks it. Posted messages,
+/// `SendMessage` and UIA patterns ignore `EnableWindow(FALSE)`, so without this gate background
+/// edits and clicks land behind an open dialog where a person could never reach them.
+pub(super) fn modal_block_reason(hwnd: HWND, pid: u32) -> Option<String> {
+    // SAFETY: Read-only enabled-state query on the verified HWND.
+    let enabled = unsafe { IsWindowEnabled(hwnd).as_bool() };
+    if enabled {
+        return None;
+    }
+    let dialog = enabled_owned_popup(hwnd, pid).map(title);
+    logic::modal_block_reason(&[enabled], dialog.as_deref())
+}
+
+/// True when `hwnd` accepts input (not disabled behind a modal dialog).
+pub(super) fn is_enabled(hwnd: HWND) -> bool {
+    // SAFETY: Read-only enabled-state query on a Win32 HWND.
+    unsafe { IsWindowEnabled(hwnd).as_bool() }
+}
+
+/// Topmost visible, enabled, same-PID window owned (directly or transitively) by `hwnd`.
+fn enabled_owned_popup(hwnd: HWND, pid: u32) -> Option<HWND> {
+    struct Ctx {
+        owner: HWND,
+        pid: u32,
+        found: Option<HWND>,
+    }
+    extern "system" fn enum_proc(candidate: HWND, lparam: LPARAM) -> BOOL {
+        catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: `lparam` points to stack-owned `Ctx` alive for the duration of `EnumWindows`.
+            let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
+            // SAFETY: Read-only visibility/enabled queries on the enumerated HWND.
+            let live = unsafe { IsWindowVisible(candidate).as_bool() && IsWindowEnabled(candidate).as_bool() };
+            if live && !is_cloaked(candidate) && owns_popup(ctx.owner, candidate, ctx.pid) {
+                ctx.found = Some(candidate);
+                return BOOL(0);
+            }
+            BOOL(1)
+        }))
+        .unwrap_or(BOOL(0))
+    }
+    let mut ctx = Ctx { owner: hwnd, pid, found: None };
+    // SAFETY: Synchronous `EnumWindows` (top-down Z order) invoking `enum_proc` with stack-pinned `&mut ctx`.
+    let _ok = unsafe { EnumWindows(Some(enum_proc), LPARAM((&raw mut ctx) as isize)) };
+    ctx.found
+}
+
 /// For UWP / WinUI apps hosted inside `ApplicationFrameHost.exe` (`ApplicationFrameWindow`),
 /// returns the PID of the direct hosted `Windows.UI.Core.CoreWindow` child whose root ancestor
 /// is `hwnd`. Returns `None` for normal Win32 windows.

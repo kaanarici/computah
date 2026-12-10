@@ -293,12 +293,13 @@ pub(crate) fn chord_to_vk(raw: &str) -> Result<Vec<u16>, String> {
 }
 
 /// Specification for a plain navigation/submit key that can be posted safely in background mode
-/// via `PostMessageW(WM_KEYDOWN / WM_CHAR / WM_KEYUP)` without modifiers or focus steal.
+/// via `PostMessageW(WM_KEYDOWN / WM_KEYUP)` without modifiers or focus steal. Like hardware input,
+/// no `WM_CHAR` is posted: the target's own `TranslateMessage` derives it from the key-down, so
+/// posting one too would type Space/Tab/Enter twice and make Backspace delete two characters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code, reason = "consumed by windows/input.rs on target_os = windows and tested cross-platform")]
 pub(crate) struct BackgroundKeySpec {
     pub(crate) vk: u16,
-    pub(crate) char_code: Option<u16>,
     pub(crate) extended: bool,
 }
 
@@ -311,20 +312,20 @@ pub(crate) fn background_key_spec(raw: &str) -> Option<BackgroundKeySpec> {
         return None;
     }
     Some(match chord.as_str() {
-        "return" => BackgroundKeySpec { vk: 0x0d, char_code: Some(0x0d), extended: false },
-        "tab" => BackgroundKeySpec { vk: 0x09, char_code: Some(0x09), extended: false },
-        "escape" => BackgroundKeySpec { vk: 0x1b, char_code: Some(0x1b), extended: false },
-        "space" => BackgroundKeySpec { vk: 0x20, char_code: Some(0x20), extended: false },
-        "backspace" => BackgroundKeySpec { vk: 0x08, char_code: Some(0x08), extended: false },
-        "delete" => BackgroundKeySpec { vk: 0x2e, char_code: None, extended: true },
-        "left" => BackgroundKeySpec { vk: 0x25, char_code: None, extended: true },
-        "up" => BackgroundKeySpec { vk: 0x26, char_code: None, extended: true },
-        "right" => BackgroundKeySpec { vk: 0x27, char_code: None, extended: true },
-        "down" => BackgroundKeySpec { vk: 0x28, char_code: None, extended: true },
-        "home" => BackgroundKeySpec { vk: 0x24, char_code: None, extended: true },
-        "end" => BackgroundKeySpec { vk: 0x23, char_code: None, extended: true },
-        "pageup" => BackgroundKeySpec { vk: 0x21, char_code: None, extended: true },
-        "pagedown" => BackgroundKeySpec { vk: 0x22, char_code: None, extended: true },
+        "return" => BackgroundKeySpec { vk: 0x0d, extended: false },
+        "tab" => BackgroundKeySpec { vk: 0x09, extended: false },
+        "escape" => BackgroundKeySpec { vk: 0x1b, extended: false },
+        "space" => BackgroundKeySpec { vk: 0x20, extended: false },
+        "backspace" => BackgroundKeySpec { vk: 0x08, extended: false },
+        "delete" => BackgroundKeySpec { vk: 0x2e, extended: true },
+        "left" => BackgroundKeySpec { vk: 0x25, extended: true },
+        "up" => BackgroundKeySpec { vk: 0x26, extended: true },
+        "right" => BackgroundKeySpec { vk: 0x27, extended: true },
+        "down" => BackgroundKeySpec { vk: 0x28, extended: true },
+        "home" => BackgroundKeySpec { vk: 0x24, extended: true },
+        "end" => BackgroundKeySpec { vk: 0x23, extended: true },
+        "pageup" => BackgroundKeySpec { vk: 0x21, extended: true },
+        "pagedown" => BackgroundKeySpec { vk: 0x22, extended: true },
         _ => return None,
     })
 }
@@ -423,26 +424,26 @@ mod tests {
 
     #[test]
     fn background_key_spec_accepts_plain_navigation_keys_and_rejects_modifiers_and_text() {
-        for (raw, vk, char_code, extended) in [
-            ("Enter", 0x0d, Some(0x0d), false),
-            ("Return", 0x0d, Some(0x0d), false),
-            ("Tab", 0x09, Some(0x09), false),
-            ("Escape", 0x1b, Some(0x1b), false),
-            ("Space", 0x20, Some(0x20), false),
-            ("Backspace", 0x08, Some(0x08), false),
-            ("Delete", 0x2e, None, true),
-            ("Left", 0x25, None, true),
-            ("ArrowRight", 0x27, None, true),
-            ("Up", 0x26, None, true),
-            ("Down", 0x28, None, true),
-            ("Home", 0x24, None, true),
-            ("End", 0x23, None, true),
-            ("PageUp", 0x21, None, true),
-            ("PageDown", 0x22, None, true),
+        for (raw, vk, extended) in [
+            ("Enter", 0x0d, false),
+            ("Return", 0x0d, false),
+            ("Tab", 0x09, false),
+            ("Escape", 0x1b, false),
+            ("Space", 0x20, false),
+            ("Backspace", 0x08, false),
+            ("Delete", 0x2e, true),
+            ("Left", 0x25, true),
+            ("ArrowRight", 0x27, true),
+            ("Up", 0x26, true),
+            ("Down", 0x28, true),
+            ("Home", 0x24, true),
+            ("End", 0x23, true),
+            ("PageUp", 0x21, true),
+            ("PageDown", 0x22, true),
         ] {
             assert!(is_background_postable_key(raw), "expected {raw} to be background-postable");
             let Some(spec) = background_key_spec(raw) else { panic!("missing spec for {raw}") };
-            assert_eq!((spec.vk, spec.char_code, spec.extended), (vk, char_code, extended), "{raw}");
+            assert_eq!((spec.vk, spec.extended), (vk, extended), "{raw}");
         }
         for rejected in ["ctrl+c", "ctrl+v", "ctrl+a", "alt+tab", "shift+enter", "shift+tab", "a", "1", "f5", ""] {
             assert!(!is_background_postable_key(rejected), "expected {rejected} to stay foreground-only");
