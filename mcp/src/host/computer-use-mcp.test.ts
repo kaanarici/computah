@@ -1878,3 +1878,131 @@ test('MCP HTTP enforces Origin validation, returns 403 for denied preview, and c
     ),
   );
 });
+
+test('app.text preserves newlines, supports from/length paging, refuses password fields, and scrubs cards', async () => {
+  const longDoc = Array.from({ length: 40 }, (_, i) => `Paragraph ${i + 1}: value=${1000 + i}`).join('\n');
+  const cardDoc = 'Line 1\nCard: 4532 0151 1283 0366\nLine 3';
+  let sawReadTextCall = false;
+  const driver = Layer.succeed(Driver, {
+    kind: 'memory',
+    permissions: () => Effect.succeed({ accessibility: 'granted', screen: 'granted' }),
+    apps: () =>
+      Effect.succeed([{ id: 'com.apple.TextEdit', name: 'TextEdit', signer: 'Apple', running: true }]),
+    windows: () =>
+      Effect.succeed([
+        {
+          id: 42,
+          title: 'Notes.txt',
+          bounds: { x: 0, y: 0, width: 800, height: 600 },
+          focused: true,
+          minimized: false,
+        },
+      ]),
+    open: () => Effect.void,
+    read: () =>
+      Effect.succeed({
+        title: 'Notes.txt',
+        windowId: 42,
+        snapshotId: 'snap-1',
+        leaseId: 'lease-1',
+        generation: 1,
+        traversalComplete: true,
+        nodes: [
+          {
+            id: '1',
+            role: 'AXTextArea',
+            label: 'Document',
+            value: longDoc.slice(0, 200),
+            depth: 1,
+            verbs: ['type', 'click'],
+            pin: { leaseId: 'lease-1', snapshotId: 'snap-1', generation: 1, elementId: 1, elementToken: 'tok-1' },
+          },
+          {
+            id: '2',
+            role: 'AXSecureTextField',
+            label: 'Password',
+            secure: true,
+            depth: 1,
+            verbs: ['type', 'click'],
+            pin: { leaseId: 'lease-1', snapshotId: 'snap-1', generation: 1, elementId: 2, elementToken: 'tok-2' },
+          },
+          {
+            id: '3',
+            role: 'AXTextArea',
+            label: 'Receipt',
+            value: cardDoc,
+            depth: 1,
+            verbs: ['type', 'click'],
+            pin: { leaseId: 'lease-1', snapshotId: 'snap-1', generation: 1, elementId: 3, elementToken: 'tok-3' },
+          },
+        ],
+      }),
+    readText: (_app, pin, opts) => {
+      sawReadTextCall = true;
+      const src = pin.elementId === 1 ? longDoc : cardDoc;
+      const from = opts.from ?? 0;
+      const len = opts.length ?? 32_768;
+      const slice = src.slice(from, from + len);
+      return Effect.succeed({
+        text: slice,
+        from,
+        length: slice.length,
+        totalChars: src.length,
+        truncated: from + len < src.length,
+      });
+    },
+    act: () => Effect.succeed({ effect: 'unverifiable', summary: 'ok' }),
+    screenshot: () => Effect.succeed({ data: 'iVBORw0KGgo=', mimeType: 'image/png', width: 100, height: 100 }),
+  });
+
+  const cu = await createComputah({ driver, scrubCards: true });
+  try {
+    const res = await cu.eval(`
+      const app = computer.getApp("TextEdit");
+      const { nodes } = await app.readNodes();
+      const docNode = nodes.find((n) => n.label === "Document");
+      const full = await app.text(docNode);
+      const page = await app.text(docNode.ref, { from: 0, length: 24 });
+      let pwErr = "";
+      try {
+        await app.text(nodes.find((n) => n.label === "Password"));
+      } catch (e) {
+        pwErr = String(e.message || e);
+      }
+      const receipt = await app.text(nodes.find((n) => n.label === "Receipt"));
+      let shotErr = "";
+      try {
+        await app.screenshot();
+      } catch (e) {
+        shotErr = String(e.message || e);
+      }
+      return JSON.stringify({
+        hasP33: full.includes("Paragraph 33: value=1032"),
+        lineCount: full.split("\\n").length,
+        page,
+        pwErr,
+        receipt,
+        shotErr,
+      });
+    `);
+    assert.equal(res.ok, true, res.text);
+    assert.equal(sawReadTextCall, true);
+    const parsed = JSON.parse(res.text) as {
+      hasP33: boolean;
+      lineCount: number;
+      page: string;
+      pwErr: string;
+      receipt: string;
+      shotErr: string;
+    };
+    assert.equal(parsed.hasP33, true);
+    assert.equal(parsed.lineCount, 40);
+    assert.equal(parsed.page, longDoc.slice(0, 24));
+    assert.match(parsed.pwErr, /password or sensitive/i);
+    assert.ok(!parsed.receipt.includes('4532'));
+    assert.ok(parsed.receipt.includes('\n'));
+    assert.match(parsed.shotErr, /paused|card|sensitive/i);
+  } finally {
+    await cu.close();
+  }
+});

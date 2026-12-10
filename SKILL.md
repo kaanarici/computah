@@ -19,6 +19,7 @@ One QuickJS `repl` tool exposes a single frozen global: `computer` (256 MB memor
 2. **Inspect**:
    - `await app.read(surface?, opts?)` → formatted AX tree string (`surface`: `"window"`, `"focused"`, `"menubar"`, `"menu"`, `"sheet"`, `"popover"`, `"alert"`)
    - `const { text, nodes, title, windowId } = await app.readNodes(surface?, opts?)` → structured object with `nodes` array
+   - `await app.text(ref, { from?, length? }?)` → raw multiline text up to 32 KiB with newlines preserved (for long editors, docs, emails, or logs)
    - `await app.find(matcher, surface?, opts?)` → `Array<Node>` matching string, regex, predicate, or `{ role, label, value, text, flag, verb }`
 3. **Act in background**: `await app.click(el)`, `await app.select(dropdown, "Option")`, `await app.type(input, "text")` (replaces the full value on settable fields; pass `{ mode: "keys" }` to insert at the caret), `await app.selectText(editor, "old", { prefix, suffix })` then `await app.type(editor, "new")`, `await app.scroll(el, "down", 5)`, `await app.setFrame({ displayId, x, y, width, height })`. On macOS, Save/Open panels work with `app.read()` or `app.read("sheet")`.
 4. **Verify**: read back the changed state or call `await app.screenshot()` (window-scoped and occlusion-proof).

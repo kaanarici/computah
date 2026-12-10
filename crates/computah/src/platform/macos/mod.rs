@@ -701,6 +701,32 @@ impl SurfaceDriver for MacOsDriver {
         Ok(())
     }
 
+    fn read_element_text(
+        &self,
+        pid: u32,
+        window_id: u64,
+        snapshot_slot: &str,
+        element_id: u32,
+        from: usize,
+        max_chars: usize,
+    ) -> Result<Option<(String, Option<usize>, bool)>, DriverError> {
+        let el = self
+            .retained_snapshots
+            .lock()
+            .ok()
+            .and_then(|slots| {
+                let snap = slots.get(snapshot_slot)?;
+                (snap.pid == pid && snap.window_id == window_id).then(|| snap.elements.get(&element_id).cloned())?
+            })
+            .ok_or_else(|| {
+                DriverError::refused(
+                    RefusalCode::StaleElement,
+                    format!("element [{element_id}] handle is no longer retained; read the window again"),
+                )
+            })?;
+        ax::read_element_text(el.as_ptr(), pid, window_id, from, max_chars).map(Some)
+    }
+
     fn capture_window(&self, pid: u32, window_id: u64, max_side: u32) -> Result<CapturedImage, DriverError> {
         capture::capture_window(pid, window_id, max_side, OBSERVE_JPEG_QUALITY)
     }

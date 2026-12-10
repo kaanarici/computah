@@ -191,6 +191,22 @@ pub trait SurfaceDriver: Send + Sync {
     ) -> Result<AxTree, DriverError> {
         self.observe_surface_tree(pid, window_id, explicit_window, surface, whole, max_chars, snapshot_slot)
     }
+    /// Read lossless multiline text (up to `max_chars`, starting at character offset `from`)
+    /// directly from a retained native element, enforcing live password/sensitive security checks.
+    /// Returns `Ok(None)` when the platform does not implement direct text reads so the engine
+    /// falls back cleanly to the snapshot's `ElementSummary.value`.
+    #[allow(clippy::too_many_arguments)]
+    fn read_element_text(
+        &self,
+        _pid: u32,
+        _window_id: u64,
+        _snapshot_slot: &str,
+        _element_id: u32,
+        _from: usize,
+        _max_chars: usize,
+    ) -> Result<Option<(String, Option<usize>, bool)>, DriverError> {
+        Ok(None)
+    }
     fn capture_window(&self, pid: u32, window_id: u64, max_side: u32) -> Result<CapturedImage, DriverError>;
     /// Capture a window screenshot with an explicit JPEG quality factor (e.g. `0.65` preview, `0.80` observe).
     fn capture_window_with_quality(

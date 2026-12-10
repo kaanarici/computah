@@ -991,6 +991,49 @@ export class HelperSupervisor {
     });
   }
 
+  /** Reads lossless multiline text from a pinned element in a retained snapshot. */
+  async readText(options: {
+    readonly targetApp: string;
+    readonly sessionKey: string;
+    readonly leaseId: string;
+    readonly snapshotId: string;
+    readonly generation?: number;
+    readonly elementId: number;
+    readonly elementToken: string;
+    readonly from?: number;
+    readonly length?: number;
+  }): Promise<{
+    readonly text: string;
+    readonly from: number;
+    readonly length: number;
+    readonly totalChars?: number;
+    readonly truncated: boolean;
+  }> {
+    return this.#sessionMutex(options.sessionKey).run(async () => {
+      this.#usedAppSession = true;
+      const reply = await this.#sendRaw('read_text', {
+        lease_id: options.leaseId,
+        snapshot_id: options.snapshotId,
+        ...(options.generation !== undefined ? { generation: options.generation } : {}),
+        target: { element_id: options.elementId, element_token: options.elementToken },
+        ...(options.from !== undefined ? { from: options.from } : {}),
+        ...(options.length !== undefined ? { length: options.length } : {}),
+      });
+      const obj = asJsonObject(reply);
+      if (!obj || typeof obj.text !== 'string') {
+        throw new DriverError({ message: 'Helper read_text did not return a text string.' });
+      }
+      const totalChars = typeof obj.total_chars === 'number' ? obj.total_chars : undefined;
+      return {
+        text: obj.text,
+        from: typeof obj.from === 'number' ? obj.from : (options.from ?? 0),
+        length: typeof obj.length === 'number' ? obj.length : obj.text.length,
+        ...(totalChars !== undefined ? { totalChars } : {}),
+        truncated: obj.truncated === true,
+      };
+    });
+  }
+
   /** Resolves cached snapshot + element token for a session lease (used when translating high-level `Step` into Rust `ActRequest`). */
   cachedTargetFor(
     sessionKey: string,

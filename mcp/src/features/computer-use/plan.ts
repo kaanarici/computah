@@ -320,6 +320,24 @@ export function planCall(ctx: PlanContext, p: Params) {
     if (p.action === 'wait' && !p.app && !p.text && p.state === undefined && p.windowId === undefined) {
       return { app: undefined, steps: emptySteps };
     }
+    if (p.action === 'read_text') {
+      if (!p.ref) return yield* fail('unknown-ref', { ref: '' });
+      const hit = resolveReadRef(ctx.reads, p.ref, p.app, p.windowId);
+      if (!hit) return yield* fail('unknown-ref', { ref: plain(p.ref, 30) });
+      if (
+        p.app &&
+        normalizeAppId(p.app) !== normalizeAppId(hit.read.app.id) &&
+        normalizeAppId(p.app) !== normalizeAppId(hit.read.app.name)
+      ) {
+        return yield* fail('invalid', { message: 'The ref does not belong to the specified app.' });
+      }
+      if (p.windowId !== undefined && readWindowId(hit.read.windowId) !== readWindowId(p.windowId)) {
+        return yield* fail('invalid', {
+          message: 'The ref does not belong to the specified window. Read that window again.',
+        });
+      }
+      return { app: hit.read.app, steps: emptySteps, readTextTarget: hit };
+    }
     if (
       p.action === 'open' ||
       p.action === 'windows' ||

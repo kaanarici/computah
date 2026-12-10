@@ -13,6 +13,17 @@ def main() -> None:
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
     label = Gtk.Label(label="Clicks: 0")
     button = Gtk.Button(label="Increment Counter")
+    combo = Gtk.ComboBoxText()
+    combo.get_accessible().set_name("Region")
+    for item in ("Alpha", "Beta", "Gamma"):
+        combo.append_text(item)
+    combo.set_active(0)
+    combo_label = Gtk.Label(label="Region: Alpha")
+
+    def on_combo_changed(widget) -> None:
+        combo_label.set_text(f"Region: {widget.get_active_text() or ''}")
+
+    combo.connect("changed", on_combo_changed)
     entry = Gtk.TextView()
     entry.get_accessible().set_name("Notes")
     count = [0]
@@ -24,6 +35,8 @@ def main() -> None:
     button.connect("clicked", on_click)
     box.pack_start(label, False, False, 0)
     box.pack_start(button, False, False, 0)
+    box.pack_start(combo, False, False, 0)
+    box.pack_start(combo_label, False, False, 0)
     box.pack_start(entry, True, True, 0)
     window.add(box)
     window.connect("destroy", Gtk.main_quit)

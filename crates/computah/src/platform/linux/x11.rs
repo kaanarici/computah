@@ -832,6 +832,11 @@ impl XConn {
         self.top_level(w).is_some_and(|top| self.focus_top_level() == Some(top))
     }
 
+    /// PID owning the current X11 keyboard focus top-level, if verifiable via `_NET_WM_PID`.
+    pub(crate) fn focus_window_pid(&self) -> Option<u32> {
+        self.focus_top_level().and_then(|top| self.window_pid(top))
+    }
+
     /// Currently active EWMH client window `(xid, pid)` via `_NET_ACTIVE_WINDOW` (falling back to
     /// `focus_top_level`), returning `None` if no managed client with a verified PID is active.
     pub(crate) fn active_client_window(&self) -> Option<(u64, u32)> {

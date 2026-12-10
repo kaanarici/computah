@@ -1527,17 +1527,46 @@ fn shift_keycode(conn: &XConn) -> u8 {
     if left != 0 { left } else { conn.keycode(XK_SHIFT_R) }
 }
 
+/// True when X11 keyboard focus is demonstrably inside `t.xid`, or inside a same-PID window of
+/// `t.pid` while the WM reports `t.xid` as `_NET_ACTIVE_WINDOW` (covering GTK3/LibreOffice/Java
+/// focus-proxy windows without ever accepting a foreign PID).
+fn has_proven_keyboard_focus(t: &XTarget<'_>) -> bool {
+    if t.conn.focus_within(t.xid) {
+        return true;
+    }
+    t.conn.active_client_window() == Some((t.xid, t.pid)) && t.conn.focus_window_pid() == Some(t.pid)
+}
+
 /// Prove keyboard focus is inside the target top-level, moving it there first if needed.
 fn ensure_keyboard_focus(t: &XTarget<'_>) -> Result<(), ActionEffect> {
-    if t.conn.focus_within(t.xid) {
+    if has_proven_keyboard_focus(t) {
         return Ok(());
     }
-    post(t, || if t.conn.has_wm() { t.conn.request_active(t.xid) } else { t.conn.set_focus(t.xid) })?;
+    let has_wm = t.conn.has_wm();
+    post(t, || {
+        if has_wm {
+            t.conn.request_active(t.xid)
+        } else {
+            let _ = t.conn.raise(t.xid);
+            t.conn.set_focus(t.xid)
+        }
+    })?;
+    let fallback_at = Instant::now() + Duration::from_millis(150);
     let deadline = Instant::now() + Duration::from_millis(500);
+    let mut forced_focus = !has_wm;
     while Instant::now() < deadline {
         t.conn.sync();
-        if t.conn.focus_within(t.xid) {
+        if has_proven_keyboard_focus(t) {
             return Ok(());
+        }
+        if !forced_focus && Instant::now() >= fallback_at {
+            forced_focus = true;
+            // Some EWMH WMs ignore `_NET_ACTIVE_WINDOW` with timestamp 0 (focus-stealing
+            // prevention) or apps like LibreOffice/Java wait for explicit raise + focus.
+            post(t, || {
+                let _ = t.conn.raise(t.xid);
+                t.conn.set_focus(t.xid)
+            })?;
         }
         thread::sleep(Duration::from_millis(20));
     }

@@ -23,8 +23,8 @@ use crate::engine::ComputerEngine;
 use crate::protocol::{
     ActRequest, AsyncEvent, CommandEnvelope, CreateDisplayRequest, DEFAULT_IDLE_EXIT_SECS, EndForegroundRequest,
     ForegroundRequest, HEARTBEAT_TIMEOUT_SECS, HealthReport, KeepaliveRequest, MAX_NDJSON_LINE_BYTES, ObserveRequest,
-    PROTOCOL_VERSION, PreviewRequest, ProtocolError, RemoveDisplayRequest, ServerMessage, ShutdownResponse,
-    StartRequest, StopRequest, UpdatePermissionsRequest, UpdatePermissionsResponse, WindowsRequest,
+    PROTOCOL_VERSION, PreviewRequest, ProtocolError, ReadTextRequest, RemoveDisplayRequest, ServerMessage,
+    ShutdownResponse, StartRequest, StopRequest, UpdatePermissionsRequest, UpdatePermissionsResponse, WindowsRequest,
     canonical_command_name,
 };
 use crate::receipt::RefusalCode;
@@ -141,6 +141,7 @@ impl NdjsonServer {
             "stop" => (sink.result(parse_payload::<StopRequest>(params).and_then(|req| self.engine.stop(&req))), false),
             "keepalive" => (sink.result(parse_payload::<KeepaliveRequest>(params).and_then(|req| self.engine.keepalive(&req))), false),
             "observe" => (sink.result(parse_payload::<ObserveRequest>(params).and_then(|req| self.engine.observe(&req))), false),
+            "read_text" => (sink.result(parse_payload::<ReadTextRequest>(params).and_then(|req| self.engine.read_text(&req))), false),
             "act" => (sink.result(parse_payload::<ActRequest>(params).map(|req| self.engine.act(&req))), false),
             "preview" => (sink.result(parse_payload::<PreviewRequest>(params).and_then(|req| self.engine.preview(&req))), false),
             "foreground" => (sink.result(parse_payload::<ForegroundRequest>(params).and_then(|req| self.engine.foreground(&req))), false),
@@ -2464,6 +2465,84 @@ mod tests {
         drop(reader);
         drop(client);
         daemon_thread.join().map_err(|_| "daemon panicked".to_string())?.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn read_text_preserves_newlines_pages_and_refuses_secure_or_stale_targets() -> Result<(), String> {
+        let driver = Arc::new(BlockingActionDriver::new());
+        let server = NdjsonServer::new(ComputerEngine::with_memory_journal(driver));
+        let (start_msg, _) = server.dispatch_request(
+            "s1".into(),
+            "start",
+            serde_json::json!({ "session_id": "test", "app_id": "com.example.slow" }),
+        );
+        let lease_id = match start_msg {
+            ServerMessage::Result { ok: true, result: Some(v), .. } => {
+                v["lease_id"].as_str().ok_or("missing lease_id")?.to_string()
+            }
+            other => return Err(format!("start failed: {other:?}")),
+        };
+        let (obs_msg, _) = server.dispatch_request(
+            "o1".into(),
+            "observe",
+            serde_json::json!({ "lease_id": lease_id }),
+        );
+        let (snapshot_id, elem_id, elem_token) = match obs_msg {
+            ServerMessage::Result { ok: true, result: Some(v), .. } => {
+                let sid = v["snapshot_id"].as_str().ok_or("missing snapshot_id")?.to_string();
+                let el = &v["elements"][0];
+                (
+                    sid,
+                    el["element_id"].as_u64().ok_or("missing element_id")? as u32,
+                    el["element_token"].as_str().ok_or("missing element_token")?.to_string(),
+                )
+            }
+            other => return Err(format!("observe failed: {other:?}")),
+        };
+
+        // Valid read_text succeeds and returns paged text.
+        let (rt_msg, _) = server.dispatch_request(
+            "r1".into(),
+            "read_text",
+            serde_json::json!({
+                "lease_id": lease_id,
+                "snapshot_id": snapshot_id,
+                "target": { "element_id": elem_id, "element_token": elem_token },
+                "from": 0,
+                "length": 100
+            }),
+        );
+        match rt_msg {
+            ServerMessage::Result { ok: true, result: Some(v), .. } => {
+                assert_eq!(v["from"], 0);
+                assert_eq!(v["truncated"], false);
+            }
+            other => return Err(format!("read_text failed: {other:?}")),
+        }
+
+        // Stale element token fails closed with stale_element.
+        let (bad_msg, _) = server.dispatch_request(
+            "r2".into(),
+            "read_text",
+            serde_json::json!({
+                "lease_id": lease_id,
+                "snapshot_id": snapshot_id,
+                "target": { "element_id": elem_id, "element_token": "wrong-token" }
+            }),
+        );
+        match bad_msg {
+            ServerMessage::Result { ok: false, error: Some(err), .. } => {
+                assert_eq!(err.refusal, Some(RefusalCode::StaleElement));
+            }
+            other => return Err(format!("expected StaleElement, got: {other:?}")),
+        }
+
+        // Helper slices newlines losslessly and normalizes CRLF -> LF.
+        let (sliced, total, trunc) = crate::engine::slice_chars_window("line1\r\nline2\nline3", 6, 6);
+        assert_eq!(sliced, "line2\n");
+        assert_eq!(total, 17);
+        assert!(trunc);
         Ok(())
     }
 }

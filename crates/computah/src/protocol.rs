@@ -10,6 +10,7 @@ pub const PREVIEW_JPEG_QUALITY: f64 = 0.65;
 pub const OBSERVE_JPEG_QUALITY: f64 = 0.80;
 pub const DEFAULT_TREE_CHAR_BUDGET: usize = 32_768;
 pub const WHOLE_TREE_CHAR_BUDGET: usize = 65_536;
+pub const MAX_READ_TEXT_CHARS: usize = 32_768;
 pub const DEFAULT_IDLE_EXIT_SECS: u64 = 300;
 pub const HEARTBEAT_TIMEOUT_SECS: u64 = 35;
 pub const DEFAULT_FOREGROUND_DURATION_MS: u64 = 60_000;
@@ -562,6 +563,32 @@ pub struct ObserveResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadTextRequest {
+    pub lease_id: String,
+    pub snapshot_id: String,
+    #[serde(default)]
+    pub generation: Option<u64>,
+    #[serde(default)]
+    pub permission_fingerprint: Option<String>,
+    pub target: ElementTarget,
+    #[serde(default)]
+    pub from: Option<usize>,
+    #[serde(default)]
+    pub length: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadTextResponse {
+    pub text: String,
+    pub from: usize,
+    pub length: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_chars: Option<usize>,
+    pub truncated: bool,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreviewRequest {
     pub lease_id: String,
     #[serde(
@@ -774,6 +801,7 @@ pub fn canonical_command_name(raw: &str) -> &str {
     match stripped {
         "endForeground" => "end_foreground",
         "updatePermissions" => "update_permissions",
+        "readText" => "read_text",
         other => other,
     }
 }

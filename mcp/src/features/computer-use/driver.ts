@@ -112,6 +112,13 @@ export type Shot = {
   readonly height: number;
   readonly captureBackend?: string;
 };
+export type ReadTextResult = {
+  readonly text: string;
+  readonly from: number;
+  readonly length: number;
+  readonly totalChars?: number;
+  readonly truncated: boolean;
+};
 export type Permissions = { readonly accessibility: Permission; readonly screen: Permission };
 export type Step = {
   readonly verb: Verb;
@@ -170,6 +177,12 @@ export class Driver extends Context.Service<
     readonly windows: (app: string, meta: CallMeta) => Effect.Effect<readonly AppWindow[], DriverError>;
     readonly open: (app: string, meta?: CallMeta) => Effect.Effect<void, DriverError>;
     readonly read: (app: string, surface: Surface, meta?: CallMeta) => Effect.Effect<Tree, DriverError>;
+    readonly readText?: (
+      app: string,
+      pin: ElementPin,
+      opts: { readonly from?: number; readonly length?: number },
+      meta?: CallMeta,
+    ) => Effect.Effect<ReadTextResult, DriverError>;
     readonly act: (app: string, step: Step, meta?: CallMeta) => Effect.Effect<ActionOutcome, DriverError>;
     readonly screenshot: (app: string, meta?: CallMeta) => Effect.Effect<Shot, DriverError>;
   }

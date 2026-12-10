@@ -87,6 +87,7 @@ export const Params = Schema.Struct({
     'open',
     'windows',
     'read',
+    'read_text',
     ...VERBS,
     'batch',
     'wait',
@@ -143,6 +144,8 @@ export const Params = Schema.Struct({
   hiDpi: Schema.optionalKey(Schema.Boolean),
   name: Schema.optionalKey(Schema.String),
   timeoutMs: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 10_000 }))),
+  from: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+  length: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 32_768 }))),
 });
 
 export type Params = typeof Params.Type;

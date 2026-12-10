@@ -18,17 +18,17 @@ use std::time::{Duration, Instant};
 
 use crate::driver::DriverError;
 use crate::policy::{is_menu_role, is_password_node, is_sensitive_field_label, is_text_input_role, plain_label};
-use crate::protocol::{ObserveSurface, Rect, WindowInfo};
-use crate::receipt::RefusalCode;
+use crate::protocol::{DeliveryMode, MAX_READ_TEXT_CHARS, ObserveSurface, Rect, WindowInfo};
+use crate::receipt::{ActionEffect, RefusalCode};
 use crate::tree::{AxFlags, AxNode, AxTree, MAX_LABEL_CHARS};
 
 use super::surface::{SurfaceContext, resolve_surface_root};
 
 use super::ax_filters::{
-    CheckedState, apply_deadline_timeout, batch_bool, batch_i64, batch_i64_checked, batch_optional_label_checked,
-    batch_ref, batch_string_checked, batch_subrole_checked, cf_array_to_ax_elements, choose_label,
-    copy_ax_checked_state, copy_ax_element_array_paged, copy_ax_ui_element, extract_batch_children, is_hidden_spinner,
-    is_sharing_indicator, read_secondary_actions, should_read_secondary_actions,
+    CheckedState, apply_deadline_timeout, ax_element_pid_checked, batch_bool, batch_i64, batch_i64_checked,
+    batch_optional_label_checked, batch_ref, batch_string_checked, batch_subrole_checked, cf_array_to_ax_elements,
+    choose_label, copy_ax_checked_state, copy_ax_element_array_paged, copy_ax_ui_element, extract_batch_children,
+    is_hidden_spinner, is_sharing_indicator, read_secondary_actions, should_read_secondary_actions,
 };
 pub(super) use super::ax_filters::{
     copy_ax_bool_or_int, copy_ax_checked_state as read_checked_state, copy_ax_element, copy_ax_f64, copy_ax_string,
@@ -40,6 +40,7 @@ use super::capture::{find_nonnegative_layer_window_by_id, list_windows as list_c
 use super::cf_helpers::{
     ax_create_range, ax_value_point, ax_value_range, ax_value_size, ax_window_id, bundle_root_from_exec,
     cf_array_from_refs, cf_number_from_i32, cf_string, cf_string_to_rust, process_path, process_start_time,
+    query_session_security,
 };
 use super::ffi::{
     AXUIElementCopyAttributeValue, AXUIElementCopyMultipleAttributeValues, AXUIElementCopyParameterizedAttributeValue,
@@ -1015,10 +1016,10 @@ impl AxWalker<'_> {
             });
         let skippable_web_wrapper = plain_flags
             && if in_web_area {
-                (((is_web_structural_role(&role) || role == "AXStaticText" || role == "AXListMarker")
+                ((is_web_structural_role(&role) || role == "AXStaticText" || role == "AXListMarker")
                     && label.is_empty()
                     && value_blank)
-                    || dup_parent_static_text)
+                    || dup_parent_static_text
             } else {
                 depth > 0
                     && matches!(role.as_str(), "AXGroup" | "AXGenericElement" | "AXSplitGroup")
@@ -1343,6 +1344,109 @@ fn read_visible_text_range(el: AXUIElementRef) -> Option<String> {
     }
     let str_ref = CfRef::from_owned(str_out)?;
     cf_string_to_rust(str_ref.as_ptr())
+}
+
+const MAX_FALLBACK_FULL_VALUE_CHARS: usize = 262_144;
+
+fn read_text_range(el: AXUIElementRef, location: usize, length: usize) -> Option<String> {
+    if length == 0 {
+        return Some(String::new());
+    }
+    let loc = isize::try_from(location).ok()?;
+    let len = isize::try_from(length).ok()?;
+    let range_param = ax_create_range(CFRange { location: loc, length: len })?;
+    let str_attr = cf_string("AXStringForRange")?;
+    let mut str_out: CFTypeRef = ptr::null();
+    // SAFETY: `el`, `str_attr`, and `range_param` are valid live CF objects.
+    let rc = unsafe {
+        AXUIElementCopyParameterizedAttributeValue(el, str_attr.as_ptr(), range_param.as_ptr(), &mut str_out)
+    };
+    if rc != K_AX_ERROR_SUCCESS {
+        return None;
+    }
+    let str_ref = CfRef::from_owned(str_out)?;
+    cf_string_to_rust(str_ref.as_ptr())
+}
+
+/// Read lossless multiline text from a retained `AXUIElementRef`, preserving newlines up to
+/// `max_chars` (capped at `MAX_READ_TEXT_CHARS`) behind live session, PID, window, and password/sensitive checks.
+pub(super) fn read_element_text(
+    el: AXUIElementRef,
+    pid: u32,
+    expected_window_id: u64,
+    from: usize,
+    max_chars: usize,
+) -> Result<(String, Option<usize>, bool), DriverError> {
+    let (screen_locked, secure_input) = query_session_security();
+    if screen_locked {
+        return Err(DriverError::refused(
+            RefusalCode::ScreenLocked,
+            "screen is locked; cannot read element text",
+        ));
+    }
+    if secure_input {
+        return Err(DriverError::refused(
+            RefusalCode::SecureInput,
+            "OS Secure Event Input is active; cannot read element text",
+        ));
+    }
+    set_ax_timeout_secs(el, APP_MESSAGING_TIMEOUT_SECS);
+    if ax_element_pid_checked(el).ok() != Some(pid) {
+        return Err(DriverError::refused(
+            RefusalCode::StaleElement,
+            "element no longer belongs to the leased application",
+        ));
+    }
+    if let Some(actual_wid) = element_window_id(el)
+        && actual_wid != expected_window_id
+        && !attached_sheet_window_ids(pid, expected_window_id).contains(&actual_wid)
+    {
+        return Err(DriverError::refused(
+            RefusalCode::StaleElement,
+            format!("element moved to window {actual_wid} (expected {expected_window_id})"),
+        ));
+    }
+    if let Err(effect) = check_live_element(el, DeliveryMode::Background) {
+        return match effect {
+            ActionEffect::Refused { code, reason } => Err(DriverError::refused(code, reason)),
+            _ => Err(DriverError::refused(
+                RefusalCode::PasswordField,
+                "live element security check refused text read",
+            )),
+        };
+    }
+
+    let limit = max_chars.clamp(1, MAX_READ_TEXT_CHARS);
+    if let Some(total_raw) = copy_ax_bool_or_int(el, "AXNumberOfCharacters")
+        && total_raw >= 0
+    {
+        let total = usize::try_from(total_raw).unwrap_or(usize::MAX);
+        if from >= total {
+            return Ok((String::new(), Some(total), false));
+        }
+        let want = (total - from).min(limit);
+        if let Some(chunk) = read_text_range(el, from, want) {
+            let normalized = if chunk.contains('\r') {
+                chunk.replace("\r\n", "\n").replace('\r', "\n")
+            } else {
+                chunk
+            };
+            let truncated = from.saturating_add(want) < total;
+            return Ok((normalized, Some(total), truncated));
+        }
+        if total > MAX_FALLBACK_FULL_VALUE_CHARS {
+            return Err(DriverError::new(format!(
+                "element exposes {total} characters without AXStringForRange support; refusing unbounded AXValue copy"
+            )));
+        }
+    }
+
+    let raw = copy_ax_string(el, "AXValue")
+        .filter(|s| !s.is_empty())
+        .or_else(|| copy_ax_string(el, "AXTitle"))
+        .unwrap_or_default();
+    let (sliced, total, truncated) = crate::engine::slice_chars_window(&raw, from, limit);
+    Ok((sliced, Some(total), truncated))
 }
 
 fn build_batch_attr_array_uncached(include_menu_shortcuts: bool, include_geometry: bool) -> Option<CfRef> {

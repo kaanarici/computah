@@ -22,9 +22,10 @@ use crate::protocol::{
     AppInfo, AsyncEvent, CapturedImage, CreateDisplayRequest, CreateDisplayResponse, DEFAULT_FOREGROUND_DURATION_MS,
     DisplayInfo, EndForegroundRequest, EndForegroundResponse, ForegroundRequest, ForegroundResponse, KeepaliveRequest,
     KeepaliveResponse, MAX_FOREGROUND_DURATION_MS, MAX_OBSERVE_SCREENSHOT_SIDE, MAX_PREVIEW_SCREENSHOT_SIDE,
-    OBSERVE_JPEG_QUALITY, ObserveRequest, ObserveResponse, ObserveSurface, PREVIEW_JPEG_QUALITY, PROTOCOL_VERSION,
-    PermissionStatus, PreviewRequest, RemoveDisplayRequest, RemoveDisplayResponse, SelfTestReport, StartRequest,
-    StartResponse, StatusResponse, StopRequest, StopResponse, TreeOutputMode, WindowInfo, WindowsRequest,
+    MAX_READ_TEXT_CHARS, OBSERVE_JPEG_QUALITY, ObserveRequest, ObserveResponse, ObserveSurface, PREVIEW_JPEG_QUALITY,
+    PROTOCOL_VERSION, PermissionStatus, PreviewRequest, ReadTextRequest, ReadTextResponse, RemoveDisplayRequest,
+    RemoveDisplayResponse, SelfTestReport, StartRequest, StartResponse, StatusResponse, StopRequest, StopResponse,
+    TreeOutputMode, WindowInfo, WindowsRequest,
 };
 use crate::receipt::RefusalCode;
 use crate::tree::{AxTree, project_query, render_tree, resolve_char_budget, summarize_elements};
@@ -39,6 +40,27 @@ fn fnv1a_64_hex(bytes: &[u8]) -> String {
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     format!("{hash:016x}")
+}
+
+/// Normalize CRLF/CR to `\n` and slice a character range `[from .. from + max_chars]` while
+/// preserving all newlines. Returns `(sliced, total_chars, truncated)`.
+pub(crate) fn slice_chars_window(raw: &str, from: usize, max_chars: usize) -> (String, usize, bool) {
+    let normalized: std::borrow::Cow<'_, str> = if raw.contains('\r') {
+        std::borrow::Cow::Owned(raw.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    let mut out = String::new();
+    let mut total = 0usize;
+    let end = from.saturating_add(max_chars);
+    for ch in normalized.chars() {
+        if total >= from && total < end {
+            out.push(ch);
+        }
+        total += 1;
+    }
+    let truncated = end < total;
+    (out, total, truncated)
 }
 
 pub struct ComputerEngine {
@@ -754,6 +776,73 @@ impl ComputerEngine {
             screenshot,
             elapsed_ms: elapsed_ms(started),
         })
+    }
+
+    /// Read lossless multiline text from a pinned element in a retained snapshot (with live native
+    /// security checks and newline preservation on macOS, falling back to snapshot value elsewhere).
+    pub fn read_text(&self, req: &ReadTextRequest) -> Result<ReadTextResponse, DriverError> {
+        self.inner.touch_activity();
+        let started = Instant::now();
+        let (lease, snapshot, element) = {
+            let guard = self.lock_leases()?;
+            let (lease, snapshot) = guard
+                .validate_snapshot(
+                    &req.lease_id,
+                    &req.snapshot_id,
+                    req.generation,
+                    req.permission_fingerprint.as_deref(),
+                )
+                .map_err(violation_to_error)?;
+            let element = guard
+                .validate_element(&snapshot, req.target.element_id, &req.target.element_token)
+                .map_err(violation_to_error)?
+                .clone();
+            (lease.clone(), snapshot, element)
+        };
+        if element.secure || element.sensitive {
+            return Err(DriverError::refused(
+                RefusalCode::PasswordField,
+                "cannot read text from a password or sensitive field",
+            ));
+        }
+        if self.inner.driver.session_security().0 {
+            return Err(DriverError::refused(
+                RefusalCode::ScreenLocked,
+                "screen is locked; cannot read element text",
+            ));
+        }
+        self.verify_lease_app_identity(&lease.app)?;
+        let from = req.from.unwrap_or(0);
+        let max_chars = req.length.unwrap_or(MAX_READ_TEXT_CHARS).clamp(1, MAX_READ_TEXT_CHARS);
+        let (text, total_chars, truncated) = match self.inner.driver.read_element_text(
+            lease.app.pid,
+            snapshot.window_id,
+            &snapshot.snapshot_id,
+            element.element_id,
+            from,
+            max_chars,
+        )? {
+            Some(native) => native,
+            None => {
+                let raw = element.value.as_deref().unwrap_or("");
+                let (sliced, total, trunc) = slice_chars_window(raw, from, max_chars);
+                (sliced, Some(total), trunc)
+            }
+        };
+        // Re-check lease liveness so a concurrent stop/revoke discards text just like preview pixels.
+        let still_live = self
+            .inner
+            .leases
+            .lock()
+            .is_ok_and(|g| g.get_lease(&lease.lease_id).is_some_and(|live| live.generation == lease.generation));
+        if !still_live {
+            return Err(DriverError::refused(
+                RefusalCode::LeaseRevoked,
+                format!("lease {} was revoked during read_text; output discarded", lease.lease_id),
+            ));
+        }
+        let length = text.chars().count();
+        Ok(ReadTextResponse { text, from, length, total_chars, truncated, elapsed_ms: elapsed_ms(started) })
     }
 
     /// Walk + capture with the AX window bounds pinned against the captured frame bounds, so a

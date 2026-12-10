@@ -460,7 +460,7 @@ export function createComputerEngine(
     Effect.runPromise(
       Effect.gen(function* () {
         const p = yield* decodeParams(input);
-        const { app, steps } = yield* planCall(
+        const { app, steps, readTextTarget } = yield* planCall(
           {
             reads: rt.reads,
             ...(rt.activeForeground ? { activeForegroundApp: rt.activeForeground.bundleId } : {}),
@@ -752,6 +752,46 @@ export function createComputerEngine(
             rt.scrubber.scrub(s),
           );
           return { text: `Opened ${app.name}.\n${recorded.text}`, details: recorded.details } satisfies ToolResult;
+        }
+
+        if (p.action === 'read_text') {
+          if (!readTextTarget) return yield* fail('unknown-ref', { ref: plain(p.ref ?? '', 30) });
+          const { node } = readTextTarget;
+          if (node.secure || node.sensitive) {
+            return yield* fail('failed', { message: 'Cannot read text from a password or sensitive field.' });
+          }
+          const from = p.from ?? 0;
+          const maxLen = p.length ?? 32_768;
+          const native = yield* useDriver(
+            rt,
+            (d) =>
+              d.readText && node.pin
+                ? d.readText(app.id, node.pin, { from, length: maxLen }, meta)
+                : Effect.sync(() => {
+                    const raw = (node.value ?? '').replace(/\r\n?/g, '\n');
+                    const chars = [...raw];
+                    const slice = chars.slice(from, from + maxLen).join('');
+                    return {
+                      text: slice,
+                      from,
+                      length: slice.length,
+                      totalChars: chars.length,
+                      truncated: from + maxLen < chars.length,
+                    };
+                  }),
+            allowed,
+          ).pipe(Effect.mapError(failed));
+          const scrubbed = rt.scrubber.scrub(native.text);
+          return ok({
+            text: scrubbed,
+            details: {
+              text: scrubbed,
+              from: native.from,
+              length: scrubbed.length,
+              ...(native.totalChars !== undefined ? { totalChars: native.totalChars } : {}),
+              truncated: native.truncated,
+            },
+          });
         }
 
         if (p.action === 'read') {

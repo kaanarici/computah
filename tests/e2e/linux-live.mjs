@@ -100,6 +100,41 @@ try {
     `expected multiline text readback in AT-SPI2 tree, got: ${tree3}`,
   );
 
+  // Verify read_text preserves newlines cleanly over NDJSON.
+  const notes3 = (obs3.result.elements ?? []).find(
+    (e) => String(e.label).includes('Notes') || String(e.role).toLowerCase().includes('text'),
+  );
+  assert.ok(notes3, 'expected Notes element in obs3');
+  const rt = await a.call('read_text', {
+    lease_id: la.result.lease_id,
+    snapshot_id: obs3.result.snapshot_id,
+    target: { element_id: notes3.element_id, element_token: notes3.element_token },
+  });
+  assert.equal(rt.ok, true, JSON.stringify(rt));
+  assert.ok(String(rt.result.text).includes('Line one') && String(rt.result.text).includes('Line two'), JSON.stringify(rt));
+
+  // Verify background GTK3 GtkComboBoxText selection via AT-SPI2 Selection/Action without focus steal.
+  const combo = (obs3.result.elements ?? []).find(
+    (e) => String(e.role).toLowerCase().includes('combo') || String(e.label).includes('Region'),
+  );
+  assert.ok(combo, `expected Region combo box in AT-SPI2 tree, got ${JSON.stringify(obs3.result.elements)}`);
+  const sel = await a.call('act', {
+    lease_id: la.result.lease_id,
+    snapshot_id: obs3.result.snapshot_id,
+    kind: {
+      action: 'select_option',
+      target: { element_id: combo.element_id, element_token: combo.element_token },
+      value: 'Gamma',
+    },
+  });
+  assert.equal(sel.ok, true, JSON.stringify(sel));
+  const obs4 = await a.call('observe', { lease_id: la.result.lease_id, disable_diffing: true });
+  assert.equal(obs4.ok, true, JSON.stringify(obs4));
+  assert.ok(
+    String(obs4.result.tree_markdown ?? '').includes('Region: Gamma'),
+    `expected Region: Gamma after background combo select, got: ${obs4.result.tree_markdown}`,
+  );
+
   const fga = await a.call('foreground', { lease_id: la.result.lease_id, reason: 'ci-a', duration_ms: 5000 });
   assert.equal(fga.ok, true, JSON.stringify(fga));
 

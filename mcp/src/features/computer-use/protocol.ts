@@ -19,6 +19,7 @@ export const HELPER_METHODS = [
   'stop',
   'keepalive',
   'observe',
+  'read_text',
   'act',
   'preview',
   'foreground',

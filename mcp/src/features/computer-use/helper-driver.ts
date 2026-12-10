@@ -596,6 +596,20 @@ export function makeHelperDriver(supervisor: HelperSupervisor, options: HelperDr
           }),
         ),
       ),
+    readText: (targetApp, pin, opts, meta) =>
+      toEffect(() =>
+        supervisor.readText({
+          targetApp,
+          sessionKey: sessionFor(targetApp, meta),
+          leaseId: pin.leaseId,
+          snapshotId: pin.snapshotId,
+          ...(pin.generation !== undefined ? { generation: pin.generation } : {}),
+          elementId: pin.elementId,
+          elementToken: pin.elementToken,
+          ...(opts.from !== undefined ? { from: opts.from } : {}),
+          ...(opts.length !== undefined ? { length: opts.length } : {}),
+        }),
+      ),
     act: (targetApp, step: Step, meta) =>
       toEffect(async () => {
         const receipt = await supervisor.act({

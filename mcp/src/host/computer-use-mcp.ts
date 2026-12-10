@@ -49,7 +49,7 @@ const MCP_COMPUTER_TOOL_DESCRIPTION = [
 
 const REPL_TOOL_DESCRIPTION = [
   'Run JavaScript in a sandboxed QuickJS VM whose only API is `computer` (256 MB memory, 100k interrupt budget, 300 s timeout, 1 MB store). Top-level `await`, `console.log`, and `store(k, v)`/`load(k)` (persists across calls) are available.',
-  'Discovery (structured arrays/objects): `computer.listDisplays()` -> array, `computer.listApps()` -> array of `{ id, name, running }`, `computer.getApp(app)` -> `open()` (tree string), `listWindows()` -> array of `{ id, title, focused, minimized, bounds? }`, `read(surface?, opts?)` (AX tree string), `readNodes(surface?, opts?)` -> `{ text, nodes, title, windowId }`, `find(matcher, surface?, opts?)` -> array of nodes, `screenshot(opts?)` (attaches image + AX tree).',
+  'Discovery (structured arrays/objects): `computer.listDisplays()` -> array, `computer.listApps()` -> array of `{ id, name, running }`, `computer.getApp(app)` -> `open()` (tree string), `listWindows()` -> array of `{ id, title, focused, minimized, bounds? }`, `read(surface?, opts?)` (AX tree string), `readNodes(surface?, opts?)` -> `{ text, nodes, title, windowId }`, `text(ref, { from?, length? }?)` (raw multiline text up to 32 KB with newlines preserved), `find(matcher, surface?, opts?)` -> array of nodes, `screenshot(opts?)` (attaches image + AX tree).',
   'Actions on `app` (accept element ref, node from `find()`, or `{ x, y }` screenshot coordinates for pointer verbs): `click`, `hover`, `drag`, `type` (replaces full value on settable fields; pass `{ mode: "keys" }` to insert at caret or after `selectText`), `paste`, `press`, `select`, `selectText`, `check`, `scroll`, `secondaryAction`, `expand`, `collapse`, `setFrame`, `batch`, `wait`, `foreground`, `endForeground`, `stop`.',
   'Options: `windowId`, `query`, `disableDiffing`, `whole`, `readback` (`"none"` default on clean actions; `"full"` to return updated tree), `expect`, `mode`, `modifiers`, `button`, `clicks`.',
 ].join(' ');
@@ -78,6 +78,7 @@ const NON_MUTATING_ACTIONS = new Set([
   'open',
   'windows',
   'read',
+  'read_text',
   'wait',
   'screenshot',
   'foreground',
@@ -254,6 +255,12 @@ function scopeDriverLayer(
         windows: (app, meta) => ensureAllowed(app).pipe(Effect.andThen(() => inner.windows(app, meta))),
         open: (app, meta) => ensureAllowed(app).pipe(Effect.andThen(inner.open(app, meta))),
         read: (app, surface, meta) => ensureAllowed(app).pipe(Effect.andThen(inner.read(app, surface, meta))),
+        ...(inner.readText
+          ? {
+              readText: (app, pin, opts, meta) =>
+                ensureAllowed(app).pipe(Effect.andThen(inner.readText!(app, pin, opts, meta))),
+            }
+          : {}),
         act: (app, step, meta) => ensureAllowed(app).pipe(Effect.andThen(inner.act(app, step, meta))),
         screenshot: (app, meta) => ensureAllowed(app).pipe(Effect.andThen(inner.screenshot(app, meta))),
       };

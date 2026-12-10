@@ -567,6 +567,21 @@ const { computer } = (function (__tools) {
     return mergeOpts(base, refOrAppOrOpts);
   }
 
+  function buildReadTextArgs(appId, refOrAppOrOpts, optsOrRef, extraOpts) {
+    if (!appId && typeof refOrAppOrOpts === "string" && !isComputerRef(refOrAppOrOpts)) {
+      return buildReadTextArgs(refOrAppOrOpts, optsOrRef, extraOpts);
+    }
+    const target = unwrapNodeTarget(refOrAppOrOpts, "text");
+    if (target === undefined || target === null) {
+      throw new TypeError("text() received undefined/null target (check that find() matched an element).");
+    }
+    if (typeof target === "string") {
+      return mergeOpts(withRefApp(appId, target, { action: "read_text", ref: target }), optsOrRef);
+    }
+    const base = appId ? { action: "read_text", app: appId } : { action: "read_text" };
+    return mergeOpts(base, target);
+  }
+
   function makeAppHandle(appId) {
     if (typeof appId !== "string" || appId.trim() === "") {
       throw new TypeError("computer.getApp(app) requires a non-empty bundle id or app name.");
@@ -586,6 +601,9 @@ const { computer } = (function (__tools) {
         },
         readNodes(surfaceOrOpts, extraOpts) {
           return readStructured(buildReadArgs(appId, surfaceOrOpts, extraOpts));
+        },
+        text(refOrOpts, opts) {
+          return callTool("computer", buildReadTextArgs(appId, refOrOpts, opts));
         },
         async find(matcher, surfaceOrOpts, extraOpts) {
           const data = await readStructured(buildReadArgs(appId, surfaceOrOpts, extraOpts));
@@ -702,6 +720,9 @@ const { computer } = (function (__tools) {
       },
       readNodes(appId, surfaceOrOpts, extraOpts) {
         return readStructured(buildReadArgs(appId, surfaceOrOpts, extraOpts));
+      },
+      text(refOrAppOrOpts, optsOrRef, extraOpts) {
+        return callTool("computer", buildReadTextArgs(null, refOrAppOrOpts, optsOrRef, extraOpts));
       },
       async find(appId, matcher, surfaceOrOpts, extraOpts) {
         const data = await readStructured(buildReadArgs(appId, surfaceOrOpts, extraOpts));
