@@ -3,7 +3,7 @@
   "class": "modal dialog over its parent",
   "os": "linux",
   "fixture": "modal",
-  "status": "known-failing",
+  "status": "pass",
   "expected": "a click on a modal-blocked parent is refused or takes effect, never a silent no-op; the dialog's button closes it in the background",
   "strictWitness": true
 }
