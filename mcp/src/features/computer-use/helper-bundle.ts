@@ -41,6 +41,10 @@ const COMMON_HELPER_ENV_VARS = [
   'COMPUTAH_FOREGROUND_WAIT_MS',
   'COMPUTAH_JOURNAL_DIR',
   'COMPUTAH_IDLE_EXIT_SECS',
+  'COMPUTAH_AGENT_CURSOR',
+  'COMPUTAH_SHARED_DAEMON',
+  'COMPUTAH_XVFB_PRIVATE',
+  'COMPUTAH_LINUX_SCREEN_READER',
 ] as const;
 
 /** Minimal clean environment for the native helper, preserving OS display/accessibility vars without leaking secrets. */

@@ -209,7 +209,7 @@ All safety-floor checks are enforced authoritatively in the native Rust driver (
 `--self-test`, `--serve-socket <path>`, `--no-shared-daemon`, `--disclaim [args...]`, `<method> [--json <obj>]`.
 
 **Environment variables:**
-`COMPUTAH_BIN`, `COMPUTAH_ALLOWED_APPS`, `COMPUTAH_DENY_APPS`, `COMPUTAH_ALLOW_HOST_APP`, `COMPUTAH_SCRUB_CARDS`, `COMPUTAH_DISCLAIM`, `COMPUTAH_SHARED_DAEMON` (`0` disables macOS shared socket daemon), `COMPUTAH_FOREGROUND_LOCK`, `COMPUTAH_FOREGROUND_WAIT_MS`, `COMPUTAH_JOURNAL_DIR`, `COMPUTAH_IDLE_EXIT_SECS`, `COMPUTAH_LINUX_SCREEN_READER`.
+`COMPUTAH_BIN`, `COMPUTAH_ALLOWED_APPS`, `COMPUTAH_DENY_APPS`, `COMPUTAH_ALLOW_HOST_APP`, `COMPUTAH_SCRUB_CARDS`, `COMPUTAH_DISCLAIM`, `COMPUTAH_AGENT_CURSOR` (`1` shows per-agent colored virtual cursors and click ripples on macOS without taking focus), `COMPUTAH_SHARED_DAEMON` (`0` disables macOS shared socket daemon), `COMPUTAH_FOREGROUND_LOCK`, `COMPUTAH_FOREGROUND_WAIT_MS`, `COMPUTAH_JOURNAL_DIR`, `COMPUTAH_IDLE_EXIT_SECS`, `COMPUTAH_XVFB_PRIVATE`, `COMPUTAH_LINUX_SCREEN_READER`.
 
 </details>
 

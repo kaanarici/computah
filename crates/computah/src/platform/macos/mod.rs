@@ -10,6 +10,7 @@ mod ax_filters;
 mod ax_security;
 pub mod capture;
 mod cf_helpers;
+pub mod cursor_overlay;
 pub mod disclaim;
 mod fence;
 mod ffi;
@@ -212,6 +213,7 @@ pub struct MacOsDriver {
     make_key: MakeKeyState,
     foreground: Mutex<ForegroundSlot>,
     indicator: SharingIndicatorManager,
+    cursor_overlay: cursor_overlay::AgentCursorOverlay,
     virtual_displays: virtual_display::VirtualDisplayRegistry,
     escaped: EscapeLatch,
     escape_callback: Mutex<Option<EscapeCallback>>,
@@ -231,6 +233,7 @@ impl MacOsDriver {
             make_key: MakeKeyState::new(),
             foreground: Mutex::new(ForegroundSlot::default()),
             indicator: SharingIndicatorManager::new(),
+            cursor_overlay: cursor_overlay::AgentCursorOverlay::new(env.agent_cursor),
             virtual_displays: virtual_display::VirtualDisplayRegistry::default(),
             escaped: Arc::default(),
             escape_callback: Mutex::new(None),
@@ -736,7 +739,33 @@ impl SurfaceDriver for MacOsDriver {
             );
         }
         let _fence = FenceScope::install(ctx.fence);
-        input::dispatch_action(ctx, retained_el.as_ref(), secondary_el.as_ref(), &self.last_self_input, &self.make_key)
+        let cursor_pt = ctx
+            .resolved_point
+            .or_else(|| ctx.resolved_element.and_then(|e| e.bounds).map(|b| (b.x + b.width * 0.5, b.y + b.height * 0.5)));
+        if let Some(pt) = cursor_pt {
+            let (kind, ripple) = match ctx.kind {
+                ActionKind::Click { .. } => ("click", true),
+                ActionKind::Drag { .. } => ("drag", true),
+                ActionKind::TypeText { .. } | ActionKind::SetValue { .. } | ActionKind::Paste { .. } => ("type", true),
+                ActionKind::Scroll { .. } => ("scroll", false),
+                ActionKind::Hover { .. } => ("hover", false),
+                _ => ("action", true),
+            };
+            self.cursor_overlay.emit_action(&ctx.lease.lease_id, kind, pt, ripple);
+        }
+        let effect = input::dispatch_action(
+            ctx,
+            retained_el.as_ref(),
+            secondary_el.as_ref(),
+            &self.last_self_input,
+            &self.make_key,
+        );
+        if matches!(ctx.kind, ActionKind::Drag { .. })
+            && let Some(end_pt) = ctx.secondary_point
+        {
+            self.cursor_overlay.emit_action(&ctx.lease.lease_id, "drag_end", end_pt, true);
+        }
+        effect
     }
 
     fn enter_foreground(&self, foreground_id: &str, _reason: &str) -> Result<(), DriverError> {
@@ -816,6 +845,7 @@ impl SurfaceDriver for MacOsDriver {
             state.on_lease_stopped(lease_id);
         }
         self.indicator.stop_lease(lease_id);
+        self.cursor_overlay.hide(lease_id);
     }
 
     fn on_app_unleased(&self, pid: u32) {

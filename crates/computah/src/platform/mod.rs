@@ -28,6 +28,7 @@ pub struct StartupEnv {
     pub foreground_lock_wait_ms: Option<u64>,
     pub idle_exit_secs: Option<u64>,
     pub shared_daemon_disabled: bool,
+    pub agent_cursor: bool,
     pub home_dir: Option<PathBuf>,
     pub xdg_state_home: Option<PathBuf>,
     pub local_app_data: Option<PathBuf>,
@@ -54,6 +55,8 @@ impl StartupEnv {
         let foreground_lock_wait_ms = non_empty("COMPUTAH_FOREGROUND_WAIT_MS").and_then(|s| s.parse::<u64>().ok());
         let idle_exit_secs = non_empty("COMPUTAH_IDLE_EXIT_SECS").and_then(|s| s.parse::<u64>().ok());
         let shared_daemon_disabled = non_empty("COMPUTAH_SHARED_DAEMON").as_deref() == Some("0");
+        let agent_cursor = non_empty("COMPUTAH_AGENT_CURSOR")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
         let enable_screen_reader = non_empty("COMPUTAH_LINUX_SCREEN_READER").as_deref() == Some("1");
         let owned_virtual = non_empty("COMPUTAH_XVFB_PRIVATE").as_deref() == Some("1");
         let home_dir = std::env::var("HOME").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from);
@@ -67,6 +70,7 @@ impl StartupEnv {
             foreground_lock_wait_ms,
             idle_exit_secs,
             shared_daemon_disabled,
+            agent_cursor,
             home_dir,
             xdg_state_home,
             local_app_data,

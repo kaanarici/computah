@@ -28,6 +28,13 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    // Internal macOS opt-in (`COMPUTAH_AGENT_CURSOR=1`) per-agent colored virtual cursor overlay.
+    #[cfg(target_os = "macos")]
+    if args.first().map(String::as_str) == Some("--cursor-overlay") {
+        computah::platform::macos::cursor_overlay::run_overlay_process();
+        return ExitCode::SUCCESS;
+    }
+
     let filtered: Vec<&str> = args.iter().map(String::as_str).filter(|a| *a != "--disclaim").collect();
 
     if matches!(filtered.first().copied(), Some("--help" | "-h")) {
@@ -103,6 +110,7 @@ fn main() -> ExitCode {
     if serve_socket_path.is_none()
         && positional.is_empty()
         && !no_shared_daemon
+        && !env.agent_cursor
         && should_use_macos_shared_daemon(&env)
         && let Some(stream) = connect_or_spawn_macos_shared_daemon()
     {
