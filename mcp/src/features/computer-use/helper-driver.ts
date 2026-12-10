@@ -169,6 +169,9 @@ function parseHelperTree(raw: Json): Tree {
   const metaFields = {
     ...(windowId !== undefined ? { windowId } : {}),
     ...(typeof obj?.traversal_complete === 'boolean' ? { traversalComplete: obj.traversal_complete } : {}),
+    ...(typeof obj?.incomplete_reason === 'string' && obj.incomplete_reason.length > 0
+      ? { incompleteReason: obj.incomplete_reason }
+      : {}),
     ...(typeof obj?.truncated === 'boolean' ? { truncated: obj.truncated } : {}),
     ...(typeof obj?.shown_nodes === 'number' && Number.isSafeInteger(obj.shown_nodes) && obj.shown_nodes >= 0
       ? { shownNodes: obj.shown_nodes }

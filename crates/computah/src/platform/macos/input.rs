@@ -1196,6 +1196,20 @@ fn perform_pointer_click(
                 observed_label: Some(summary.label.clone()),
             });
         }
+        if !before_focused && !after_focused && crate::policy::is_text_input_role(&summary.role) {
+            if super::ax_actions::try_focus_element_background(el.as_ptr()) {
+                return ActionEffect::confirmed_one(ReadbackEvidence::FocusChanged {
+                    element_id: Some(summary.element_id),
+                    observed_role: Some(summary.role.clone()),
+                    observed_label: Some(summary.label.clone()),
+                });
+            }
+            if target.mode == DeliveryMode::Background {
+                return ActionEffect::suspected_noop(
+                    "pointer click did not focus text input; use type(ref, text) directly or call foreground()",
+                );
+            }
+        }
     }
     ActionEffect::unverifiable("pointer click delivered; observe again to inspect updated UI state")
 }

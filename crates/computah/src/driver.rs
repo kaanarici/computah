@@ -174,6 +174,23 @@ pub trait SurfaceDriver: Send + Sync {
         }
         self.observe_tree(pid, window_id, whole, max_chars, snapshot_slot)
     }
+    /// Query-aware surface observe: defaults to `observe_surface_tree`; platforms with native
+    /// whole-document search predicates (e.g. macOS `AXSearchText`) override this so `query` finds
+    /// off-screen matches beyond the default viewport/character walk budget.
+    #[allow(clippy::too_many_arguments)]
+    fn observe_surface_tree_with_query(
+        &self,
+        pid: u32,
+        window_id: Option<u64>,
+        explicit_window: bool,
+        surface: ObserveSurface,
+        whole: bool,
+        max_chars: usize,
+        snapshot_slot: &str,
+        _query: Option<&str>,
+    ) -> Result<AxTree, DriverError> {
+        self.observe_surface_tree(pid, window_id, explicit_window, surface, whole, max_chars, snapshot_slot)
+    }
     fn capture_window(&self, pid: u32, window_id: u64, max_side: u32) -> Result<CapturedImage, DriverError>;
     /// Capture a window screenshot with an explicit JPEG quality factor (e.g. `0.65` preview, `0.80` observe).
     fn capture_window_with_quality(

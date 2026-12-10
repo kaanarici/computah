@@ -424,8 +424,40 @@ pub(super) fn post_unicode_text_acquired(
         return eff;
     }
     if let Some((el, summary)) = readback_target {
+        // Bounded settle poll (<= 250 ms) so asynchronous Chromium/Electron text inputs finish
+        // applying all keystrokes before classifying or returning a partial read-back string.
+        let settle_deadline = Instant::now() + Duration::from_millis(250);
+        let mut prev_sample: Option<String> = None;
+        let mut stable_ticks = 0u8;
+        let mut after_val: Option<String> = None;
         thread::sleep(Duration::from_millis(20));
-        let after_val = copy_ax_string(el.as_ptr(), "AXValue");
+        loop {
+            let sample = copy_ax_string(el.as_ptr(), "AXValue");
+            let expected_landed = match (&before_val, &sample) {
+                (Some(before), Some(after)) => after.contains(text) && after.len() >= before.len() + text.len(),
+                (None, Some(after)) => after == text || after.contains(text),
+                _ => false,
+            };
+            if expected_landed {
+                after_val = sample;
+                break;
+            }
+            if sample.is_some() && sample == prev_sample {
+                stable_ticks = stable_ticks.saturating_add(1);
+                if stable_ticks >= 2 && sample != before_val {
+                    after_val = sample;
+                    break;
+                }
+            } else {
+                stable_ticks = 0;
+            }
+            prev_sample = sample.clone();
+            after_val = sample;
+            if Instant::now() >= settle_deadline || check_fence().is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
         return match (before_val, after_val) {
             (Some(before), Some(after)) if after == before && !navigated => {
                 ActionEffect::suspected_noop("AXValue did not change after typing")

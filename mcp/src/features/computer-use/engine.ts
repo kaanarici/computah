@@ -17,7 +17,7 @@ import { findInstalledApp, type FindInstalledApp } from './installed.ts';
 import { matchesAppIdentifier, normalizeAppId, plain } from './policy.ts';
 import { readWindowId, type WindowId } from './protocol.ts';
 import { fail, planCall, type Planned, type Refusal } from './plan.ts';
-import { recordRead, type Read } from './render.ts';
+import { latestWindowReadForApp, recordRead, type Read } from './render.ts';
 import { COMPUTER_TOOL_PARAMETERS, Params, type Expectation } from './schema.ts';
 import { HelperSupervisor } from './supervisor.ts';
 
@@ -721,9 +721,20 @@ export function createComputerEngine(
 
         if (p.action === 'open') {
           yield* useDriver(rt, (d) => d.open(app.id, meta), allowed).pipe(Effect.mapError(failed));
-          const waitMs = app.running ? 1_500 : 10_000;
-          const opened = yield* readUntil(rt, app, waitMs, meta, () => true, allowed).pipe(Effect.mapError(failed));
+          const waitMs = app.running ? 3_000 : 10_000;
+          const opened = yield* readUntil(
+            rt,
+            app,
+            waitMs,
+            meta,
+            (tree) => tree.incompleteReason !== 'web content still loading',
+            allowed,
+          ).pipe(Effect.mapError(failed));
           if (!opened.tree) {
+            const fallbackRead = yield* Effect.result(readTree(rt, app, 'window', { ...meta, disableDiffing: true }, allowed));
+            if (fallbackRead._tag === 'Success') {
+              return { text: `Opened ${app.name}.\n${fallbackRead.success.text}`, details: fallbackRead.success.details } satisfies ToolResult;
+            }
             const menubar = yield* Effect.result(
               readTree(rt, app, 'menubar', { ...meta, disableDiffing: true }, allowed),
             );
@@ -750,8 +761,24 @@ export function createComputerEngine(
             ...(p.whole !== undefined ? { whole: p.whole } : {}),
             ...(p.query !== undefined ? { query: p.query } : {}),
           };
-          const recorded = yield* readTree(rt, app, p.surface ?? 'window', readMeta, allowed).pipe(
+          const surface = p.surface ?? 'window';
+          let tree = yield* useDriver(rt, (d) => d.read(app.id, surface, readMeta), allowed).pipe(
             Effect.mapError(failed),
+          );
+          if (surface === 'window' && !p.query && tree.incompleteReason === 'web content still loading') {
+            const settled = yield* readUntil(
+              rt,
+              app,
+              3_000,
+              readMeta,
+              (next) => next.incompleteReason !== 'web content still loading',
+              allowed,
+              surface,
+            ).pipe(Effect.mapError(failed));
+            if (settled.tree) tree = settled.tree;
+          }
+          const recorded = recordRead(rt.reads, () => (++rt.readSeq).toString(16), app, surface, tree, (s) =>
+            rt.scrubber.scrub(s),
           );
           return { text: recorded.text, details: recorded.details } satisfies ToolResult;
         }
@@ -789,7 +816,28 @@ export function createComputerEngine(
           return { text: `${present ? 'Found' : 'Gone'}: ${JSON.stringify(plain(want, 80))} in ${app.name}.` } satisfies ToolResult;
         }
 
-        const stepResult: ToolResult = yield* runSteps(rt, callId, app, steps, meta, allowed, p);
+        let effectiveSteps = steps;
+        if (p.action === 'set_frame' && steps.length === 1 && !steps[0]!.read) {
+          const autoRead = yield* Effect.result(
+            readTree(rt, app, 'window', { ...meta, disableDiffing: true }, allowed),
+          );
+          if (autoRead._tag === 'Success') {
+            const latest = latestWindowReadForApp(rt.reads, app.id, p.windowId);
+            if (latest) {
+              effectiveSteps = [
+                {
+                  ...steps[0]!,
+                  read: latest,
+                  step: {
+                    ...steps[0]!.step,
+                    ...(latest.snapshotPin ? { snapshotPin: latest.snapshotPin } : {}),
+                  },
+                },
+              ];
+            }
+          }
+        }
+        const stepResult: ToolResult = yield* runSteps(rt, callId, app, effectiveSteps, meta, allowed, p);
         return stepResult;
       }).pipe(Effect.catch((r: Refusal) => Effect.succeed(refuse(r.code, r.params)))),
     );

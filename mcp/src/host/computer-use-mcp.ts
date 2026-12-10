@@ -50,7 +50,7 @@ const MCP_COMPUTER_TOOL_DESCRIPTION = [
 const REPL_TOOL_DESCRIPTION = [
   'Run JavaScript in a sandboxed QuickJS VM whose only API is `computer` (256 MB memory, 100k interrupt budget, 300 s timeout, 1 MB store). Top-level `await`, `console.log`, and `store(k, v)`/`load(k)` (persists across calls) are available.',
   'Discovery (structured arrays/objects): `computer.listDisplays()` -> array, `computer.listApps()` -> array of `{ id, name, running }`, `computer.getApp(app)` -> `open()` (tree string), `listWindows()` -> array of `{ id, title, focused, minimized, bounds? }`, `read(surface?, opts?)` (AX tree string), `readNodes(surface?, opts?)` -> `{ text, nodes, title, windowId }`, `find(matcher, surface?, opts?)` -> array of nodes, `screenshot(opts?)` (attaches image + AX tree).',
-  'Actions on `app` (accept element ref, node from `find()`, or `{ x, y }` screenshot coordinates for pointer verbs): `click`, `hover`, `drag`, `type` (`{ mode: "keys" }` if AXSetValue reverts), `paste`, `press`, `select`, `selectText`, `check`, `scroll`, `secondaryAction`, `expand`, `collapse`, `setFrame`, `batch`, `wait`, `foreground`, `endForeground`, `stop`.',
+  'Actions on `app` (accept element ref, node from `find()`, or `{ x, y }` screenshot coordinates for pointer verbs): `click`, `hover`, `drag`, `type` (replaces full value on settable fields; pass `{ mode: "keys" }` to insert at caret or after `selectText`), `paste`, `press`, `select`, `selectText`, `check`, `scroll`, `secondaryAction`, `expand`, `collapse`, `setFrame`, `batch`, `wait`, `foreground`, `endForeground`, `stop`.',
   'Options: `windowId`, `query`, `disableDiffing`, `whole`, `readback` (`"none"` default on clean actions; `"full"` to return updated tree), `expect`, `mode`, `modifiers`, `button`, `clicks`.',
 ].join(' ');
 
@@ -304,7 +304,14 @@ function createReplRunner(engine: ComputerEngine) {
     if (!res.isError && (args.action === 'screenshot' || args.action === 'read') && res.text) {
       lastObserveText = res.text;
     }
-    if (res.isError) throw new Error(res.text);
+    if (res.isError) {
+      if (res.text.startsWith('Paused at step ') && res.text.includes(': suspected_noop')) {
+        const firstLine = res.text.split('\n')[0] ?? res.text;
+        return { ...res, isError: false, text: firstLine };
+      }
+      const shortErr = res.text.length > 4000 ? `${res.text.slice(0, 4000)}\n...[truncated]` : res.text;
+      throw new Error(shortErr);
+    }
     return res;
   };
 

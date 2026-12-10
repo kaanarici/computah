@@ -698,7 +698,7 @@ pub(super) fn extract_batch_children(el: AXUIElementRef, batch: &CfRef, role: &s
     }
 }
 
-pub(super) fn should_read_secondary_actions(role: &str, subrole: Option<&str>) -> bool {
+pub(super) fn should_read_secondary_actions(role: &str, subrole: Option<&str>, in_web_area: bool) -> bool {
     match role {
         "AXButton" => matches!(subrole, Some("AXMenuButton" | "AXFullScreenButton" | "AXZoomButton")),
         "AXPopUpButton"
@@ -707,14 +707,15 @@ pub(super) fn should_read_secondary_actions(role: &str, subrole: Option<&str>) -
         | "AXStepper"
         | "AXIncrementor"
         | "AXSlider"
-        | "AXRow"
-        | "AXCell"
         | "AXDisclosureTriangle" => true,
+        // Chromium/Electron attach generic `AXShowMenu`/`AXScrollToVisible` to every web row and
+        // cell; skip per-cell IPC inside web areas so empty structural rows/cells collapse cleanly.
+        "AXRow" | "AXCell" => !in_web_area,
         _ => false,
     }
 }
 
-pub(super) fn read_secondary_actions(el: AXUIElementRef) -> Vec<String> {
+pub(super) fn read_secondary_actions(el: AXUIElementRef, role: &str) -> Vec<String> {
     let mut names: CFTypeRef = ptr::null();
     // SAFETY: `el` is a valid AXUIElementRef; `names` receives an owned CFArrayRef on success.
     let rc = unsafe { AXUIElementCopyActionNames(el, &mut names) };
@@ -724,13 +725,18 @@ pub(super) fn read_secondary_actions(el: AXUIElementRef) -> Vec<String> {
     let Some(arr) = CfRef::from_owned(names) else {
         return Vec::new();
     };
+    let keep_show_menu = matches!(role, "AXPopUpButton" | "AXMenuButton" | "AXComboBox");
     // SAFETY: `arr` is an owned CFArrayRef of CFString action names.
     unsafe {
         let count = CFArrayGetCount(arr.as_ptr());
         let mut out = Vec::new();
         for i in 0..count {
             if let Some(name) = cf_string_to_rust(CFArrayGetValueAtIndex(arr.as_ptr(), i))
-                && !matches!(name.as_str(), "AXPress" | "AXConfirm")
+                && !matches!(
+                    name.as_str(),
+                    "AXPress" | "AXConfirm" | "AXScrollToVisible" | "AXShowDefaultUI" | "AXShowAlternateUI"
+                )
+                && (keep_show_menu || name != "AXShowMenu")
             {
                 out.push(name);
             }

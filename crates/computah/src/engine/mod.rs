@@ -795,7 +795,7 @@ impl ComputerEngine {
                             OBSERVE_JPEG_QUALITY,
                         )
                     });
-                    let tree = self.inner.driver.observe_surface_tree(
+                    let tree = self.inner.driver.observe_surface_tree_with_query(
                         lease.app.pid,
                         requested_wid,
                         req.window_id.is_some(),
@@ -803,6 +803,7 @@ impl ComputerEngine {
                         req.whole,
                         max_chars,
                         snapshot_id,
+                        req.query.as_deref(),
                     );
                     (tree, cap.join())
                 });
@@ -820,7 +821,7 @@ impl ComputerEngine {
                 };
                 (tree, Some(img))
             } else {
-                let tree = self.inner.driver.observe_surface_tree(
+                let tree = self.inner.driver.observe_surface_tree_with_query(
                     lease.app.pid,
                     requested_wid,
                     req.window_id.is_some(),
@@ -828,6 +829,7 @@ impl ComputerEngine {
                     req.whole,
                     max_chars,
                     snapshot_id,
+                    req.query.as_deref(),
                 )?;
                 if !req.include_screenshot {
                     return Ok((tree, None));

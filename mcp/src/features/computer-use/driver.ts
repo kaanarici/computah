@@ -99,6 +99,7 @@ export type Tree = {
   readonly outputMode?: TreeOutputMode;
   readonly treeMarkdown?: string;
   readonly traversalComplete?: boolean;
+  readonly incompleteReason?: string;
   readonly truncated?: boolean;
   readonly shownNodes?: number;
   readonly captureBackend?: string;

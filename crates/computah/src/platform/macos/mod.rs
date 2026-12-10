@@ -574,6 +574,29 @@ impl SurfaceDriver for MacOsDriver {
         max_chars: usize,
         snapshot_slot: &str,
     ) -> Result<AxTree, DriverError> {
+        self.observe_surface_tree_with_query(
+            pid,
+            window_id,
+            explicit_window,
+            surface,
+            whole,
+            max_chars,
+            snapshot_slot,
+            None,
+        )
+    }
+
+    fn observe_surface_tree_with_query(
+        &self,
+        pid: u32,
+        window_id: Option<u64>,
+        explicit_window: bool,
+        surface: ObserveSurface,
+        whole: bool,
+        max_chars: usize,
+        snapshot_slot: &str,
+        query: Option<&str>,
+    ) -> Result<AxTree, DriverError> {
         let start_epoch = self
             .pid_state
             .lock()
@@ -593,6 +616,7 @@ impl SurfaceDriver for MacOsDriver {
                 surface,
                 whole,
                 max_chars,
+                query,
                 &is_live,
                 |key| {
                     self.pid_state

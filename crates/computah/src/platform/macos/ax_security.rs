@@ -603,10 +603,15 @@ fn check_live_point_target_once(
                 is_same_pid_foreground_target(pid, expected_window_id, Some((pid, wid)), &above, &sheets)
             });
             if !overlay_ok {
+                let off_space_hint = if resolved_wid.is_none() {
+                    " (window may be on an inactive macOS Space or off-screen; call setFrame({ displayId }) to move it onto an active display)"
+                } else {
+                    ""
+                };
                 return Err(ActionEffect::refused(
                     RefusalCode::CoveredTarget,
                     format!(
-                        "live pointer hit-test resolved window {resolved_wid:?}, not leased window {expected_window_id}"
+                        "live pointer hit-test resolved window {resolved_wid:?}, not leased window {expected_window_id}{off_space_hint}"
                     ),
                 )
                 .into());

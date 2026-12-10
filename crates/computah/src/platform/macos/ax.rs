@@ -355,6 +355,7 @@ pub(super) fn walk_surface(
     surface: ObserveSurface,
     whole: bool,
     max_chars: usize,
+    query: Option<&str>,
     is_live: &dyn Fn() -> bool,
     mut take_id_table: impl FnMut((u32, u64)) -> Result<WindowElementIdTable, DriverError>,
     mut retained_ids_for_window: impl FnMut((u32, u64)) -> HashSet<u32>,
@@ -392,7 +393,11 @@ pub(super) fn walk_surface(
     if !is_live() {
         return Err(DriverError::refused(RefusalCode::LeaseRevoked, "lease revoked during window selection"));
     }
-    let chromium_ax_enabled = maybe_enable_chromium_ax(pid, app_el.as_ptr(), deadline, is_live, &mut on_chromium_ax);
+    let mut chromium_toggled = false;
+    let chromium_ax_enabled = maybe_enable_chromium_ax(pid, app_el.as_ptr(), deadline, is_live, &mut |attr| {
+        chromium_toggled = true;
+        on_chromium_ax(attr);
+    });
 
     let root = if let Some((win_el, resolved_wid, prechecked_info)) = window_target {
         let live_info = prechecked_info.or_else(|| find_nonnegative_layer_window_by_id(pid, resolved_wid).ok().flatten());
@@ -437,15 +442,21 @@ pub(super) fn walk_surface(
     let mut id_table = take_id_table(table_key)?;
     let mut used_ids = HashSet::with_capacity(256);
 
+    let clean_query = query.map(str::trim).filter(|s| !s.is_empty());
+    let walk_max_nodes = if clean_query.is_some() { MAX_WALK_NODES * 2 } else { MAX_WALK_NODES };
+    let walk_max_chars = if clean_query.is_some() { max_chars.saturating_mul(4) } else { max_chars };
     let mut walker = AxWalker {
         app_el: app_el.as_ptr(),
         chromium_ax_enabled,
+        chromium_toggled,
         is_live,
         on_chromium_ax: &mut on_chromium_ax,
         deadline,
-        max_nodes: MAX_WALK_NODES,
-        max_chars,
+        max_nodes: walk_max_nodes,
+        max_chars: walk_max_chars,
         estimated_chars: 0,
+        whole,
+        query: clean_query,
         id_table: &mut id_table,
         used_ids: &mut used_ids,
         nodes: Vec::with_capacity(256),
@@ -455,6 +466,8 @@ pub(super) fn walk_surface(
         traversal_complete: true,
         incomplete_reason: None,
         exhausted: false,
+        saw_web_area: false,
+        web_area_populated: false,
         include_menu_shortcuts,
         include_geometry: whole,
         window_bounds: root.bounds,
@@ -462,6 +475,18 @@ pub(super) fn walk_surface(
     };
 
     walker.visit(&root.element, None, 0, false);
+
+    // If this is a Chromium/Electron window whose AX bridge was just toggled on (or is still
+    // initializing its renderer accessibility tree) and no populated `AXWebArea` appeared yet,
+    // mark the read incomplete so the engine/`open()` retries cleanly instead of handing back an
+    // empty browser-chrome-only snapshot.
+    if surface == ObserveSurface::Window
+        && clean_query.is_none()
+        && (walker.chromium_toggled || walker.chromium_ax_enabled)
+        && (!walker.saw_web_area || !walker.web_area_populated)
+    {
+        walker.mark_incomplete("web content still loading");
+    }
 
     let AxWalker { nodes, elements, focused_id, traversal_complete, incomplete_reason, .. } = walker;
     if !is_live() {
@@ -698,12 +723,15 @@ fn apply_offscreen_classification(windows: &mut [WindowInfo], ax_minimized_by_id
 struct AxWalker<'a> {
     app_el: AXUIElementRef,
     chromium_ax_enabled: bool,
+    chromium_toggled: bool,
     is_live: &'a dyn Fn() -> bool,
     on_chromium_ax: &'a mut dyn FnMut(&'static str),
     deadline: Instant,
     max_nodes: usize,
     max_chars: usize,
     estimated_chars: usize,
+    whole: bool,
+    query: Option<&'a str>,
     id_table: &'a mut WindowElementIdTable,
     used_ids: &'a mut HashSet<u32>,
     nodes: Vec<AxNode>,
@@ -713,6 +741,8 @@ struct AxWalker<'a> {
     traversal_complete: bool,
     incomplete_reason: Option<String>,
     exhausted: bool,
+    saw_web_area: bool,
+    web_area_populated: bool,
     include_menu_shortcuts: bool,
     include_geometry: bool,
     window_bounds: Rect,
@@ -838,7 +868,22 @@ impl AxWalker<'_> {
         // `AXGroup`/`AXWebArea`/`AXStaticText` nodes stop spamming `(collapsed)` and bogus expand verbs.
         let expanded =
             if is_expandable_role(&role, subrole.as_deref()) { copy_ax_bool_or_int(el.as_ptr(), "AXExpanded") } else { None };
-        let label = choose_label(title.as_deref(), desc.as_deref(), help.as_deref(), placeholder.as_deref());
+        let mut label = choose_label(title.as_deref(), desc.as_deref(), help.as_deref(), placeholder.as_deref());
+        // Native macOS dialogs (e.g. Save/Open panels) often link an unlabeled input control to
+        // its static text label via `AXTitleUIElement`.
+        if label.is_empty()
+            && !secure
+            && (is_text_input_role(&role)
+                || matches!(role.as_str(), "AXPopUpButton" | "AXComboBox" | "AXCheckBox" | "AXRadioButton"))
+            && let Some(title_el) = copy_ax_ui_element(el.as_ptr(), "AXTitleUIElement")
+            && let Some(linked) = copy_ax_string(title_el.as_ptr(), "AXValue")
+                .or_else(|| copy_ax_string(title_el.as_ptr(), "AXTitle"))
+        {
+            let cleaned = plain_label(&linked, MAX_LABEL_CHARS);
+            if !cleaned.is_empty() {
+                label = cleaned;
+            }
+        }
         let sensitive = label_sensitive_target
             && (title_res.is_err()
                 || desc_res.is_err()
@@ -936,15 +981,15 @@ impl AxWalker<'_> {
         } else {
             None
         };
-        let secondary_actions = if should_read_secondary_actions(&role, subrole.as_deref()) {
-            read_secondary_actions(el.as_ptr())
+        let secondary_actions = if should_read_secondary_actions(&role, subrole.as_deref(), in_web_area) {
+            read_secondary_actions(el.as_ptr(), &role)
         } else {
             Vec::new()
         };
 
-        // Collapse unlabeled, non-interactive DOM layout wrappers (and whitespace-only or
-        // parent-duplicate leaf static text) inside web areas so real links, inputs, headings,
-        // and content aren't crowded out of the budget.
+        // Collapse unlabeled, non-interactive structural wrappers (both inside web areas and native
+        // AppKit/Electron chrome) and duplicate leaf static text so real controls and content fit
+        // cleanly inside the character budget with readable nesting depth.
         let value_blank = value.as_deref().is_none_or(|v| v.trim().is_empty());
         let plain_flags = !secure
             && !sensitive
@@ -963,17 +1008,23 @@ impl AxWalker<'_> {
             && parent_id.is_some_and(|pid| {
                 let text = if !label.is_empty() { label.trim() } else { value.as_deref().unwrap_or("").trim() };
                 !text.is_empty()
-                    && self
-                        .nodes
-                        .iter()
-                        .rev()
-                        .find(|n| n.id == pid)
-                        .is_some_and(|p| p.label.trim() == text)
+                    && self.nodes.iter().rev().find(|n| n.id == pid).is_some_and(|p| {
+                        p.label.trim() == text
+                            || p.value.as_deref().is_some_and(|pv| pv.trim() == text)
+                    })
             });
-        let skippable_web_wrapper = in_web_area
-            && plain_flags
-            && (((is_web_structural_role(&role) || role == "AXStaticText") && label.is_empty() && value_blank)
-                || dup_parent_static_text);
+        let skippable_web_wrapper = plain_flags
+            && if in_web_area {
+                (((is_web_structural_role(&role) || role == "AXStaticText" || role == "AXListMarker")
+                    && label.is_empty()
+                    && value_blank)
+                    || dup_parent_static_text)
+            } else {
+                depth > 0
+                    && matches!(role.as_str(), "AXGroup" | "AXGenericElement" | "AXSplitGroup")
+                    && label.is_empty()
+                    && value_blank
+            };
         if skippable_web_wrapper {
             if !dup_parent_static_text {
                 let (child_elements, children_complete) = extract_batch_children(el.as_ptr(), &batch, &role);
@@ -981,7 +1032,7 @@ impl AxWalker<'_> {
                     self.mark_incomplete("accessibility child coverage incomplete");
                 }
                 for child in child_elements {
-                    self.visit_into(&child, parent_id, depth, raw_depth + 1, false, true, out_ids);
+                    self.visit_into(&child, parent_id, depth, raw_depth + 1, false, in_web_area, out_ids);
                     if self.exhausted {
                         break;
                     }
@@ -1026,13 +1077,43 @@ impl AxWalker<'_> {
         });
         self.elements.insert(id, el.clone());
 
-        // For AXWebArea, prefer `AXUIElementsForSearchPredicate` (deduplicated via `visited`!).
+        // For AXWebArea, prefer `AXUIElementsForSearchPredicate`:
+        // - With `query`: native `AXSearchText` across the ENTIRE page (finds off-screen matches in ~4 ms!).
+        // - Without `query` and `!whole`: `AXVisibleOnly: true` viewport-first walk (~4 ms!) so scrolling
+        //   always updates what `read()` shows instead of re-printing rows 1..38 forever.
         let (mut child_elements, children_complete) = if role == "AXWebArea" {
+            self.saw_web_area = true;
             let limit = if self.nodes.len() < self.max_nodes { MAX_WEB_PREDICATE_RESULTS } else { 0 };
-            let mut via_predicate =
-                if limit > 0 { web_area_search_predicate(el.as_ptr(), limit) } else { Vec::new() };
-            let mut fallback_children =
-                if via_predicate.is_empty() { extract_batch_children(el.as_ptr(), &batch, &role) } else { (Vec::new(), true) };
+            let query_mode = self.query.is_some();
+            let mut via_predicate = if limit > 0 {
+                if let Some(q) = self.query {
+                    let hits = web_area_search_predicate(el.as_ptr(), 250, false, Some(q));
+                    // Pull each hit's immediate parent container (e.g. its AXRow/AXGroup) first so
+                    // sibling action buttons (Edit/Delete/Approve) alongside matched text stay visible.
+                    let mut expanded = Vec::with_capacity(hits.len() * 2);
+                    for hit in hits {
+                        if let Some(parent) = copy_ax_ui_element(hit.as_ptr(), "AXParent")
+                            && copy_ax_string(parent.as_ptr(), "AXRole").as_deref() != Some("AXWebArea")
+                        {
+                            expanded.push(parent);
+                        }
+                        expanded.push(hit);
+                    }
+                    expanded
+                } else if !self.whole {
+                    let vis = web_area_search_predicate(el.as_ptr(), limit, true, None);
+                    if vis.is_empty() { web_area_search_predicate(el.as_ptr(), limit, false, None) } else { vis }
+                } else {
+                    web_area_search_predicate(el.as_ptr(), limit, false, None)
+                }
+            } else {
+                Vec::new()
+            };
+            let mut fallback_children = if via_predicate.is_empty() && !query_mode {
+                extract_batch_children(el.as_ptr(), &batch, &role)
+            } else {
+                (Vec::new(), true)
+            };
             // If an `AXWebArea` exposes 0 children and manual accessibility wasn't enabled yet
             // (e.g. Brave/Edge/Arc/custom Chromium bundle), enable it once and re-probe.
             if via_predicate.is_empty()
@@ -1042,13 +1123,24 @@ impl AxWalker<'_> {
                 && (self.is_live)()
             {
                 self.chromium_ax_enabled = true;
+                self.chromium_toggled = true;
                 enable_chromium_ax_attrs(self.app_el, self.deadline, self.is_live, self.on_chromium_ax);
                 if limit > 0 {
-                    via_predicate = web_area_search_predicate(el.as_ptr(), limit);
+                    via_predicate = if let Some(q) = self.query {
+                        web_area_search_predicate(el.as_ptr(), 250, false, Some(q))
+                    } else if !self.whole {
+                        let vis = web_area_search_predicate(el.as_ptr(), limit, true, None);
+                        if vis.is_empty() { web_area_search_predicate(el.as_ptr(), limit, false, None) } else { vis }
+                    } else {
+                        web_area_search_predicate(el.as_ptr(), limit, false, None)
+                    };
                 }
-                if via_predicate.is_empty() {
+                if via_predicate.is_empty() && !query_mode {
                     fallback_children = (copy_ax_element_array_paged(el.as_ptr(), "AXChildren", 64), true);
                 }
+            }
+            if !via_predicate.is_empty() || !fallback_children.0.is_empty() {
+                self.web_area_populated = true;
             }
             if via_predicate.is_empty() {
                 fallback_children
@@ -1160,8 +1252,14 @@ pub(super) fn element_window_id(el: AXUIElementRef) -> Option<u64> {
     copy_ax_ui_element(el, "AXWindow").and_then(|win| ax_window_id(win.as_ptr())).or_else(|| ax_window_id(el))
 }
 
-/// Enumerate web-area descendants quickly via `AXUIElementsForSearchPredicate`.
-fn web_area_search_predicate(web_area: AXUIElementRef, limit: i32) -> Vec<CfRef> {
+/// Enumerate web-area descendants quickly via `AXUIElementsForSearchPredicate`, optionally
+/// scoping to the visible viewport (`AXVisibleOnly`) or searching the entire document (`AXSearchText`).
+fn web_area_search_predicate(
+    web_area: AXUIElementRef,
+    limit: i32,
+    visible_only: bool,
+    search_text: Option<&str>,
+) -> Vec<CfRef> {
     if limit <= 0 {
         return Vec::new();
     }
@@ -1177,16 +1275,27 @@ fn web_area_search_predicate(web_area: AXUIElementRef, limit: i32) -> Vec<CfRef>
     ) else {
         return Vec::new();
     };
+    let k_vis = visible_only.then(|| cf_string("AXVisibleOnly")).flatten();
+    let k_text = search_text.and_then(|_| cf_string("AXSearchText"));
+    let v_text = search_text.and_then(cf_string);
 
-    // SAFETY: All keys and values are valid live CF objects matching the 4-entry dictionary.
+    // SAFETY: All keys and values (including static CoreFoundation boolean constants) are valid live CF objects.
     let dict = CfRef::from_owned(unsafe {
-        let keys = [k_search.as_ptr(), k_dir.as_ptr(), k_limit.as_ptr(), k_imm.as_ptr()];
-        let vals = [v_any.as_ptr(), v_next.as_ptr(), v_limit.as_ptr(), kCFBooleanFalse];
+        let mut keys: Vec<CFTypeRef> = vec![k_search.as_ptr(), k_dir.as_ptr(), k_limit.as_ptr(), k_imm.as_ptr()];
+        let mut vals: Vec<CFTypeRef> = vec![v_any.as_ptr(), v_next.as_ptr(), v_limit.as_ptr(), kCFBooleanFalse];
+        if let Some(ref kv) = k_vis {
+            keys.push(kv.as_ptr());
+            vals.push(kCFBooleanTrue);
+        }
+        if let (Some(ref kt), Some(ref vt)) = (&k_text, &v_text) {
+            keys.push(kt.as_ptr());
+            vals.push(vt.as_ptr());
+        }
         CFDictionaryCreate(
             ptr::null(),
             keys.as_ptr(),
             vals.as_ptr(),
-            4,
+            keys.len() as isize,
             &raw const kCFTypeDictionaryKeyCallBacks,
             &raw const kCFTypeDictionaryValueCallBacks,
         )
@@ -1339,12 +1448,15 @@ mod tests {
         let mut walker = AxWalker {
             app_el: ptr::null(),
             chromium_ax_enabled: true,
+            chromium_toggled: false,
             is_live: &always_live,
             on_chromium_ax: &mut noop_ax,
             deadline: Instant::now() + Duration::from_secs(1),
             max_nodes: 10,
             max_chars: 1000,
             estimated_chars: 0,
+            whole: false,
+            query: None,
             id_table: &mut id_table,
             used_ids: &mut used_ids,
             nodes: Vec::new(),
@@ -1354,6 +1466,8 @@ mod tests {
             traversal_complete: true,
             incomplete_reason: None,
             exhausted: false,
+            saw_web_area: false,
+            web_area_populated: false,
             include_menu_shortcuts: false,
             include_geometry: false,
             window_bounds: Rect::default(),

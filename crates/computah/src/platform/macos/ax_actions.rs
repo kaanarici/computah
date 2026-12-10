@@ -410,6 +410,81 @@ pub(super) fn try_select_via_parent_selected_children(
     Ok(false)
 }
 
+/// True when `el` sits inside a Chromium/Electron/WebKit `AXWebArea` (bounded parent walk).
+fn is_element_in_web_area(el: AXUIElementRef) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(60);
+    let mut cur = match copy_ax_parent(el, deadline) {
+        Ok(Some(parent)) => parent,
+        _ => return false,
+    };
+    for _ in 0..40 {
+        match copy_ax_string(cur.as_ptr(), "AXRole").as_deref() {
+            Some("AXWebArea") => return true,
+            Some("AXWindow" | "AXApplication") => return false,
+            _ => {}
+        }
+        match copy_ax_parent(cur.as_ptr(), deadline) {
+            Ok(Some(parent)) => cur = parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// True when `el`'s live `AXUIElementCopyActionNames` includes `AXPress`.
+fn element_advertises_press(el: AXUIElementRef) -> bool {
+    let mut raw: super::ffi::CFArrayRef = ptr::null();
+    set_ax_timeout_secs(el, DISPATCH_READ_TIMEOUT_SECS);
+    // SAFETY: `el` is a live AXUIElementRef; `raw` receives a retained CFArray of CFStrings on success.
+    let rc = unsafe { super::ffi::AXUIElementCopyActionNames(el, &mut raw) };
+    if rc != K_AX_ERROR_SUCCESS || raw.is_null() {
+        return false;
+    }
+    let Some(arr) = CfRef::from_owned(raw) else {
+        return false;
+    };
+    // SAFETY: `arr` is a valid CFArray of CFString action names.
+    let count = unsafe { super::ffi::CFArrayGetCount(arr.as_ptr()) }.clamp(0, 32);
+    for idx in 0..count {
+        // SAFETY: `idx` is within `0..count`.
+        let item = unsafe { super::ffi::CFArrayGetValueAtIndex(arr.as_ptr(), idx) };
+        if super::cf_helpers::cf_string_to_rust(item).as_deref() == Some("AXPress") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Attempt setting `AXFocused = true` directly on a focusable control and confirm within 80 ms.
+pub(super) fn try_focus_element_background(el: AXUIElementRef) -> bool {
+    if !is_attr_settable(el, "AXFocused") {
+        return false;
+    }
+    let Some(attr) = cf_string("AXFocused") else {
+        return false;
+    };
+    if check_fence().is_err() {
+        return false;
+    }
+    set_ax_timeout_secs(el, DISPATCH_MUTATE_TIMEOUT_SECS);
+    // SAFETY: `el`, `attr`, and `kCFBooleanTrue` are live CF objects.
+    let rc = unsafe { AXUIElementSetAttributeValue(el, attr.as_ptr(), kCFBooleanTrue) };
+    set_ax_timeout_secs(el, DISPATCH_READ_TIMEOUT_SECS);
+    if action_definitely_unrun(rc) {
+        return false;
+    }
+    let deadline = Instant::now() + Duration::from_millis(80);
+    loop {
+        if copy_ax_bool_or_int(el, "AXFocused") == Some(true) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+}
+
 pub(super) fn try_semantic_click(
     el: AXUIElementRef,
     element_id: u32,
@@ -417,7 +492,11 @@ pub(super) fn try_semantic_click(
     pid: u32,
     win_bounds: Rect,
 ) -> Option<ActionEffect> {
-    if !is_semantic_press_role(role) {
+    if is_background_popup_trigger_role(role) {
+        return None;
+    }
+    let in_web_pressable = !is_semantic_press_role(role) && is_element_in_web_area(el) && element_advertises_press(el);
+    if !is_semantic_press_role(role) && !in_web_pressable {
         return None;
     }
     if role == "AXButton"
@@ -1269,20 +1348,45 @@ pub(super) fn perform_select_text(
             format!("element [{element_id}] rejected AXSelectedTextRange (AXError {rc})"),
         );
     }
-    // Live read-back of `AXSelectedTextRange` to confirm the exact range landed.
-    let mut raw = ptr::null();
-    // SAFETY: Reads back `AXSelectedTextRange` on live `el`.
-    let read_rc = unsafe { AXUIElementCopyAttributeValue(el, attr.as_ptr(), &raw mut raw) };
-    if read_rc == K_AX_ERROR_SUCCESS
-        && let Some(cf) = CfRef::from_owned(raw)
-        && let Some(observed) = ax_value_range(cf.as_ptr())
-    {
-        if observed.location == location && observed.length == length {
-            return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
-                element_id,
-                observed_value: format!("range {location}..{}", location + length),
-                expected_value: Some(format!("range {location}..{}", location + length)),
-            });
+    // Live read-back of `AXSelectedTextRange` with bounded settle (<= 250 ms) for async web/Electron
+    // contenteditable fields whose selection updates on the next renderer tick.
+    let settle_deadline = Instant::now() + Duration::from_millis(250);
+    let mut last_observed: Option<CFRange> = None;
+    loop {
+        let mut raw = ptr::null();
+        // SAFETY: Reads back `AXSelectedTextRange` on live `el`.
+        let read_rc = unsafe { AXUIElementCopyAttributeValue(el, attr.as_ptr(), &raw mut raw) };
+        if read_rc == K_AX_ERROR_SUCCESS
+            && let Some(cf) = CfRef::from_owned(raw)
+            && let Some(observed) = ax_value_range(cf.as_ptr())
+        {
+            if observed.location == location && observed.length == length {
+                return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                    element_id,
+                    observed_value: format!("range {location}..{}", location + length),
+                    expected_value: Some(format!("range {location}..{}", location + length)),
+                });
+            }
+            last_observed = Some(observed);
+        } else if last_observed.is_none() {
+            break;
+        }
+        if Instant::now() >= settle_deadline || check_fence().is_err() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    if let Some(observed) = last_observed {
+        // Chromium/Electron contenteditable fields can land the selection while reporting a stale
+        // collapsed range on `AXSelectedTextRange`; return unverifiable when `SetAttribute` returned
+        // success so follow-up `type` steps in a batch are not falsely aborted.
+        if rc == K_AX_ERROR_SUCCESS && is_element_in_web_area(el) {
+            return ActionEffect::unverifiable(format!(
+                "AXSelectedTextRange set to {location}..{} (web control reported {}..{})",
+                location + length,
+                observed.location,
+                observed.location + observed.length,
+            ));
         }
         return ActionEffect::suspected_noop(format!(
             "AXSelectedTextRange read back {}..{} instead of {location}..{}",

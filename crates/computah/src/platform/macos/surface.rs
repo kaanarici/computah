@@ -518,7 +518,7 @@ pub(super) fn resolve_surface_root(
             if !consume_budget(&mut budget, ctx.win_el.as_ptr(), ctx.deadline) {
                 return Err(DriverError::new("observe deadline exceeded before inspecting sheets"));
             }
-            let sheet = copy_ax_element_array_paged(ctx.win_el.as_ptr(), "AXSheets", 4)
+            let attached_sheet = copy_ax_element_array_paged(ctx.win_el.as_ptr(), "AXSheets", 4)
                 .into_iter()
                 .find(|s| {
                     consume_budget(&mut budget, s.as_ptr(), ctx.deadline)
@@ -527,9 +527,62 @@ pub(super) fn resolve_surface_root(
                 })
                 .or_else(|| {
                     find_child_with_role(ctx.win_el, ctx.pid, &["AXSheet"], 3, false, &mut budget, ctx.deadline)
+                });
+            // On macOS, Save/Open panels often appear as a separate top-level same-PID window whose
+            // own root role is `AXSheet` (not inside the document window's `AXSheets` array).
+            let standalone_sheet = if attached_sheet.is_none() {
+                let mut candidates = Vec::new();
+                if let Some(focused) = copy_ax_ui_element(ctx.app_el, "AXFocusedWindow") {
+                    candidates.push(focused);
+                }
+                candidates.extend(copy_ax_element_array_paged(ctx.app_el, "AXWindows", 16));
+                candidates.into_iter().find(|w| {
+                    consume_budget(&mut budget, w.as_ptr(), ctx.deadline)
+                        && same_pid(w.as_ptr(), ctx.pid)
+                        && copy_ax_string(w.as_ptr(), "AXRole").as_deref() == Some("AXSheet")
+                        && !is_sharing_indicator(w.as_ptr(), Some(ctx.deadline))
                 })
+            } else {
+                None
+            };
+            let is_standalone = attached_sheet.is_none() && standalone_sheet.is_some();
+            let sheet = attached_sheet
+                .or(standalone_sheet)
                 .ok_or_else(|| DriverError::new("no active sheet found on target window"))?;
-            let (wid, bounds) = prove_window_target(ctx, sheet.as_ptr(), Some((ctx.window_id, ctx.win_bounds)))?;
+            let (wid, bounds) = if is_standalone {
+                let Some(sheet_wid) = resolve_element_window_id(ctx, sheet.as_ptr())? else {
+                    return Err(DriverError::refused(
+                        RefusalCode::SurfaceIdentityUnproven,
+                        "standalone AXSheet exposes no verifiable CGWindowID",
+                    ));
+                };
+                let sheet_bounds = find_nonnegative_layer_window_by_id(ctx.pid, sheet_wid)
+                    .ok()
+                    .flatten()
+                    .map(|info| info.bounds)
+                    .unwrap_or(ctx.win_bounds);
+                (sheet_wid, sheet_bounds)
+            } else {
+                // Even when an AXSheet is attached via `AXSheets`, macOS frequently assigns it its
+                // own CGWindowID (e.g. Save panel attached to a document window); verify it in
+                // CGWindowList rather than rejecting it for having a separate sheet CGWindowID.
+                match resolve_element_window_id(ctx, sheet.as_ptr())? {
+                    Some(sheet_wid) if sheet_wid != ctx.window_id => {
+                        let sheet_bounds = find_nonnegative_layer_window_by_id(ctx.pid, sheet_wid)
+                            .ok()
+                            .flatten()
+                            .map(|info| info.bounds)
+                            .ok_or_else(|| {
+                                DriverError::refused(
+                                    RefusalCode::SurfaceIdentityUnproven,
+                                    format!("sheet window {sheet_wid} could not be verified in CGWindowList"),
+                                )
+                            })?;
+                        (sheet_wid, sheet_bounds)
+                    }
+                    _ => prove_window_target(ctx, sheet.as_ptr(), Some((ctx.window_id, ctx.win_bounds)))?,
+                }
+            };
             let title = if apply_deadline_timeout(sheet.as_ptr(), ctx.deadline) {
                 copy_ax_string(sheet.as_ptr(), "AXTitle")
             } else {
