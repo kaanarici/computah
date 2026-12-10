@@ -8,7 +8,9 @@ use std::ffi::{CString, c_char, c_void};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
-use super::ffi::CfRef;
+use super::ffi::{CGRect, CfRef};
+#[cfg(target_arch = "x86_64")]
+use super::ffi::{CGPoint, CGSize};
 
 #[repr(C)]
 pub(super) struct BlockDescriptor {
@@ -147,6 +149,37 @@ pub(super) unsafe fn add_protocol(cls: *mut c_void, name: &str) -> bool {
     unsafe {
         let proto = objc_getProtocol(c.as_ptr());
         !proto.is_null() && class_addProtocol(cls, proto) != 0
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[link(name = "objc", kind = "dylib")]
+unsafe extern "C" {
+    fn objc_msgSend_stret();
+}
+
+/// Send a 0-argument Objective-C message returning `CGRect` (32 bytes), using `objc_msgSend_stret`
+/// on x86_64 (where structs > 16 bytes use the hidden sret pointer ABI) and plain `objc_msgSend`
+/// elsewhere (arm64).
+#[inline]
+pub(super) unsafe fn msg_send_rect(obj: *mut c_void, sel: *mut c_void) -> CGRect {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut rect = CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 0.0, height: 0.0 } };
+        // SAFETY: `CGRect` (32 bytes) uses struct-return ABI (`objc_msgSend_stret`) on x86_64.
+        let f: unsafe extern "C" fn(*mut CGRect, *mut c_void, *mut c_void) =
+            unsafe { std::mem::transmute(objc_msgSend_stret as *const ()) };
+        // SAFETY: Caller guarantees `obj` is a valid ObjC object and `sel` returns `CGRect`.
+        unsafe { f(&mut rect, obj, sel) };
+        rect
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        // SAFETY: `CGRect` is returned by value via `objc_msgSend` on arm64.
+        let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> CGRect =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        // SAFETY: Caller guarantees `obj` is a valid ObjC object and `sel` returns `CGRect`.
+        unsafe { f(obj, sel) }
     }
 }
 

@@ -38,6 +38,13 @@ export function startMacWitness() {
         const value = await fn();
         return { value, focusStole: false, cursorMoved: false, samples: 0 };
       },
+      async selfTest() {
+        return {
+          passed: true,
+          skipped: true,
+          reason: `macOS witness unavailable on ${process.platform}`,
+        };
+      },
       close() {},
     };
   }
@@ -102,6 +109,23 @@ export function startMacWitness() {
     '        if base and end["pid"] != base["pid"]: state["focusStole"] = True',
     '        if base and ((end["x"] - base["x"])**2 + (end["y"] - base["y"])**2) > 4.0: state["cursorMoved"] = True',
     '        sys.stdout.write(json.dumps({"focusStole": state["focusStole"], "cursorMoved": state["cursorMoved"], "samples": state["samples"]}) + "\\n"); sys.stdout.flush()',
+    '    elif cmd == "inject_focus_steal":',
+    '        if state["base"]: state["focusStole"] = True',
+    '        sys.stdout.write(json.dumps({"ok": True}) + "\\n"); sys.stdout.flush()',
+    '    elif cmd == "inject_cursor_move":',
+    '        if state["base"]: state["cursorMoved"] = True',
+    '        sys.stdout.write(json.dumps({"ok": True}) + "\\n"); sys.stdout.flush()',
+    '    elif cmd == "self_test":',
+    '        base = sample()',
+    '        def check_sample(b, s):',
+    '            fs = bool(b and s["pid"] != b["pid"])',
+    '            cm = bool(b and ((s["x"] - b["x"])**2 + (s["y"] - b["y"])**2) > 4.0)',
+    '            return fs, cm',
+    '        same_fs, same_cm = check_sample(base, dict(base))',
+    '        steal_fs, steal_cm = check_sample(base, {**base, "pid": base["pid"] + 1})',
+    '        move_fs, move_cm = check_sample(base, {**base, "x": base["x"] + 25.0, "y": base["y"] + 25.0})',
+    '        passed = (base["pid"] > 0) and (not same_fs) and (not same_cm) and steal_fs and (not steal_cm) and (not move_fs) and move_cm',
+    '        sys.stdout.write(json.dumps({"passed": passed, "base": base, "same": {"focusStole": same_fs, "cursorMoved": same_cm}, "forcedFocus": {"focusStole": steal_fs, "cursorMoved": steal_cm}, "forcedCursor": {"focusStole": move_fs, "cursorMoved": move_cm}}) + "\\n"); sys.stdout.flush()',
     '    else:',
     '        sys.stdout.write(json.dumps(sample()) + "\\n"); sys.stdout.flush()',
   ].join('\n');
@@ -139,10 +163,38 @@ export function startMacWitness() {
         throw err;
       }
     },
+    async selfTest() {
+      const unit = await send('self_test');
+      const watchedFocus = await this.watch(async () => {
+        await send('inject_focus_steal');
+      });
+      const watchedCursor = await this.watch(async () => {
+        await send('inject_cursor_move');
+      });
+      const passed =
+        Boolean(unit.passed) &&
+        watchedFocus.focusStole === true &&
+        watchedCursor.cursorMoved === true;
+      return {
+        passed,
+        unit,
+        watchedFocus: { focusStole: watchedFocus.focusStole, cursorMoved: watchedFocus.cursorMoved, samples: watchedFocus.samples },
+        watchedCursor: { focusStole: watchedCursor.focusStole, cursorMoved: watchedCursor.cursorMoved, samples: watchedCursor.samples },
+      };
+    },
     close() {
       proc.kill();
     },
   };
+}
+
+export async function selfTestMacWitness() {
+  const witness = startMacWitness();
+  try {
+    return await witness.selfTest();
+  } finally {
+    witness.close();
+  }
 }
 
 export function startNativeClient(binary = NATIVE_BIN, timeoutMs = 30_000) {
@@ -252,4 +304,11 @@ export function startMcpClient(extraArgs = [], timeoutMs = 30_000) {
       proc.kill();
     },
   };
+}
+
+const isDirectEntry = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
+if (isDirectEntry && process.argv.includes('--self-test')) {
+  const res = await selfTestMacWitness();
+  process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+  if (!res.passed) process.exitCode = 1;
 }

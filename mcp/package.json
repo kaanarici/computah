@@ -1,8 +1,27 @@
 {
   "name": "computah-driver",
   "version": "0.1.0",
-  "description": "The native computer use driver. Fast. Cross-platform. Built in Rust.",
+  "description": "Computer use driver for native desktop apps. Rust core, background-first, with a built-in safety floor.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kaanarici/computah.git",
+    "directory": "mcp"
+  },
+  "homepage": "https://github.com/kaanarici/computah#readme",
+  "bugs": {
+    "url": "https://github.com/kaanarici/computah/issues"
+  },
+  "keywords": [
+    "computer-use",
+    "mcp",
+    "accessibility",
+    "macos",
+    "windows",
+    "linux",
+    "desktop-automation",
+    "rust"
+  ],
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -19,13 +38,16 @@
     "computah-driver": "dist/host/computer-use-mcp-cli.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "README.md"
   ],
   "scripts": {
     "build": "node -e \"const fs=require('fs');fs.rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json && node -e \"const fs=require('fs');fs.mkdirSync('dist/runtime',{recursive:true});fs.copyFileSync('src/runtime/code-mode-prelude.js','dist/runtime/code-mode-prelude.js');fs.mkdirSync('dist/features/computer-use/prompts/tools',{recursive:true});fs.copyFileSync('src/features/computer-use/prompts/tools/computer.md','dist/features/computer-use/prompts/tools/computer.md');if(process.platform!=='win32')fs.chmodSync('dist/host/computer-use-mcp-cli.js',0o755)\"",
+    "prepack": "node -e \"const fs=require('fs');if(fs.existsSync('../README.md'))fs.copyFileSync('../README.md','README.md')\"",
+    "postpack": "node -e \"const fs=require('fs');fs.rmSync('README.md',{force:true})\"",
     "start": "node dist/host/computer-use-mcp-cli.js",
     "doctor": "node dist/host/computer-use-mcp-cli.js doctor",
-    "test": "node --test --test-timeout=60000 src/safety-parity.test.ts src/host/computer-use-mcp.test.ts src/features/computer-use/supervisor.test.ts",
+    "test": "node --test --test-timeout=60000 src/safety-parity.test.ts src/host/computer-use-mcp.test.ts src/features/computer-use/supervisor.test.ts src/features/computer-use/engine.test.ts",
     "typecheck": "tsc --noEmit -p ."
   },
   "dependencies": {

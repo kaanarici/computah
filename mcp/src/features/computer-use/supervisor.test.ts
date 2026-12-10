@@ -1392,3 +1392,148 @@ test('supervisor recovers stale lease after app relaunch on windows/observe/fore
   const retryObs3 = health.seen.find((s) => s.method === 'observe' && s.params.lease_id === 'lease-3');
   assert.equal(retryObs3?.params.disable_diffing, true);
 });
+
+const FOREGROUND_LOG_HELPER_JS = `
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+const log = [];
+let leaseSeq = 0, holdNext = false, failNext = false, held;
+rl.on('line', (line) => {
+  const { method, request_id, params = {} } = JSON.parse(line);
+  if (method !== 'status' && method !== 'health') log.push({ method, params });
+  if (method === 'status') {
+    if (params.hold_next) holdNext = true;
+    if (params.fail_next) failNext = true;
+    if (params.release && held) { send(held); held = undefined; }
+    if (params.emit) send(params.emit);
+    return send({ request_id, ok: true, result: { log } });
+  }
+  if (method === 'start') return send({ request_id, ok: true, result: { lease_id: 'lease-' + (++leaseSeq) } });
+  if (method === 'foreground') {
+    const reply = { request_id, ok: true, result: { foreground_id: 'fg-' + params.lease_id, lease_id: params.lease_id, active: true } };
+    if (holdNext) { holdNext = false; held = reply; return; }
+    if (failNext) { failNext = false; return send({ request_id, ok: false, error: { code: 'foreground_busy', message: 'busy' } }); }
+    return send(reply);
+  }
+  send({ request_id, ok: true, result: {} });
+  if (method === 'shutdown') process.exit(0);
+});
+`;
+
+async function foregroundLogSupervisor(t: { after: (fn: () => unknown) => void }, requestTimeoutMs?: number) {
+  const dir = mkdtempSync(join(tmpdir(), 'computah-fg-log-'));
+  const helper = writeHelperScript(dir, 'helper.cjs', FOREGROUND_LOG_HELPER_JS);
+  const clock = makeFakeClock();
+  const sup = new HelperSupervisor({
+    command: process.execPath,
+    args: [helper],
+    timers: clock.driver,
+    ...(requestTimeoutMs !== undefined ? { requestTimeoutMs } : {}),
+  });
+  t.after(async () => {
+    await sup.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const status = async (params: { readonly [key: string]: Json } = {}) =>
+    ((await sup.request('status', params)) as { log: { method: string; params: Record<string, Json> }[] }).log;
+  const ends = async () => (await status()).filter((e) => e.method === 'end_foreground').map((e) => e.params);
+  return { sup, clock, status, ends };
+}
+
+test('foreground: bounded default duration, no unscoped end, and begin/end never clobber each other', async (t) => {
+  const { sup, status, ends } = await foregroundLogSupervisor(t);
+  await sup.endForeground();
+  assert.deepEqual(await ends(), [], 'no foreground held, so no unscoped end_foreground is sent');
+
+  await sup.beginForeground({ targetApp: 'Alpha', bundleId: 'com.test.alpha', sessionKey: 'c1:alpha' });
+  const fg = (await status()).find((e) => e.method === 'foreground');
+  assert.equal(fg?.params.max_duration_ms, 20_000);
+  await sup.endForeground();
+  assert.deepEqual(await ends(), [{ lease_id: 'lease-1', foreground_id: 'fg-lease-1' }]);
+
+  // An end queued before a begin must not wipe the grant the begin makes afterwards (TEAR-08).
+  const ending = sup.endForeground();
+  const beginning = sup.beginForeground({ targetApp: 'Alpha', bundleId: 'com.test.alpha', sessionKey: 'c1:alpha' });
+  await Promise.all([ending, beginning]);
+  assert.equal(sup.foregroundState?.active, true);
+  assert.equal((await ends()).length, 1);
+});
+
+test('lease_stopped for another session on the same app keeps the live foreground (TEAR-05)', async (t) => {
+  const { sup, status } = await foregroundLogSupervisor(t);
+  await sup.startLease({ targetApp: 'Alpha', bundleId: 'com.test.alpha', sessionKey: 'c1:alpha' });
+  await sup.beginForeground({ targetApp: 'Alpha', bundleId: 'com.test.alpha', sessionKey: 'c2:alpha' });
+  await status({ emit: { type: 'event', event: 'lease_stopped', lease_id: 'lease-1', reason: 'user_stop' } });
+  assert.equal(sup.foregroundState?.active, true);
+  await status({ emit: { type: 'event', event: 'lease_stopped', lease_id: 'lease-2', reason: 'user_stop' } });
+  assert.equal(sup.foregroundState, null);
+});
+
+test('late foreground cleanup spares the held grant and survives a failed retry (TEAR-06, TEAR-07)', async (t) => {
+  const { sup, clock, status, ends } = await foregroundLogSupervisor(t, 50);
+  const begin = () => sup.beginForeground({ targetApp: 'Alpha', bundleId: 'com.test.alpha', sessionKey: 'c1:alpha' });
+  const timeOut = async (attempt: Promise<unknown>) => {
+    await status();
+    clock.advance(50);
+    clock.runDue();
+    await assert.rejects(attempt, /timed out/);
+    await sup.request('apps'); // a data-lane reply, so two timeouts in a row do not restart the helper
+  };
+
+  // TEAR-06: a renewal times out, then its late grant (same id as the live one) arrives.
+  await begin();
+  await status({ hold_next: true });
+  await timeOut(begin());
+  await status({ release: true });
+  await status();
+  assert.deepEqual(await ends(), [], 'the late renewal reuses the held foreground id, so it is not ended');
+  assert.equal(sup.foregroundState?.active, true);
+  await sup.endForeground();
+
+  // TEAR-07: a timed-out grant followed by a failed retry must still be cleaned up once it lands.
+  await status({ hold_next: true });
+  await timeOut(begin());
+  await status({ fail_next: true });
+  await assert.rejects(begin(), /busy/);
+  await status({ release: true });
+  await status();
+  assert.deepEqual((await ends()).at(-1), {
+    foreground_id: 'fg-lease-1',
+    lease_id: 'lease-1',
+    reason: 'late_foreground_cleanup',
+  });
+});
+
+test('running is false once the helper dies on a signal, even while a descendant holds stdout (TEAR-10)', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'computah-signal-'));
+  const helper = writeHelperScript(
+    dir,
+    'helper.cjs',
+    `
+    require('node:child_process').spawn('sleep', ['3'], { stdio: ['ignore', 'inherit', 'inherit'] });
+    const rl = require('node:readline').createInterface({ input: process.stdin });
+    rl.on('line', (line) => {
+      const { request_id } = JSON.parse(line);
+      process.stdout.write(JSON.stringify({ request_id, ok: true, result: {} }) + '\\n');
+    });
+  `,
+  );
+  const sup = new HelperSupervisor({ command: process.execPath, args: [helper], timers: makeFakeClock().driver });
+  t.after(async () => {
+    await sup.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await sup.request('health');
+  const pid = sup.pid!;
+  process.kill(pid, 'SIGKILL');
+  for (;;) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  await new Promise((r) => setImmediate(r));
+  assert.equal(sup.running, false);
+});

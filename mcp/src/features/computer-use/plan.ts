@@ -17,6 +17,7 @@ import { snapshotWindowCenter } from './helper-driver.ts';
 export type Refusal = {
   readonly code: string;
   readonly params?: Readonly<Record<string, string>>;
+  readonly native?: string;
 };
 export const fail = (code: string, params?: Readonly<Record<string, string>>) => Effect.fail<Refusal>({ code, params });
 
@@ -269,14 +270,9 @@ function planSingleStep(
       if (!geometry) {
         return yield* fail('invalid', { message: 'Read the app window before scrolling without a target.' });
       }
-      const nativeScaleX =
-        read?.nativeScaleX !== undefined && read.nativeScaleX > 0 && Number.isFinite(read.nativeScaleX)
-          ? read.nativeScaleX
-          : 1;
-      const nativeScaleY =
-        read?.nativeScaleY !== undefined && read.nativeScaleY > 0 && Number.isFinite(read.nativeScaleY)
-          ? read.nativeScaleY
-          : 1;
+      const positive = (v: number | undefined) => (v !== undefined && v > 0 && Number.isFinite(v) ? v : undefined);
+      const nativeScaleX = positive(read?.nativeScaleX) ?? positive(read?.scaleX) ?? 1;
+      const nativeScaleY = positive(read?.nativeScaleY) ?? positive(read?.scaleY) ?? 1;
       point = snapshotWindowCenter(geometry.bounds, nativeScaleX, nativeScaleY);
     }
     const points = [

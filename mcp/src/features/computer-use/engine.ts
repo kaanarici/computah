@@ -18,7 +18,7 @@ import { findInstalledApp, type FindInstalledApp } from './installed.ts';
 import { matchesAppIdentifier, normalizeAppId, plain } from './policy.ts';
 import { readWindowId, type WindowId } from './protocol.ts';
 import { fail, planCall, type Planned, type Refusal } from './plan.ts';
-import { latestWindowReadForApp, recordRead, sameWindowId, type Read } from './render.ts';
+import { describeNode, latestWindowReadForApp, recordRead, sameWindowId, type Read } from './render.ts';
 import { COMPUTER_TOOL_PARAMETERS, Params, type Expectation } from './schema.ts';
 import { HelperSupervisor } from './supervisor.ts';
 
@@ -32,10 +32,34 @@ const blocks = new Map(
 const renderBlock = (code: string, params: Readonly<Record<string, string>> = {}) =>
   (blocks.get(code) ?? code).replace(/\{(\w+)\}/g, (_, k: string) => params[k] ?? '');
 
-const refuse = (code: string, params?: Readonly<Record<string, string>>): ToolResult => ({
-  text: renderBlock(code, params),
+const refuse = (r: Refusal): ToolResult => ({
+  text: renderBlock(r.code, r.params),
   isError: true,
+  code: r.code,
+  ...(r.native ? { refusal: r.native } : {}),
 });
+
+const PERSON_REFUSALS = new Set(['password_field', 'sensitive_field', 'secure_input', 'secure_input_active']);
+const KEY_REFUSALS = new Set(['blocked_key_chord', 'blocked_shortcut']);
+const STOPPED_REFUSALS = new Set(['human_cancelled', 'user_stopped', 'stopped']);
+const BLOCKED_REFUSALS = new Set(['blocked_app', 'blocked', 'foreground_busy', 'screen_locked', 'permission_denied']);
+
+/** Routes a native safety refusal to its error block; anything else stays a retryable `failed`. */
+function nativeRefusal(e: DriverError, app: string, what = 'This field'): Refusal {
+  const native = e.code;
+  const why = e.message;
+  const block: Refusal =
+    native && PERSON_REFUSALS.has(native)
+      ? { code: 'person', params: { what, why } }
+      : native && KEY_REFUSALS.has(native)
+        ? { code: 'key', params: { why } }
+        : native && STOPPED_REFUSALS.has(native)
+          ? { code: 'stopped' }
+          : native && BLOCKED_REFUSALS.has(native)
+            ? { code: 'blocked', params: { app, why } }
+            : { code: 'failed', params: { message: why } };
+  return native ? { ...block, native } : block;
+}
 
 class Revoked extends Data.TaggedError('Revoked')<{}> {}
 
@@ -50,6 +74,7 @@ type EngineRuntime = {
   readonly driver: Layer.Layer<Driver>;
   readonly supervisor?: HelperSupervisor;
   readonly findInstalled: FindInstalledApp;
+  readonly blockedApp?: BlockedAppCheck;
   readonly scrubber: CardScrubber;
   readonly now: () => number;
   readonly queue: Semaphore.Semaphore;
@@ -80,11 +105,8 @@ function useDriver<A>(
 }
 
 function canonicalAppId(rt: EngineRuntime, raw: string): string {
-  const norm = normalizeAppId(raw);
-  for (const info of rt.appMetaById.values()) {
-    if (normalizeAppId(info.id) === norm || normalizeAppId(info.name) === norm) return info.id;
-  }
-  return raw.trim();
+  const hit = matchRunningApp([...rt.appMetaById.values()], normalizeAppId(raw));
+  return hit && !('ambiguous' in hit) ? hit.id : raw.trim();
 }
 
 function listDisplaysNow(rt: EngineRuntime) {
@@ -168,6 +190,16 @@ function resolveApp(rt: EngineRuntime, name: string | undefined, installed = fal
       if (closed) {
         rt.appMetaById.set(closed.id, closed);
         return closed;
+      }
+    }
+    if (!matched && wanted && rt.blockedApp) {
+      const blocked = yield* Effect.promise(() => rt.blockedApp!(name!).catch(() => undefined));
+      if (blocked) {
+        return yield* Effect.fail<Refusal>({
+          code: 'blocked',
+          params: { app: plain(blocked, 60), why: 'it is outside the apps this session may use' },
+          native: 'blocked_app',
+        });
       }
     }
     const choices =
@@ -611,6 +643,9 @@ function runSteps(
     let revoked = false;
     let paused = '';
     let lastSummary = '';
+    let refusal: Refusal | undefined;
+    let pausedCode: string | undefined;
+    const scrub = (value: string) => rt.scrubber.scrub(value);
     let attemptedWindow: WindowId | undefined;
     const outcomes: Json[] = [];
     let effect: string | undefined;
@@ -682,7 +717,14 @@ function runSteps(
         if (isWindowMissingError(r.failure)) {
           evictStaleWindowReads(rt, app.id, attemptedWindow);
         }
-        failure = `step ${done + 1} (${s.what}) failed: ${r.failure.message}`;
+        failure = scrub(`step ${done + 1} (${s.what}) failed: ${r.failure.message}`);
+        const nativeCode = r.failure instanceof DriverError ? r.failure.code : undefined;
+        const routed = nativeRefusal(
+          new DriverError({ message: scrub(r.failure.message), ...(nativeCode ? { code: nativeCode } : {}) }),
+          app.name,
+          s.node ? scrub(describeNode(s.node)) : undefined,
+        );
+        refusal = routed.code === 'failed' ? { ...routed, params: { message: failure } } : routed;
         break;
       }
       if (effectiveStep.verb === 'select_text' && s.node) {
@@ -709,28 +751,42 @@ function runSteps(
         (outcome.effect === 'unverifiable' && outcome.deliveryUncertain === true);
       if (mustPause) {
         const delivered = outcome.effect === 'partial' ? `, ${outcome.delivered_count} delivered` : '';
-        paused = `Paused at step ${done + 1} (${s.what}) in ${app.name}: ${outcome.effect}${delivered}${lastSummary ? ` (${lastSummary})` : ''}. Verify the fresh state before continuing or retrying.`;
+        pausedCode = outcome.effect === 'unverifiable' ? 'delivery_uncertain' : outcome.effect;
+        paused = scrub(
+          `Paused at step ${done + 1} (${s.what}) in ${app.name}: ${outcome.effect}${delivered}${lastSummary ? ` (${lastSummary})` : ''}. Verify the fresh state before continuing or retrying.`,
+        );
         break;
       }
       done++;
     }
 
     const singleNote = steps.length === 1 && !failure && !paused && lastSummary ? ` (${lastSummary})` : '';
-    const summary =
+    const summary = scrub(
       paused ||
       (steps.length === 1
         ? failure
           ? `Could not ${steps[0]!.what} in ${app.name}`
           : `${steps[0]!.what[0]!.toUpperCase()}${steps[0]!.what.slice(1)} in ${app.name}${singleNote}`
-        : `Did ${done} of ${steps.length} steps in ${app.name}${failure ? `; ${failure}` : ''}`);
+        : `Did ${done} of ${steps.length} steps in ${app.name}${failure ? `; ${failure}` : ''}`),
+    );
     if (revoked) {
-      return { text: `${done ? `${summary}.\n` : ''}${renderBlock('revoked', { app: app.name })}`, isError: true };
+      return {
+        text: `${done ? `${summary}.\n` : ''}${renderBlock('revoked', { app: app.name })}`,
+        isError: true,
+        code: 'revoked',
+      };
     }
-    const isError = Boolean(failure || effect === 'partial' || (paused && steps.length > 1));
+    // Uncertain delivery, suspected no-ops and partial batches are errors so scripts stop instead of resubmitting.
+    const isError = Boolean(failure || paused);
+    const errorCode = refusal?.code ?? pausedCode;
+    const errorTags = {
+      ...(errorCode ? { code: errorCode } : {}),
+      ...(refusal?.native ? { refusal: refusal.native } : {}),
+    };
     if (expect && effect && !failure) {
       const result = yield* Effect.result(readPostcondition(rt, app, steps[0]!.read!, expect, meta, allowed));
       if (result._tag === 'Failure') {
-        return { text: renderBlock('revoked', { app: app.name }), isError: true };
+        return { text: renderBlock('revoked', { app: app.name }), isError: true, code: 'revoked' };
       }
       const { status } = result.success;
       const observed = 'recorded' in result.success ? result.success.recorded : undefined;
@@ -743,7 +799,10 @@ function runSteps(
       return {
         text: `${heading} in the action’s window (native effect: ${effect}).${status === 'met' ? '' : ' Do not assume the action did not run or retry without inspecting.'}${paused ? `\n${paused}` : ''}${observed ? `\n${observed.text}` : ''}`,
         details: { ...observed?.details, outcomes, postcondition: { status } },
-        isError: isError || status !== 'met',
+        ...(isError || status !== 'met'
+          ? { isError: true, code: errorCode ?? (status === 'not_met' ? 'expect_not_met' : 'expect_unverified') }
+          : {}),
+        ...(refusal?.native ? { refusal: refusal.native } : {}),
       };
     }
     if (readback === 'none' && !failure && !paused) {
@@ -777,13 +836,13 @@ function runSteps(
       after._tag === 'Success'
         ? joinWithinObservationCap(after.success.text, sibNote)
         : `(could not read ${app.name} again: ${after.failure instanceof Revoked ? 'computer use was withdrawn' : after.failure.message})${sibNote}`;
-    if (done === 0 && failure) {
-      return { text: `${renderBlock('failed', { message: failure })}\n${nowText}`, isError: true };
+    if (done === 0 && refusal) {
+      return { ...refuse(refusal), text: `${renderBlock(refusal.code, refusal.params)}\n${nowText}` };
     }
     return {
       text: `${summary}${paused ? '' : '.'}\n${nowText}`,
       details: { ...(after._tag === 'Success' ? after.success.details : {}), outcomes },
-      ...(isError ? { isError: true } : {}),
+      ...(isError ? { isError: true, ...errorTags } : {}),
     };
   });
 }
@@ -793,9 +852,13 @@ const decodeParams = (input: Json) =>
     Effect.mapError((e): Refusal => ({ code: 'invalid', params: { message: String(e) } })),
   );
 
+/** Returns the display name when `name` is a real app this session may not use (denied or outside `--app`). */
+export type BlockedAppCheck = (name: string) => Promise<string | undefined>;
+
 export type ComputerEngineOptions = {
   readonly supervisor?: HelperSupervisor;
   readonly findInstalled?: FindInstalledApp;
+  readonly blockedApp?: BlockedAppCheck;
   readonly now?: () => number;
   readonly scrubCards?: boolean;
 };
@@ -820,6 +883,7 @@ export function createComputerEngine(
     driver,
     ...(options.supervisor ? { supervisor: options.supervisor } : {}),
     findInstalled: options.findInstalled ?? findInstalledApp,
+    ...(options.blockedApp ? { blockedApp: options.blockedApp } : {}),
     scrubber: options.scrubCards ? new CardScrubber(options.now) : noopScrubber,
     now: options.now ?? Date.now,
     queue: Semaphore.makeUnsafe(1),
@@ -877,13 +941,7 @@ export function createComputerEngine(
                 rt.activeForeground = null;
               }
               for (const [id, read] of rt.reads) {
-                if (
-                  !appFilter ||
-                  normalizeAppId(read.app.id) === normalizeAppId(appFilter) ||
-                  normalizeAppId(read.app.name) === normalizeAppId(appFilter)
-                ) {
-                  rt.reads.delete(id);
-                }
+                if (matchesFilter({ bundleId: read.app.id, displayName: read.app.name })) rt.reads.delete(id);
               }
               return {
                 text:
@@ -1014,9 +1072,7 @@ export function createComputerEngine(
 
         const failed = (e: DriverError | Revoked): Refusal => {
           rt.appsCache = undefined;
-          return e instanceof Revoked
-            ? { code: 'revoked', params: { app: app.name } }
-            : { code: 'failed', params: { message: e.message } };
+          return e instanceof Revoked ? { code: 'revoked', params: { app: app.name } } : nativeRefusal(e, app.name);
         };
 
         if (p.action === 'foreground') {
@@ -1118,9 +1174,7 @@ export function createComputerEngine(
             ? recordRead(rt.reads, () => String(++rt.readSeq), app, 'window', shot.tree, (s) => rt.scrubber.scrub(s))
             : undefined;
           const ocrResult = formatAndScrubOcr(rt, shot.ocr ?? shot.tree?.ocr, p.query);
-          if (ocrResult.paused || rt.scrubber.isScreenshotPaused()) {
-            return yield* fail('sensitive-screen', { app: app.name });
-          }
+          // Sibling titles are scrubbed too and can arm the pause, so check only after reading them.
           const sibNote = yield* otherVisibleWindowsNote(
             rt,
             app,
@@ -1128,6 +1182,9 @@ export function createComputerEngine(
             shotMeta,
             allowed,
           );
+          if (ocrResult.paused || rt.scrubber.isScreenshotPaused()) {
+            return yield* fail('sensitive-screen', { app: app.name });
+          }
           const regionNote = shot.region
             ? ` (crop [${Math.round(shot.region.x)}, ${Math.round(shot.region.y)}, ${Math.round(shot.region.width)}×${Math.round(shot.region.height)}]; coords remain in full-window space)`
             : '';
@@ -1381,7 +1438,7 @@ export function createComputerEngine(
         }
         const stepResult: ToolResult = yield* runSteps(rt, callId, app, effectiveSteps, meta, allowed, p);
         return stepResult;
-      }).pipe(Effect.catch((r: Refusal) => Effect.succeed(refuse(r.code, r.params)))),
+      }).pipe(Effect.catch((r: Refusal) => Effect.succeed(refuse(r)))),
     );
 
   return {

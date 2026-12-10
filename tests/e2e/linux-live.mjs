@@ -1,9 +1,59 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import assert from 'node:assert/strict';
 
 const BINARY = process.env.COMPUTAH_BIN || './target/release/computah';
 const LOCK = process.env.COMPUTAH_E2E_LOCK || '/tmp/computah-ci-linux-fg.lock';
+
+function probeX11State() {
+  let mouse = null;
+  try {
+    const out = execFileSync('xdotool', ['getmouselocation', '--shell'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000,
+    });
+    const xMatch = out.match(/^X=(-?\d+)/m);
+    const yMatch = out.match(/^Y=(-?\d+)/m);
+    if (xMatch && yMatch) {
+      mouse = { x: Number(xMatch[1]), y: Number(yMatch[1]) };
+    }
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      return { available: false, mouse: null, activeWindow: null };
+    }
+  }
+  let activeWindow = null;
+  try {
+    const win = execFileSync('xdotool', ['getactivewindow'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000,
+    }).trim();
+    if (win) activeWindow = win;
+  } catch {
+    // Headless Xvfb may have no WM-reported active window; leave null.
+  }
+  return { available: true, mouse, activeWindow };
+}
+
+function assertNoX11Steal(label, before, after) {
+  if (!before.available || !after.available) return;
+  if (before.mouse && after.mouse) {
+    assert.deepEqual(
+      after.mouse,
+      before.mouse,
+      `[${label}] background action moved X11 pointer: ${JSON.stringify(before.mouse)} -> ${JSON.stringify(after.mouse)}`,
+    );
+  }
+  if (before.activeWindow && after.activeWindow) {
+    assert.equal(
+      after.activeWindow,
+      before.activeWindow,
+      `[${label}] background action stole X11 active window: ${before.activeWindow} -> ${after.activeWindow}`,
+    );
+  }
+}
 
 function startHelper(tag) {
   const proc = spawn(BINARY, [], {
@@ -60,6 +110,7 @@ try {
   const btn = obs.result.elements.find((e) => String(e.label).includes('Increment Counter'));
   assert.ok(btn, 'expected Increment Counter button in AT-SPI2 tree');
 
+  const x11BeforeClick = probeX11State();
   const click = await a.call('act', {
     lease_id: la.result.lease_id,
     snapshot_id: obs.result.snapshot_id,
@@ -72,6 +123,7 @@ try {
     },
   });
   assert.equal(click.ok, true, JSON.stringify(click));
+  assertNoX11Steal('click', x11BeforeClick, probeX11State());
 
   const obs2 = await a.call('observe', { lease_id: la.result.lease_id, disable_diffing: true });
   assert.ok(String(obs2.result.tree_markdown ?? '').includes('Clicks: 1'), 'expected Clicks: 1 after click');
@@ -80,6 +132,7 @@ try {
     (e) => String(e.label).includes('Notes') || String(e.role).toLowerCase().includes('text'),
   );
   assert.ok(notes, `expected Notes text widget in AT-SPI2 tree, got ${JSON.stringify(obs2.result.elements)}`);
+  const x11BeforeType = probeX11State();
   const typed = await a.call('act', {
     lease_id: la.result.lease_id,
     snapshot_id: obs2.result.snapshot_id,
@@ -92,6 +145,7 @@ try {
     },
   });
   assert.equal(typed.ok, true, JSON.stringify(typed));
+  assertNoX11Steal('type_text', x11BeforeType, probeX11State());
   const obs3 = await a.call('observe', { lease_id: la.result.lease_id, disable_diffing: true });
   assert.equal(obs3.ok, true, JSON.stringify(obs3));
   const tree3 = String(obs3.result.tree_markdown ?? '');
@@ -118,6 +172,7 @@ try {
     (e) => String(e.role).toLowerCase().includes('combo') || String(e.label).includes('Region'),
   );
   assert.ok(combo, `expected Region combo box in AT-SPI2 tree, got ${JSON.stringify(obs3.result.elements)}`);
+  const x11BeforeSelect = probeX11State();
   const sel = await a.call('act', {
     lease_id: la.result.lease_id,
     snapshot_id: obs3.result.snapshot_id,
@@ -128,6 +183,7 @@ try {
     },
   });
   assert.equal(sel.ok, true, JSON.stringify(sel));
+  assertNoX11Steal('select_option', x11BeforeSelect, probeX11State());
   const obs4 = await a.call('observe', { lease_id: la.result.lease_id, disable_diffing: true });
   assert.equal(obs4.ok, true, JSON.stringify(obs4));
   assert.ok(

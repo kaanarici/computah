@@ -2,7 +2,7 @@
 
 `computah` splits cleanly into two layers:
 
-1. **Native OS driver (`crates/computah`, Rust 1.89+, ~2 MB release binary `computah`)**: talks directly to OS accessibility, window management, capture, and input APIs over a bounded line-delimited NDJSON protocol on stdio or Unix domain socket (`--serve-socket`).
+1. **Native OS driver (`crates/computah`, Rust 1.89+, ~2.4 MB release binary `computah`)**: talks directly to OS accessibility, window management, capture, and input APIs over a bounded line-delimited NDJSON protocol on stdio or Unix domain socket (`--serve-socket`).
 2. **MCP server & QuickJS REPL (`mcp/`, package & CLI `computah-driver`, Node.js 22.19+)**: exposes a single `repl` tool backed by a frozen `computer` global inside an isolated QuickJS VM (256 MB memory cap, 100,000 interrupt budget, 300 s wall clock, 128 KiB return text cap, 1 MB `store()` cap, no `require`/`process`/`fetch`/filesystem/shell).
 
 ## Platform Backends
@@ -18,12 +18,12 @@
 
 ### Zero-External-FFI Rationale (macOS & Linux X11)
 
-The macOS (`objc_rt.rs`, `cf_helpers.rs`, `ffi.rs`) and Linux X11 (`xlib.rs`, `x11.rs`) layers bind directly to system libraries (`CoreFoundation`, `CoreGraphics`, `ApplicationServices`, `ScreenCaptureKit`, `libX11`, `libXtst`, `libXcomposite`, `libXrandr`) rather than pulling in heavy wrapper crate trees. This keeps the release binary at ~2 MB, avoids transitive ABI churn, lets optional private macOS SPIs load strictly via `dlsym` with public fallbacks, and enforces `unsafe_op_in_unsafe_fn = "deny"` and `undocumented_unsafe_blocks = "warn"` with `catch_unwind` across native callbacks.
+The macOS (`objc_rt.rs`, `cf_helpers.rs`, `ffi.rs`) and Linux X11 (`xlib.rs`, `x11.rs`) layers bind directly to system libraries (`CoreFoundation`, `CoreGraphics`, `ApplicationServices`, `ScreenCaptureKit`, `libX11`, `libXtst`, `libXcomposite`, `libXrandr`) rather than pulling in heavy wrapper crate trees. This keeps the release binary at ~2.4 MB, avoids transitive ABI churn, lets optional private macOS SPIs load strictly via `dlsym` with public fallbacks, and enforces `unsafe_op_in_unsafe_fn = "deny"` and `undocumented_unsafe_blocks = "warn"` with `catch_unwind` across native callbacks.
 
 ## Snapshot Pinning & Safety Floor
 
-- Every `observe` returns a `snapshot_id` and per-element `element_token` bound to `(lease_id, generation, window_bounds)`. Actions fail closed (`stale_snapshot`, `stale_element`, `window_moved`) if the window moves or the element disappears.
-- **Single-authority safety floor** (enforced in Rust `crates/computah/src/policy.rs`, with MCP host auto-deny and session allow/deny lists in `mcp/src/host/`):
+- Every `observe` returns a `snapshot_id` and per-element `element_token` bound to `(lease_id, generation, window_bounds)`. Actions refuse to run (`stale_snapshot`, `stale_element`, `window_moved`) if the window moved or the target element is gone since the agent last looked. Content changes inside the window are not detected.
+- **Safety-floor enforcement split**: The fixed block lists (password managers, OS auth prompts, secret fields, blocked shortcuts) are enforced in the native Rust driver (`crates/computah/src/policy.rs`). Host-app auto-deny, `--app`/`--deny-app` scoping, and payment-card scrubbing are enforced by the `computah-driver` MCP server (`mcp/src/host/` and `mcp/src/domain/`) only. Direct callers (Python SDK or raw NDJSON) must scope apps themselves:
   - **Host app auto-deny**: `computah-driver` walks its parent process chain at startup and denies the agent's own host app or launching terminal by default (falling back to a per-OS known agent-host list when detached). Opt out with `--allow-host-app` / `COMPUTAH_ALLOW_HOST_APP=1`.
   - **Always-blocked apps**: Password managers (`1Password`, `Bitwarden`, `Keychain Access`, `Passwords`, `KeePassXC`, `KeePass`, `LastPass`, `Dashlane`, `Proton Pass`, `NordPass`, `Strongbox`, `Keeper`, `RoboForm`, `MacPass`, `Enpass`, `gnome-keyring`, `Seahorse`, `KWalletManager 5/6`), OS auth/lock/elevation prompts (`SecurityAgent`, `AuthorizationHost`, `consent.exe`, `CredentialUIBroker`, `LogonUI`, `LockApp`, `polkit` agents), and `computah`/`computah-driver`. Extend with `--deny-app <name|id>` (unions with `COMPUTAH_DENY_APPS`).
   - **Sensitive fields**: Password, passcode, PIN, OTP, CVV, payment card, seed/recovery phrase, and secret/API key inputs (including multilingual labels and Cyrillic/Greek homoglyph folding, backed by AX secure-role checks) are redacted (`(secret, hidden)`) and refused for input.
@@ -38,9 +38,40 @@ The macOS (`objc_rt.rs`, `cf_helpers.rs`, `ffi.rs`) and Linux X11 (`xlib.rs`, `x
 
 macOS attributes Accessibility and Screen Recording permissions to the responsible process.
 
-- When `computah` runs as a plain CLI binary (including current unsigned GitHub Release tarballs), macOS charges TCC permissions to the parent terminal or IDE.
+- When `computah` runs as a plain CLI binary (for example a local `cargo build` or an unsigned/un-notarized `v0.1.0` GitHub Release archive), macOS charges TCC permissions to the parent terminal or IDE.
 - If you package `computah` inside your own signed `.app` bundle, passing `--disclaim` (automatic when invoked from `*.app/Contents/MacOS/` or with `COMPUTAH_DISCLAIM=1`) invokes `responsibility_spawnattrs_setdisclaim` + `POSIX_SPAWN_SETEXEC` (preserving the child PID) so macOS attaches TCC grants directly to that `.app` bundle.
 
-## Cross-Agent Concurrency & Control Lane
+## NDJSON Method List & Concurrency Lanes
 
-Both stdio (`run_stdio_daemon`) and shared Unix socket (`--serve-socket`) daemons split each client into a reserved control lane (`health`, `status`, `keepalive`, `stop`, `end_foreground`, `shutdown`, `displays`, `create_display`, `remove_display`) and a FIFO data-plane worker (`apps`, `windows`, `start`, `observe`, `act`, `preview`, `foreground`) so `stop` never queues behind a slow action. Whenever an agent requests `foreground()`, the driver acquires a non-thread-affine OS file lock (`COMPUTAH_FOREGROUND_LOCK`, wait via `COMPUTAH_FOREGROUND_WAIT_MS`, default 500 ms). Contending agents receive `foreground_busy`, and if a holder crashes, the OS kernel immediately frees the lock.
+This file lists the NDJSON methods; full request/response schemas live in `crates/computah/src/protocol.rs`.
+
+Both stdio (`run_stdio_daemon`) and shared Unix socket (`--serve-socket`) daemons split each client into two lanes so `stop` never queues behind a slow action:
+
+- **Control lane:** `health`, `status`, `keepalive`, `stop`, `end_foreground`, `read_text`, `shutdown`, `displays`, `create_display`, `remove_display`, `update_permissions`.
+- **FIFO data-plane worker:** `apps`, `windows`, `start`, `observe`, `act`, `preview`, `foreground`.
+
+Whenever an agent requests `foreground()`, the driver acquires a non-thread-affine OS file lock (`COMPUTAH_FOREGROUND_LOCK`, wait via `COMPUTAH_FOREGROUND_WAIT_MS`, default 500 ms). Contending agents receive `foreground_busy`, and if a holder crashes, the OS kernel immediately frees the lock.
+
+## macOS Shared Daemon
+
+On macOS, plain (non-`.app`) `computah` binaries run in shared-daemon mode by default so multiple parallel agents share one per-user, per-responsible-PID Unix domain socket (`computah-daemon-<uid>-<resp_pid>-<mtime>.sock` in the system temp directory) instead of fighting over `ScreenCaptureKit` / `replayd`.
+
+- **Lifetime:** The daemon stays running across short-lived clients and exits automatically after **300 s** of idle time (configurable via `COMPUTAH_IDLE_EXIT_SECS`).
+- **Stdio / logging:** The spawned daemon detaches with `stdin`, `stdout`, and `stderr` redirected to `/dev/null`.
+- **Opt out:** Pass `--no-shared-daemon` or set `COMPUTAH_SHARED_DAEMON=0` to run an isolated stdio process per client.
+
+## Per-Action Journal
+
+Before dispatching irreversible OS input, the Rust driver writes a bounded write-ahead marker to a rotated JSONL journal:
+
+- **Default locations** (override with `COMPUTAH_JOURNAL_DIR`):
+  - macOS: `~/Library/Application Support/Computah/journal`
+  - Linux: `$XDG_STATE_HOME/computah/journal` (fallback `~/.local/state/computah/journal`)
+  - Windows: `%LOCALAPPDATA%\Computah\journal`
+- **What it records:** Action metadata/labels only (`marker_id`, `lease_id`, `generation`, `snapshot_id`, `tool_call_id`, `action_summary`, `persisted_at_ms`). It does **not** record typed text content or screenshots.
+
+## Uninstall
+
+1. **Remove MCP client configuration** with `npx computah-driver uninstall <client>` (or `node mcp/dist/host/computer-use-mcp-cli.js uninstall <client>`, where `<client>` is `claude`, `claude-desktop`, `codex`, `cursor`, `opencode`, or `antigravity`), or remove the `computah-driver` entry manually from your client's MCP config file.
+2. **Stop any running daemon** (on macOS/Linux: `pkill -x computah`; on Windows: `taskkill /IM computah.exe /F`).
+3. **Remove binaries and state** (optional): delete the downloaded/built `computah` binary and the journal directory listed above.

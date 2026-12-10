@@ -31,6 +31,8 @@ use crate::receipt::RefusalCode;
 
 const WORKER_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITER_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(unix)]
+const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_QUEUED_DATA_JOBS: usize = 16;
 const MAX_QUEUED_DATA_REPLIES: usize = 4;
 const MAX_QUEUED_CONTROL_REPLIES: usize = 256;
@@ -539,6 +541,10 @@ impl NdjsonServer {
                         let Ok(writer_stream) = stream.try_clone() else {
                             return;
                         };
+                        // Bound socket writes (especially async event-sink pushes from the
+                        // foreground watchdog / Escape handler) so a non-reading client cannot
+                        // wedge shared daemon threads.
+                        drop(writer_stream.set_write_timeout(Some(SOCKET_WRITE_TIMEOUT)));
                         let write_lock = Arc::new(Mutex::new(writer_stream));
                         let sink_leases = Arc::clone(&owned_leases);
                         let sink_writer = Arc::clone(&write_lock);
@@ -554,8 +560,10 @@ impl NdjsonServer {
                                 return;
                             }
                             let frame = encode_event_line(&event);
-                            if let Ok(mut w) = sink_writer.lock() {
-                                drop(write_encoded_line(&mut *w, &frame));
+                            if let Ok(mut w) = sink_writer.lock()
+                                && write_encoded_line(&mut *w, &frame).is_err()
+                            {
+                                drop(w.shutdown(std::net::Shutdown::Write));
                             }
                         }));
 
@@ -574,22 +582,8 @@ impl NdjsonServer {
                                         break;
                                     }
                                     let method = canonical_command_name(&env.method);
-                                    if matches!(
-                                        method,
-                                        "observe" | "act" | "preview" | "foreground" | "windows"
-                                    ) && let Some(req_lid) = env.params.get("lease_id").and_then(Value::as_str)
-                                        && !worker_leases.lock().ok().is_some_and(|g| g.contains(req_lid))
-                                    {
-                                        let frame = encode_err_frame(
-                                            &env.request_id,
-                                            ProtocolError {
-                                                code: "lease_not_owned".to_string(),
-                                                message: format!(
-                                                    "lease \"{req_lid}\" does not belong to this daemon connection"
-                                                ),
-                                                refusal: Some(crate::receipt::RefusalCode::LeaseRevoked),
-                                            },
-                                        );
+                                    if let Err(err) = check_socket_lease_ownership(method, &env.params, &worker_leases) {
+                                        let frame = encode_err_frame(&env.request_id, err);
                                         if worker_writer
                                             .lock()
                                             .ok()
@@ -699,18 +693,8 @@ impl NdjsonServer {
                                 continue;
                             }
                             // Control-plane path executes immediately on the reader thread.
-                            if matches!(method, "keepalive" | "stop" | "end_foreground")
-                                && let Some(req_lid) = env.params.get("lease_id").and_then(Value::as_str)
-                                && !owned_leases.lock().ok().is_some_and(|g| g.contains(req_lid))
-                            {
-                                let frame = encode_err_frame(
-                                    &env.request_id,
-                                    ProtocolError {
-                                        code: "lease_not_owned".to_string(),
-                                        message: format!("lease \"{req_lid}\" does not belong to this daemon connection"),
-                                        refusal: Some(crate::receipt::RefusalCode::LeaseRevoked),
-                                    },
-                                );
+                            if let Err(err) = check_socket_lease_ownership(method, &env.params, &owned_leases) {
+                                let frame = encode_err_frame(&env.request_id, err);
                                 if write_lock.lock().ok().is_none_or(|mut w| write_encoded_line(&mut *w, &frame).is_err()) {
                                     break;
                                 }
@@ -856,6 +840,43 @@ fn verify_peer_uid(stream: &std::os::unix::net::UnixStream) -> bool {
         let _ = (stream, my_uid);
         true
     }
+}
+
+#[cfg(unix)]
+fn check_socket_lease_ownership(
+    method: &str,
+    params: &Value,
+    owned_leases: &Mutex<std::collections::HashSet<String>>,
+) -> Result<(), ProtocolError> {
+    if method == "end_foreground" {
+        let req_lid = params.get("lease_id").and_then(Value::as_str).unwrap_or("");
+        if req_lid.is_empty() || !owned_leases.lock().ok().is_some_and(|g| g.contains(req_lid)) {
+            let message = if req_lid.is_empty() {
+                "end_foreground requires an owned lease_id in shared daemon mode".to_string()
+            } else {
+                format!("lease \"{req_lid}\" does not belong to this daemon connection")
+            };
+            return Err(ProtocolError {
+                code: "lease_not_owned".to_string(),
+                message,
+                refusal: Some(RefusalCode::LeaseRevoked),
+            });
+        }
+        return Ok(());
+    }
+    if matches!(
+        method,
+        "observe" | "act" | "preview" | "foreground" | "windows" | "keepalive" | "stop" | "read_text"
+    ) && let Some(req_lid) = params.get("lease_id").and_then(Value::as_str)
+        && !owned_leases.lock().ok().is_some_and(|g| g.contains(req_lid))
+    {
+        return Err(ProtocolError {
+            code: "lease_not_owned".to_string(),
+            message: format!("lease \"{req_lid}\" does not belong to this daemon connection"),
+            refusal: Some(RefusalCode::LeaseRevoked),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -2190,9 +2211,138 @@ mod tests {
         )?;
         assert_eq!(start_a["ok"], true);
         assert_eq!(start_b["ok"], true);
+        let lease_a = start_a["result"]["lease_id"].as_str().ok_or("missing lease_a")?.to_string();
         let lease_b = start_b["result"]["lease_id"].as_str().ok_or("missing lease_b")?.to_string();
 
-        // Client A must NOT be allowed to observe or stop Client B's lease, or remove an unowned display.
+        // Client B observes its own lease and acquires foreground so we can verify cross-client
+        // isolation on `read_text` and both unscoped and targeted `end_foreground`.
+        let obs_b_initial = rpc(
+            &mut client_b,
+            &mut reader_b,
+            &serde_json::json!({
+                "request_id": "b-obs-0",
+                "method": "observe",
+                "params": { "lease_id": lease_b, "include_screenshot": false }
+            })
+            .to_string(),
+        )?;
+        assert_eq!(obs_b_initial["ok"], true);
+        let snap_b = obs_b_initial["result"]["snapshot_id"].as_str().ok_or("missing snap_b")?.to_string();
+        let token_b = obs_b_initial["result"]["elements"][0]["element_token"]
+            .as_str()
+            .ok_or("missing token_b")?
+            .to_string();
+
+        let fg_b = rpc(
+            &mut client_b,
+            &mut reader_b,
+            &serde_json::json!({
+                "request_id": "b-fg",
+                "method": "foreground",
+                "params": { "lease_id": lease_b, "reason": "isolation_test" }
+            })
+            .to_string(),
+        )?;
+        assert_eq!(fg_b["ok"], true);
+        assert_eq!(fg_b["result"]["active"], true);
+
+        // Client A must NOT be allowed to read_text, observe, stop, or end_foreground on Client B's lease,
+        // nor call unscoped `end_foreground({})` to release or leak Client B's foreground, nor remove an unowned display.
+        let cross_read_text = rpc(
+            &mut client_a,
+            &mut reader_a,
+            &serde_json::json!({
+                "request_id": "a-hijack-read-text",
+                "method": "read_text",
+                "params": {
+                    "lease_id": lease_b,
+                    "snapshot_id": snap_b,
+                    "target": { "element_id": 1, "element_token": token_b }
+                }
+            })
+            .to_string(),
+        )?;
+        assert_eq!(cross_read_text["ok"], false);
+        assert_eq!(cross_read_text["error"]["code"], "lease_not_owned");
+
+        let cross_efg_empty_obj = rpc(
+            &mut client_a,
+            &mut reader_a,
+            r#"{"request_id":"a-hijack-efg-empty","method":"end_foreground","params":{}}"#,
+        )?;
+        assert_eq!(cross_efg_empty_obj["ok"], false);
+        assert_eq!(cross_efg_empty_obj["error"]["code"], "lease_not_owned");
+        assert!(
+            !cross_efg_empty_obj.to_string().contains(&lease_b),
+            "unscoped end_foreground must not leak another client's lease_id: {cross_efg_empty_obj}"
+        );
+
+        let cross_efg_empty_str = rpc(
+            &mut client_a,
+            &mut reader_a,
+            r#"{"request_id":"a-hijack-efg-blank","method":"end_foreground","params":{"lease_id":""}}"#,
+        )?;
+        assert_eq!(cross_efg_empty_str["ok"], false);
+        assert_eq!(cross_efg_empty_str["error"]["code"], "lease_not_owned");
+
+        let cross_efg_b = rpc(
+            &mut client_a,
+            &mut reader_a,
+            &serde_json::json!({
+                "request_id": "a-hijack-efg-b",
+                "method": "end_foreground",
+                "params": { "lease_id": lease_b }
+            })
+            .to_string(),
+        )?;
+        assert_eq!(cross_efg_b["ok"], false);
+        assert_eq!(cross_efg_b["error"]["code"], "lease_not_owned");
+
+        // Even with its own lease_id, Client A must not release or leak Client B's foreground.
+        let cross_efg_a = rpc(
+            &mut client_a,
+            &mut reader_a,
+            &serde_json::json!({
+                "request_id": "a-own-efg",
+                "method": "end_foreground",
+                "params": { "lease_id": lease_a }
+            })
+            .to_string(),
+        )?;
+        assert_eq!(cross_efg_a["ok"], true);
+        assert_eq!(cross_efg_a["result"]["ended"], false);
+        assert_eq!(cross_efg_a["result"]["lease_id"], lease_a);
+
+        // Client B's foreground must still be active and releasable only by Client B.
+        let status_b = rpc(&mut client_b, &mut reader_b, r#"{"request_id":"b-status","method":"status","params":{}}"#)?;
+        assert_eq!(status_b["ok"], true);
+        assert_eq!(status_b["result"]["foreground_lease"], lease_b);
+
+        let end_fg_b = rpc(
+            &mut client_b,
+            &mut reader_b,
+            &serde_json::json!({
+                "request_id": "b-end-fg",
+                "method": "end_foreground",
+                "params": { "lease_id": lease_b }
+            })
+            .to_string(),
+        )?;
+        // Client B may receive its own `foreground_ended` async event before or after the RPC reply.
+        let end_fg_b = if end_fg_b["type"] == "event" {
+            let mut line = String::new();
+            reader_b.read_line(&mut line).map_err(|e| e.to_string())?;
+            serde_json::from_str(&line).map_err(|e| format!("bad json {line:?}: {e}"))?
+        } else {
+            // Drain the accompanying `foreground_ended` async event so subsequent `rpc()` calls stay aligned.
+            let mut line = String::new();
+            reader_b.read_line(&mut line).map_err(|e| e.to_string())?;
+            end_fg_b
+        };
+        assert_eq!(end_fg_b["ok"], true);
+        assert_eq!(end_fg_b["result"]["ended"], true);
+        assert_eq!(end_fg_b["result"]["lease_id"], lease_b);
+
         let cross_stop = rpc(
             &mut client_a,
             &mut reader_a,

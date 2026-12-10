@@ -1,11 +1,11 @@
 ---
 name: computah-driver
-description: The native computer use driver (`computah` binary + `computah-driver` MCP/CLI). Fast, cross-platform, background-first desktop and browser automation on macOS, Windows, and Linux via MCP `repl`. Use when inspecting, clicking, typing, scrolling, moving windows across monitors, or automating native apps and browsers without stealing focus.
+description: A computer use driver for native desktop apps (`computah` binary + `computah-driver` MCP/CLI). Rust core, background-first desktop and browser automation on macOS, Windows, and Linux (X11) via MCP `repl`. Use when inspecting, clicking, typing, scrolling, moving windows across monitors, or automating native apps and browsers without stealing focus.
 ---
 
 # computah-driver
 
-The native computer use driver. Fast. Cross-platform. Built in Rust. Control native apps and browsers (Chrome, Safari, Arc, Edge, Firefox, Electron) in the background by default, without moving the user's cursor or stealing focus.
+A computer use driver for native desktop apps. Rust core, background-first, with a built-in safety floor. macOS first; Windows and Linux (X11) supported. Control native desktop apps, plus browser and Electron windows through their accessibility tree, mostly in the background. Some controls need `app.foreground()`. Chromium-based browsers are the tested browser path.
 
 ## Core loop (MCP `repl`)
 
@@ -28,7 +28,7 @@ One QuickJS `repl` tool exposes a single frozen global: `computer` (256 MB memor
 ## Background first, foreground only when needed
 
 - Stay in background mode for clicks, typing, scrolling, menus, window moves, and screenshots.
-- Call `await app.foreground()` **only** when a control genuinely requires live focus (hover menus, custom canvas drags, clipboard shortcuts, or apps that ignore background key events). If another agent holds foreground, retry once after `foreground_busy` and release promptly with `await app.endForeground()` / `await computer.stop()`.
+- Call `await app.foreground()` **only** when a control genuinely requires live focus (hover menus, custom canvas drags, clipboard shortcuts, or apps that ignore background key events). If another agent holds foreground, retry once after `foreground_busy` and release promptly with `await app.endForeground()` / `await computer.stop()`. On macOS, `foreground()` blocks the user's keyboard and mouse until you call `endForeground()` or the user presses Escape. Keep it short and always release it.
 - When an app is already running with 0 windows (common on macOS), `await app.open()` returns its `menubar` — click `File -> New` / `File -> New Window` in the background.
 
 ## Direct CLI (without MCP)

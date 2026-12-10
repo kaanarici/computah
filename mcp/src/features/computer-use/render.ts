@@ -10,6 +10,8 @@ export type Read = {
   readonly snapshotPin?: SnapshotPin;
   readonly nativeScaleX?: number;
   readonly nativeScaleY?: number;
+  /** Bounds of the read that first set this calibration; inherited calibration never drifts past them. */
+  readonly calibratedOriginBounds?: Rect;
 } & Pick<Tree, 'bounds' | 'scaleX' | 'scaleY' | 'imageWidth' | 'imageHeight' | 'windowId' | 'outputMode'>;
 
 export type RecordedRead = {
@@ -88,13 +90,23 @@ export function resolveReadRef(
   const resolveUnambiguousBare = (candidates: readonly Read[]) => {
     // Check the latest read per distinct window: if two different windows of the app were read
     // and both define the same bare `eN` ref, refuse instead of silently clicking the wrong window.
+    // A query read only hides refs, so a window whose latest read is a query still owns the ref
+    // from its latest full read.
     const latestByWindow = new Map<string, Read>();
+    const latestFullByWindow = new Map<string, Read>();
     for (let i = candidates.length - 1; i >= 0; i--) {
       const read = candidates[i]!;
       const winKey = `${normalizeAppId(read.app.id)}:${readWindowId(read.windowId) ?? 'default'}`;
       if (!latestByWindow.has(winKey)) latestByWindow.set(winKey, read);
+      if (read.outputMode !== 'query_projection' && !latestFullByWindow.has(winKey)) {
+        latestFullByWindow.set(winKey, read);
+      }
     }
-    const matchingWindows = [...latestByWindow.values()].filter((r) => r.nodes.has(bareId));
+    const matchingWindows = [...latestByWindow].flatMap(([winKey, latest]) => {
+      if (latest.nodes.has(bareId)) return [latest];
+      const full = latest.outputMode === 'query_projection' ? latestFullByWindow.get(winKey) : undefined;
+      return full?.nodes.has(bareId) ? [full] : [];
+    });
     if (matchingWindows.length > 1) return undefined;
     if (matchingWindows.length === 1) {
       const read = matchingWindows[0]!;
@@ -261,38 +273,62 @@ export function recordRead(
     surface === 'window' && t.imageWidth === undefined && t.imageHeight === undefined
       ? latestWindowReadForApp(reads, app.id, t.windowId)
       : undefined;
+  const sameScale = (prev: number | undefined, next: number | undefined) =>
+    next === undefined || (prev !== undefined && Math.abs(prev - next) < 0.01);
+  const prevOrigin = prevWindowRead?.calibratedOriginBounds ?? prevWindowRead?.bounds;
   const inheritedCalibration =
     prevWindowRead &&
     sameWindowId(prevWindowRead.windowId, t.windowId) &&
     windowGeometry(prevWindowRead) &&
     (!snapshotPin || !prevWindowRead.snapshotPin || prevWindowRead.snapshotPin.leaseId === snapshotPin.leaseId) &&
-    (t.scaleX === undefined || prevWindowRead.nativeScaleX === undefined || Math.abs(prevWindowRead.nativeScaleX - t.scaleX) < 0.01) &&
-    (t.scaleY === undefined || prevWindowRead.nativeScaleY === undefined || Math.abs(prevWindowRead.nativeScaleY - t.scaleY) < 0.01) &&
+    sameScale(prevWindowRead.nativeScaleX ?? prevWindowRead.scaleX, t.scaleX) &&
+    sameScale(prevWindowRead.nativeScaleY ?? prevWindowRead.scaleY, t.scaleY) &&
     t.bounds !== undefined &&
-    boundsWithinTolerance(prevWindowRead.bounds, t.bounds, 1.0)
+    boundsWithinTolerance(prevOrigin, t.bounds, 1.0)
       ? {
           scaleX: prevWindowRead.scaleX,
           scaleY: prevWindowRead.scaleY,
           imageWidth: prevWindowRead.imageWidth,
           imageHeight: prevWindowRead.imageHeight,
+          ...(prevWindowRead.nativeScaleX !== undefined ? { nativeScaleX: prevWindowRead.nativeScaleX } : {}),
+          ...(prevWindowRead.nativeScaleY !== undefined ? { nativeScaleY: prevWindowRead.nativeScaleY } : {}),
+          ...(prevOrigin ? { calibratedOriginBounds: prevOrigin } : {}),
         }
       : undefined;
+  const inheritedNativeScale =
+    prevWindowRead &&
+    sameWindowId(prevWindowRead.windowId, t.windowId) &&
+    (!snapshotPin || !prevWindowRead.snapshotPin || prevWindowRead.snapshotPin.leaseId === snapshotPin.leaseId) &&
+    t.bounds !== undefined &&
+    boundsWithinTolerance(prevOrigin, t.bounds, 1.0)
+      ? {
+          ...(t.scaleX === undefined && (prevWindowRead.nativeScaleX ?? prevWindowRead.scaleX) !== undefined
+            ? { nativeScaleX: prevWindowRead.nativeScaleX ?? prevWindowRead.scaleX }
+            : {}),
+          ...(t.scaleY === undefined && (prevWindowRead.nativeScaleY ?? prevWindowRead.scaleY) !== undefined
+            ? { nativeScaleY: prevWindowRead.nativeScaleY ?? prevWindowRead.scaleY }
+            : {}),
+        }
+      : {};
+  const freshlyCalibrated = t.imageWidth !== undefined && t.imageHeight !== undefined && t.bounds !== undefined;
   reads.set(id, {
     app,
     surface,
     nodes,
     ...(snapshotPin ? { snapshotPin } : {}),
-    ...(t.scaleX !== undefined ? { nativeScaleX: t.scaleX } : {}),
-    ...(t.scaleY !== undefined ? { nativeScaleY: t.scaleY } : {}),
     ...(t.bounds !== undefined ? { bounds: t.bounds } : {}),
     ...(inheritedCalibration
       ? inheritedCalibration
       : {
+          ...(freshlyCalibrated ? { calibratedOriginBounds: t.bounds } : {}),
           ...(t.scaleX !== undefined ? { scaleX: t.scaleX } : {}),
           ...(t.scaleY !== undefined ? { scaleY: t.scaleY } : {}),
           ...(t.imageWidth !== undefined ? { imageWidth: t.imageWidth } : {}),
           ...(t.imageHeight !== undefined ? { imageHeight: t.imageHeight } : {}),
         }),
+    ...inheritedNativeScale,
+    ...(t.scaleX !== undefined ? { nativeScaleX: t.scaleX } : {}),
+    ...(t.scaleY !== undefined ? { nativeScaleY: t.scaleY } : {}),
     ...(t.windowId !== undefined ? { windowId: t.windowId } : {}),
     ...(t.outputMode !== undefined ? { outputMode: t.outputMode } : {}),
   });

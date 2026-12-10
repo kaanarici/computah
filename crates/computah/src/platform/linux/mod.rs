@@ -2029,8 +2029,8 @@ impl SurfaceDriver for LinuxDriver {
                 {
                     ActionEffect::refused(
                         RefusalCode::BackgroundUnavailable,
-                        "XTest pointer/keyboard input in background mode is only permitted on a computah-owned \
-                         virtual display (createDisplay()); external/shared Xvfb displays require foreground mode \
+                        "XTest pointer/keyboard input in background mode is only permitted on a private Xvfb \
+                         display (COMPUTAH_XVFB_PRIVATE=1); external/shared Xvfb displays require foreground() \
                          or an AT-SPI2 semantic target",
                     )
                 } else {

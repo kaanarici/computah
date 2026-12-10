@@ -8,23 +8,21 @@
 
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, mpsc};
+use std::thread;
+use std::time::Duration;
 
 use crate::policy::plain_label;
 use crate::protocol::{OcrBox, Rect};
 
 use super::cf_helpers::cf_string_to_rust;
-use super::ffi::{CGImageRef, CGRect};
-use super::objc_rt::{AutoreleasePool, ensure_framework_loaded, objc_class, objc_msgSend, objc_sel};
+use super::ffi::{CGImageRef, CfRef};
+use super::objc_rt::{AutoreleasePool, ensure_framework_loaded, msg_send_rect, objc_class, objc_msgSend, objc_sel};
 
 const MAX_OCR_BOXES: usize = 240;
 const MAX_OCR_TEXT_CHARS: usize = 180;
-
-#[cfg(target_arch = "x86_64")]
-#[link(name = "objc", kind = "dylib")]
-unsafe extern "C" {
-    fn objc_msgSend_stret();
-}
+pub(super) const DEFAULT_OCR_TIMEOUT_MS: u64 = 5_000;
+pub(super) const DEFAULT_OCR_TIMEOUT: Duration = Duration::from_millis(DEFAULT_OCR_TIMEOUT_MS);
 
 fn ensure_vision_loaded() -> bool {
     static LOADED: OnceLock<bool> = OnceLock::new();
@@ -86,53 +84,86 @@ pub fn sort_ocr_boxes(boxes: &mut [OcrBox]) {
     });
 }
 
-#[inline]
-unsafe fn read_observation_bounding_box(obs: *mut c_void, sel_bbox: *mut c_void) -> CGRect {
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: `VNRecognizedTextObservation.boundingBox` returns `CGRect` by value on arm64.
-        let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> CGRect =
-            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
-        // SAFETY: `obs` is a live `VNRecognizedTextObservation` and `sel_bbox` is `boundingBox`.
-        unsafe { f(obs, sel_bbox) }
+fn run_with_deadline<T: Send + 'static>(
+    timeout: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    if timeout.is_zero() {
+        return None;
     }
-    #[cfg(target_arch = "x86_64")]
+    let (tx, rx) = mpsc::channel();
+    if thread::Builder::new()
+        .name("computah-vision-ocr".into())
+        .spawn(move || {
+            drop(tx.send(work()));
+        })
+        .is_err()
     {
-        let mut rect = CGRect { origin: super::ffi::CGPoint { x: 0.0, y: 0.0 }, size: super::ffi::CGSize { width: 0.0, height: 0.0 } };
-        // SAFETY: `CGRect` (32 bytes) uses struct-return ABI (`objc_msgSend_stret`) on x86_64.
-        let f: unsafe extern "C" fn(*mut CGRect, *mut c_void, *mut c_void) =
-            unsafe { std::mem::transmute(objc_msgSend_stret as *const ()) };
-        // SAFETY: `obs` is a live `VNRecognizedTextObservation` and `sel_bbox` is `boundingBox`.
-        unsafe { f(&mut rect, obs, sel_bbox) };
-        rect
+        return None;
     }
+    rx.recv_timeout(timeout).ok()
 }
 
-/// Run Apple Vision `VNRecognizeTextRequest` (`Fast` level — ~80 ms cold / ~5 ms warm — with
-/// language correction off to preserve IDs, numbers, and code tokens verbatim) on `img`, mapping
-/// every recognized line to calibrated full-window screenshot pixel coordinates.
+/// Run Apple Vision `VNRecognizeTextRequest` with a bounded deadline (default 5 s, overridable via
+/// `COMPUTAH_OCR_TIMEOUT_MS`) on a dedicated worker thread, mapping every recognized line to
+/// calibrated full-window screenshot pixel coordinates.
 #[must_use]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn recognize_text_in_cg_image(img: CGImageRef, image_width: u32, image_height: u32) -> Vec<OcrBox> {
-    recognize_text_in_cg_image_region(img, f64::from(image_width), f64::from(image_height), 0.0, 0.0)
+    recognize_text_in_cg_image_with_timeout(img, image_width, image_height, DEFAULT_OCR_TIMEOUT)
 }
 
 #[must_use]
-pub(super) fn recognize_text_in_cg_image_region(
+pub(super) fn recognize_text_in_cg_image_with_timeout(
+    img: CGImageRef,
+    image_width: u32,
+    image_height: u32,
+    timeout: Duration,
+) -> Vec<OcrBox> {
+    recognize_text_in_cg_image_region_with_timeout(img, f64::from(image_width), f64::from(image_height), 0.0, 0.0, timeout)
+}
+
+#[must_use]
+pub(super) fn recognize_text_in_cg_image_region_with_timeout(
     img: CGImageRef,
     region_width: f64,
     region_height: f64,
     offset_x: f64,
     offset_y: f64,
+    timeout: Duration,
 ) -> Vec<OcrBox> {
     if img.is_null()
         || !region_width.is_finite()
         || !region_height.is_finite()
         || region_width <= 0.0
         || region_height <= 0.0
+        || timeout.is_zero()
         || !ensure_vision_loaded()
     {
         return Vec::new();
     }
+    // Retain the CGImage before spawning the worker so even if the caller times out and drops its
+    // own image handle, Vision and the worker's AutoreleasePool keep sole ownership until exit.
+    let Some(retained_img) = CfRef::retain_borrowed(img.cast_const()) else {
+        return Vec::new();
+    };
+    run_with_deadline(timeout, move || {
+        recognize_text_sync(retained_img, region_width, region_height, offset_x, offset_y)
+    })
+    .unwrap_or_default()
+}
+
+#[must_use]
+fn recognize_text_sync(
+    retained_img: CfRef,
+    region_width: f64,
+    region_height: f64,
+    offset_x: f64,
+    offset_y: f64,
+) -> Vec<OcrBox> {
+    // Keep `retained_img` alive longer than `_pool` and every ObjC object referencing it.
+    let img_guard = retained_img;
+    let img: CGImageRef = img_guard.as_mut_ptr();
     let _pool = AutoreleasePool::new();
     // SAFETY: All Objective-C classes and selectors are standard Vision/Foundation APIs on macOS 12+.
     unsafe {
@@ -235,7 +266,7 @@ pub(super) fn recognize_text_in_cg_image_region(
                     if text.is_empty() {
                         continue;
                     }
-                    let bbox = read_observation_bounding_box(obs, sel_bbox);
+                    let bbox = msg_send_rect(obs, sel_bbox);
                     let Some(rect) = vision_norm_bbox_to_region_rect(
                         bbox.origin.x,
                         bbox.origin.y,
@@ -269,8 +300,37 @@ pub(super) fn recognize_text_in_cg_image_region(
 
 #[cfg(test)]
 mod tests {
-    use super::{recognize_text_in_cg_image, sort_ocr_boxes, vision_norm_bbox_to_image_rect};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use super::{
+        recognize_text_in_cg_image, recognize_text_in_cg_image_with_timeout, run_with_deadline, sort_ocr_boxes,
+        vision_norm_bbox_to_image_rect,
+    };
     use crate::protocol::OcrBox;
+
+    #[test]
+    fn ocr_deadline_returns_none_without_hanging_on_stalled_worker() -> Result<(), String> {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let t0 = Instant::now();
+        let out = run_with_deadline(Duration::from_millis(50), move || {
+            let _sent = started_tx.send(());
+            let _released = release_rx.recv_timeout(Duration::from_secs(5));
+            vec!["late".to_string()]
+        });
+        assert!(out.is_none(), "stalled OCR worker should time out cleanly");
+        assert!(t0.elapsed() < Duration::from_secs(1), "timeout should return promptly");
+        started_rx.recv_timeout(Duration::from_secs(1)).map_err(|e| e.to_string())?;
+        let _unblocked = release_tx.send(());
+        Ok(())
+    }
+
+    #[test]
+    fn ocr_deadline_returns_value_when_worker_finishes_in_time() {
+        assert_eq!(run_with_deadline(Duration::from_secs(2), || 42_u32), Some(42));
+        assert_eq!(run_with_deadline(Duration::ZERO, || 42_u32), None);
+    }
 
     #[test]
     fn vision_bbox_flips_bottom_left_normalized_coords_to_top_left_pixels() -> Result<(), &'static str> {
@@ -374,6 +434,10 @@ mod tests {
         assert!(joined.contains("392.40"), "expected 392.40 in 11pt OCR output: {joined:?}");
         assert!(joined.contains("73.10"), "expected 73.10 in 11pt OCR output: {joined:?}");
         assert!(joined.contains("-2,971.00"), "expected -2,971.00 in 11pt OCR output: {joined:?}");
+
+        // Zero-duration deadline must return empty immediately without hanging.
+        let empty = recognize_text_in_cg_image_with_timeout(img.as_ptr().cast_mut(), w as u32, h as u32, Duration::ZERO);
+        assert!(empty.is_empty());
         Ok(())
     }
 }

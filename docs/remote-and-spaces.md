@@ -1,6 +1,6 @@
 # Multi-Monitor, Remote Devices & Isolated Desktops
 
-`computah` keeps the native driver lean (~2 MB single binary) and composes with standard OS and networking primitives instead of shipping a VM hypervisor, kernel display driver, or cloud relay.
+`computah` keeps the native driver lean (~2.4 MB single binary) and composes with standard OS and networking primitives instead of shipping a VM hypervisor, kernel display driver, or cloud relay.
 
 ## Multi-Monitor Placement (`displayId`)
 
@@ -77,7 +77,7 @@ curl -H "Authorization: Bearer $(cat ~/.computah-token)" \
   ```js
   const space = await computer.createDisplay({ width: 1920, height: 1080, hiDpi: true });
   await app.setFrame({ displayId: space.id, width: 1400, height: 900 });
-  // ... work on the isolated display ...
+  // ... work on the extra display ...
   await computer.removeDisplay(space.id);
   ```
   Multiple parallel CLI helpers spawned by the same host app transparently share a per-user, per-responsible-PID Unix socket daemon (`--serve-socket`) so `ScreenCaptureKit` / `replayd` never wedges concurrent agents.

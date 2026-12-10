@@ -91,11 +91,35 @@ const { computer } = (function (__tools) {
     });
   }
 
+  // Host tool errors cross the bridge as a message only; the host prefixes a JSON header line that is
+  // turned back into `err.code` / `err.refusal` so scripts can `catch (e) { e.code }`.
+  const CODED_ERROR_PREFIX = "computah-error ";
+  function rethrowCoded(err) {
+    const message = err && typeof err.message === "string" ? err.message : undefined;
+    if (message === undefined || message.indexOf(CODED_ERROR_PREFIX) !== 0) throw err;
+    const newline = message.indexOf("\n");
+    let tags;
+    try {
+      tags = JSON.parse(message.slice(CODED_ERROR_PREFIX.length, newline === -1 ? undefined : newline));
+    } catch {
+      throw err;
+    }
+    const coded = new Error(newline === -1 ? "" : message.slice(newline + 1));
+    if (tags && typeof tags.code === "string") coded.code = tags.code;
+    if (tags && typeof tags.refusal === "string") coded.refusal = tags.refusal;
+    throw coded;
+  }
+
+  const __computerStructured =
+    typeof globalThis.__computerStructured === "function"
+      ? (args) => Promise.resolve(globalThis.__computerStructured(args)).catch(rethrowCoded)
+      : undefined;
+
   function callTool(name, args) {
     if (!(name in __tools)) {
       throw new TypeError("Tool \"" + name + "\" is not available in this session.");
     }
-    return __tools[name](args === undefined ? {} : args);
+    return Promise.resolve(__tools[name](args === undefined ? {} : args)).catch(rethrowCoded);
   }
 
   function mergeOpts(base, extra) {

@@ -25,6 +25,10 @@ export type ToolResult = {
   readonly isError?: boolean;
   readonly details?: Json;
   readonly images?: readonly ToolImage[];
+  /** Error block code (`blocked`, `person`, `failed`, `suspected_noop`, ...) when `isError`. */
+  readonly code?: string;
+  /** Native refusal code (`blocked_app`, `password_field`, ...) behind `code`, when known. */
+  readonly refusal?: string;
 };
 
 export type ToolSpec = {

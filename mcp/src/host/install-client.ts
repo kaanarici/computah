@@ -305,6 +305,16 @@ function removeTomlTableTree(
   return { changed, text: cleaned ? `${cleaned}\n` : '' };
 }
 
+/** Warns when an install has no `--app` scope: the agent can then reach every app the safety floor allows. */
+export function installScopeWarning(options: Pick<InstallOptions, 'allowedApps'> = {}): string | undefined {
+  if (options.allowedApps && options.allowedApps.length > 0) return undefined;
+  return [
+    'Warning: no --app given, so whole-desktop access is enabled: the agent can drive every app that is not blocked',
+    '(including other terminals and editors). To scope it, re-run with one or more --app flags, for example:',
+    '  computah-driver install <client> --app <name> --apply',
+  ].join('\n');
+}
+
 export function renderInstallInstructions(client: InstallClient, options: InstallOptions = {}): string {
   const entry = options.entryPath ?? defaultCliEntrypoint();
   const args = serverArgs(entry, options);

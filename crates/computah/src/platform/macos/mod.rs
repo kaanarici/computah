@@ -208,6 +208,7 @@ pub struct MacOsDriver {
     os_major: u32,
     os_version: String,
     foreground_lease_cfg: ForegroundLeaseConfig,
+    ocr_timeout: Duration,
     retained_snapshots: Mutex<HashMap<String, RetainedSnapshot>>,
     pid_state: Mutex<PidCleanupState>,
     last_self_input: Mutex<Option<Instant>>,
@@ -228,6 +229,7 @@ impl MacOsDriver {
             os_major,
             os_version,
             foreground_lease_cfg: env.foreground_lease_config(),
+            ocr_timeout: Duration::from_millis(env.ocr_timeout_ms.unwrap_or(ocr::DEFAULT_OCR_TIMEOUT_MS)),
             retained_snapshots: Mutex::new(HashMap::new()),
             pid_state: Mutex::new(PidCleanupState::default()),
             last_self_input: Mutex::new(None),
@@ -751,7 +753,15 @@ impl SurfaceDriver for MacOsDriver {
         include_ocr: bool,
         region: Option<Rect>,
     ) -> Result<(CapturedImage, Vec<OcrBox>, Option<Rect>), DriverError> {
-        capture::capture_window_with_options(pid, window_id, max_side, jpeg_quality, include_ocr, region)
+        capture::capture_window_with_options(
+            pid,
+            window_id,
+            max_side,
+            jpeg_quality,
+            include_ocr,
+            region,
+            self.ocr_timeout,
+        )
     }
 
     fn perform_action(&self, ctx: &ActionContext<'_>) -> ActionEffect {

@@ -545,9 +545,9 @@ pub struct LinuxEnvSnapshot {
     pub enable_screen_reader: bool,
     pub is_xvfb: bool,
     pub is_weston_headless: bool,
-    /// True only when this virtual display was created and is exclusively owned by `computah`
-    /// (`createDisplay()`). External/shared Xvfb displays stay `false` so `DeliveryMode::Background`
-    /// never steals focus or moves the pointer on a shared desktop.
+    /// True only when running on an exclusively owned private Xvfb display
+    /// (`COMPUTAH_XVFB_PRIVATE=1`). External/shared Xvfb displays stay `false` so
+    /// `DeliveryMode::Background` never steals focus or moves the pointer on a shared desktop.
     pub owned_virtual: bool,
     pub has_xcomposite: bool,
     pub has_libei: bool,
@@ -757,7 +757,7 @@ pub fn plan_linux_action(
             if mode == DeliveryMode::Background && !*owned_virtual {
                 LinuxDispatchPlan::Refuse {
                     code: RefusalCode::BackgroundUnavailable,
-                    reason: "external/shared Xvfb requires foreground mode or a computah-owned createDisplay()"
+                    reason: "external/shared Xvfb requires foreground() or a private Xvfb (COMPUTAH_XVFB_PRIVATE=1)"
                         .to_string(),
                 }
             } else {

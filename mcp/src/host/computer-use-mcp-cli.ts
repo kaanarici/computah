@@ -11,6 +11,7 @@ import { createComputerMcpServer } from './computer-use-mcp.ts';
 import {
   applyInstallConfig,
   applyUninstallConfig,
+  installScopeWarning,
   isInstallClient,
   renderInstallInstructions,
   type InstallClient,
@@ -349,6 +350,8 @@ async function main() {
       ? applyInstallConfig(args.installClient, installOpts)
       : renderInstallInstructions(args.installClient, installOpts);
     process.stdout.write(`${out}\n`);
+    const warning = installScopeWarning(installOpts);
+    if (warning) process.stderr.write(`${warning}\n`);
     return;
   }
   if (args.doctor) {

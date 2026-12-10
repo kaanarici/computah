@@ -1,4 +1,4 @@
-//! Opt-in macOS `CGVirtualDisplay` support for isolated headless agent spaces.
+//! Opt-in macOS CGVirtualDisplay support that adds an extra agent screen to the user's display arrangement.
 //!
 //! Safety & hygiene guarantees:
 //! - Dynamic Objective-C runtime class & selector probing (`responds_to_selector` before every call).

@@ -1,7 +1,22 @@
 #!/usr/bin/env node
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import { dirname } from 'node:path';
-import { startMacWitness, startMcpClient, startNativeClient, summarize } from './lib.mjs';
+import { REPO_ROOT, startMacWitness, startMcpClient, startNativeClient, summarize } from './lib.mjs';
+
+function getGitSha() {
+  try {
+    return execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000,
+    }).trim() || null;
+  } catch {
+    return null;
+  }
+}
 
 const args = process.argv.slice(2);
 const outIdx = args.indexOf('--out');
@@ -119,6 +134,15 @@ try {
     suite: 'primitives',
     platform: process.platform,
     arch: process.arch,
+    machine: {
+      chip: os.cpus()[0]?.model ?? 'unknown',
+      osRelease: os.release(),
+      osVersion: typeof os.version === 'function' ? os.version() : undefined,
+      loadAvg: os.loadavg().map((n) => Number(n.toFixed(2))),
+      gitSha: getGitSha(),
+    },
+    iterations,
+    strictCursor,
     timestamp: new Date().toISOString(),
     mcpInitMs: Number(initRes.ms.toFixed(2)),
     invariants: {

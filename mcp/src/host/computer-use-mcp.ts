@@ -15,7 +15,7 @@ import {
   type ToolSpec,
 } from '../domain/agent-mcp.ts';
 import { Driver, DriverError, NoDriver, type AppInfo } from '../features/computer-use/driver.ts';
-import { createComputerEngine, type ComputerEngine } from '../features/computer-use/engine.ts';
+import { createComputerEngine, type BlockedAppCheck, type ComputerEngine } from '../features/computer-use/engine.ts';
 import { findInstalledApp, type FindInstalledApp } from '../features/computer-use/installed.ts';
 import { normalizeAppId } from '../features/computer-use/policy.ts';
 import {
@@ -205,9 +205,9 @@ function scopeDriverLayer(
   innerLayer: Layer.Layer<Driver>,
   allowedApps: readonly string[] | undefined,
   deniedApps: readonly string[] | undefined,
+  knownByNormId: Map<string, AppInfo>,
 ): Layer.Layer<Driver> {
   if (allowedApps === undefined && (!deniedApps || deniedApps.length === 0)) return innerLayer;
-  const knownByNormId = new Map<string, AppInfo>();
   const emptyApps: readonly AppInfo[] = [];
   const remember = (apps: readonly AppInfo[]) => {
     for (const app of apps) knownByNormId.set(normalizeAppId(app.id), app);
@@ -290,6 +290,41 @@ function scopeFindInstalled(
   };
 }
 
+/**
+ * Tells a real but off-limits app (denied, or outside `--app`) apart from a typo, so the agent gets
+ * the `blocked` block instead of being sent to `listApps()` to retry.
+ */
+function scopeBlockedApp(
+  knownByNormId: ReadonlyMap<string, AppInfo>,
+  rawFindInstalled: FindInstalledApp,
+  allowedApps: readonly string[] | undefined,
+  deniedApps: readonly string[] | undefined,
+): BlockedAppCheck | undefined {
+  if (allowedApps === undefined && (!deniedApps || deniedApps.length === 0)) return undefined;
+  return async (name) => {
+    if (deniedApps && deniedApps.length > 0 && matchesAppList({ id: name, name }, deniedApps, 'deny')) return name;
+    const running = [...knownByNormId.values()].find((a) => matchesAllowedApp(a, [name]));
+    if (running) return isAppPermitted(running, allowedApps, deniedApps) ? undefined : running.name;
+    const installed = await rawFindInstalled(name).catch(() => undefined);
+    return installed && !isAppPermitted(installed, allowedApps, deniedApps) ? installed.name : undefined;
+  };
+}
+
+/** Header line the code-mode prelude parses back into `err.code` / `err.refusal` inside the sandbox. */
+export const CODED_ERROR_PREFIX = 'computah-error ';
+
+export class ComputerToolError extends Error {
+  readonly code: string | undefined;
+  readonly refusal: string | undefined;
+  constructor(text: string, code: string | undefined, refusal: string | undefined) {
+    const tags = JSON.stringify({ ...(code ? { code } : {}), ...(refusal ? { refusal } : {}) });
+    super(code || refusal ? `${CODED_ERROR_PREFIX}${tags}\n${text}` : text);
+    this.name = 'ComputerToolError';
+    this.code = code;
+    this.refusal = refusal;
+  }
+}
+
 function formatReplValue(value: Json): string {
   return typeof value === 'string' ? value : (JSON.stringify(value, null, 2) ?? String(value));
 }
@@ -307,6 +342,8 @@ function createReplRunner(engine: ComputerEngine) {
   let lastObserveText: string | undefined;
   let replChain = Promise.resolve();
   let callSeq = 0;
+  // Foreground entered by the running script; released if the script fails so input never stays locked.
+  let enteredForeground = false;
 
   const invokeComputer = async (args: JsonArgs) => {
     const callId = `cu-${++callSeq}-${randomBytes(4).toString('hex')}`;
@@ -318,13 +355,11 @@ function createReplRunner(engine: ComputerEngine) {
       lastObserveText = res.text;
     }
     if (res.isError) {
-      if (res.text.startsWith('Paused at step ') && res.text.includes(': suspected_noop')) {
-        const firstLine = res.text.split('\n')[0] ?? res.text;
-        return { ...res, isError: false, text: firstLine };
-      }
       const shortErr = res.text.length > 4000 ? `${res.text.slice(0, 4000)}\n...[truncated]` : res.text;
-      throw new Error(shortErr);
+      throw new ComputerToolError(shortErr, res.code, res.refusal);
     }
+    if (args.action === 'foreground') enteredForeground = true;
+    if (args.action === 'end_foreground') enteredForeground = false;
     return res;
   };
 
@@ -456,7 +491,23 @@ function createReplRunner(engine: ComputerEngine) {
         ...(collectedImages.length > 0 ? { images: collectedImages } : {}),
       };
     };
-    const next = replChain.then(exec, exec);
+    const guarded = async (): Promise<ToolResult> => {
+      enteredForeground = false;
+      let failed = true;
+      try {
+        const result = await exec();
+        failed = result.isError === true;
+        return result;
+      } finally {
+        if (failed && enteredForeground) {
+          await engine
+            .execute({ action: 'end_foreground' }, `cu-${++callSeq}-release`)
+            .catch(() => undefined);
+        }
+        enteredForeground = false;
+      }
+    };
+    const next = replChain.then(guarded, guarded);
     replChain = next.then(
       () => undefined,
       () => undefined,
@@ -539,9 +590,12 @@ export async function createComputerMcpServer(options: ComputerMcpOptions = {}):
     }
   }
 
-  const scopedDriver = scopeDriverLayer(baseDriver, allowedApps, deniedApps);
+  const knownApps = new Map<string, AppInfo>();
+  const scopedDriver = scopeDriverLayer(baseDriver, allowedApps, deniedApps, knownApps);
   const rawFindInstalled = options.findInstalled ?? findInstalledApp;
+  const blockedApp = scopeBlockedApp(knownApps, rawFindInstalled, allowedApps, deniedApps);
   const engine = createComputerEngine(scopedDriver, {
+    ...(blockedApp ? { blockedApp } : {}),
     ...(ownedSupervisor ? { supervisor: ownedSupervisor } : {}),
     ...(options.now ? { now: options.now } : {}),
     ...(options.scrubCards ? { scrubCards: true } : {}),

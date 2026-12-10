@@ -2,13 +2,13 @@
 
 # computah (`computah-driver`)
 
-**The native computer use driver. Fast. Cross-platform. Built in Rust.**
+**A computer use driver for native desktop apps. Rust core, background-first, with a built-in safety floor. macOS first; Windows and Linux (X11) supported.**
 
 [![CI](https://github.com/kaanarici/computah/actions/workflows/ci.yml/badge.svg)](https://github.com/kaanarici/computah/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange.svg)](Cargo.toml)
 [![Node](https://img.shields.io/badge/Node.js-22.19%2B-green.svg)](mcp/package.json)
-[![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey.svg)](#cross-platform-support)
+[![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux%20(X11)-lightgrey.svg)](#cross-platform-support)
 
 [Quickstart](#quickstart) · [How It Works](#how-it-works) · [Latency](#measured-latency) · [Platforms](#cross-platform-support) · [Safety](#safety-floor) · [Docs](#documentation)
 
@@ -16,20 +16,34 @@
 
 ---
 
-`computah` (MCP package & CLI: **`computah-driver`**) lets AI agents read accessibility trees, click, type, scroll, select text, arrange windows across monitors, and capture occlusion-proof screenshots **in the background — without stealing your active window or moving your mouse**.
+`computah` (MCP package & CLI: **`computah-driver`**) lets AI agents read accessibility trees, click, type, scroll, select text, arrange windows across monitors, and capture window screenshots even when other windows cover them. Most actions run in the background without moving your mouse or changing your active window. Some apps and controls still need focus: see [Background limits](#background-limits).
 
-- **True background control** — Drive native and browser apps via OS accessibility APIs and window-scoped capture while you keep working uninterrupted.
-- **Built for parallel agents** — Multi-monitor placement (`displayId`), headless macOS virtual displays (`createDisplay`), a shared macOS capture daemon, and crash-proof OS foreground leases (`flock` / `LockFileEx`) with physical `Escape` abort *(requires optional Input Monitoring on macOS)*.
-- **Fast, single-binary core** — ~2 MB Rust driver (`computah`) paired with a sandboxed QuickJS MCP `repl` (`computah-driver`, ~8 ms native observe on Apple Silicon).
-- **Fail-closed safety floor** — Password managers, OS auth/elevation prompts, secret/password fields, per-OS lock/switcher chords, and the agent's own host app are refused; every action is pinned to `(lease, snapshot, window bounds)`.
+- **Background control** — Drive native apps, and browser windows you already have open, through each OS's accessibility API while you keep working.
+- **Built for parallel agents** — Multi-monitor placement (`displayId`), opt-in macOS virtual displays (`createDisplay`) that add an extra screen for agent windows (it appears in your display arrangement and is removed on exit), a shared macOS capture daemon, and crash-proof OS foreground leases (`flock` / `LockFileEx`) with physical `Escape` abort *(requires optional Input Monitoring on macOS)*.
+- **Small native core** — A ~2.4 MB Rust driver (`computah`), plus a Node MCP server (`computah-driver`) that runs agent scripts in a sandboxed QuickJS `repl` (~8 ms native `observe` on a small app; see [Measured Latency](#measured-latency)).
+- **Fail-closed safety floor** — Password managers, OS auth/elevation prompts, secret/password fields, per-OS lock/switcher chords, and the agent's own host app are refused. Actions refuse to run if the window moved or the target element is gone since the agent last looked. Content changes inside the window are not detected.
 
 ---
 
 ## Quickstart
 
-Requires **Node.js 22.19+** and **Rust 1.89+** (or download a prebuilt native `computah` archive from [GitHub Releases](https://github.com/kaanarici/computah/releases); macOS release binaries are currently unsigned/un-notarized).
+### Option A: Prebuilt (`v0.1.0` + npm)
 
-### 1. Build
+Requires **Node.js 22.19+**. Download the native `computah` binary from [GitHub Releases (`v0.1.0`)](https://github.com/kaanarici/computah/releases) and run the MCP server / CLI via `npx computah-driver` (the npm bin is named `computah-driver` so it never shadows the native `computah` binary):
+
+- **macOS `arm64`** is the primary tested prebuilt binary (`v0.1.0` macOS release binaries are currently unsigned/un-notarized).
+- Prebuilt archives for **macOS `x86_64`**, **Windows**, and **Linux (X11)** are also provided on the release page.
+
+```bash
+# Point computah-driver at the downloaded binary (or place `computah` on your PATH)
+export COMPUTAH_BIN=/path/to/computah
+npx computah-driver doctor
+npx computah-driver install cursor --apply
+```
+
+### Option B: Build from source
+
+Requires **Node.js 22.19+** and **Rust 1.89+**.
 
 ```bash
 git clone https://github.com/kaanarici/computah.git && cd computah
@@ -37,11 +51,13 @@ cargo build --release
 (cd mcp && npm install && npm run build)
 ```
 
-*(Optional: link the `computah-driver` CLI locally with `cd mcp && npm link`. The npm bin is named `computah-driver` so it never shadows the native `computah` binary.)*
+*(Optional: link the `computah-driver` CLI locally with `cd mcp && npm link`.)*
 
 ### 2. Check permissions & displays
 
 ```bash
+npx computah-driver doctor
+# Or from a local source checkout:
 node mcp/dist/host/computer-use-mcp-cli.js doctor
 ```
 
@@ -52,10 +68,10 @@ On macOS, `doctor` checks Accessibility, Screen Recording, Input Monitoring (opt
 Print, apply, or cleanly remove `computah-driver` MCP configuration for **Claude Code**, **Claude Desktop**, **Codex**, **Cursor**, **OpenCode**, or **Antigravity**:
 
 ```bash
-node mcp/dist/host/computer-use-mcp-cli.js install claude
-node mcp/dist/host/computer-use-mcp-cli.js install cursor --apply
-node mcp/dist/host/computer-use-mcp-cli.js install codex --apply
-node mcp/dist/host/computer-use-mcp-cli.js install antigravity --apply
+npx computah-driver install claude
+npx computah-driver install cursor --apply
+npx computah-driver install codex --apply
+npx computah-driver install antigravity --apply
 ```
 
 > Give your agent [SKILL.md](SKILL.md) as its operating guide. Pass `--app <name>` to scope a session, `--deny-app <name>` to block extra apps (unions with `COMPUTAH_DENY_APPS`), `--allow-host-app` to opt out of host auto-deny, or `--scrub-cards` to redact Luhn card numbers in AX text reads. Remove any client config later with `uninstall <client>`.
@@ -81,10 +97,10 @@ node mcp/dist/host/computer-use-mcp-cli.js --app Notes --app Calculator
 node mcp/dist/host/computer-use-mcp-cli.js --deny-app "System Settings" --scrub-cards
 ```
 
-**Embed directly from Node / TypeScript** *(from a local checkout; `import { createComputah } from "computah-driver"` once published on npm)*:
+**Embed directly from Node / TypeScript** *(via `npm install computah-driver`, or `./mcp/dist/index.js` from a local checkout)*:
 
 ```mjs
-import { createComputah } from "./mcp/dist/index.js";
+import { createComputah } from "computah-driver";
 
 const cu = await createComputah();
 const res = await cu.eval(`return await computer.listDisplays();`);
@@ -114,7 +130,7 @@ with ComputahClient() as cu:
   QuickJS Sandbox (`computah-driver`: 256 MB cap · 100k interrupt budget · 300 s timeout · 128 KiB output cap · 1 MB store)
          │  NDJSON over stdio / shared Unix socket / SSH
          ▼
-  Native Rust Driver (`computah`, ~2 MB release binary)
+  Native Rust Driver (`computah`, ~2.4 MB release binary)
     ├── macOS    AXUIElement (batched) · targeted CGEvent · SkyLight / ScreenCaptureKit · CGVirtualDisplay
     ├── Windows  UI Automation (CUIAutomation8) · UIA patterns + PostMessageW · PrintWindow · LockFileEx
     └── Linux    AT-SPI2 (zbus) · EditableText / Value / ScrollTo · XComposite · XRandR 1.5 · flock
@@ -126,20 +142,20 @@ Agents script multi-step UI operations in a single tool call instead of burning 
 const te = computer.getApp("TextEdit");
 await te.open();
 const { nodes } = await te.readNodes();
-const editor = nodes.find((n) => n.role === "text_area");
+const editor = nodes.find((n) => /text_?area$/i.test(n.role));
 
 await te.type(editor, "Alpha beta gamma\nSecond line: beta delta");
 await te.selectText(editor, "beta", { prefix: "line: ", suffix: " delta" });
 await te.type(editor, "OMEGA"); // automatically switches to keys mode to replace only the selection
 ```
 
-When an app genuinely needs focus (hovers, custom drags, clipboard shortcuts), agents call `app.foreground()` to acquire a cross-process OS lease (`flock` / `LockFileEx`). Pressing `Escape` immediately aborts control *(requires optional Input Monitoring on macOS)*.
+When an app genuinely needs focus (hovers, custom drags, clipboard shortcuts), agents call `app.foreground()` to acquire a cross-process OS lease (`flock` / `LockFileEx`). On macOS, `foreground()` blocks the user's keyboard and mouse until `endForeground()` is called or the user presses `Escape` *(requires optional Input Monitoring on macOS)*.
 
 ---
 
 ## Measured Latency
 
-Measured on macOS Apple Silicon (release build) via `node bench/primitives.mjs --n 25 --strict-cursor` after 2 warmups, with a 50 Hz witness verifying zero focus steals and zero cursor moves (real-world latency varies with system load):
+Measured on macOS Apple Silicon (release build) via `node bench/primitives.mjs --n 25 --strict-cursor` after 2 warmups. Numbers are from small apps (Calculator and TextEdit); larger apps will be slower, and real-world latency varies with system load. The 50 Hz focus and cursor witness covers the click metric in this table; end-to-end workflow coverage is in `bench/workflows.mjs`:
 
 | Operation | Native Driver (p50) | Full MCP `repl` (p50) |
 |---|---:|---:|
@@ -155,7 +171,7 @@ Measured on macOS Apple Silicon (release build) via `node bench/primitives.mjs -
 <summary><b>Run the local latency & workflow regression benchmarks</b></summary>
 
 ```bash
-node bench/primitives.mjs --strict-cursor --out bench/results/baseline-primitives.json
+node bench/primitives.mjs --n 25 --strict-cursor --out bench/results/baseline-primitives.json
 node bench/workflows.mjs  --out bench/results/baseline-workflows.json
 node bench/compare.mjs bench/results/baseline-primitives.json bench/results/candidate-primitives.json
 ```
@@ -172,18 +188,24 @@ node bench/compare.mjs bench/results/baseline-primitives.json bench/results/cand
 | **Windows 10 / 11** | `CUIAutomation8` cache + Chromium warm-up | UIA patterns (`Invoke` / `Toggle` / `Value` / `Scroll` / `TextPattern`) + `PostMessageW` | `PrintWindow(PW_RENDERFULLCONTENT)` | `PerMonitorAwareV2` + `GetDpiForMonitor` | Handle-bound `LockFileEx` + `WH_KEYBOARD_LL` `Escape` abort |
 | **Linux (X11 / Xvfb)** | AT-SPI2 (`zbus`) + multi-PID & unresponsive-peer backoff | AT-SPI2 actions + `EditableText` / `Value` / `ScrollTo` | XComposite backing pixmap | XRandR 1.5 + EWMH (`_NET_FRAME_EXTENTS`) | `flock` + XTest + `Escape` abort |
 
+### Background limits
+
+- **macOS:** Most AX actions, targeted events, window moves, and window-scoped screenshots run in the background without stealing focus or moving the cursor. Hover menus, custom canvas drags, clipboard shortcuts, and apps that ignore background events require `app.foreground()`.
+- **Windows:** `observe`, `PrintWindow`, and `SetFrame` are focus- and cursor-silent, while some WinUI 3, UWP, and Chromium UIA providers self-activate on `Invoke` or `SetValue` (see [docs/driver.md](docs/driver.md)).
+- **Linux (X11 / Xvfb):** AT-SPI2 actions run in the background; pointer and keyboard input require `foreground()` unless running in a private single-tenant Xvfb container with `COMPUTAH_XVFB_PRIVATE=1`. Wayland sessions are not supported yet: capture and input both refuse. Use an X11 session or Xvfb.
+
 ### Verification Status
 
 - **macOS (Apple Silicon + GitHub Actions `macos-latest`)** — Rust `clippy`/`test`, MCP tests, Python SDK tests, plus local regression suites (`primitives`, `workflows`, `multimonitor`, `parallel-stress`) covering mixed-DPI displays, `CGVirtualDisplay`, and cross-agent `flock` contention / `SIGKILL` crash takeover.
-- **Linux (Ubuntu 24.04 X11 in CI)** — Verified in CI on `ubuntu-24.04` (Xvfb + Openbox + AT-SPI2 + GTK3 click, multiline typing readback, and 2-process `flock` crash takeover). Wayland capture fails closed until PipeWire ScreenCast lands.
-- **Windows (CI `windows-latest` Server + QEMU/KVM Win 11 24H2)** — Verified in CI on `windows-latest` (display enumeration, Notepad UIA observe, 2-process `LockFileEx` crash takeover) and additionally tested on Windows 11 24H2 in QEMU/KVM. *(Note: `observe`, `PrintWindow`, and `SetFrame` are focus- and cursor-silent; some WinUI 3 / UWP / Chromium UIA providers self-activate on `Invoke`/`SetValue` — see [docs/driver.md](docs/driver.md).)*
-- **Property Tests** — Deterministic property tests in [property_fuzz.rs](crates/computah/tests/property_fuzz.rs) (a 400-step stateful `ComputerEngine` scenario plus 11,000+ randomized pure-function checks covering snapshot pinning, lease fencing, coordinate projection, per-OS chord policy, and secret redaction).
+- **Linux (Ubuntu 24.04 X11 in CI)** — Verified in CI on `ubuntu-24.04` (Xvfb + Openbox + AT-SPI2 + GTK3 click, multiline typing readback, and 2-process `flock` crash takeover). Wayland sessions are not supported yet: capture and input both refuse. Use an X11 session or Xvfb.
+- **Windows (CI `windows-latest`)** — Verified in CI on `windows-latest` (display enumeration, Notepad UIA observe, 2-process `LockFileEx` crash takeover). *(Note: `observe`, `PrintWindow`, and `SetFrame` are focus- and cursor-silent; some WinUI 3 / UWP / Chromium UIA providers self-activate on `Invoke`/`SetValue` — see [docs/driver.md](docs/driver.md).)*
+- **Property Tests** — Deterministic property tests in [property_fuzz.rs](crates/computah/tests/property_fuzz.rs) (a 400-step stateful `ComputerEngine` scenario plus about 9,750 randomized pure-function checks covering snapshot pinning, lease fencing, coordinate projection, per-OS chord policy, and secret redaction).
 
 ---
 
 ## Safety Floor
 
-All safety-floor checks are enforced authoritatively in the native Rust driver (`crates/computah/src/policy.rs`) plus MCP session scoping:
+The fixed block lists (password managers, OS auth prompts, secret fields, blocked shortcuts) are enforced in the Rust driver (`crates/computah/src/policy.rs`). Host-app auto-deny, `--app`/`--deny-app` scoping, and card scrubbing are enforced by the `computah-driver` MCP server only. If you call the driver directly (Python SDK or raw NDJSON), scope apps yourself.
 
 | Protection | Behavior |
 |---|---|
@@ -192,7 +214,7 @@ All safety-floor checks are enforced authoritatively in the native Rust driver (
 | **Always-blocked fields** | Password, passcode, PIN, OTP/verification code, CVV, credit card, seed/recovery phrase, and secret/API key inputs (including non-English labels like `Passwort`, `Mot de passe`, `Contraseña` and Cyrillic/Greek homoglyph folding, backed by AX secure-role checks) are redacted as `(secret, hidden)` and refused for input. |
 | **Payment card scrubbing** | Opt in with `--scrub-cards` (`COMPUTAH_SCRUB_CARDS=1`) to redact Luhn-valid 12–19 digit card numbers in AX text reads as `[redacted card]` and pause screenshots and `/preview/stream` for 10 minutes once an AX read encounters a card number. *(Raw pixel frames on `/preview/stream` are not OCR'd.)* |
 | **Per-OS blocked key chords** | **macOS:** `ctrl+cmd+q`, `shift+cmd+q`, `alt+shift+cmd+q`, `alt+cmd+escape`, `cmd+tab`, `cmd+space`, `ctrl+cmd+power`, `ctrl+alt+delete`, Trash chords (`shift/alt+cmd+backspace/delete`); background clipboard: `cmd+c/x/v` (`ctrl+c` stays allowed). **Windows:** `win+l`, `win+r`, `win+d`, `win+x`, `win+tab`, `win+space`, `alt+tab`, `alt+escape`, `ctrl+shift+escape`, `ctrl+escape`, `ctrl+alt+delete`; background clipboard: `ctrl+c/x/v`. **Linux:** `super+l`, `super+d`, `super+tab`, `super+space`, `alt+tab`, `ctrl+alt+delete`, `ctrl+alt+backspace`, `ctrl+alt+l`; background clipboard: `ctrl+c/x/v`. |
-| **Snapshot pinning** | Every ref and screenshot coordinate is pinned to `(lease_id, snapshot_id, generation, window_bounds)` and fails closed if the window moves or changes underneath. |
+| **Snapshot pinning** | Every ref and screenshot coordinate is pinned to `(lease_id, snapshot_id, generation, window_bounds)`. Actions refuse to run if the window moved or the target element is gone since the agent last looked. Content changes inside the window are not detected. |
 | **Execution scope** | The QuickJS VM has no `fs`/`net`/`shell`, **but by default any non-blocked app other than the agent's own host (including other terminals or browsers) is reachable without interactive prompts**. Use `--app <name>` whenever you want a tight per-session allowlist. |
 
 ---
@@ -220,7 +242,7 @@ All safety-floor checks are enforced authoritatively in the native Rust driver (
 | Document | Contents |
 |---|---|
 | [SKILL.md](SKILL.md) | Agent-facing operating guide & `computer` QuickJS API reference |
-| [docs/driver.md](docs/driver.md) | Cross-OS architecture, FFI rationale, NDJSON wire protocol, and macOS `--disclaim` TCC model |
+| [docs/driver.md](docs/driver.md) | Cross-OS architecture, FFI rationale, NDJSON method list (full schemas live in [protocol.rs](crates/computah/src/protocol.rs)), macOS `--disclaim` TCC model, shared daemon, journal, and uninstall |
 | [docs/remote-and-spaces.md](docs/remote-and-spaces.md) | Multi-monitor `displayId` placement, virtual displays, and SSH / Tailscale remote driving |
 | [sdk/python/README.md](sdk/python/README.md) | Zero-dependency Python SDK usage & API |
 

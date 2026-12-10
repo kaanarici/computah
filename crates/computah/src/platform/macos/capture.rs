@@ -60,7 +60,7 @@ use super::ffi::{
     kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, kCGColorSpaceSRGB,
     kCGImageDestinationLossyCompressionQuality,
 };
-use super::objc_rt::{AutoreleasePool, ensure_appkit_loaded, objc_class, objc_msgSend, objc_sel};
+use super::objc_rt::{AutoreleasePool, ensure_appkit_loaded, msg_send_rect, objc_class, objc_msgSend, objc_sel};
 use super::sck::capture_via_screencapturekit;
 pub use super::sck::sck_cache_contains;
 
@@ -199,8 +199,6 @@ fn query_nsscreen_visible_map(main_height: f64) -> HashMap<u32, (Rect, f64)> {
         };
         let msg_ptr: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) -> *mut std::ffi::c_void =
             std::mem::transmute(objc_msgSend as *const ());
-        let msg_rect: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) -> CGRect =
-            std::mem::transmute(objc_msgSend as *const ());
         let msg_f64: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) -> f64 =
             std::mem::transmute(objc_msgSend as *const ());
         let screens = msg_ptr(ns_screen_cls, sel_screens);
@@ -221,7 +219,7 @@ fn query_nsscreen_visible_map(main_height: f64) -> HashMap<u32, (Rect, f64)> {
             let Some(display_id) = cf_number_i64(raw_id).and_then(|v| u32::try_from(v).ok()) else {
                 continue;
             };
-            let visible_cocoa = msg_rect(screen, sel_visible);
+            let visible_cocoa = msg_send_rect(screen, sel_visible);
             let scale = msg_f64(screen, sel_scale);
             let visible = cocoa_rect_to_quartz(visible_cocoa, main_height);
             let clean_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
@@ -658,8 +656,18 @@ pub(super) fn capture_window_with_options(
     jpeg_quality: f64,
     include_ocr: bool,
     region: Option<Rect>,
+    ocr_timeout: Duration,
 ) -> Result<(CapturedImage, Vec<OcrBox>, Option<Rect>), DriverError> {
-    capture_window_impl(pid, window_id, max_side, jpeg_quality, CaptureBackendPreference::Auto, include_ocr, region)
+    capture_window_impl(
+        pid,
+        window_id,
+        max_side,
+        jpeg_quality,
+        CaptureBackendPreference::Auto,
+        include_ocr,
+        region,
+        ocr_timeout,
+    )
 }
 
 /// Capture a window screenshot with an explicit backend preference (used by production `Auto`
@@ -671,10 +679,20 @@ pub fn capture_window_with_backend(
     jpeg_quality: f64,
     preference: CaptureBackendPreference,
 ) -> Result<CapturedImage, DriverError> {
-    let (img, _, _) = capture_window_impl(pid, window_id, max_side, jpeg_quality, preference, false, None)?;
+    let (img, _, _) = capture_window_impl(
+        pid,
+        window_id,
+        max_side,
+        jpeg_quality,
+        preference,
+        false,
+        None,
+        super::ocr::DEFAULT_OCR_TIMEOUT,
+    )?;
     Ok(img)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture_window_impl(
     pid: u32,
     window_id: u64,
@@ -683,6 +701,7 @@ fn capture_window_impl(
     preference: CaptureBackendPreference,
     include_ocr: bool,
     region: Option<Rect>,
+    ocr_timeout: Duration,
 ) -> Result<(CapturedImage, Vec<OcrBox>, Option<Rect>), DriverError> {
     let before = find_nonnegative_layer_window_by_id(pid, window_id)?.ok_or_else(|| {
         DriverError::refused(RefusalCode::WindowMoved, "target window not found or ownership changed")
@@ -803,12 +822,13 @@ fn capture_window_impl(
             cropped
         };
         let boxes = if include_ocr {
-            super::ocr::recognize_text_in_cg_image_region(
+            super::ocr::recognize_text_in_cg_image_region_with_timeout(
                 zoom_img.as_mut_ptr(),
                 clamped.width,
                 clamped.height,
                 clamped.x,
                 clamped.y,
+                ocr_timeout,
             )
         } else {
             Vec::new()
@@ -816,7 +836,12 @@ fn capture_window_impl(
         (zoom_img, Some(clamped), boxes)
     } else {
         let boxes = if include_ocr {
-            super::ocr::recognize_text_in_cg_image(cg_image.as_mut_ptr(), full_out_w, full_out_h)
+            super::ocr::recognize_text_in_cg_image_with_timeout(
+                cg_image.as_mut_ptr(),
+                full_out_w,
+                full_out_h,
+                ocr_timeout,
+            )
         } else {
             Vec::new()
         };

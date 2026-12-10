@@ -47,6 +47,7 @@ export const LEASE_KEEPALIVE_MS = 240_000;
 const MAX_LINE_BYTES = 16 * 1024 * 1024;
 export const MAX_STDERR_BYTES = 4096;
 const REQUEST_TIMEOUT_MS = 15_000;
+const DEFAULT_FOREGROUND_MAX_MS = 20_000;
 
 export type LeaseOptions = {
   readonly targetApp: string;
@@ -196,9 +197,11 @@ export class HelperSupervisor {
   readonly #sessionLocks = new Map<string, AsyncMutex>();
   readonly #pending = new Map<string, PendingCall>();
   readonly #timedOutStartRequests = new Set<string>();
-  readonly #timedOutForegroundRequests = new Map<string, { readonly leaseId: string; readonly seq: number }>();
-  readonly #latestForegroundSeqByLease = new Map<string, number>();
-  #foregroundAttemptSeq = 0;
+  readonly #timedOutForegroundRequests = new Set<string>();
+  // Serializes begin/end so an end never clobbers a grant that a concurrent begin just made.
+  readonly #foregroundMutex = new AsyncMutex();
+  #foregroundTransitions = 0;
+  readonly #lateForegroundGrants: { readonly foregroundId: string; readonly leaseId: string; readonly pid: number | undefined }[] = [];
   readonly #leases = new Map<string, ActiveLease>();
   readonly #nativeStops = new Map<string, { generation: number; stopped: boolean }>();
   // When each observe baseline last got a full tree: query projections and diffs never count as one.
@@ -235,7 +238,12 @@ export class HelperSupervisor {
   }
 
   get running(): boolean {
-    return this.#child !== undefined && !this.#child.killed && this.#child.exitCode === null;
+    return (
+      this.#child !== undefined &&
+      !this.#child.killed &&
+      this.#child.exitCode === null &&
+      this.#child.signalCode === null
+    );
   }
 
   get pid(): number | undefined {
@@ -411,7 +419,7 @@ export class HelperSupervisor {
     this.#pending.clear();
     this.#timedOutStartRequests.clear();
     this.#timedOutForegroundRequests.clear();
-    this.#latestForegroundSeqByLease.clear();
+    this.#lateForegroundGrants.length = 0;
   }
 
   #onStderrChunk(chunk: Buffer): void {
@@ -478,11 +486,11 @@ export class HelperSupervisor {
       if (removed && (event.reason === 'escape_pressed' || event.reason === 'sharing_stopped')) {
         this.#markNativeStop(removed.sessionKey);
       }
+      // Only the lease that holds foreground can end it; another session's lease on the same app cannot.
       if (
         this.#foreground?.active &&
-        (event.foreground_id !== undefined ||
-          this.#leases.size === 0 ||
-          (removed !== undefined && matchesAppIdentifier(this.#foreground, removed.bundleId ?? removed.targetApp)))
+        ((event.lease_id !== undefined && event.lease_id === this.#foregroundLeaseId) ||
+          (event.foreground_id !== undefined && event.foreground_id === this.#foregroundId))
       ) {
         this.#setForeground(null);
       }
@@ -525,37 +533,13 @@ export class HelperSupervisor {
     if (typeof obj.request_id !== 'string') return;
     const pending = this.#pending.get(obj.request_id);
     if (!pending) {
-      const timedOutFg = this.#timedOutForegroundRequests.get(obj.request_id);
-      if (timedOutFg !== undefined) {
-        this.#timedOutForegroundRequests.delete(obj.request_id);
+      if (this.#timedOutForegroundRequests.delete(obj.request_id)) {
         const result = obj.ok === true ? asJsonObject(obj.result) : undefined;
         const foregroundId = result?.foreground_id;
         const leaseId = result?.lease_id;
-        const child = this.#child;
-        // Never cancel a newer foreground retry on the same lease (renewals reuse `foreground_id`).
-        const supersededByRetry =
-          timedOutFg.leaseId.length > 0 &&
-          (this.#latestForegroundSeqByLease.get(timedOutFg.leaseId) ?? 0) > timedOutFg.seq;
-        if (
-          !supersededByRetry &&
-          child &&
-          this.running &&
-          typeof foregroundId === 'string' &&
-          foregroundId &&
-          typeof leaseId === 'string' &&
-          leaseId
-        ) {
-          void this.#sendRaw(
-            'end_foreground',
-            {
-              foreground_id: foregroundId,
-              lease_id: leaseId,
-              reason: 'late_foreground_cleanup',
-            },
-            { expectedPid: child.pid },
-          ).catch(() => {
-            if (this.#child === child) this.#killHelper(child, 'Could not release a late foreground reservation.');
-          });
+        if (typeof foregroundId === 'string' && foregroundId && typeof leaseId === 'string' && leaseId) {
+          this.#lateForegroundGrants.push({ foregroundId, leaseId, pid: this.#child?.pid });
+          this.#flushLateForegroundGrants();
         }
       }
       if (this.#timedOutStartRequests.delete(obj.request_id) && obj.ok === true) {
@@ -646,11 +630,6 @@ export class HelperSupervisor {
       requestedTimeoutMs !== undefined
         ? Math.max(1, Math.min(this.#requestTimeoutMs, requestedTimeoutMs))
         : this.#requestTimeoutMs;
-    const fgLeaseId = method === 'foreground' && typeof params?.lease_id === 'string' ? params.lease_id : '';
-    const fgAttemptSeq = method === 'foreground' ? ++this.#foregroundAttemptSeq : 0;
-    if (method === 'foreground' && fgLeaseId) {
-      this.#latestForegroundSeqByLease.set(fgLeaseId, fgAttemptSeq);
-    }
     return new Promise<Json>((resolve, reject) => {
       const timeout = this.#timers.setTimeout(() => {
         if (!this.#pending.delete(requestId)) return;
@@ -662,7 +641,7 @@ export class HelperSupervisor {
           }
         }
         if (method === 'foreground') {
-          this.#timedOutForegroundRequests.set(requestId, { leaseId: fgLeaseId, seq: fgAttemptSeq });
+          this.#timedOutForegroundRequests.add(requestId);
           if (this.#timedOutForegroundRequests.size > 64) {
             this.#killHelper(child, 'Too many unresolved foreground reservations.');
           }
@@ -697,6 +676,37 @@ export class HelperSupervisor {
         this.#handleChildDeath(child, `Helper stdin write error: ${message}`);
       }
     });
+  }
+
+  /**
+   * Releases late grants from timed-out foreground requests, by `foreground_id` so a newer reservation is
+   * never touched. Waits while a begin/end is in flight, and keeps any grant that is the one now held
+   * (renewals reuse the id).
+   */
+  #flushLateForegroundGrants(): void {
+    if (this.#foregroundTransitions > 0) return;
+    for (const grant of this.#lateForegroundGrants.splice(0)) {
+      if (this.#foreground?.active && this.#foregroundId === grant.foregroundId) continue;
+      const child = this.#child;
+      if (!child || !this.running || child.pid !== grant.pid) continue;
+      void this.#sendRaw(
+        'end_foreground',
+        { foreground_id: grant.foregroundId, lease_id: grant.leaseId, reason: 'late_foreground_cleanup' },
+        { expectedPid: child.pid },
+      ).catch(() => {
+        if (this.#child === child) this.#killHelper(child, 'Could not release a late foreground reservation.');
+      });
+    }
+  }
+
+  async #foregroundTransition<T>(fn: () => Promise<T>): Promise<T> {
+    this.#foregroundTransitions += 1;
+    try {
+      return await this.#foregroundMutex.run(fn);
+    } finally {
+      this.#foregroundTransitions -= 1;
+      this.#flushLateForegroundGrants();
+    }
   }
 
   #setForeground(next: ForegroundState | null): void {
@@ -1095,7 +1105,6 @@ export class HelperSupervisor {
             ? { generation: lease.generation }
             : {}),
           ...options.params,
-          target_app: options.targetApp,
         });
       } catch (error) {
         if (error instanceof DriverError && error.code === 'app_identity_changed' && lease) {
@@ -1168,9 +1177,12 @@ export class HelperSupervisor {
     readonly bundleId?: string;
     readonly action?: string;
     readonly sessionKey: string;
+    /** Input-lock budget; the native default is 60 s, so keep it short unless asked. */
+    readonly maxDurationMs?: number;
   }): Promise<ForegroundState> {
     const appId = options.bundleId ?? options.targetApp;
-    return this.#sessionMutex(options.sessionKey).run(async () => {
+    const maxDurationMs = options.maxDurationMs ?? DEFAULT_FOREGROUND_MAX_MS;
+    return this.#foregroundTransition(() => this.#sessionMutex(options.sessionKey).run(async () => {
       let lease = (await this.#authorizedLeaseLocked(options, true))!;
       this.#usedAppSession = true;
       if (
@@ -1178,12 +1190,13 @@ export class HelperSupervisor {
         this.#foregroundLeaseId !== undefined &&
         this.#foregroundLeaseId !== lease.leaseId
       ) {
-        await this.endForeground();
+        await this.#endForegroundLocked();
       }
       const sendForeground = (active: ActiveLease) =>
         this.#sendRaw('foreground', {
           lease_id: active.leaseId,
           reason: options.action ?? 'foreground action',
+          max_duration_ms: maxDurationMs,
           target_app: appId,
           ...(options.bundleId !== undefined ? { bundle_id: options.bundleId } : {}),
           ...(options.action !== undefined ? { action: options.action } : {}),
@@ -1213,17 +1226,28 @@ export class HelperSupervisor {
       };
       this.#setForeground(state);
       return state;
-    });
+    }));
   }
 
   async endForeground(): Promise<void> {
+    return this.#foregroundTransition(() => this.#endForegroundLocked());
+  }
+
+  async #endForegroundLocked(): Promise<void> {
+    const leaseId = this.#foregroundLeaseId;
+    const foregroundId = this.#foregroundId;
+    // Never send an unscoped end: on a shared daemon it would end whichever client holds foreground.
+    if (leaseId === undefined && foregroundId === undefined) {
+      this.#setForeground(null);
+      return;
+    }
     if (this.running) {
       await this.#sendRaw('end_foreground', {
-        ...(this.#foregroundLeaseId !== undefined ? { lease_id: this.#foregroundLeaseId } : {}),
-        ...(this.#foregroundId !== undefined ? { foreground_id: this.#foregroundId } : {}),
+        ...(leaseId !== undefined ? { lease_id: leaseId } : {}),
+        ...(foregroundId !== undefined ? { foreground_id: foregroundId } : {}),
       }).catch(() => undefined);
     }
-    this.#setForeground(null);
+    if (this.#foregroundLeaseId === leaseId && this.#foregroundId === foregroundId) this.#setForeground(null);
   }
 
   async shutdown(): Promise<void> {

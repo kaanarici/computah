@@ -662,6 +662,7 @@ test('a dependent batch stops on uncertain delivery and reads the attempted wind
 test('an allowed app exposes its windows and can capture the explicitly selected one', async (t) => {
   const server = await createComputerMcpServer({
     allowedApps: ['Fixture'],
+    findInstalled: async () => undefined,
     driver: Layer.succeed(Driver, {
       kind: 'memory',
       permissions: () => Effect.succeed({ accessibility: 'granted', screen: 'granted' }),
@@ -708,7 +709,20 @@ test('an allowed app exposes its windows and can capture the explicitly selected
     name: 'repl',
     arguments: { code: 'return await computer.getApp("Excluded").listWindows();' },
   });
-  assert.match(JSON.stringify(denied), /unknown-app|No app matches/);
+  assert.match(JSON.stringify(denied), /Excluded is off limits/);
+  assert.doesNotMatch(JSON.stringify(denied), /No app matches|computah-error/);
+  const deniedCode = await run('tools/call', {
+    name: 'repl',
+    arguments: {
+      code: 'try { await computer.getApp("Excluded").listWindows(); } catch (e) { return `${e.code}:${e.refusal}`; }',
+    },
+  });
+  assert.match(JSON.stringify(deniedCode), /blocked:blocked_app/);
+  const typo = await run('tools/call', {
+    name: 'repl',
+    arguments: { code: 'return await computer.getApp("Exclded").listWindows();' },
+  });
+  assert.match(JSON.stringify(typo), /No app matches/);
   const shot = await run('tools/call', {
     name: 'repl',
     arguments: { code: 'return await computer.getApp("Fixture").screenshot({ windowId: 42 });' },

@@ -56,11 +56,8 @@ jobs:
           BIN="./target/${{ matrix.target }}/release/${{ matrix.bin }}"
           if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
             file "$BIN" | grep -q "x86_64"
-            if arch -x86_64 "$BIN" --self-test 2>/dev/null | grep -q '"protocol_version"'; then
-              echo "Rosetta x86_64 smoke test passed"
-            else
-              echo "Mach-O x86_64 binary verified (Rosetta unavailable on runner)"
-            fi
+            COMPUTAH_SHARED_DAEMON=0 arch -x86_64 "$BIN" --self-test | grep -q '"protocol_version"'
+            COMPUTAH_SHARED_DAEMON=0 arch -x86_64 "$BIN" displays | grep -q '"ok":true'
           else
             "$BIN" --self-test | grep -q '"protocol_version"'
           fi

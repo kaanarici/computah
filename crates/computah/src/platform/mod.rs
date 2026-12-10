@@ -26,6 +26,7 @@ pub struct StartupEnv {
     pub journal_dir: Option<PathBuf>,
     pub foreground_lock_path: Option<PathBuf>,
     pub foreground_lock_wait_ms: Option<u64>,
+    pub ocr_timeout_ms: Option<u64>,
     pub idle_exit_secs: Option<u64>,
     pub shared_daemon_disabled: bool,
     pub agent_cursor: bool,
@@ -53,6 +54,7 @@ impl StartupEnv {
         let journal_dir = non_empty("COMPUTAH_JOURNAL_DIR").map(PathBuf::from);
         let foreground_lock_path = non_empty("COMPUTAH_FOREGROUND_LOCK").map(PathBuf::from);
         let foreground_lock_wait_ms = non_empty("COMPUTAH_FOREGROUND_WAIT_MS").and_then(|s| s.parse::<u64>().ok());
+        let ocr_timeout_ms = non_empty("COMPUTAH_OCR_TIMEOUT_MS").and_then(|s| s.parse::<u64>().ok());
         let idle_exit_secs = non_empty("COMPUTAH_IDLE_EXIT_SECS").and_then(|s| s.parse::<u64>().ok());
         let shared_daemon_disabled = non_empty("COMPUTAH_SHARED_DAEMON").as_deref() == Some("0");
         let agent_cursor = non_empty("COMPUTAH_AGENT_CURSOR")
@@ -68,6 +70,7 @@ impl StartupEnv {
             journal_dir,
             foreground_lock_path,
             foreground_lock_wait_ms,
+            ocr_timeout_ms,
             idle_exit_secs,
             shared_daemon_disabled,
             agent_cursor,

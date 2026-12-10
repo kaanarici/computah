@@ -6,7 +6,7 @@
  *   - Agent C: Calculator (concurrent background arithmetic + screenshot)
  *
  * Verifies:
- *   1. Zero focus steals and zero cursor moves (witnessed every 15ms)
+ *   1. Zero focus steals and zero cursor moves (witnessed every 20 ms)
  *   2. Zero replayd/observe timeouts across 3 separate helper processes
  *   3. Zero cross-window typing crosstalk between Agent A and Agent B
  *   4. Per-step p50/p95 latencies across all 3 concurrent agents
