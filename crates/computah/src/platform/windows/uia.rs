@@ -13,7 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GA_ROOT, GetAncestor, GetDlgCtrlID, GetParent, PostMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK,
     SendMessageTimeoutW, WM_COMMAND, WM_SETTEXT,
 };
-use windows::core::{BSTR, Interface, w};
+use windows::core::{BSTR, Interface, PCWSTR, w};
 
 use crate::driver::{DriverError, RevocationFence};
 use crate::platform::planner::WINDOWS_UIA_CACHE_SPEC;
@@ -1324,6 +1324,10 @@ const CB_GETLBTEXTLEN: u32 = 0x0149;
 const CB_SETCURSEL: u32 = 0x014E;
 const CB_FINDSTRINGEXACT: u32 = 0x0158;
 const CBN_SELCHANGE: u16 = 1;
+const CBN_EDITCHANGE: u16 = 5;
+const CBN_EDITUPDATE: u16 = 6;
+const CBS_TYPE_MASK: u32 = 0x0003;
+const CBS_DROPDOWNLIST: u32 = 0x0003;
 const BM_SETCHECK: u32 = 0x00F1;
 const BN_CLICKED: u16 = 0;
 
@@ -1361,6 +1365,16 @@ fn verified_native_control_hwnd(root: &WindowRoot<'_>, el: &IUIAutomationElement
     }
 }
 
+/// Send `WM_COMMAND(MAKEWPARAM(ctrl_id, code), control)` to a verified control's same-PID parent.
+fn notify_parent(root: &WindowRoot<'_>, control: HWND, code: u16) {
+    if let Some(parent) = verified_parent_hwnd(root, control) {
+        // SAFETY: Read-only control ID query on a verified same-PID child HWND.
+        let ctrl_id = unsafe { GetDlgCtrlID(control) } as u16;
+        let wparam = WPARAM((usize::from(code) << 16) | usize::from(ctrl_id));
+        let _ = send_msg_timeout(parent, WM_COMMAND, wparam, LPARAM(control.0 as isize));
+    }
+}
+
 fn verified_parent_hwnd(root: &WindowRoot<'_>, child: HWND) -> Option<HWND> {
     // SAFETY: Read-only parent query on a verified same-PID child control HWND.
     let parent = unsafe { GetParent(child) }.ok()?;
@@ -1385,9 +1399,31 @@ fn current_editable_value(el: &IUIAutomationElement) -> Option<String> {
     }
 }
 
-/// In background mode, update native Win32/WinForms `Edit` controls via `WM_SETTEXT` so
-/// `UIAutomationCore`'s `EditProxy::SetValue` never calls `SetFocus()` or steals foreground.
-/// Falls back to UIA `ValuePattern::SetValue` if read-back does not confirm the new value.
+const COMBO_BACKGROUND_HINT: &str =
+    "use select(comboBox, option) to pick a listed option, or foreground() to type into it";
+
+/// The `Edit` child of an editable native combo box (`CBS_SIMPLE`/`CBS_DROPDOWN`), looking through
+/// `ComboBoxEx32` to its inner `ComboBox`. Refuses a drop-down list, which has no text to write.
+fn native_combo_edit_hwnd(root: &WindowRoot<'_>, combo: HWND, cls: &str) -> Result<HWND, ActionEffect> {
+    let child = |parent: HWND, class: PCWSTR| {
+        // SAFETY: Read-only direct child lookup on a verified same-PID HWND.
+        unsafe { FindWindowExW(Some(parent), None, class, None) }
+            .ok()
+            .filter(|h| !h.0.is_null() && owned_by_frame_or_core(*h, root.pid, root.core_pid))
+    };
+    let inner = if cls.eq_ignore_ascii_case("ComboBoxEx32") { child(combo, w!("ComboBox")).unwrap_or(combo) } else { combo };
+    if window_styles(inner).0 & CBS_TYPE_MASK == CBS_DROPDOWNLIST {
+        return Err(refuse(format!("combo box is a drop-down list with no editable text; {COMBO_BACKGROUND_HINT}")));
+    }
+    child(inner, w!("Edit")).ok_or_else(|| {
+        refuse(format!("editable combo box has no native Edit child to write in the background; {COMBO_BACKGROUND_HINT}"))
+    })
+}
+
+/// In background mode, update native Win32/WinForms `Edit` controls, and the `Edit` inside an
+/// editable native combo box, via `WM_SETTEXT` so `UIAutomationCore`'s `SetValue` proxies never
+/// call `SetFocus()` or steal foreground. A plain edit falls back to UIA `ValuePattern::SetValue`
+/// if read-back does not confirm the new value; a combo box never does, since its proxy focuses it.
 fn try_native_win32_edit_set_value(
     root: &WindowRoot<'_>,
     el: &IUIAutomationElement,
@@ -1399,16 +1435,18 @@ fn try_native_win32_edit_set_value(
     if mode != DeliveryMode::Background {
         return Ok(None);
     }
-    let Some(edit_hwnd) = verified_native_control_hwnd(root, el) else {
+    let Some(hwnd) = verified_native_control_hwnd(root, el) else {
         return Ok(None);
     };
-    let cls = class_name(edit_hwnd);
-    if !is_native_win32_edit_class(&cls) {
+    let cls = class_name(hwnd);
+    let combo = is_native_win32_combobox_class(&cls);
+    let edit_hwnd = if combo { native_combo_edit_hwnd(root, hwnd, &cls)? } else { hwnd };
+    if !combo && !is_native_win32_edit_class(&cls) {
         return Ok(None);
     }
     let (style, _) = window_styles(edit_hwnd);
     if !is_win32_edit_writable_non_password(style) {
-        return Ok(None);
+        return if combo { Err(refuse("combo box text is read-only")) } else { Ok(None) };
     }
     // SAFETY: Read-only writability check against UIA before sending WM_SETTEXT.
     let uia_readonly = unsafe {
@@ -1430,14 +1468,24 @@ fn try_native_win32_edit_set_value(
     fence.check()?;
     let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
     if send_msg_timeout(edit_hwnd, WM_SETTEXT, WPARAM(0), LPARAM(wide.as_ptr() as isize)).is_none() {
-        return Ok(None);
+        return if combo {
+            Err(refuse(format!("combo box did not accept WM_SETTEXT; {COMBO_BACKGROUND_HINT}")))
+        } else {
+            Ok(None)
+        };
+    }
+    if combo {
+        // A combo does not forward WM_SETTEXT on its Edit to its parent; send what typing would,
+        // so the app's text-changed handlers run.
+        notify_parent(root, hwnd, CBN_EDITUPDATE);
+        notify_parent(root, hwnd, CBN_EDITCHANGE);
     }
     if root.check(el, None, mode).is_err() {
         return Ok(Some(ActionEffect::unverifiable("live UIA security state changed after WM_SETTEXT")));
     }
     let observed = current_editable_value(el);
     let effect = evaluate_value_pattern_readback(element_id, value, observed.as_deref(), None);
-    if effect.is_confirmed() { Ok(Some(effect)) } else { Ok(None) }
+    if combo || effect.is_confirmed() { Ok(Some(effect)) } else { Ok(None) }
 }
 
 fn set_value_with_readback(
@@ -1931,18 +1979,9 @@ fn try_native_win32_combobox_select(
         return Ok((None, false));
     }
 
-    // Notify the combo's parent via WM_COMMAND(MAKEWPARAM(ctrl_id, CBN_SELCHANGE), cb_hwnd).
-    let notify_control = |target: HWND| {
-        if let Some(parent) = verified_parent_hwnd(root, target) {
-            // SAFETY: Read-only control ID query on a verified same-PID child HWND.
-            let ctrl_id = unsafe { GetDlgCtrlID(target) } as u16;
-            let wparam = WPARAM((usize::from(CBN_SELCHANGE) << 16) | usize::from(ctrl_id));
-            let _ = send_msg_timeout(parent, WM_COMMAND, wparam, LPARAM(target.0 as isize));
-        }
-    };
-    notify_control(inner_cb);
+    notify_parent(root, inner_cb, CBN_SELCHANGE);
     if inner_cb != cb_hwnd {
-        notify_control(cb_hwnd);
+        notify_parent(root, cb_hwnd, CBN_SELCHANGE);
     }
 
     let cur_sel = send_msg_timeout(inner_cb, CB_GETCURSEL, WPARAM(0), LPARAM(0)).map(|raw| raw as isize);
