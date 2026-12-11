@@ -1359,6 +1359,8 @@ impl SurfaceDriver for LinuxDriver {
             return Err(DriverError::new(format!("launch deadline already elapsed for {bundle_id}")));
         }
         let (program, args) = resolve_launch_command(bundle_id, self.home_dir.as_deref())?;
+        // Toolkits that check the desktop accessibility setting at startup must see it on.
+        self.dbus.ensure_a11y_enabled();
         let mut cmd = Command::new(&program);
         cmd.args(&args)
             .stdin(Stdio::null())
@@ -1592,6 +1594,19 @@ impl SurfaceDriver for LinuxDriver {
                 }
             }
             let (Some(conn), Some(root)) = (a11y.as_ref(), target.surface.atspi.as_ref()) else {
+                // Chromium/Electron decide at startup whether to join AT-SPI2, so one started while desktop
+                // accessibility was off has no tree to read until it restarts.
+                if chromium
+                    && let Some(conn) = a11y.as_ref()
+                    && !atspi::applications(conn).iter().any(|app| atspi::bus_pid(conn, &app.bus) == Some(pid))
+                {
+                    return Err(DriverError::new(format!(
+                        "\"{}\" (pid {pid}) started while desktop accessibility was off, so it has no accessibility tree. \
+                         computah has turned accessibility on; restart the app (quit it, then open it again or let computah \
+                         launch it) to read it. Screenshots and coordinate clicks still work.",
+                        target.title
+                    )));
+                }
                 // X11-only client: honest empty tree; screenshot + coordinates remain available.
                 return Ok(AxTree {
                     root_kind: RootKind::Window,

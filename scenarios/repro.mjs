@@ -166,27 +166,41 @@ function evalRepl(code) {
 
 // Result: "pass" (script returned pass: true), "fail" (pass: false, or the driver threw), or
 // "error" (the fixture or runner broke, which says nothing about the bug).
-// Puts the desktop into the user state a scenario needs, after the fixture is up.
+// Linux desktop accessibility setting (org.a11y.Status.IsEnabled, stored as toolkit-accessibility).
+// Chromium/Electron read it only at startup, so it must be set before the fixture launches.
+const setA11y = (on) =>
+  execFileSync('dbus-send', ['--session', '--print-reply', '--dest=org.a11y.Bus', '/org/a11y/bus', 'org.freedesktop.DBus.Properties.Set', 'string:org.a11y.Status', 'string:IsEnabled', `variant:boolean:${on}`], { stdio: 'ignore' });
+
+// Puts the desktop into the user state a scenario needs: `before` the fixture launches, `after` it is up.
 const userStates = {
   // The user sits on the macOS desktop: Finder frontmost with no Finder windows.
-  'finder-no-windows': () =>
-    execFileSync('osascript', ['-e', 'tell application "Finder" to close every window', '-e', 'tell application "Finder" to activate']),
+  'finder-no-windows': {
+    after: () =>
+      execFileSync('osascript', ['-e', 'tell application "Finder" to close every window', '-e', 'tell application "Finder" to activate']),
+  },
+  // A Linux machine where computah never ran: desktop accessibility is off when the user's app starts.
+  'a11y-off': { before: () => setA11y(false) },
 };
 
 // Result: "pass" (script returned pass: true), "fail" (pass: false, or the driver threw), or
 // "error" (the fixture, setup or runner broke, which says nothing about the bug).
 async function runOne(s, { plant = false } = {}) {
   const script = readFileSync(join(DIR, s.id, 'repl.js'), 'utf8');
+  const state = s.user ? userStates[s.user] : {};
+  // These change the real desktop (e.g. close every Finder window), so they only run on CI unless asked.
+  if (s.user && !process.env.CI && !process.env.REPRO_DESKTOP) return { result: 'error', observed: `user state ${s.user} changes the desktop; set REPRO_DESKTOP=1 to run it here`, witness: null, ms: 0 };
+  // Unless a scenario says otherwise, the user's apps started with desktop accessibility on, whatever ran before.
+  try {
+    if (OS === 'linux') (state.before ?? (() => setA11y(true)))();
+  } catch (e) {
+    return { result: 'error', observed: `setup: desktop accessibility setting: ${e.message}`, witness: null, ms: 0 };
+  }
   const fixture = launchFixture(s.fixture);
   const w = witness();
   const t0 = Date.now();
   try {
     await fixture.ready;
-    if (s.user) {
-      // These change the real desktop (e.g. close every Finder window), so they only run on CI unless asked.
-      if (!process.env.CI && !process.env.REPRO_DESKTOP) throw new Error(`user state ${s.user} changes the desktop; set REPRO_DESKTOP=1 to run it here`);
-      userStates[s.user]();
-    }
+    state.after?.();
     await new Promise((r) => setTimeout(r, 500));
     const front = await w.snapshot();
     let planted;
