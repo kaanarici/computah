@@ -3,12 +3,12 @@
 set -eu
 umask 022
 
-fail() { printf '%s\n' "Lumen AgentEnv install: $*" >&2; exit 1; }
+fail() { printf '%s\n' "Computah AgentEnv install: $*" >&2; exit 1; }
 valid_service() {
   [ -f "$1/service/src/host/computer-use-mcp-cli.ts" ] && [ -f "$1/service/package.json" ]
 }
 
-dest="${LUMEN_AGENTENV_PREFIX:-/opt/agentenv/lumen}"
+dest="${COMPUTAH_AGENTENV_PREFIX:-/opt/agentenv/computah}"
 tmp_payload=''
 cleanup() {
   if [ -n "$tmp_payload" ] && [ -d "$tmp_payload" ]; then
@@ -32,7 +32,7 @@ fi
 command -v node >/dev/null 2>&1 || fail "node is required on PATH."
 os_name=$(uname -s)
 
-src="${LUMEN_SOURCE_DIR:-${LUMEN_REPO_ROOT:-}}"
+src="${COMPUTAH_SOURCE_DIR:-${COMPUTAH_REPO_ROOT:-}}"
 if [ -z "$src" ] && [ -f "./payload.tar.gz" ]; then
   mkdir -p "$dest"
   tmp_payload=$(mktemp -d "$dest/.payload.XXXXXX")
@@ -49,22 +49,22 @@ if [ -z "$src" ]; then
     src=$PWD
   fi
 fi
-valid_service "$src" || fail "missing service MCP entrypoint or package.json in $src. Set LUMEN_SOURCE_DIR to a Lumen checkout."
+valid_service "$src" || fail "missing service MCP entrypoint or package.json in $src. Set COMPUTAH_SOURCE_DIR to a Computah checkout."
 if [ -n "$tmp_payload" ] && [ ! -d "$src/service/node_modules" ]; then
   fail "payload is missing service/node_modules."
 fi
 
-app_bundle="$dest/Lumen Computer Use.app"
-app_exec="$app_bundle/Contents/MacOS/lumen-computer"
-helper_dest="$dest/bin/lumen-computer"
+app_bundle="$dest/Computah.app"
+app_exec="$app_bundle/Contents/MacOS/computah"
+helper_dest="$dest/bin/computah"
 helper_src=''
-for candidate in "${LUMEN_HELPER_BIN:-${LUMEN_COMPUTER_BIN:-}}" \
-  "$src/bin/lumen-computer" \
-  "$src/target/release-quick/lumen-computer" "$src/target/release/lumen-computer" \
-  "$app_exec" "$helper_dest" "$src/target/debug/lumen-computer"; do
+for candidate in "${COMPUTAH_HELPER_BIN:-${COMPUTAH_BIN:-}}" \
+  "$src/bin/computah" \
+  "$src/target/release-quick/computah" "$src/target/release/computah" \
+  "$app_exec" "$helper_dest" "$src/target/debug/computah"; do
   if [ -n "$candidate" ] && [ -f "$candidate" ] && [ -x "$candidate" ]; then helper_src=$candidate; break; fi
 done
-[ -n "$helper_src" ] || fail "missing executable lumen-computer. Set LUMEN_HELPER_BIN or build the helper in $src."
+[ -n "$helper_src" ] || fail "missing executable computah. Set COMPUTAH_HELPER_BIN or build the helper in $src."
 
 mkdir -p "$dest/bin"
 if [ "$os_name" = "Darwin" ]; then
@@ -80,11 +80,11 @@ if [ "$os_name" = "Darwin" ]; then
 <plist version="1.0">
 <dict>
   <key>CFBundleIdentifier</key>
-  <string>dev.lumen.computer-use</string>
+  <string>dev.computah.computer-use</string>
   <key>CFBundleName</key>
-  <string>Lumen Computer Use</string>
+  <string>Computah</string>
   <key>CFBundleExecutable</key>
-  <string>lumen-computer</string>
+  <string>computah</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -94,7 +94,7 @@ if [ "$os_name" = "Darwin" ]; then
 </dict>
 </plist>
 EOF
-  ln -sfn "../Lumen Computer Use.app/Contents/MacOS/lumen-computer" "$helper_dest"
+  ln -sfn "../Computah.app/Contents/MacOS/computah" "$helper_dest"
 else
   if ! [ "$helper_src" -ef "$helper_dest" ]; then
     cp -f "$helper_src" "$helper_dest.tmp"
@@ -132,7 +132,7 @@ if [ "$os_name" = "Darwin" ]; then
   for staged in "$app_bundle" "$dest/bin" "$dest/node"; do
     [ ! -d "$staged" ] || xattr -dr com.apple.quarantine "$staged" 2>/dev/null || true
   done
-  codesign --force --sign - --identifier dev.lumen.computer-use "$app_bundle" >/dev/null 2>&1 ||
+  codesign --force --sign - --identifier dev.computah.computer-use "$app_bundle" >/dev/null 2>&1 ||
     fail "codesign failed on $app_bundle."
 fi
 if [ -n "$tmp_payload" ]; then

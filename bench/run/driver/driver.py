@@ -1,11 +1,12 @@
-"""Lumen Computer Use as a Scale AgentEnv computer driver on macOS, Linux (X11/AT-SPI2), and Windows 11.
+"""Computah as a Scale AgentEnv computer driver on macOS, Linux (X11/AT-SPI2), and Windows 11.
 
-Spawns Lumen's standalone computer-use MCP server (`service/src/host/computer-use-mcp-cli.ts`), which reuses
+Spawns Computah's standalone computer-use MCP server (`service/src/host/computer-use-mcp-cli.ts`), which reuses
 `service/src/domain/agent-mcp.ts` and `service/src/features/computer-use/feature.ts`, exposing ONLY:
-- `repl`: Lumen's sandboxed QuickJS VM whose sole API is the frozen `computer` global (no fs, network, shell, or browser).
+- `repl`: Computah's sandboxed QuickJS VM whose sole API is the frozen `computer` global (no fs, network, shell, or browser).
 
-Each agent session gets its own stdio MCP server with `--app` for every app named in `driver_settings.allowed_apps`
-(or unrestricted non-blocked apps when `allowed_apps` is None), closed on idle/LRU eviction.
+Each agent session gets its own stdio MCP server with `--app` for every app named in `driver_settings.allowed_apps`,
+else in `allowed_apps.json` beside this file (bench/run stages it per trial), else unrestricted non-blocked apps; closed
+on idle/LRU eviction.
 """
 from __future__ import annotations
 
@@ -25,6 +26,7 @@ from typing import Any, AsyncIterator, Callable, NamedTuple, TextIO
 
 HERE = Path(__file__).resolve().parent
 MANIFEST = HERE / "mcp.json"
+STAGED_SCOPE = HERE / "allowed_apps.json"
 
 
 class _OS(NamedTuple):
@@ -38,22 +40,22 @@ class _OS(NamedTuple):
 OSES = {
     "macos": _OS(
         "MacOSDriver",
-        Path("/opt/agentenv/lumen"),
-        "lumen-computer",
+        Path("/opt/agentenv/computah"),
+        "computah",
         (),
         "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
     ),
     "linux": _OS(
         "X11Driver",
-        Path("/opt/agentenv/lumen"),
-        "lumen-computer",
+        Path("/opt/agentenv/computah"),
+        "computah",
         ("DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "AT_SPI_BUS_ADDRESS", "XDG_SESSION_TYPE"),
         "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
     ),
     "windows": _OS(
         "WindowsDriver",
-        Path(r"C:\opt\agentenv\lumen"),
-        "lumen-computer.exe",
+        Path(r"C:\opt\agentenv\computah"),
+        "computah.exe",
         (
             "USERNAME",
             "USERDOMAIN",
@@ -97,12 +99,12 @@ KEPT = ("HOME", "USER", "LOGNAME", "TMPDIR", "LANG")
 
 
 def resolve_prefix() -> Path:
-    env_prefix = os.environ.get("LUMEN_AGENTENV_PREFIX")
+    env_prefix = os.environ.get("COMPUTAH_AGENTENV_PREFIX")
     return Path(env_prefix) if env_prefix else OS.prefix
 
 
 def resolve_node(prefix: Path | None = None) -> str:
-    env_node = os.environ.get("LUMEN_NODE_BIN")
+    env_node = os.environ.get("COMPUTAH_NODE_BIN")
     if env_node:
         return env_node
     base = prefix or resolve_prefix()
@@ -113,7 +115,7 @@ def resolve_node(prefix: Path | None = None) -> str:
 
 
 def resolve_cli(prefix: Path | None = None) -> Path:
-    env_cli = os.environ.get("LUMEN_MCP_CLI")
+    env_cli = os.environ.get("COMPUTAH_MCP_CLI")
     if env_cli:
         return Path(env_cli)
     base = prefix or resolve_prefix()
@@ -125,15 +127,19 @@ def resolve_cli(prefix: Path | None = None) -> Path:
 
 
 def resolve_helper(prefix: Path | None = None) -> Path:
-    env_bin = os.environ.get("LUMEN_COMPUTER_BIN")
+    env_bin = os.environ.get("COMPUTAH_BIN")
     if env_bin:
         return Path(env_bin)
     base = prefix or resolve_prefix()
     if OS_NAME == "macos":
-        bundled = base / "Lumen Computer Use.app" / "Contents" / "MacOS" / OS.helper
+        bundled = base / "Computah.app" / "Contents" / "MacOS" / OS.helper
         if bundled.is_file():
             return bundled
     return base / "bin" / OS.helper
+
+
+def staged_scope(path: Path = STAGED_SCOPE) -> list[str] | None:
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
 
 
 def build_cli_args(
@@ -149,7 +155,7 @@ def build_cli_args(
 
 
 def build_env(os_name: str = OS_NAME, source: dict[str, str] | None = None) -> dict[str, str]:
-    """Minimal clean environment for the Lumen MCP subprocess (no deploy secrets, silent notifications)."""
+    """Minimal clean environment for the Computah MCP subprocess (no deploy secrets, silent notifications)."""
     spec = OSES[os_name]
     env_in = os.environ if source is None else source
     out = {k: env_in[k] for k in (*KEPT, *spec.kept) if k in env_in}
@@ -159,8 +165,8 @@ def build_env(os_name: str = OS_NAME, source: dict[str, str] | None = None) -> d
     if os_name != "windows" and bundled_node_bin.is_dir():
         path = f"{bundled_node_bin}:{path}"
     out["PATH"] = path
-    out["LUMEN_NOTIFY_SILENT"] = "1"
-    out["LUMEN_SECRETS"] = "memory"
+    out["COMPUTAH_NOTIFY_SILENT"] = "1"
+    out["COMPUTAH_SECRETS"] = "memory"
     return out
 
 
@@ -189,7 +195,7 @@ def diff_manifest(
 
 
 def probe_helper_self_test(helper_path: Path) -> tuple[bool, str]:
-    """Runs `lumen-computer --self-test` and checks that it exits 0 with `ok: true`."""
+    """Runs `computah --self-test` and checks that it exits 0 with `ok: true`."""
     if not helper_path.is_file():
         return False, f"helper binary not found at {helper_path}"
     try:
@@ -273,7 +279,7 @@ class _Session:
                 task.cancel()
 
     async def _serve(self, calls: asyncio.Queue[tuple[str, dict[str, Any], asyncio.Future[Any]] | None]) -> None:
-        stopped: BaseException = ConnectionError("lumen mcp stopped")
+        stopped: BaseException = ConnectionError("computah mcp stopped")
         answer: asyncio.Future[Any] | None = None
         try:
             async with self._open() as (session, _):
@@ -314,7 +320,7 @@ def supported_targets() -> list[dict[str, Any]]:
     for target in targets:
         if target["os"]["type"] == os_name and arch in target["arch"]:
             return [{**target, "arch": [arch]}]
-    raise ValueError(f"Unsupported staged Lumen target: {os_name}/{arch}")
+    raise ValueError(f"Unsupported staged Computah target: {os_name}/{arch}")
 
 
 try:
@@ -329,10 +335,10 @@ try:
     OSDriver = getattr(computer, OS.driver)
 
     @computer_driver(
-        name="lumen",
+        name="computah",
         supports=supported_targets(),
     )
-    class LumenDriver(OSDriver):
+    class ComputahDriver(OSDriver):
         class Settings(ComputerSettings):
             #: Apps the agent may observe and act on, by name or bundle/exe identifier (None = all non-blocked apps).
             allowed_apps: list[str] | None = Field(default=None, min_length=1)
@@ -354,7 +360,7 @@ try:
             ]
 
         @server_instructions
-        def lumen_instructions(self) -> str:
+        def computah_instructions(self) -> str:
             return load_manifest()["instructions"]
 
         async def ready_checks(self) -> list[ReadyCheck]:
@@ -377,7 +383,7 @@ try:
                     content=[
                         TextContent(
                             type="text",
-                            text=f"Lumen MCP failed before answering, so {tool} may have run: {type(exc).__name__}: {exc}",
+                            text=f"Computah MCP failed before answering, so {tool} may have run: {type(exc).__name__}: {exc}",
                         )
                     ],
                 )
@@ -402,7 +408,7 @@ try:
         async def _server(self) -> AsyncIterator[tuple[ClientSession, InitializeResult]]:
             params = StdioServerParameters(
                 command=resolve_node(),
-                args=build_cli_args(resolve_cli(), resolve_helper(), self.settings.allowed_apps),
+                args=build_cli_args(resolve_cli(), resolve_helper(), self.settings.allowed_apps or staged_scope()),
                 env=build_env(),
             )
             with _record_mcp_stderr() as errlog:
@@ -416,7 +422,7 @@ try:
 
         async def _pinned_checks(self) -> list[ReadyCheck]:
             helper_ok, helper_msg = await asyncio.to_thread(probe_helper_self_test, resolve_helper())
-            checks = [ReadyCheck("Lumen helper", helper_ok, helper_msg)]
+            checks = [ReadyCheck("Computah helper", helper_ok, helper_msg)]
             if not helper_ok:
                 return checks
             try:
@@ -425,7 +431,7 @@ try:
                         listed = (await session.list_tools()).tools
                         probed = await session.call_tool("repl", {"code": "return await computer.listApps();"})
             except Exception as exc:
-                return [*checks, ReadyCheck("Lumen MCP", False, f"mcp-cli did not answer: {type(exc).__name__}: {exc}")]
+                return [*checks, ReadyCheck("Computah MCP", False, f"mcp-cli did not answer: {type(exc).__name__}: {exc}")]
             running = {t.name: t.model_dump(mode="json", exclude_none=True) for t in listed}
             changed = diff_manifest(initialized.instructions, running, load_manifest())
             answer = " ".join(c.text for c in probed.content if isinstance(c, TextContent)).strip()
@@ -433,17 +439,17 @@ try:
             return [
                 *checks,
                 ReadyCheck(
-                    "Lumen tools",
+                    "Computah tools",
                     not changed,
                     f"instructions and {len(running)} tools match {MANIFEST.name}"
                     if not changed
                     else f"manifest mismatch: {', '.join(changed)}",
                 ),
                 ReadyCheck(
-                    "Lumen answers",
+                    "Computah answers",
                     apps_ok,
                     f"listed apps ({len(answer.splitlines())} lines)" if apps_ok else f"apps probe failed: {answer[:160]}",
                 ),
             ]
 except ImportError:
-    LumenDriver = None  # Offline unit-test mode when agentenv_protocol is not installed.
+    ComputahDriver = None  # Offline unit-test mode when agentenv_protocol is not installed.

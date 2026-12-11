@@ -1,4 +1,4 @@
-// WinForms fixture for scenarios/. Usage: ComputahFixture.exe <modal|list>. Prints READY once shown.
+// WinForms fixture for scenarios/. Usage: ComputahFixture.exe <modal|list|combo>. Prints READY once shown.
 // Build: tests/fixtures/windows/build.ps1 (csc.exe from .NET Framework 4, present on every Windows).
 using System;
 using System.Diagnostics;
@@ -72,6 +72,43 @@ static class Fixture {
             p.Controls.Add(items);
             render();
             Ready(f);
+            Application.Run(f);
+            return 0;
+        }
+        if (mode == "combo") {
+            // An editable combo box in a window the user is not in, and the user's window in front.
+            // "Focus moves" counts every activation of the combo window and every focus on the combo
+            // after READY; a background write must leave it at 0.
+            var f = Window("Fixture Combo");
+            var p = Stack(f);
+            int moves = 0;
+            bool armed = false;
+            var movesLabel = new Label { Text = "Focus moves: 0", AutoSize = true };
+            var seen = new Label { Text = "Team text: Design", AutoSize = true };
+            Action moved = () => { if (armed) { moves++; movesLabel.Text = "Focus moves: " + moves; } };
+            var first = new TextBox { Name = "Notes", AccessibleName = "Notes", Width = 200 };
+            var combo = new ComboBox { DropDownStyle = ComboBoxStyle.DropDown, AccessibleName = "Team", Width = 200 };
+            combo.Items.AddRange(new object[] { "Design", "Research", "Sales" });
+            combo.Text = "Design";
+            combo.TextChanged += (s, e) => seen.Text = "Team text: " + combo.Text;
+            combo.GotFocus += (s, e) => moved();
+            f.Activated += (s, e) => moved();
+            p.Controls.Add(first);
+            p.Controls.Add(new Label { Text = "Team", AutoSize = true });
+            p.Controls.Add(combo);
+            p.Controls.Add(seen);
+            p.Controls.Add(movesLabel);
+            var user = Window("Fixture User");
+            user.Location = new Point(700, 200);
+            var u = Stack(user);
+            u.Controls.Add(new TextBox { AccessibleName = "User typing", Width = 200 });
+            f.Shown += (s, e) => {
+                user.Show();
+                user.Activate();
+                var t = new Timer { Interval = 300 };
+                t.Tick += (s2, e2) => { t.Stop(); armed = true; Console.WriteLine("READY"); Console.Out.Flush(); };
+                t.Start();
+            };
             Application.Run(f);
             return 0;
         }
