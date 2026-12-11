@@ -138,13 +138,13 @@ fn late_escape_stops_only_its_own_reservation_owner_and_spares_the_new_watchdog(
 #[test]
 fn watchdog_fires_at_the_reservation_expiry_not_a_full_duration_after_engage() -> Result<(), String> {
     let d = HarnessDriver::new();
-    d.enter_delay_ms.store(250, Ordering::SeqCst);
+    d.enter_delay_ms.store(400, Ordering::SeqCst);
     let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
     let (lease, _, _, _) = start_and_observe(&e)?;
-    // Reserved for 500 ms; the native lock takes 250 ms of that to engage (250 ms slack for slow CI).
-    let res = e.foreground(&fg(&lease, Some(500))).map_err(|err| err.message)?;
-    thread::sleep(Duration::from_millis(350));
-    // ~600 ms after acquisition: past the 500 ms expiry, well before 250 + 500 = 750 ms.
+    // Reserved for 600 ms; the native lock takes 400 ms of that to engage.
+    let res = e.foreground(&fg(&lease, Some(600))).map_err(|err| err.message)?;
+    thread::sleep(Duration::from_millis(400));
+    // ~800 ms after acquisition: 200 ms past the 600 ms expiry, 200 ms before 400 + 600 = 1000 ms.
     assert!(ended(&e.drain_events(), &res.foreground_id, "foreground_timeout"));
     assert_eq!(e.status().foreground_lease, None);
     assert_eq!(d.foreground_exits.load(Ordering::SeqCst), 1);
