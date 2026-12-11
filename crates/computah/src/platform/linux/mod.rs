@@ -1343,6 +1343,47 @@ impl SurfaceDriver for LinuxDriver {
         Ok(apps)
     }
 
+    fn read_element_text(
+        &self,
+        pid: u32,
+        window_id: u64,
+        snapshot_slot: &str,
+        element_id: u32,
+        from: usize,
+        max_chars: usize,
+    ) -> Result<Option<(String, Option<usize>, bool)>, DriverError> {
+        let r = self
+            .retained
+            .lock()
+            .ok()
+            .and_then(|slots| {
+                let snap = slots.get(snapshot_slot)?;
+                (snap.pid == pid && snap.window_id == window_id).then(|| snap.elements.get(&element_id).cloned())?
+            })
+            .ok_or_else(|| {
+                DriverError::refused(
+                    RefusalCode::StaleElement,
+                    format!("element [{element_id}] handle is no longer retained; read the window again"),
+                )
+            })?;
+        if r.is_password {
+            return Err(DriverError::refused(RefusalCode::PasswordField, "cannot read text from a password field"));
+        }
+        // Live text, so a read after typing sees what was typed, with its newlines.
+        let Some(text) = input::read_text_if_supported(&self.connect_a11y()?, &r.obj) else { return Ok(None) };
+        let (sliced, total, truncated) = crate::engine::slice_chars_window(&text, from, max_chars);
+        Ok(Some((sliced, Some(total), truncated)))
+    }
+
+    fn launched_app_aliases(&self, bundle_id: &str) -> Vec<String> {
+        resolve_launch_command(bundle_id, self.home_dir.as_deref())
+            .ok()
+            .and_then(|(program, _)| std::path::Path::new(&program).file_name()?.to_str().map(str::to_string))
+            .filter(|bin| !bin.eq_ignore_ascii_case(bundle_id) && !["env", "sh", "bash", "flatpak", "snap"].contains(&bin.as_str()))
+            .into_iter()
+            .collect()
+    }
+
     fn launch_app_background(
         &self,
         bundle_id: &str,

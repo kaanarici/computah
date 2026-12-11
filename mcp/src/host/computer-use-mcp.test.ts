@@ -11,12 +11,13 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { Effect, Layer } from 'effect';
 import { MAX_PREVIEW_STREAMS, PreviewHttpError, handle } from '../domain/agent-mcp.ts';
-import { Driver, DriverError, type AppInfo, type Shot, type Step, type Tree } from '../features/computer-use/driver.ts';
-import { HelperSupervisor, resolveInstalledHelperPathSync } from '../features/computer-use/supervisor.ts';
+import { Driver, DriverError, NoDriver, type AppInfo, type Shot, type Step, type Tree } from '../features/computer-use/driver.ts';
+import { HelperSupervisor, resolveHelperBinaryCandidates, resolveInstalledHelperPathSync } from '../features/computer-use/supervisor.ts';
 import { findInstalledLinuxApp, findInstalledWindowsApp } from '../features/computer-use/installed.ts';
 import { createComputah } from '../index.ts';
 import {
   applyInstallWithLaunch,
+  installOptionsWithLaunch,
   MISSING_DRIVER_HINT,
   parseCliArgs,
   resolveInstallLaunch,
@@ -32,6 +33,7 @@ import {
   applyUninstallConfig,
   renderInstallInstructions,
   resolvePortableNodePath,
+  type InstallOptions,
 } from './install-client.ts';
 
 const execFileAsync = promisify(execFile);
@@ -1538,7 +1540,7 @@ test('install client preserves repeatable --deny-app, --scrub-cards, and avoids 
       scrubCards: true,
       nodePath: fakeCellarNode,
     });
-    assert.match(claudeOut, /--deny-app "System Settings" --scrub-cards/);
+    assert.match(claudeOut, /--deny-app 'System Settings' --scrub-cards/);
     assert.ok(claudeOut.includes(fakeStableNode));
 
     applyInstallConfig('codex', {
@@ -2460,6 +2462,47 @@ test('install --apply from the npx cache writes `npx -y computah-driver@<ver>` a
     assert.deepEqual(local, { command: '/usr/bin/node', args: ['/repo/cli.js', '--app', 'Notes'], env: { COMPUTAH_BIN: '/opt/computah' } });
   } finally {
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('install output runs as printed in PowerShell, and Windows clients launch npx through cmd (stranger B5)', () => {
+  const launch = { npxPackage: 'computah-driver@0.1.0', helperBin: 'C:\\Users\\Me\\.computah\\runtime\\computah.exe' };
+  const npx = installOptionsWithLaunch<InstallOptions>({}, launch, 'win32');
+  assert.equal(npx.command, 'cmd');
+  assert.deepEqual(npx.commandPrefixArgs, ['/c', 'npx', '-y', 'computah-driver@0.1.0']);
+  assert.equal(installOptionsWithLaunch<InstallOptions>({}, launch, 'darwin').command, 'npx');
+  assert.equal(
+    renderInstallInstructions('claude', npx, 'win32'),
+    [
+      '# Register computah-driver with Claude Code:',
+      'claude mcp add --scope user computah-driver -e COMPUTAH_BIN=C:\\Users\\Me\\.computah\\runtime\\computah.exe -- cmd /c npx -y computah-driver@0.1.0',
+      '',
+      '# Then verify permissions and displays:',
+      "$env:COMPUTAH_BIN = 'C:\\Users\\Me\\.computah\\runtime\\computah.exe'; npx.cmd -y computah-driver@0.1.0 doctor",
+    ].join('\n'),
+  );
+  const local = renderInstallInstructions(
+    'claude',
+    { nodePath: 'C:\\Program Files\\nodejs\\node.exe', entryPath: "C:\\it's here\\cli.js" },
+    'win32',
+  );
+  assert.match(local, /-- 'C:\\Program Files\\nodejs\\node\.exe' 'C:\\it''s here\\cli\.js'$/m);
+  assert.match(local, /^& 'C:\\Program Files\\nodejs\\node\.exe' 'C:\\it''s here\\cli\.js' doctor$/m);
+  const posix = renderInstallInstructions('claude', { nodePath: '/usr/bin/node', entryPath: '/a b/cli.js', env: { COMPUTAH_BIN: '/x/computah' } }, 'linux');
+  assert.match(posix, /^COMPUTAH_BIN=\/x\/computah \/usr\/bin\/node '\/a b\/cli\.js' doctor$/m);
+});
+
+test('the driver is found on PATH, and a missing driver says how to install it (stranger B1)', async () => {
+  const candidates = resolveHelperBinaryCandidates({ platform: 'linux', homeDir: '/h', pathEnv: '/opt/tools:/usr/local/bin', repoRoot: '/r' });
+  assert.ok(candidates.includes('/opt/tools/computah'));
+  assert.ok(candidates.indexOf('/opt/tools/computah') < candidates.indexOf('/h/.computah/runtime/computah'));
+  const cu = await createComputah({ driver: NoDriver });
+  try {
+    const res = await cu.eval('return await computer.listDisplays();');
+    assert.equal(res.ok, false);
+    assert.match(res.text, /No native computah driver found.*~\/\.computah\/runtime.*COMPUTAH_BIN/);
+  } finally {
+    await cu.close();
   }
 });
 

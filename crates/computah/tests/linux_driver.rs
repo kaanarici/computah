@@ -1272,7 +1272,11 @@ Gtk.main()
             any_owned_locker_failed: false,
             logind_locked_hint: Some(false),
             timed_out: false,
+            no_locker_service: false,
+            locker_process_running: false,
         };
+        // A desktop with no screensaver service at all (plain Xorg + window manager).
+        let no_locker = || ScreenLockInputs { any_locker_unlocked: false, no_locker_service: true, ..base() };
         let locked = [
             // Unverified `LockedHint=false` with no authoritative screensaver (e.g. swaylock) fails closed.
             ScreenLockInputs { any_locker_unlocked: false, ..base() },
@@ -1282,12 +1286,21 @@ Gtk.main()
             // An earlier unlock must not survive a later owned-locker failure or timeout.
             ScreenLockInputs { session_probed_completely: false, any_owned_locker_failed: true, ..base() },
             ScreenLockInputs { logind_locked_hint: None, timed_out: true, ..base() },
+            // No D-Bus screensaver, but a locker that cannot be asked (i3lock, xscreensaver) is running.
+            ScreenLockInputs { locker_process_running: true, ..no_locker() },
+            // No D-Bus screensaver, but logind says locked, or the probe did not finish.
+            ScreenLockInputs { logind_locked_hint: Some(true), ..no_locker() },
+            ScreenLockInputs { session_probed_completely: false, ..no_locker() },
+            ScreenLockInputs { timed_out: true, ..no_locker() },
         ];
         for (i, inputs) in locked.into_iter().enumerate() {
             assert!(evaluate_screen_locked(inputs), "case {i} must count as locked");
         }
         assert!(!evaluate_screen_locked(base()));
         assert!(!evaluate_screen_locked(ScreenLockInputs { logind_locked_hint: None, ..base() }));
+        // Nothing on the desktop could have locked it.
+        assert!(!evaluate_screen_locked(no_locker()));
+        assert!(!evaluate_screen_locked(ScreenLockInputs { logind_locked_hint: None, ..no_locker() }));
         // The verified headless Xvfb exemption holds only when `verified_xvfb` and no locker vetoed.
         assert!(!evaluate_screen_locked(ScreenLockInputs {
             verified_xvfb: true,

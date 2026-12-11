@@ -333,32 +333,37 @@ function resolveLaunchSpec(options: InstallOptions = {}): {
   return { command, args, ...(env ? { env } : {}) };
 }
 
-export function renderInstallInstructions(client: InstallClient, options: InstallOptions = {}): string {
+/** Quote one argument for the shell a user on `platform` pastes into: PowerShell on Windows, POSIX sh elsewhere. */
+function shellQuote(arg: string, platform: NodeJS.Platform): string {
+  if (/^[\w%+=:./\\-][\w@%+=:./\\-]*$/.test(arg)) return arg;
+  return platform === 'win32' ? `'${arg.replace(/'/g, "''")}'` : `'${arg.replace(/'/g, `'\\''`)}'`;
+}
+
+export function renderInstallInstructions(
+  client: InstallClient,
+  options: InstallOptions = {},
+  platform: NodeJS.Platform = process.platform,
+): string {
   const { command: cmd, args, env } = resolveLaunchSpec(options);
 
   if (client === 'claude') {
-    const quoteArg = (a: string) => (/\s/.test(a) ? JSON.stringify(a) : a);
-    const envFlags = env
-      ? Object.entries(env)
-          .map(([k, v]) => `-e ${quoteArg(`${k}=${v}`)}`)
-          .join(' ')
-      : '';
-    const envPrefix = envFlags ? `${envFlags} ` : '';
-    const quoted = args.map(quoteArg).join(' ');
-    const doctorBase = options.commandPrefixArgs
-      ? `${quoteArg(cmd)} ${options.commandPrefixArgs.map(quoteArg).join(' ')}`
-      : `${quoteArg(cmd)} ${quoteArg(options.entryPath ?? defaultCliEntrypoint())}`;
-    const doctorEnv = env
-      ? `${Object.entries(env)
-          .map(([k, v]) => `${k}=${quoteArg(v)}`)
-          .join(' ')} `
-      : '';
+    const q = (a: string) => shellQuote(a, platform);
+    const envFlags = Object.entries(env ?? {}).map(([k, v]) => `-e ${q(`${k}=${v}`)} `).join('');
+    const base = [cmd, ...(options.commandPrefixArgs ?? [options.entryPath ?? defaultCliEntrypoint()])];
+    // PowerShell: `npx` resolves to npx.ps1, which the default execution policy blocks; `cmd /c npx` is
+    // what clients spawn, so the doctor line runs `npx.cmd` directly. A quoted path needs the call operator.
+    const doctorArgs = platform === 'win32' && base[0] === 'cmd' ? ['npx.cmd', ...base.slice(3)] : base;
+    const doctor = `${platform === 'win32' && q(doctorArgs[0]!).startsWith("'") ? '& ' : ''}${doctorArgs.map(q).join(' ')} doctor`;
+    const doctorEnv = Object.entries(env ?? {})
+      .map(([k, v]) => (platform === 'win32' ? `$env:${k} = '${v.replace(/'/g, "''")}'; ` : `${k}=${q(v)} `))
+      .join('');
     return [
       `# Register ${MCP_SERVER_KEY} with Claude Code:`,
-      `claude mcp add ${envPrefix}${MCP_SERVER_KEY} -- ${quoteArg(cmd)} ${quoted}`,
+      // The name goes before `-e`: Claude Code reads every argument after `-e` as another variable.
+      `claude mcp add --scope user ${MCP_SERVER_KEY} ${envFlags}-- ${[cmd, ...args].map(q).join(' ')}`,
       '',
       '# Then verify permissions and displays:',
-      `${doctorEnv}${doctorBase} doctor`,
+      `${doctorEnv}${doctor}`,
     ].join('\n');
   }
 
@@ -502,7 +507,7 @@ export function applyUninstallConfig(
   const home = options.homeDir ?? homedir();
 
   if (client === 'claude') {
-    return `Run: claude mcp remove ${MCP_SERVER_KEY}`;
+    return `Run: claude mcp remove --scope user ${MCP_SERVER_KEY}`;
   }
   if (client === 'cursor') {
     return removeJsonServer(join(home, '.cursor', 'mcp.json'), 'mcpServers');

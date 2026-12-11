@@ -900,13 +900,17 @@ pub(crate) fn option_label_matches(candidate: &str, wanted: &str) -> bool {
     !want.is_empty() && normalize_uia_name(candidate) == want
 }
 
+/// Win32 edits end lines with `\r\n` and RichEdit (Notepad's editor) with a bare `\r`; all read as `\n`.
+/// RichEdit also reports the paragraph mark that ends its text (an empty one reads as `"\r"`).
 fn values_match_with_newlines(actual: &str, expected: &str) -> bool {
-    actual == expected || actual.replace("\r\n", "\n") == expected.replace("\r\n", "\n")
+    let lf = |s: &str| s.replace("\r\n", "\n").replace('\r', "\n");
+    let (actual, expected) = (lf(actual), lf(expected));
+    actual == expected || (!expected.ends_with('\n') && actual.strip_suffix('\n') == Some(expected.as_str()))
 }
 
 /// Evaluate immediate UIA `ValuePattern` read-back after `SetValue`.
 ///
-/// - Confirmed when read-back matches `expected` (allowing Win32 `\r\n` <-> `\n` normalization),
+/// - Confirmed when read-back matches `expected` (allowing Win32 `\r\n` / RichEdit `\r` <-> `\n`),
 ///   even if the UIA provider returned an error HRESULT despite applying the edit.
 /// - `SuspectedNoop` when read-back returned a value that does not match `expected` (including
 ///   when the field stayed unchanged at `before`).
@@ -926,11 +930,16 @@ pub(crate) fn evaluate_value_pattern_readback(
                 expected_value: Some(expected.to_string()),
             })
         }
-        Some(_) => {
+        Some(actual) => {
             if let Some(err) = write_error {
                 err
             } else {
-                ActionEffect::suspected_noop("UIA value did not match expected text")
+                let clip = |s: &str| s.chars().take(60).collect::<String>();
+                ActionEffect::suspected_noop(format!(
+                    "UIA value did not match expected text (read {:?}, expected {:?})",
+                    clip(actual),
+                    clip(expected)
+                ))
             }
         }
         None => write_error.unwrap_or_else(|| ActionEffect::unverifiable("UIA value read-back unavailable")),
@@ -1333,6 +1342,14 @@ pub(crate) fn is_native_win32_edit_class(class_name: &str) -> bool {
     c == "edit" || c.starts_with("windowsforms10.edit.")
 }
 
+/// RichEdit controls (`RICHEDIT50W`, WinForms `RichTextBox`, Notepad's `RichEditD2DPT`) take `WM_SETTEXT`
+/// like an Edit does, while their UIA `SetValue` activates the window.
+#[allow(dead_code, reason = "consumed by windows/uia.rs on target_os = windows and tested cross-platform")]
+pub(crate) fn is_native_richedit_class(class_name: &str) -> bool {
+    let c = class_name.trim().to_ascii_lowercase();
+    c.starts_with("richedit") || c.starts_with("windowsforms10.richedit")
+}
+
 /// True when a native Win32 Edit control's `GWL_STYLE` is neither `ES_READONLY` nor `ES_PASSWORD`.
 #[allow(dead_code, reason = "consumed by windows/uia.rs on target_os = windows and tested cross-platform")]
 pub(crate) fn is_win32_edit_writable_non_password(style: u32) -> bool {
@@ -1467,7 +1484,8 @@ mod tests {
     use super::{
         DWM_BORDER_TOLERANCE_PX, LiveCheckFailure, WIN_ES_PASSWORD, WIN_ES_READONLY, can_background_post_click,
         element_needs_scroll_into_view, is_native_win32_checkbox, is_native_win32_combobox_class,
-        is_native_win32_edit_class, is_native_win32_pushbutton, is_native_win32_radiobutton, is_uwp_or_winui3_target,
+        is_native_richedit_class, is_native_win32_edit_class, is_native_win32_pushbutton, is_native_win32_radiobutton,
+        is_uwp_or_winui3_target,
         is_win32_edit_writable_non_password, is_xaml_island_class, lookup_retained_element_meta,
         mark_nodes_disabled_when_window_disabled, modal_block_reason, point_to_screen_pixel_with_dwm_tolerance, should_restore_background_focus, should_retry_rebind_after_check,
         visible_point_in_window_with_tolerance,
@@ -1544,6 +1562,10 @@ mod tests {
         assert!(is_native_win32_edit_class("Edit"));
         assert!(is_native_win32_edit_class("WindowsForms10.EDIT.app.0.378734a"));
         assert!(!is_native_win32_edit_class("RICHEDIT50W"));
+        assert!(is_native_richedit_class("RICHEDIT50W"));
+        assert!(is_native_richedit_class("RichEditD2DPT"));
+        assert!(is_native_richedit_class("WindowsForms10.RICHEDIT50W.app.0.34f5582_r6_ad1"));
+        assert!(!is_native_richedit_class("Edit"));
         assert!(is_win32_edit_writable_non_password(0x5001_0000));
         assert!(!is_win32_edit_writable_non_password(0x5001_0000 | WIN_ES_READONLY));
         assert!(!is_win32_edit_writable_non_password(0x5001_0000 | WIN_ES_PASSWORD));
