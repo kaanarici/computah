@@ -435,7 +435,7 @@ impl DbusPool {
     /// so turning it back off would leave every app started later with no accessibility tree at all.
     /// A flipped `ScreenReaderEnabled` is recorded so `restore_a11y_status()` reverts it on exit.
     /// Retries cleanly after a short backoff if cold D-Bus activation timed out on the first call.
-    fn ensure_a11y_enabled(&self) {
+    pub(super) fn ensure_a11y_enabled(&self) {
         if self.a11y_status_confirmed.load(Ordering::Acquire) {
             return;
         }
