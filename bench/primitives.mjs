@@ -9,6 +9,7 @@ import os from 'node:os';
 import { dirname } from 'node:path';
 import {
   gitInfo,
+  load1,
   machineInfo,
   round2,
   seal,
@@ -43,6 +44,13 @@ const TARGETS = {
     effect: `(n) => /^Clicks: /.test(n.label ?? "") ? n.label : undefined`,
     button: `() => ["Increment Counter"]`,
   },
+  win32: {
+    label: 'WinForms fixture (tests/fixtures/windows, list mode)',
+    find: (apps) => apps.find((a) => a.pid === Number(process.env.APP_PID)),
+    open: false,
+    effect: `(n) => /^Last: /.test(n.label ?? "") ? n.label : undefined`,
+    button: `(t) => t === "Last: Item A" ? ["Item B"] : ["Item A"]`,
+  },
 };
 const target = TARGETS[process.platform];
 if (!target) {
@@ -61,7 +69,8 @@ const checkedNative = async (method, params = {}) => {
 let mcp;
 try {
   const selfTest = await witness.selfTest();
-  const load = { before: os.loadavg().map(round2) };
+  const loadNow = async () => (process.platform === 'win32' ? [await load1()] : os.loadavg().map(round2));
+  const load = { before: await loadNow() };
 
   let app = target.find((await checkedNative('apps')).msg.result ?? []);
   const mcpApp = target.mcpApp ?? app?.name ?? app?.app_id;
@@ -92,6 +101,9 @@ try {
         // Bring the (already open) target itself to the front: exactly the event a steal looks like.
         execFileSync('osascript', ['-e', `tell application "${mcpApp}" to activate`]);
         await sleep(800);
+      } else if (process.platform === 'win32') {
+        const form = '$f = New-Object Windows.Forms.Form; $f.Text = "perf live probe"; $f.Add_Shown({ $f.Activate() }); $t = New-Object Windows.Forms.Timer; $t.Interval = 1200; $t.Add_Tick({ $f.Close() }); $t.Start(); [void]$f.ShowDialog()';
+        execFileSync('powershell', ['-NoProfile', '-Command', `Add-Type -AssemblyName System.Windows.Forms; ${form}`], { stdio: 'ignore' });
       } else {
         const gtk = 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk, GLib; w = Gtk.Window(title="perf live probe"); w.show_all(); w.present(); GLib.timeout_add(1200, Gtk.main_quit); Gtk.main()';
         execFileSync('python3', ['-c', gtk], { stdio: 'ignore' });
@@ -162,7 +174,7 @@ try {
 
   const front = await witness.snapshot();
   if (target.open) await repl(`await computer.stop(${APP});`);
-  load.after = os.loadavg().map(round2);
+  load.after = await loadNow();
 
   const focusSteals = Object.values(metrics).reduce((s, m) => s + m.focusSteals, 0);
   const cursorMoves = Object.values(metrics).reduce((s, m) => s + m.cursorMoves, 0);

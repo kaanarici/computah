@@ -39,12 +39,26 @@ export function machineInfo() {
   };
 }
 
-/** Waits until the 1-minute load average drops under `max` (default: a quarter of the cores). */
+/** The 1-minute load average. Windows has none (os.loadavg() is all zeros there), so on Windows it is the
+ *  number of busy cores over a 5 s sample. */
+export async function load1() {
+  if (process.platform !== 'win32') return Number(os.loadavg()[0].toFixed(2));
+  const times = () => os.cpus().reduce(([idle, all], c) => [idle + c.times.idle, all + Object.values(c.times).reduce((a, b) => a + b, 0)], [0, 0]);
+  const [i0, a0] = times();
+  await new Promise((r) => setTimeout(r, 5000));
+  const [i1, a1] = times();
+  return Number(((1 - (i1 - i0) / Math.max(1, a1 - a0)) * os.cpus().length).toFixed(2));
+}
+
+/** Waits until load1() drops under `max` (default: a quarter of the cores). */
 export async function waitForIdle({ max = Math.max(1.5, os.cpus().length / 4), timeoutMs = 600_000 } = {}) {
   const t0 = Date.now();
-  while (os.loadavg()[0] > max && Date.now() - t0 < timeoutMs) await new Promise((r) => setTimeout(r, 5000));
-  const load1 = Number(os.loadavg()[0].toFixed(2));
-  return { idle: load1 <= max, load1, max, waitedMs: Date.now() - t0 };
+  let load = await load1();
+  while (load > max && Date.now() - t0 < timeoutMs) {
+    await new Promise((r) => setTimeout(r, 5000));
+    load = await load1();
+  }
+  return { idle: load <= max, load1: load, max, waitedMs: Date.now() - t0 };
 }
 
 function canonical(v) {

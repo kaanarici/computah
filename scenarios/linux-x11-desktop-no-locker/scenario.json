@@ -1,0 +1,10 @@
+{
+  "id": "linux-x11-desktop-no-locker",
+  "class": "Linux X11 desktop (not Xvfb) with no screen locker running",
+  "os": "linux",
+  "fixture": "insert",
+  "status": "known-failing",
+  "expected": "reading and typing into a GTK3 entry work in the background; the session is not reported as locked",
+  "strictWitness": true,
+  "user": "x11-no-locker"
+}

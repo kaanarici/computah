@@ -4,7 +4,7 @@ Measures real-OS latency, reliability, and background-isolation invariants acros
 
 ## Published numbers come only from receipts
 
-- **`bench/primitives.mjs`**: one side-run. Native and MCP primitives (`displays`, `apps`, `windows`, `observe`, `screenshot`, `listDisplays`, `readNodes`, MCP `screenshot`) plus `mcp.click_verified`: a background click timed until a fresh accessibility read shows its effect (Calculator digit/clear on macOS, the GTK fixture counter on Linux). Every sample runs under a 50 Hz witness: frontmost app + pointer on macOS (AppKit/CoreGraphics), `_NET_ACTIVE_WINDOW` pid + pointer on Linux X11. The witness self-tests first, and the run fails if the target app is frontmost (a steal would be invisible) or anything moved. Output is a sealed receipt: machine, commit, raw samples, p50/p95, load before/after, witness verdict.
+- **`bench/primitives.mjs`**: one side-run. Native and MCP primitives (`displays`, `apps`, `windows`, `observe`, `screenshot`, `listDisplays`, `readNodes`, MCP `screenshot`) plus `mcp.click_verified`: a background click timed until a fresh accessibility read shows its effect (Calculator digit/clear on macOS, the GTK fixture counter on Linux). Every sample runs under a 50 Hz witness: frontmost app + pointer on macOS (AppKit/CoreGraphics), `_NET_ACTIVE_WINDOW` pid + pointer on Linux X11, `GetForegroundWindow` plus corroborated foreground hooks + pointer on Windows (a "Last:" label on the WinForms list fixture is the click effect). The witness self-tests first, and the run fails if the target app is frontmost (a steal would be invisible) or anything moved. Output is a sealed receipt: machine, commit, raw samples, p50/p95, load before/after, witness verdict.
 - **`bench/workflows.mjs`**: end-to-end macOS workflows (Calculator arithmetic, TextEdit surgical replace, safety-floor refusals), each verified by a fresh read.
 - **`bench/paired.mjs`**: base vs candidate on one machine with one harness. Runs interleaved AB/BA rounds (default 6 rounds × n=10 per side), waits for an idle machine (1-minute load under a quarter of the cores) before every side-run, adds `workflows.mjs --repeat 3` per side-run on macOS, pools raw samples, and writes one sealed receipt.
 - **`bench/claims.mjs`**: the gate. Verifies every receipt in `bench/receipts/` (hash, perf machine not `local`, commit exists, clean tree, idle, witness pass, workflows pass, p50/p95 recompute from raw samples, n ≥ 25 per primitive), regenerates the README table from them, and fails on any other time number in tracked Markdown. Lines stating a setting rather than a measurement opt out with `<!-- not-a-measurement -->`.
@@ -18,6 +18,7 @@ A metric regresses when **all three** hold: pooled candidate p50 > 1.20 × base 
 ```bash
 scripts/perf.sh revyl                  # macOS on a Revyl M5 Pro: HEAD vs main, exit 1 on regression
 scripts/perf.sh boat                   # Linux on a Boat VM (Xvfb + openbox + AT-SPI2 + GTK fixture)
+scripts/perf.sh boat-win               # Windows 11 (dockur QEMU/KVM) on a Boat VM from the win11-base snapshot, WinForms fixture
 scripts/perf.sh revyl --base main --cand main --publish   # refresh bench/receipts/macos.json + README
 node bench/claims.mjs                  # check; --write regenerates the README table
 node bench/lib.mjs --self-test         # witness self-test
