@@ -2167,6 +2167,7 @@ Gtk.main()
         let profile_dir = std::env::temp_dir().join(format!("computah-chrome-proof-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&profile_dir));
         std::fs::create_dir_all(&profile_dir).map_err(|e| format!("mkdir profile: {e}"))?;
+        let chrome_log = std::env::temp_dir().join(format!("computah-chrome-proof-{}.log", std::process::id()));
         let html = "data:text/html,<!doctype html><html><head><title>Plain Browser Fixture</title></head><body><h1>Fixture Heading</h1><button id='b'>Run Demo</button><input aria-label='Demo Input' value='hello'/><a href='https://example.com'>More Info</a></body></html>";
 
         // Intentionally launched WITHOUT `--force-renderer-accessibility` and WITHOUT ACCESSIBILITY_ENABLED!
@@ -2185,9 +2186,10 @@ Gtk.main()
             .env_remove("ACCESSIBILITY_ENABLED")
             .env_remove("FORCE_RENDERER_ACCESSIBILITY")
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(&chrome_log).map_err(|e| format!("chrome log: {e}"))?)
             .spawn()
             .map_err(|e| format!("spawn {chrome_bin}: {e}"))?;
+        let launched = Instant::now();
 
         struct ChromeGuard(std::process::Child, std::path::PathBuf);
         impl Drop for ChromeGuard {
@@ -2198,21 +2200,32 @@ Gtk.main()
             }
         }
         let pid = child.id();
-        let _guard = ChromeGuard(child, profile_dir);
+        let mut guard = ChromeGuard(child, profile_dir);
 
+        // A cold Chromium start on a loaded CI runner can take far longer than a warm one, so wait as long
+        // as the browser process is alive (up to a ceiling), and fail at once with its log if it exits.
         let driver: Arc<dyn SurfaceDriver> = create_native_driver(&StartupEnv::capture());
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let log = || std::fs::read_to_string(&chrome_log).unwrap_or_default().lines().rev().take(20).collect::<Vec<_>>().join("\n");
         let win = loop {
             let wins = driver.list_windows(Some(pid)).map_err(|e| e.message)?;
             if let Some(w) = wins.into_iter().find(|w| w.on_screen && w.bounds.width >= 200.0) {
                 break w;
             }
-            if Instant::now() >= deadline {
-                return Err("Chromium window never appeared".to_string());
+            if let Ok(Some(status)) = guard.0.try_wait() {
+                return Err(format!("Chromium exited ({status}) after {:?} before showing a window; last log lines:\n{}", launched.elapsed(), log()));
+            }
+            if launched.elapsed() >= Duration::from_secs(90) {
+                return Err(format!("Chromium window never appeared in {:?}; last log lines:\n{}", launched.elapsed(), log()));
             }
             thread::sleep(Duration::from_millis(200));
         };
-        println!("Chromium window ready: pid={pid} xid={:#x} title={:?}", win.window_id, win.title);
+        drop(std::fs::remove_file(&chrome_log));
+        println!(
+            "Chromium window ready after {} ms: pid={pid} xid={:#x} title={:?}",
+            launched.elapsed().as_millis(),
+            win.window_id,
+            win.title
+        );
 
         let engine = ComputerEngine::new(Arc::clone(&driver));
         let start = engine

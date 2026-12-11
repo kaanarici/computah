@@ -33,7 +33,8 @@ the id, or in the same PR as a `tests/fixtures/` change. So a fix PR names the i
 and CI must turn that scenario green with everything else still holding.
 
 Every run samples the frontmost app and pointer at 50 Hz (macOS, Windows, X11); a run that takes no
-samples is an error, never a pass. `repro run --plant-steal` (Windows, CI) opens a foreign window
+samples is an error, never a pass. On Windows a foreground event hook also records every foreground
+change, so a flash shorter than a sample still fails a strict-witness run. `repro run --plant-steal` (Windows, CI) opens a foreign window
 mid-run in each strict-witness `pass` scenario and requires the witness to fail it.
 
 Flags: `--strict-witness` fails a passing run that stole focus or moved the pointer;

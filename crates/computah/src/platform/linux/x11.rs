@@ -1756,6 +1756,28 @@ impl XConn {
         self.top_level(w).and_then(|top| self.window_pixmap(top)).is_some()
     }
 
+    /// Tell a covered Chromium/Electron window it is visible again: their X11 occlusion tracking hides a
+    /// fully obscured window's renderer, which then builds no accessibility tree. A synthetic
+    /// `VisibilityNotify(Unobscured)` changes no stacking, focus or pointer.
+    pub(crate) fn send_unobscured(&self, w: u64) {
+        let vis = XVisibilityEvent {
+            kind: VISIBILITY_NOTIFY,
+            serial: 0,
+            send_event: 1,
+            display: self.d(),
+            window: w,
+            state: VISIBILITY_UNOBSCURED,
+        };
+        let mut ev = XEvent { words: [0; 24] };
+        // SAFETY: `XEvent` is 8-aligned and 192 bytes, larger than `XVisibilityEvent`.
+        unsafe { ptr::write(ev.words.as_mut_ptr().cast::<XVisibilityEvent>(), vis) };
+        let _ = self.trapped(|| {
+            // SAFETY: `ev` is a fully initialized XVisibilityEvent; the Display is live.
+            unsafe { (self.x().send_event)(self.d(), w, 0, VISIBILITY_CHANGE_MASK, &mut ev) };
+        });
+        self.flush();
+    }
+
     fn send_synthetic_expose(&self, w: u64, width: c_int, height: c_int) {
         // Send a synthetic Expose covering the full window (and viewable direct child subwindows for
         // multi-subwindow toolkits) without server-side XClearArea writes.
