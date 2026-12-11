@@ -167,6 +167,13 @@ jobs:
             node scenarios/repro.mjs run
           '
 
+  naming:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: No old product name anywhere
+        run: "! git grep -Ii 'lu''men'"
+
   scenario-guard:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
