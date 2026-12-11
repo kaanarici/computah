@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
 use windows::Win32::System::Threading::{
     CreateProcessW, GetCurrentThreadId, GetProcessTimes, OpenProcess, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
@@ -354,6 +354,7 @@ impl WindowsDriver {
 
 impl Drop for WindowsDriver {
     fn drop(&mut self) {
+        surface::hide_occluded_chromium_windows();
         if let Ok(mut guard) = self.foreground.lock()
             && let Some(mut reservation) = guard.active.take()
         {
@@ -424,6 +425,45 @@ fn query_process_identity(pid: u32) -> Option<(String, u64)> {
     }
 }
 
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryInformationProcess(process: HANDLE, class: u32, info: *mut std::ffi::c_void, len: u32, ret: *mut u32) -> i32;
+}
+
+/// A process's command line via `ProcessCommandLineInformation` (needs only limited query access).
+fn query_process_command_line(pid: u32) -> Option<String> {
+    const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *const u16,
+    }
+    let mut buf = vec![0u64; 8 * 1024];
+    let mut ret = 0u32;
+    // SAFETY: The handle is owned and closed here; `buf` is a writable, 8-aligned 64 KiB buffer that
+    // receives a UNICODE_STRING whose `buffer` points inside it, read only within `length`.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let status = NtQueryInformationProcess(
+            handle,
+            PROCESS_COMMAND_LINE_INFORMATION,
+            buf.as_mut_ptr().cast(),
+            (buf.len() * 8) as u32,
+            &mut ret,
+        );
+        drop(CloseHandle(handle));
+        if status < 0 {
+            return None;
+        }
+        let us = &*buf.as_ptr().cast::<UnicodeString>();
+        if us.buffer.is_null() {
+            return None;
+        }
+        String::from_utf16(std::slice::from_raw_parts(us.buffer, usize::from(us.length) / 2)).ok()
+    }
+}
+
 impl SurfaceDriver for WindowsDriver {
     fn platform_name(&self) -> &'static str {
         "windows"
@@ -467,7 +507,9 @@ impl SurfaceDriver for WindowsDriver {
 
     fn list_apps(&self) -> Result<Vec<AppInfo>, DriverError> {
         let windows = self.list_windows(None)?;
-        Ok(logic::build_windows_apps(&windows, query_process_identity))
+        Ok(logic::build_windows_apps(&windows, query_process_identity, |pid| {
+            query_process_command_line(pid).as_deref().and_then(logic::electron_product_name)
+        }))
     }
 
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, DriverError> {
@@ -1130,6 +1172,24 @@ impl WindowsDriver {
                 "invoke" => return dispatch(UiaOp::Invoke, target.element_id),
                 _ => return Err(ActionEffect::refused(RefusalCode::InvalidAction, "unknown Windows UIA action")),
             },
+            // Chromium activates its window on UIA Invoke/Toggle/Select and on posted mouse input, so a
+            // background click there is the element's accessible default action or a refusal.
+            ActionKind::Click { button, click_count, modifiers, .. }
+                if ctx.delivery_mode == DeliveryMode::Background && window::is_chromium_window(hwnd) =>
+            {
+                return match (ctx.resolved_element, &primary) {
+                    (Some(el), Some(p))
+                        if *button == MouseButton::Left
+                            && *click_count == 1
+                            && modifiers.is_empty()
+                            && p.supports_legacy_action
+                            && !p.is_combo_box() =>
+                    {
+                        dispatch(UiaOp::Invoke, el.element_id)
+                    }
+                    _ => Err(ActionEffect::refused(RefusalCode::BackgroundUnavailable, uia::CHROMIUM_BACKGROUND_CLICK_HINT)),
+                };
+            }
             ActionKind::Click { button: MouseButton::Left, click_count: 1, modifiers, .. }
                 if ctx.delivery_mode == DeliveryMode::Background && modifiers.is_empty() =>
             {

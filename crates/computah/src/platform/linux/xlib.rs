@@ -39,6 +39,7 @@ pub(super) const ALL_PLANES: c_ulong = !0;
 pub(super) const POINTER_ROOT: Window = 1;
 pub(super) const REVERT_TO_PARENT: c_int = 2;
 pub(super) const EXPOSE: c_int = 12;
+pub(super) const VISIBILITY_NOTIFY: c_int = 15;
 pub(super) const DESTROY_NOTIFY: c_int = 17;
 pub(super) const MAP_NOTIFY: c_int = 19;
 pub(super) const CONFIGURE_NOTIFY: c_int = 22;
@@ -50,6 +51,8 @@ pub(super) const GENERIC_EVENT: c_int = 35;
 pub(super) const PROP_MODE_REPLACE: c_int = 0;
 pub(super) const BAD_WINDOW: u8 = 3;
 pub(super) const EXPOSURE_MASK: c_long = 1 << 15;
+pub(super) const VISIBILITY_CHANGE_MASK: c_long = 1 << 16;
+pub(super) const VISIBILITY_UNOBSCURED: c_int = 0;
 pub(super) const STRUCTURE_NOTIFY_MASK: c_long = 1 << 17;
 pub(super) const SUBSTRUCTURE_MASKS: c_long = (1 << 19) | (1 << 20);
 pub(super) const COMPOSITE_REDIRECT_AUTOMATIC: c_int = 0;
@@ -201,6 +204,16 @@ pub(super) struct XExposeEvent {
     pub(super) width: c_int,
     pub(super) height: c_int,
     pub(super) count: c_int,
+}
+
+#[repr(C)]
+pub(super) struct XVisibilityEvent {
+    pub(super) kind: c_int,
+    pub(super) serial: c_ulong,
+    pub(super) send_event: c_int,
+    pub(super) display: *mut XDisplay,
+    pub(super) window: Window,
+    pub(super) state: c_int,
 }
 
 #[repr(C)]

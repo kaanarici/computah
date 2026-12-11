@@ -1284,6 +1284,8 @@ pub(super) enum UiaOp<'a> {
     Scroll(ScrollDirection, f64),
 }
 
+pub(super) const CHROMIUM_BACKGROUND_CLICK_HINT: &str = "a background click in a Chromium/Electron window brings it to the front unless the target has an accessible default action; call app.foreground() first";
+
 fn refuse(reason: impl Into<String>) -> ActionEffect {
     ActionEffect::refused(RefusalCode::BackgroundUnavailable, reason)
 }
@@ -2251,6 +2253,21 @@ pub(super) fn dispatch(
                         })?;
                         return Ok(ActionEffect::unverifiable(
                             "Win32 WM_COMMAND(BN_CLICKED) posted in background without effect read-back",
+                        ));
+                    }
+                    // Chromium's UIA Invoke (through the MSAA proxy) focuses the renderer HWND, which brings a
+                    // background window to the front; accDoDefaultAction clicks without activating it.
+                    if mode == DeliveryMode::Background
+                        && super::window::is_chromium_window(root.hwnd)
+                    {
+                        let legacy = el
+                            .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
+                            .ok()
+                            .filter(|p| p.CurrentDefaultAction().is_ok_and(|a| !a.to_string().trim().is_empty()))
+                            .ok_or_else(|| refuse(CHROMIUM_BACKGROUND_CLICK_HINT))?;
+                        mutate("LegacyIAccessible.DoDefaultAction", &|| legacy.DoDefaultAction())?;
+                        return Ok(ActionEffect::unverifiable(
+                            "Chromium accDoDefaultAction dispatched without effect read-back",
                         ));
                     }
                     if let Ok(pattern) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {

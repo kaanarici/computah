@@ -132,7 +132,7 @@ fn generic_runtime_hosts_disambiguate_single_and_multi_instance_by_pid_and_title
     let single_apps = build_windows_apps(&single_wins, |pid| match pid {
         4100 => Some(("C:\\Apps\\Electron\\electron.exe".to_string(), 111)),
         _ => None,
-    });
+    }, |_| None);
     assert_eq!(single_apps.len(), 1);
     assert_eq!(single_apps[0].app_id, "electron.exe#4100");
     assert_eq!(single_apps[0].name, "Acme Workspace");
@@ -156,9 +156,12 @@ fn generic_runtime_hosts_disambiguate_single_and_multi_instance_by_pid_and_title
         6002 => Some(("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe".to_string(), 50)),
         7000 => Some(("C:\\Windows\\System32\\ApplicationFrameHost.exe".to_string(), 60)),
         _ => None,
-    });
+    }, |pid| (pid == 5001).then(|| "Alpha Desk".to_string()));
 
     assert_eq!(apps.len(), 7);
+    // An unpacked Electron app is named by its package product name, not its window title.
+    assert!(apps.iter().any(|a| a.app_id == "electron.exe#5001" && a.name == "Alpha Desk"));
+    assert!(apps.iter().any(|a| a.app_id == "electron.exe#5002" && a.name == "Beta Notes"));
     assert!(apps.iter().any(|a| a.app_id == "pythonw.exe#5003" && a.name == "pythonw.exe"));
 
     // Colliding non-generic executables also get `#pid` and the window title; a single one stays plain.
@@ -172,7 +175,7 @@ fn generic_runtime_hosts_disambiguate_single_and_multi_instance_by_pid_and_title
         502 => Some((r"C:\Apps\custom-shell.exe".to_string(), 20)),
         600 => Some((r"C:\Windows\notepad.exe".to_string(), 30)),
         _ => None,
-    });
+    }, |_| None);
     assert_eq!(colliding.len(), 3);
     assert!(colliding.iter().any(|a| a.app_id == "custom-shell.exe#501" && a.name == "Inbox — Mail"));
     assert!(colliding.iter().any(|a| a.app_id == "custom-shell.exe#502" && a.name == "Team Chat"));

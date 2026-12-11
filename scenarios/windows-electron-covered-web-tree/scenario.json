@@ -3,26 +3,36 @@
   "class": "Chromium/Electron window covered by another app",
   "os": "win32",
   "fixture": "electron",
-  "status": "known-failing",
+  "status": "pass",
   "expected": "the covered window's web content reads and a background click on its button lands",
   "recorded": {
-    "result": "fail",
+    "result": "pass",
     "observed": {
-      "webContentRead": false,
-      "buttonFound": false,
-      "clickLanded": false
+      "webContentRead": true,
+      "buttonFound": true,
+      "clickLanded": true
     },
     "witness": {
       "focusStole": false,
       "cursorMoved": false,
-      "samples": 0,
-      "frontBefore": null,
-      "frontAfter": null
+      "samples": 70,
+      "frontBefore": {
+        "pid": 5532,
+        "window": 65782,
+        "x": 640,
+        "y": 400
+      },
+      "frontAfter": {
+        "pid": 5532,
+        "window": 65782,
+        "x": 640,
+        "y": 400
+      }
     },
-    "ms": 11678,
+    "ms": 4706,
     "build": "unknown",
     "dirty": false,
     "os": "win32 10.0.26200",
-    "at": "2026-12-11T00:44:44.933Z"
+    "at": "2026-12-11T01:03:00.318Z"
   }
 }
