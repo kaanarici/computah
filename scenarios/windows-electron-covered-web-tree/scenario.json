@@ -1,0 +1,28 @@
+{
+  "id": "windows-electron-covered-web-tree",
+  "class": "Chromium/Electron window covered by another app",
+  "os": "win32",
+  "fixture": "electron",
+  "status": "known-failing",
+  "expected": "the covered window's web content reads and a background click on its button lands",
+  "recorded": {
+    "result": "fail",
+    "observed": {
+      "webContentRead": false,
+      "buttonFound": false,
+      "clickLanded": false
+    },
+    "witness": {
+      "focusStole": false,
+      "cursorMoved": false,
+      "samples": 0,
+      "frontBefore": null,
+      "frontAfter": null
+    },
+    "ms": 11678,
+    "build": "unknown",
+    "dirty": false,
+    "os": "win32 10.0.26200",
+    "at": "2026-12-11T00:44:44.933Z"
+  }
+}
