@@ -42,7 +42,7 @@ On first use computah turns on the desktop accessibility setting (`org.a11y.Stat
 
 macOS attributes Accessibility and Screen Recording permissions to the responsible process.
 
-- When `computah` runs as a plain CLI binary (for example a local `cargo build` or an unsigned/un-notarized `v0.1.0` GitHub Release archive), macOS charges TCC permissions to the parent terminal or IDE.
+- When `computah` runs as a plain CLI binary (for example a local `cargo build` or an unsigned/un-notarized `v0.1.1` GitHub Release archive), macOS charges TCC permissions to the parent terminal or IDE.
 - If you package `computah` inside your own signed `.app` bundle, passing `--disclaim` (automatic when invoked from `*.app/Contents/MacOS/` or with `COMPUTAH_DISCLAIM=1`) invokes `responsibility_spawnattrs_setdisclaim` + `POSIX_SPAWN_SETEXEC` (preserving the child PID) so macOS attaches TCC grants directly to that `.app` bundle.
 
 ## NDJSON Method List & Concurrency Lanes

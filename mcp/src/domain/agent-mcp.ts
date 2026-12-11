@@ -125,7 +125,7 @@ export const handle = (
           capabilities: { tools: {} },
           serverInfo: {
             name: target.serverName ?? 'computah-driver',
-            version: target.serverVersion ?? '0.1.0',
+            version: target.serverVersion ?? '0.1.1',
           },
           instructions: target.instructions,
         };

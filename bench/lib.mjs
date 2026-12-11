@@ -498,7 +498,7 @@ export function startMcpClient(extraArgs = [], timeoutMs = 30_000) {
       return rpc('initialize', {
         protocolVersion: '2025-06-18',
         capabilities: {},
-        clientInfo: { name: 'computah-bench', version: '0.1.0' },
+        clientInfo: { name: 'computah-bench', version: '0.1.1' },
       });
     },
     async repl(code) {
