@@ -1,0 +1,29 @@
+{
+  "id": "windows-combobox-type-background",
+  "class": "background write to an editable combo box",
+  "os": "win32",
+  "fixture": "combo",
+  "status": "known-failing",
+  "expected": "a background type() into an editable combo box sets its text without activating or focusing its window, or is refused pointing to select() or foreground()",
+  "strictWitness": true,
+  "recorded": {
+    "result": "fail",
+    "observed": {
+      "typed": "reported success",
+      "moves": 2,
+      "seen": "Design"
+    },
+    "witness": {
+      "focusStole": false,
+      "cursorMoved": false,
+      "samples": 0,
+      "frontBefore": null,
+      "frontAfter": null
+    },
+    "ms": 5978,
+    "build": "d66db249fe68",
+    "dirty": false,
+    "os": "win32 10.0.26200",
+    "at": "2026-12-11T07:53:11.671Z"
+  }
+}

@@ -8,8 +8,8 @@ function Test-Service($root) {
 
 $tmp = $null
 try {
-    $dest = if ($env:LUMEN_AGENTENV_PREFIX) { $env:LUMEN_AGENTENV_PREFIX } else { "C:\opt\agentenv\lumen" }
-    $src = if ($env:LUMEN_SOURCE_DIR) { $env:LUMEN_SOURCE_DIR } else { $env:LUMEN_REPO_ROOT }
+    $dest = if ($env:COMPUTAH_AGENTENV_PREFIX) { $env:COMPUTAH_AGENTENV_PREFIX } else { "C:\opt\agentenv\computah" }
+    $src = if ($env:COMPUTAH_SOURCE_DIR) { $env:COMPUTAH_SOURCE_DIR } else { $env:COMPUTAH_REPO_ROOT }
     $fromPayload = -not $src -and (Test-Path -LiteralPath "payload.tar.gz" -PathType Leaf)
     $nodeArchive = Test-Path -LiteralPath "node-win-x64.zip" -PathType Leaf
     if ($fromPayload -or $nodeArchive) {
@@ -37,21 +37,21 @@ try {
         $src = if (Test-Service $scriptRoot) { $scriptRoot } else { (Get-Location).Path }
     }
     if (-not (Test-Service $src)) {
-        throw "Missing service MCP entrypoint or package.json in $src. Set LUMEN_SOURCE_DIR to a Lumen checkout."
+        throw "Missing service MCP entrypoint or package.json in $src. Set COMPUTAH_SOURCE_DIR to a Computah checkout."
     }
 
-    $helperDest = Join-Path $dest "bin\lumen-computer.exe"
-    $helperOverride = if ($env:LUMEN_HELPER_BIN) { $env:LUMEN_HELPER_BIN } else { $env:LUMEN_COMPUTER_BIN }
+    $helperDest = Join-Path $dest "bin\computah.exe"
+    $helperOverride = if ($env:COMPUTAH_HELPER_BIN) { $env:COMPUTAH_HELPER_BIN } else { $env:COMPUTAH_BIN }
     $helperSrc = @(
         $helperOverride
-        (Join-Path $src "bin\lumen-computer.exe")
-        (Join-Path $src "target\release-quick\lumen-computer.exe")
-        (Join-Path $src "target\release\lumen-computer.exe")
+        (Join-Path $src "bin\computah.exe")
+        (Join-Path $src "target\release-quick\computah.exe")
+        (Join-Path $src "target\release\computah.exe")
         $helperDest
-        (Join-Path $src "target\debug\lumen-computer.exe")
+        (Join-Path $src "target\debug\computah.exe")
     ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
     if (-not $helperSrc) {
-        throw "Missing lumen-computer.exe. Set LUMEN_HELPER_BIN or build the helper in $src."
+        throw "Missing computah.exe. Set COMPUTAH_HELPER_BIN or build the helper in $src."
     }
 
     New-Item -ItemType Directory -Force -Path (Join-Path $dest "bin") | Out-Null
@@ -92,7 +92,7 @@ try {
         throw "Staged helper or service files are missing."
     }
 } catch {
-    [Console]::Error.WriteLine("Lumen AgentEnv install: " + $_.Exception.Message)
+    [Console]::Error.WriteLine("Computah AgentEnv install: " + $_.Exception.Message)
     exit 1
 } finally {
     if ($tmp) { Remove-Item -Recurse -Force -LiteralPath $tmp }

@@ -746,6 +746,22 @@ impl XConn {
         self.longs(w, self.atoms.net_state, XA_ATOM).contains(&self.atoms.net_modal)
     }
 
+    /// The topmost viewable `_NET_WM_STATE_MODAL` client of `pid`, as `(xid, title)`. GTK and Qt route
+    /// no input to the app's other windows while it is up, though AT-SPI actions there still run.
+    pub(crate) fn app_modal_window(&self, pid: u32) -> Option<(u64, String)> {
+        let (_, stack) = self.tree(self.root)?;
+        self.client_ids()
+            .into_iter()
+            .filter(|&w| self.is_modal(w) && !self.minimized(w) && self.window_pid(w) == Some(pid))
+            .filter(|&w| self.geometry(w).is_some_and(|g| g.viewable))
+            .filter_map(|w| {
+                let top = self.top_level(w)?;
+                Some((stack.iter().position(|&s| s == top)?, w))
+            })
+            .max()
+            .map(|(_, w)| (w, self.title(w)))
+    }
+
     /// True when `client_xid` is a same-PID managed modal or `WM_TRANSIENT_FOR` dialog associated
     /// with `base_w` (following transient chains up to 4 hops, including ICCCM group-transient
     /// modal dialogs whose `WM_TRANSIENT_FOR` points to the root window).

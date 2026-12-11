@@ -16,6 +16,7 @@ import tarfile
 from pathlib import Path
 
 KEY = re.compile(r"sk-ant-[A-Za-z0-9_\-]{8,}")
+APP = re.compile(r'"id":"([^"]+)","name":"([^"]+)"')
 
 
 def objects(root: Path):
@@ -43,7 +44,7 @@ def stem(task_id: str) -> str:
 
 def trajectory_facts(events: list) -> dict:
     result = next((e for e in reversed(events) if isinstance(e, dict) and e.get("type") == "result"), {})
-    calls, errors = 0, []
+    calls, errors, seen = 0, [], set()
     for e in events:
         if not isinstance(e, dict):
             continue
@@ -57,8 +58,11 @@ def trajectory_facts(events: list) -> dict:
                 text = " ".join(p.get("text", "") for p in content if isinstance(p, dict)) if isinstance(
                     content, list) else str(content)
                 errors.append(text.strip()[:300])
+            if block.get("type") == "tool_result":
+                seen.update(APP.findall(json.dumps(block.get("content")).replace('\\"', '"')))
     return {"cost_usd": result.get("total_cost_usd"), "num_turns": result.get("num_turns"),
-            "result_subtype": result.get("subtype"), "tool_calls": calls, "tool_errors": errors}
+            "result_subtype": result.get("subtype"), "tool_calls": calls, "tool_errors": errors,
+            "apps_seen": sorted(seen)}
 
 
 def classify(trial: Path, inst: dict | None, path) -> dict:
@@ -66,10 +70,12 @@ def classify(trial: Path, inst: dict | None, path) -> dict:
     name = trial.name.split("-", 1)[1]
     rc = (trial / "exit").read_text().strip() if (trial / "exit").is_file() else None
     log = (trial / "run.log").read_text(errors="replace")[-20000:] if (trial / "run.log").is_file() else ""
-    facts = {"task": name, "agent_env_exit": rc}
+    scope = trial / "allowed_apps.json"
+    facts = {"task": name, "agent_env_exit": rc,
+             "allowed_apps": json.loads(scope.read_text()) if scope.is_file() else "not recorded"}
     if inst is None:
         cause = "no task instance recorded"
-        if rc in ("124", "137"):
+        if rc in ("124", "137", "142"):
             cause = "agent-env timed out before the task ran"
         hint = [line for line in log.splitlines() if re.search(r"error|failed|refused|Traceback", line, re.I)]
         return {**facts, "verdict": "infra_error", "cause": f"{cause}: {hint[-1][:300] if hint else log[-300:]}"}
@@ -88,6 +94,10 @@ def classify(trial: Path, inst: dict | None, path) -> dict:
             events = []
         shutil.copy(traj_path, trial / "trajectory.json")
     facts.update(trajectory_facts(events if isinstance(events, list) else []))
+    if isinstance(facts["allowed_apps"], list):  # computah lists only in-scope apps, so any other is a scope leak
+        allowed = {a.lower() for a in facts["allowed_apps"]}
+        facts["apps_outside_scope"] = [f"{i} ({n})" for i, n in facts["apps_seen"]
+                                       if i.split("#")[0].lower() not in allowed and n.lower() not in allowed]
     (trial / "grade.json").write_text(json.dumps(verifs, indent=1) + "\n")
     if name == "probe":
         probe = (md.get("grades") or {}).get("probe") or {}
@@ -161,11 +171,13 @@ def main() -> int:
              f"- Harness: {meta.get('harness')}; bench {meta.get('bench')}; agent-env {meta.get('agentenv')}",
              f"- VM: {json.dumps(meta.get('vm'))}; host {host.get('image')}; computah sha256 {host.get('computah_sha256', '?')[:16]}",
              f"- Started {meta.get('started')}, ended {meta.get('ended')}", "",
-             "| # | Task | Verdict | Grade | gui_only (traj) | Turns | Tool errors | Cost $ | Cause |",
-             "|---|---|---|---|---|---|---|---|---|"]
+             "| # | Task | allowed_apps | Verdict | Grade | gui_only (traj) | Turns | Tool errors | Cost $ | Cause |",
+             "|---|---|---|---|---|---|---|---|---|---|"]
     for i, r in enumerate(rows):
         cost = r.get("cost_usd")
-        lines.append(f"| {i} | {r['task']} | {r['verdict']} | {r.get('grade', '')} | {r.get('gui_only_trajectory', '')} | "
+        apps = r.get("allowed_apps")
+        apps = ", ".join(apps) if isinstance(apps, list) else str(apps or "")
+        lines.append(f"| {i} | {r['task']} | {apps} | {r['verdict']} | {r.get('grade', '')} | {r.get('gui_only_trajectory', '')} | "
                      f"{r.get('num_turns', '')} | {len(r.get('tool_errors') or [])} | "
                      f"{'' if cost is None else f'{cost:.4f}'} | {(r.get('cause') or '').replace('|', '/')[:200]} |")
     if leaked:
