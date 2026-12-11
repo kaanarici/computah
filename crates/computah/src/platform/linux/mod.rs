@@ -605,6 +605,10 @@ impl LinuxDriver {
         Some(result)
     }
 
+    fn screen_locked(&self, live_xvfb: bool) -> bool {
+        identity::is_screen_locked(&self.dbus, live_xvfb, self.with_x(|_| ()).is_some())
+    }
+
     fn surface(&self, window_id: u64) -> Option<LinuxWindowSurface> {
         self.window_surfaces.lock().ok().and_then(|g| g.get(&window_id).cloned())
     }
@@ -1242,14 +1246,14 @@ impl SurfaceDriver for LinuxDriver {
             accessibility_trusted: self.dbus.has_a11y(),
             screen_recording_trusted: self.with_x(|_| ()).is_some(),
             input_monitoring_trusted: false,
-            screen_locked: identity::is_screen_locked(&self.dbus, live_xvfb),
+            screen_locked: self.screen_locked(live_xvfb),
             secure_input_active: false,
             responsible_self: true,
         }
     }
 
     fn session_security(&self) -> (bool, bool) {
-        (identity::is_screen_locked(&self.dbus, self.is_live_xvfb()), false)
+        (self.screen_locked(self.is_live_xvfb()), false)
     }
 
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, DriverError> {
@@ -1748,7 +1752,7 @@ impl SurfaceDriver for LinuxDriver {
 
     fn capture_window(&self, pid: u32, window_id: u64, max_side: u32) -> Result<CapturedImage, DriverError> {
         let live_xvfb = self.is_live_xvfb();
-        if identity::is_screen_locked(&self.dbus, live_xvfb) {
+        if self.screen_locked(live_xvfb) {
             return Err(DriverError::refused(RefusalCode::ScreenLocked, "Linux desktop session is locked or unproven"));
         }
         let surface = self.surface(window_id).or_else(|| {

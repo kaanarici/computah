@@ -1274,6 +1274,7 @@ Gtk.main()
             timed_out: false,
             no_locker_service: false,
             locker_process_running: false,
+            display_reachable: true,
         };
         // A desktop with no screensaver service at all (plain Xorg + window manager).
         let no_locker = || ScreenLockInputs { any_locker_unlocked: false, no_locker_service: true, ..base() };
@@ -1292,6 +1293,8 @@ Gtk.main()
             ScreenLockInputs { logind_locked_hint: Some(true), ..no_locker() },
             ScreenLockInputs { session_probed_completely: false, ..no_locker() },
             ScreenLockInputs { timed_out: true, ..no_locker() },
+            // No D-Bus screensaver, but the display is gone (a killed X server proves nothing).
+            ScreenLockInputs { display_reachable: false, ..no_locker() },
         ];
         for (i, inputs) in locked.into_iter().enumerate() {
             assert!(evaluate_screen_locked(inputs), "case {i} must count as locked");

@@ -16,7 +16,6 @@ import { HelperSupervisor, resolveHelperBinaryCandidates, resolveInstalledHelper
 import { findInstalledLinuxApp, findInstalledWindowsApp } from '../features/computer-use/installed.ts';
 import { createComputah } from '../index.ts';
 import {
-  applyInstallWithLaunch,
   installOptionsWithLaunch,
   MISSING_DRIVER_HINT,
   parseCliArgs,
@@ -2429,8 +2428,11 @@ test('install --apply from the npx cache writes `npx -y computah-driver@<ver>` a
   const home = mkdtempSync(join(tmpdir(), 'computah-install-launch-'));
   const launch = { npxPackage: 'computah-driver@0.1.0', helperBin: '/opt/computah' };
   const opts = { homeDir: home, entryPath: npxCli, nodePath: '/usr/bin/node', allowedApps: ['Notes'] };
+  // POSIX launch shape on every CI host; the Windows `cmd /c` shape has its own test below.
+  const applyPosix = (client: Parameters<typeof applyInstallConfig>[0], o: typeof opts, l: Parameters<typeof installOptionsWithLaunch>[1]) =>
+    applyInstallConfig(client, installOptionsWithLaunch(o, l, 'linux'));
   try {
-    applyInstallWithLaunch('cursor', opts, launch);
+    applyPosix('cursor', opts, launch);
     const cursor = JSON.parse(readFileSync(join(home, '.cursor', 'mcp.json'), 'utf8')).mcpServers['computah-driver'];
     assert.deepEqual(cursor, {
       command: 'npx',
@@ -2438,26 +2440,26 @@ test('install --apply from the npx cache writes `npx -y computah-driver@<ver>` a
       env: { COMPUTAH_BIN: '/opt/computah' },
     });
 
-    applyInstallWithLaunch('opencode', opts, launch);
+    applyPosix('opencode', opts, launch);
     const oc = JSON.parse(readFileSync(join(home, '.config', 'opencode', 'opencode.json'), 'utf8')).mcp['computah-driver'];
     assert.deepEqual(oc.command, ['npx', '-y', 'computah-driver@0.1.0', '--app', 'Notes']);
     assert.deepEqual(oc.environment, { COMPUTAH_BIN: '/opt/computah' });
 
     mkdirSync(join(home, '.codex'), { recursive: true });
     writeFileSync(join(home, '.codex', 'config.toml'), '[mcp_servers.other]\ncommand = "node"\n');
-    applyInstallWithLaunch('codex', opts, launch);
+    applyPosix('codex', opts, launch);
     const codex = readFileSync(join(home, '.codex', 'config.toml'), 'utf8');
     assert.match(codex, /command = "npx"\nargs = \["-y","computah-driver@0\.1\.0","--app","Notes"\]/);
     assert.match(codex, /\[mcp_servers\.computah-driver\.env\]\nCOMPUTAH_BIN = "\/opt\/computah"/);
     assert.doesNotMatch(codex, /_npx/);
-    applyInstallWithLaunch('codex', opts, launch);
+    applyPosix('codex', opts, launch);
     assert.equal((readFileSync(join(home, '.codex', 'config.toml'), 'utf8').match(/COMPUTAH_BIN/g) ?? []).length, 1);
     applyUninstallConfig('codex', { homeDir: home });
     const removed = readFileSync(join(home, '.codex', 'config.toml'), 'utf8');
     assert.doesNotMatch(removed, /computah-driver/);
     assert.match(removed, /\[mcp_servers\.other\]/);
 
-    applyInstallWithLaunch('cursor', { ...opts, entryPath: '/repo/cli.js' }, { helperBin: '/opt/computah' });
+    applyPosix('cursor', { ...opts, entryPath: '/repo/cli.js' }, { helperBin: '/opt/computah' });
     const local = JSON.parse(readFileSync(join(home, '.cursor', 'mcp.json'), 'utf8')).mcpServers['computah-driver'];
     assert.deepEqual(local, { command: '/usr/bin/node', args: ['/repo/cli.js', '--app', 'Notes'], env: { COMPUTAH_BIN: '/opt/computah' } });
   } finally {
@@ -2494,8 +2496,9 @@ test('install output runs as printed in PowerShell, and Windows clients launch n
 
 test('the driver is found on PATH, and a missing driver says how to install it (stranger B1)', async () => {
   const candidates = resolveHelperBinaryCandidates({ platform: 'linux', homeDir: '/h', pathEnv: '/opt/tools:/usr/local/bin', repoRoot: '/r' });
-  assert.ok(candidates.includes('/opt/tools/computah'));
-  assert.ok(candidates.indexOf('/opt/tools/computah') < candidates.indexOf('/h/.computah/runtime/computah'));
+  const onPath = join('/opt/tools', 'computah');
+  assert.ok(candidates.includes(onPath));
+  assert.ok(candidates.indexOf(onPath) < candidates.indexOf(join('/h', '.computah', 'runtime', 'computah')));
   const cu = await createComputah({ driver: NoDriver });
   try {
     const res = await cu.eval('return await computer.listDisplays();');
