@@ -1,0 +1,32 @@
+{
+  "id": "windows-electron-product-name",
+  "class": "unpacked Electron app identity",
+  "os": "win32",
+  "fixture": "electron",
+  "status": "known-failing",
+  "expected": "the app is listed once under its package.json product name, with both its windows",
+  "recorded": {
+    "result": "fail",
+    "observed": {
+      "apps": [
+        "Administrator: Windows PowerShell (node.exe#10724)",
+        "Fixture Web (electron.exe#1256)",
+        "User Window (electron.exe#4940)",
+        "explorer (explorer.exe)"
+      ],
+      "windows": []
+    },
+    "witness": {
+      "focusStole": false,
+      "cursorMoved": false,
+      "samples": 0,
+      "frontBefore": null,
+      "frontAfter": null
+    },
+    "ms": 5333,
+    "build": "unknown",
+    "dirty": false,
+    "os": "win32 10.0.26200",
+    "at": "2026-12-11T00:44:50.871Z"
+  }
+}

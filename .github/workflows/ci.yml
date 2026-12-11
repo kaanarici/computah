@@ -153,6 +153,7 @@ jobs:
         env:
           REPRO_VERBOSE: "1"
         run: |
+          (cd tests/fixtures/electron && npm ci --no-audit --no-fund && node -e "require('electron')")
           dbus-run-session -- bash -c '
             set -euo pipefail
             export DISPLAY=:99 GTK_MODULES=gail:atk-bridge NO_AT_BRIDGE=0 GDK_BACKEND=x11
@@ -243,5 +244,6 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           tests/fixtures/windows/build.ps1
+          Push-Location tests/fixtures/electron; npm ci --no-audit --no-fund; node -e "require('electron')"; Pop-Location
           node scenarios/repro.mjs run
           node scenarios/repro.mjs run --plant-steal

@@ -1,0 +1,40 @@
+{
+  "id": "linux-electron-product-name",
+  "class": "unpacked Electron app identity",
+  "os": "linux",
+  "fixture": "electron",
+  "status": "known-failing",
+  "expected": "the app is listed once under its package.json product name, with both its windows",
+  "recorded": {
+    "result": "fail",
+    "observed": {
+      "apps": [
+        "computahfixture (computahfixture)",
+        "fixture-cover (fixture-cover)"
+      ],
+      "windows": []
+    },
+    "witness": {
+      "focusStole": false,
+      "cursorMoved": false,
+      "samples": 15,
+      "frontBefore": {
+        "pid": 47041,
+        "window": 18874370,
+        "x": 720,
+        "y": 450
+      },
+      "frontAfter": {
+        "pid": 47041,
+        "window": 18874370,
+        "x": 720,
+        "y": 450
+      }
+    },
+    "ms": 2547,
+    "build": "unknown",
+    "dirty": false,
+    "os": "linux 6.8.0-117-generic",
+    "at": "2026-12-11T00:42:57.109Z"
+  }
+}

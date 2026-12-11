@@ -1,0 +1,10 @@
+{
+  "name": "computah-electron-fixture",
+  "productName": "ComputahFixture",
+  "version": "1.0.0",
+  "private": true,
+  "main": "main.js",
+  "devDependencies": {
+    "electron": "45.6.0"
+  }
+}

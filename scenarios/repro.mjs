@@ -10,6 +10,7 @@
 //   repro list                         every scenario with its status and last recorded result
 import { spawn, execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { release } from 'node:os';
@@ -23,11 +24,18 @@ const OS = process.platform;
 const APP = 'ComputahFixture';
 const TIMEOUT_MS = 120_000;
 
-const fixtureCommand = {
+const nativeFixture = {
   darwin: (mode) => [join(FIX, 'macos', 'build', `${APP}.app`, 'Contents', 'MacOS', APP), [mode]],
   linux: (mode) => ['python3', [join(FIX, 'linux', 'fixture.py'), mode]],
   win32: (mode) => [join(FIX, 'windows', 'build', `${APP}.exe`), [mode]],
 }[OS];
+// Mode `electron` runs tests/fixtures/electron unpacked under the stock Electron binary (`npm ci` there first).
+// Linux CI forbids Chromium's user-namespace sandbox, so it runs without one there.
+const electronFixture = () => {
+  const dir = join(FIX, 'electron');
+  return [createRequire(join(dir, 'package.json'))('electron'), [...(OS === 'linux' ? ['--no-sandbox'] : []), dir]];
+};
+const fixtureCommand = (mode) => (mode === 'electron' ? electronFixture() : nativeFixture(mode));
 
 const git = (...args) => execFileSync('git', args, { cwd: ROOT, encoding: 'utf8' }).trim();
 const load = (id) => JSON.parse(readFileSync(join(DIR, id, 'scenario.json'), 'utf8'));

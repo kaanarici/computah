@@ -1,0 +1,39 @@
+{
+  "id": "linux-electron-covered-web-tree",
+  "class": "Chromium/Electron window covered by another app",
+  "os": "linux",
+  "fixture": "electron",
+  "status": "known-failing",
+  "expected": "the covered window's web content reads and a background click on its button lands, without taking focus",
+  "strictWitness": true,
+  "recorded": {
+    "result": "fail",
+    "observed": {
+      "webContentRead": false,
+      "buttonFound": false,
+      "clickLanded": false
+    },
+    "witness": {
+      "focusStole": false,
+      "cursorMoved": false,
+      "samples": 240,
+      "frontBefore": {
+        "pid": 46581,
+        "window": 18874370,
+        "x": 720,
+        "y": 450
+      },
+      "frontAfter": {
+        "pid": 46581,
+        "window": 18874370,
+        "x": 720,
+        "y": 450
+      }
+    },
+    "ms": 7142,
+    "build": "unknown",
+    "dirty": false,
+    "os": "linux 6.8.0-117-generic",
+    "at": "2026-12-11T00:42:53.470Z"
+  }
+}
