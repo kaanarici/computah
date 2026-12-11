@@ -85,7 +85,7 @@ export function summarize(samples) {
 
 export const round2 = (n) => Number(n.toFixed(2));
 
-/** Persistent low-overhead focus + pointer witness: macOS (AppKit/CoreGraphics) or Linux X11
+/** Persistent low-overhead focus + pointer witness: macOS (AppKit/CoreGraphics), Windows (user32) or Linux X11
  *  (_NET_ACTIVE_WINDOW's _NET_WM_PID + XQueryPointer). Samples at 50 Hz during `watch(fn)` so
  *  transient focus flickers are caught, not just before/after. `kind` is null where no witness exists. */
 const LINUX_SAMPLER = [
@@ -162,8 +162,26 @@ const MAC_SAMPLER = [
   '    return {"pid": front_pid(), "x": round(pt.x, 1), "y": round(pt.y, 1)}',
 ];
 
+// The front app is the owner of GetForegroundWindow; a null foreground (mid-activation) is re-sampled, and
+// reported as unknown (None, never compared) if it stays null.
+const WIN_SAMPLER = [
+  'import sys, json, time, threading, ctypes',
+  'from ctypes import wintypes, byref',
+  'u = ctypes.WinDLL("user32")',
+  'u.GetForegroundWindow.restype = wintypes.HWND',
+  'def sample():',
+  '    pt = wintypes.POINT(); u.GetCursorPos(byref(pt))',
+  '    for _ in range(5):',
+  '        h = u.GetForegroundWindow()',
+  '        if h: break',
+  '        time.sleep(0.01)',
+  '    pid = wintypes.DWORD(0)',
+  '    if h: u.GetWindowThreadProcessId(h, byref(pid))',
+  '    return {"pid": int(pid.value) or None, "window": int(h or 0), "x": float(pt.x), "y": float(pt.y)}',
+];
+
 export function startWitness() {
-  const sampler = { darwin: MAC_SAMPLER, linux: LINUX_SAMPLER }[process.platform];
+  const sampler = { darwin: MAC_SAMPLER, linux: LINUX_SAMPLER, win32: WIN_SAMPLER }[process.platform];
   if (!sampler || (process.platform === 'linux' && !process.env.DISPLAY)) {
     return {
       kind: null,
@@ -234,7 +252,7 @@ export function startWitness() {
     '        sys.stdout.write(json.dumps(sample()) + "\\n"); sys.stdout.flush()',
   ].join('\n');
 
-  const proc = spawn('python3', ['-c', py], { stdio: ['pipe', 'pipe', 'pipe'] });
+  const proc = spawn(process.platform === 'win32' ? 'python' : 'python3', ['-c', py], { stdio: ['pipe', 'pipe', 'pipe'] });
   let buf = '';
   let stderr = '';
   const waiters = [];

@@ -4,6 +4,8 @@
 //             [--strict-witness] [--restores-front] [--user <state>] [--os <platform>] [--status pass|known-failing]
 //                                    without --os/--status it runs here once and records the result
 //   repro run [ids...] [--record]      run this OS's scenarios; exit 1 on any broken contract
+//   repro run [ids...] --plant-steal   Windows: a foreign window takes focus mid-run; every strict-witness
+//                                      scenario must fail on it, proving the witness sees steals
 //   repro guard [--base <ref>]         PR check: no vanished, relabelled, or edited-to-pass scenarios
 //   repro list                         every scenario with its status and last recorded result
 import { spawn, execFile, execFileSync } from 'node:child_process';
@@ -61,7 +63,7 @@ function launchFixture(mode) {
   return { ready, kill, log: () => log };
 }
 
-// Focus/cursor witness from bench/lib.mjs (50 Hz on macOS and X11; a no-op elsewhere). On macOS its
+// Focus/cursor witness from bench/lib.mjs (50 Hz on macOS, Windows and X11; a no-op elsewhere, which runOne rejects). On macOS its
 // NSWorkspace frontmost sample is stale in a process without a run loop, so the frontmost pid comes
 // from `lsappinfo` instead, polled every 50 ms.
 function witness() {
@@ -105,6 +107,35 @@ function witness() {
   };
 }
 
+// A foreign window that takes the foreground mid-run (Windows). Prints STOLE once it holds focus.
+const STEALER = [
+  'import ctypes, time',
+  'from ctypes import wintypes',
+  'u = ctypes.WinDLL("user32")',
+  'u.CreateWindowExW.restype = wintypes.HWND',
+  'u.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD] + [ctypes.c_int] * 4 + [wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID]',
+  'u.GetForegroundWindow.restype = wintypes.HWND',
+  'h = u.CreateWindowExW(0, "STATIC", "repro planted steal", 0x10CF0000, 200, 200, 400, 200, None, None, None, None)',
+  'msg = wintypes.MSG()',
+  'def pump(s):',
+  '    end = time.time() + s',
+  '    while time.time() < end:',
+  '        while u.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1): u.TranslateMessage(ctypes.byref(msg)); u.DispatchMessageW(ctypes.byref(msg))',
+  '        time.sleep(0.01)',
+  'for _ in range(40):',
+  '    if u.GetForegroundWindow() == h: break',
+  // Foreground lock: a process may take the foreground right after it sends input, so tap Alt first.
+  '    u.keybd_event(0x12, 0, 0, 0); u.keybd_event(0x12, 0, 2, 0); u.SetForegroundWindow(h); pump(0.05)',
+  'print("STOLE" if u.GetForegroundWindow() == h else "NOSTEAL", flush=True)',
+  'pump(1.5)',
+  'u.DestroyWindow(h)',
+].join('\n');
+
+function plantSteal() {
+  if (OS !== 'win32') throw new Error(`--plant-steal is Windows-only, not ${OS}`);
+  return new Promise((resolve) => execFile('python', ['-c', STEALER], (e, out = '') => resolve(e ? `stealer failed: ${e.message}` : out.trim())));
+}
+
 function evalRepl(code) {
   return new Promise((resolve) => {
     const proc = spawn(process.execPath, [CLI, 'eval', '--json'], { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -136,7 +167,7 @@ const userStates = {
 
 // Result: "pass" (script returned pass: true), "fail" (pass: false, or the driver threw), or
 // "error" (the fixture, setup or runner broke, which says nothing about the bug).
-async function runOne(s) {
+async function runOne(s, { plant = false } = {}) {
   const script = readFileSync(join(DIR, s.id, 'repl.js'), 'utf8');
   const fixture = launchFixture(s.fixture);
   const w = witness();
@@ -150,8 +181,18 @@ async function runOne(s) {
     }
     await new Promise((r) => setTimeout(r, 500));
     const front = await w.snapshot();
-    const watched = await w.watch(() => evalRepl(`const APP = ${JSON.stringify(APP)};\n${script}`));
+    let planted;
+    const watched = await w.watch(async () => {
+      const steal = plant && new Promise((r) => setTimeout(r, 1000)).then(plantSteal);
+      const res = await evalRepl(`const APP = ${JSON.stringify(APP)};\n${script}`);
+      planted = await steal;
+      return res;
+    });
     const { value: res, ...wit } = watched;
+    if (plant) wit.planted = planted;
+    // A witness that never sampled during the run (none on this OS, or a dead sampler) proves nothing.
+    if (!(wit.samples > 2)) return { result: 'error', observed: `focus/cursor witness took ${wit.samples ?? 0} samples`, witness: wit, ms: Date.now() - t0 };
+    if (s.strictWitness && !(front?.pid > 0)) return { result: 'error', observed: 'witness cannot see the frontmost app', witness: wit, ms: Date.now() - t0 };
     wit.frontBefore = front;
     wit.frontAfter = await w.snapshot();
     let result;
@@ -213,20 +254,29 @@ function verdict(s, r) {
   return null;
 }
 
+// --plant-steal: the foreign window must have held focus, and the witness must have failed the run for it.
+function plantVerdict(r) {
+  if (r.witness?.planted !== 'STOLE') return `PLANT DID NOT TAKE FOCUS: ${r.witness?.planted ?? r.observed}`;
+  if (r.result !== 'fail' || !r.witness.focusStole) return `WITNESS MISSED THE PLANTED STEAL: ${r.result}`;
+  return null;
+}
+
 async function cmdRun(argv) {
   const record = argv.includes('--record');
+  const plant = argv.includes('--plant-steal');
+  if (plant && record) throw new Error('--plant-steal runs are never recorded');
   const wanted = argv.filter((a) => !a.startsWith('--'));
   const all = ids().map(load);
   for (const id of wanted) if (!all.some((s) => s.id === id)) throw new Error(`no scenario ${id}`);
-  const mine = all.filter((s) => s.os === OS && (wanted.length === 0 || wanted.includes(s.id)));
+  const mine = all.filter((s) => s.os === OS && (wanted.length === 0 || wanted.includes(s.id)) && (!plant || (s.strictWitness && s.status === 'pass')));
   if (mine.length === 0) {
     console.log(`no scenarios for ${OS}`);
     return 0;
   }
   let broken = 0;
   for (const s of mine) {
-    const r = await runOne(s);
-    const v = verdict(s, r);
+    const r = await runOne(s, { plant });
+    const v = plant ? plantVerdict(r) : verdict(s, r);
     if (v) broken++;
     console.log(`${v ? 'FAIL' : 'ok  '} ${s.id} [${s.status}] -> ${r.result} (${r.ms ?? 0} ms)${v ? `\n     ${v}` : ''}`);
     if (v || process.env.REPRO_VERBOSE) console.log(`     observed: ${JSON.stringify(r.observed)}\n     witness: ${JSON.stringify(r.witness)}`);
