@@ -244,3 +244,4 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           tests/fixtures/windows/build.ps1
           node scenarios/repro.mjs run
+          node scenarios/repro.mjs run --plant-steal
