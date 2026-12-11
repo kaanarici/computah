@@ -201,42 +201,44 @@ pub fn disambiguate_linux_apps(apps: &mut [AppInfo], primary_titles: &HashMap<u3
     }
 }
 
-/// Read immutable `productName` (or `name`) from an unpacked Electron app's `package.json` using
-/// `/proc/<pid>/cmdline` (strictly capped at 16 KiB cmdline / 32 KiB manifest). Never consults mutable window titles.
-fn read_electron_package_name_from_cmdline(cmdline: &[u8]) -> Option<String> {
-    let mut args = cmdline.split(|&b| b == 0).map(|s| String::from_utf8_lossy(s)).filter(|s| !s.is_empty());
-    let _argv0 = args.next()?;
-    for arg in args {
-        let s = arg.trim();
-        if s.is_empty() || s.starts_with('-') || s == "." {
+/// Read immutable `productName` (or `name`) from an unpacked Electron app's `package.json` named on its
+/// command line (capped at 16 KiB cmdline / 32 KiB manifest). Never consults mutable window titles.
+/// Electron's browser process rewrites `/proc/<pid>/cmdline` into one space-joined string, so a lone entry
+/// is split on spaces and rejoined to find paths that contain spaces; relative paths resolve against `cwd`.
+fn read_electron_package_name_from_cmdline(cmdline: &[u8], cwd: &Path) -> Option<String> {
+    let parts: Vec<String> =
+        cmdline.split(|&b| b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect();
+    let tokens: Vec<&str> = match parts.as_slice() {
+        [joined] => joined.split(' ').take(64).collect(),
+        _ => parts.iter().map(String::as_str).take(64).collect(),
+    };
+    for i in 1..tokens.len() {
+        if tokens[i].is_empty() || tokens[i].starts_with('-') {
             continue;
         }
-        let p = Path::new(s);
-        let dir = if p.is_dir() {
-            p.to_path_buf()
-        } else if p.is_file() {
-            p.parent()?.to_path_buf()
-        } else {
-            continue;
-        };
-        let pkg_path = dir.join("package.json");
-        let meta = fs::metadata(&pkg_path).ok()?;
-        if !meta.is_file() || meta.len() > 32 * 1024 {
-            return None;
+        for j in (i..tokens.len()).rev() {
+            if let Some(name) = package_name_at(&cwd.join(tokens[i..=j].join(" "))) {
+                return Some(name);
+            }
         }
-        let raw = fs::read_to_string(&pkg_path).ok()?;
-        let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
-        let candidate = parsed
-            .get("productName")
-            .and_then(serde_json::Value::as_str)
-            .or_else(|| parsed.get("name").and_then(serde_json::Value::as_str))?;
-        let cleaned = plain_label(candidate, 80);
-        if !cleaned.is_empty() && !is_generic_runtime(&cleaned) {
-            return Some(cleaned);
-        }
-        return None;
     }
     None
+}
+
+fn package_name_at(app: &Path) -> Option<String> {
+    let dir = if app.is_dir() { app } else { app.parent().filter(|_| app.is_file())? };
+    let pkg_path = dir.join("package.json");
+    let meta = fs::metadata(&pkg_path).ok()?;
+    if !meta.is_file() || meta.len() > 32 * 1024 {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_str(&fs::read_to_string(&pkg_path).ok()?).ok()?;
+    let candidate = parsed
+        .get("productName")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| parsed.get("name").and_then(serde_json::Value::as_str))?;
+    let cleaned = plain_label(candidate, 80);
+    (!cleaned.is_empty() && !is_generic_runtime(&cleaned)).then_some(cleaned)
 }
 
 fn read_electron_package_name(pid: u32, exe: Option<&str>) -> Option<String> {
@@ -251,7 +253,8 @@ fn read_electron_package_name(pid: u32, exe: Option<&str>) -> Option<String> {
     if bytes.len() > 16 * 1024 {
         return None;
     }
-    read_electron_package_name_from_cmdline(&bytes)
+    let cwd = fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+    read_electron_package_name_from_cmdline(&bytes, &cwd)
 }
 
 /// Specificity rank for choosing a primary `WM_CLASS` across multiple X11 windows of the same PID:
@@ -1601,8 +1604,16 @@ mod tests {
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join("package.json"), r#"{"name":"sample-desk","productName":"Sample Desk"}"#)?;
         let cmdline = format!("/opt/electron/electron\0--no-sandbox\0{}\0", dir.display());
-        let parsed = super::read_electron_package_name_from_cmdline(cmdline.as_bytes());
+        let parsed = super::read_electron_package_name_from_cmdline(cmdline.as_bytes(), std::path::Path::new("/"));
         assert_eq!(parsed.as_deref(), Some("Sample Desk"));
+        // Electron rewrites its cmdline into one space-joined string; paths with spaces still resolve.
+        let spaced = dir.join("My App");
+        std::fs::create_dir_all(&spaced)?;
+        std::fs::write(spaced.join("package.json"), r#"{"name":"my-app","productName":"My App"}"#)?;
+        std::fs::write(spaced.join("main.js"), "")?;
+        let joined = "/opt/electron/electron --no-sandbox My App/main.js --flag\0";
+        assert_eq!(super::read_electron_package_name_from_cmdline(joined.as_bytes(), &dir).as_deref(), Some("My App"));
+        assert_eq!(super::read_electron_package_name_from_cmdline(b"/opt/electron/electron .\0", &spaced).as_deref(), Some("My App"));
         let info = super::resolve_app_info_with_pkg(
             401,
             Some("/opt/electron/electron".into()),

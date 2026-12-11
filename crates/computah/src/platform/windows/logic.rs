@@ -101,6 +101,57 @@ pub(crate) fn windows_launch_command(bundle_id: &str) -> String {
     }
 }
 
+/// Split a Windows command line the way `CommandLineToArgvW` does for arguments after argv[0].
+pub(crate) fn split_windows_command_line(line: &str) -> Vec<String> {
+    let (mut args, mut cur, mut quoted, mut slashes, mut started) = (Vec::new(), String::new(), false, 0usize, false);
+    for c in line.chars() {
+        match c {
+            '\\' => slashes += 1,
+            '"' => {
+                cur.extend(std::iter::repeat_n('\\', slashes / 2));
+                if slashes % 2 == 1 { cur.push('"') } else { quoted = !quoted }
+                slashes = 0;
+                started = true;
+            }
+            ' ' | '\t' if !quoted => {
+                cur.extend(std::iter::repeat_n('\\', slashes));
+                slashes = 0;
+                if started || !cur.is_empty() {
+                    args.push(std::mem::take(&mut cur));
+                }
+                started = false;
+            }
+            _ => {
+                cur.extend(std::iter::repeat_n('\\', slashes));
+                slashes = 0;
+                cur.push(c);
+            }
+        }
+    }
+    cur.extend(std::iter::repeat_n('\\', slashes));
+    if started || !cur.is_empty() {
+        args.push(cur);
+    }
+    args
+}
+
+/// Product name (`productName`, else `name`) of the unpacked Electron app an `electron.exe` command line
+/// runs: the first absolute path argument that is the app directory or a file in it.
+pub(crate) fn electron_product_name(command_line: &str) -> Option<String> {
+    let args = split_windows_command_line(command_line);
+    args.iter().skip(1).map(std::path::Path::new).filter(|a| a.is_absolute()).find_map(|app| {
+        let dir = if app.is_dir() { app } else { app.parent().filter(|_| app.is_file())? };
+        let pkg = dir.join("package.json");
+        if std::fs::metadata(&pkg).ok().is_none_or(|m| !m.is_file() || m.len() > 32 * 1024) {
+            return None;
+        }
+        let parsed: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(pkg).ok()?).ok()?;
+        let name = parsed.get("productName").or_else(|| parsed.get("name")).and_then(serde_json::Value::as_str)?;
+        let name = plain_label(name, 80);
+        (!name.is_empty() && !name.eq_ignore_ascii_case("electron")).then_some(name)
+    })
+}
+
 /// Choose the primary visible window title for a process from all its enumerated windows.
 /// Prefers unowned top-level windows (`layer == 0`), non-minimized selectable windows, focused
 /// windows, and larger surface area; sanitizes via `plain_label`.
@@ -126,14 +177,15 @@ pub(crate) fn select_primary_window_title(windows: &[&WindowInfo]) -> Option<Str
 ///
 /// - UWP / WinUI apps hosted inside `ApplicationFrameHost.exe` retain per-window `uwp:<slug>` IDs.
 /// - Generic runtime hosts (`electron.exe`, `python.exe`, `pythonw.exe`, `javaw.exe`, `java.exe`,
-///   `node.exe`) always emit per-PID unique `<exe>#<pid>` `app_id` and derive `name` from the
-///   sanitized primary visible window title (falling back to `<exe>` when untitled), even when
-///   only a single instance is running.
+///   `node.exe`) always emit per-PID unique `<exe>#<pid>` `app_id`, even for a single instance. `name` is
+///   an unpacked Electron app's `package.json` product name, else the sanitized primary visible window
+///   title, else `<exe>`.
 /// - Standard `.exe` applications (`notepad.exe`, `chrome.exe`, etc.) preserve their existing
 ///   `<exe>` `app_id` and executable stem `name`.
-pub(crate) fn build_windows_apps<F>(windows: &[WindowInfo], identity_for_pid: F) -> Vec<AppInfo>
+pub(crate) fn build_windows_apps<F, P>(windows: &[WindowInfo], identity_for_pid: F, product_for_pid: P) -> Vec<AppInfo>
 where
     F: Fn(u32) -> Option<(String, u64)>,
+    P: Fn(u32) -> Option<String>,
 {
     let mut id_cache: HashMap<u32, Option<(String, u64)>> = HashMap::new();
     let mut grouped: BTreeMap<(u32, Option<String>), Vec<&WindowInfo>> = BTreeMap::new();
@@ -165,7 +217,8 @@ where
             (id, title)
         } else if let Some(file) = exe_file.filter(|f| is_generic_windows_runtime(f)) {
             let id = format!("{file}#{pid}");
-            let display = primary_title.clone().unwrap_or_else(|| file.to_string());
+            let product = file.eq_ignore_ascii_case("electron.exe").then(|| product_for_pid(pid)).flatten();
+            let display = product.or_else(|| primary_title.clone()).unwrap_or_else(|| file.to_string());
             (id, display)
         } else {
             let id = exe_file.map_or_else(|| format!("pid-{pid}"), ToString::to_string);
@@ -824,7 +877,7 @@ pub(crate) fn has_populated_document(nodes: &[crate::tree::AxNode]) -> bool {
 
 /// Decide whether a Chromium/Electron/WebView2 window needs an accessibility wake + bounded poll.
 /// Triggers on the first walk whenever no populated `document` is present, OR on subsequent walks
-/// if the window still exposes only a bare root/titlebar shell (`<= 8` nodes and no document).
+/// if the window still exposes only a bare root/titlebar shell (`<= 8` nodes) or an empty `document`.
 pub(crate) fn chromium_needs_warmup(
     is_first_walk: bool,
     surface: ObserveSurface,
@@ -838,7 +891,7 @@ pub(crate) fn chromium_needs_warmup(
     if has_populated_document(nodes) {
         return false;
     }
-    is_first_walk || nodes.len() <= 8
+    is_first_walk || nodes.len() <= 8 || nodes.iter().any(|n| n.role == "document")
 }
 
 /// Case-insensitive, whitespace-normalized match for ComboBox option labels.
@@ -1593,5 +1646,24 @@ mod tests {
         assert!(nodes.iter().all(|n| n.flags.enabled));
         mark_nodes_disabled_when_window_disabled(&mut nodes, false);
         assert!(nodes.iter().all(|n| !n.flags.enabled && n.flags.settable));
+    }
+
+    #[test]
+    fn electron_command_line_yields_its_package_product_name() -> std::io::Result<()> {
+        assert_eq!(
+            super::split_windows_command_line(r#""C:\Program Files\e\electron.exe" --x "C:\My App" a\"b x\\"y z" "" c"#),
+            [r"C:\Program Files\e\electron.exe", "--x", r"C:\My App", r#"a"b"#, r"x\y z", "", "c"]
+        );
+        let dir = std::env::temp_dir().join(format!("computah electron {}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("package.json"), r#"{"name":"sample-desk","productName":"Sample Desk"}"#)?;
+        std::fs::write(dir.join("main.js"), "")?;
+        let line = format!(r#"electron.exe --no-sandbox "{}""#, dir.display());
+        assert_eq!(super::electron_product_name(&line).as_deref(), Some("Sample Desk"));
+        let file = format!(r#""C:\e\electron.exe" "{}""#, dir.join("main.js").display());
+        assert_eq!(super::electron_product_name(&file).as_deref(), Some("Sample Desk"));
+        assert_eq!(super::electron_product_name("electron.exe . --flag"), None);
+        drop(std::fs::remove_dir_all(&dir));
+        Ok(())
     }
 }

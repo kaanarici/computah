@@ -430,8 +430,10 @@ impl DbusPool {
     }
 
     /// Lazily enable `org.a11y.Status.IsEnabled` (and `ScreenReaderEnabled` only on desktops where
-    /// doing so does not auto-launch Orca) on first AT-SPI2 use, recording any properties flipped
-    /// from `false` to `true` so `restore_a11y_status()` can revert them cleanly on exit.
+    /// doing so does not auto-launch Orca) on first AT-SPI2 use. `IsEnabled` stays on: the bus launcher
+    /// stores it as the `toolkit-accessibility` setting, and Chromium/Electron read that only at startup,
+    /// so turning it back off would leave every app started later with no accessibility tree at all.
+    /// A flipped `ScreenReaderEnabled` is recorded so `restore_a11y_status()` reverts it on exit.
     /// Retries cleanly after a short backoff if cold D-Bus activation timed out on the first call.
     fn ensure_a11y_enabled(&self) {
         if self.a11y_status_confirmed.load(Ordering::Acquire) {
@@ -489,7 +491,8 @@ impl DbusPool {
                     &("org.a11y.Status", prop_name, zbus::zvariant::Value::Bool(true)),
                 ) {
                     Ok(_) => {
-                        if let Ok(mut guard) = self.flipped_a11y_props.lock()
+                        if prop_name != "IsEnabled"
+                            && let Ok(mut guard) = self.flipped_a11y_props.lock()
                             && !guard.contains(&prop_name)
                         {
                             guard.push(prop_name);
@@ -1060,6 +1063,7 @@ pub(super) fn empty_web_doc_objs(nodes: &[AxNode], refs: &HashMap<u32, AtSpiRef>
 /// accessibility tree via `Accessible.GetAttributes`, returning `true` as soon as children or a
 /// `document web`/`document frame` appear.
 pub(super) fn settle_woken_web_tree(
+    rewake: &dyn Fn(),
     conn: &Connection,
     app: Option<&Obj>,
     win: &Obj,
@@ -1072,6 +1076,7 @@ pub(super) fn settle_woken_web_tree(
     let mut saw_doc = false;
     while Instant::now() < deadline {
         if attempt.is_multiple_of(3) {
+            rewake();
             wake_accessible_tree(conn, app, win);
             for doc in doc_objs {
                 let _ = attributes(conn, doc);

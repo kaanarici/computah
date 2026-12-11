@@ -1,14 +1,17 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_STYLE, GetWindowLongW, IsIconic, IsWindowVisible, OBJID_CLIENT, SMTO_ABORTIFHUNG, SMTO_BLOCK,
-    SendMessageTimeoutW, WM_GETOBJECT, WS_CAPTION, WS_POPUP,
+    CHILDID_SELF, CreateWindowExW, DefWindowProcW, DispatchMessageW, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, GWL_STYLE,
+    GetMessageW, GetWindowLongW, HWND_MESSAGE, IsIconic, IsWindowVisible, MSG, OBJID_CLIENT, OBJID_WINDOW, RegisterClassW,
+    SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_GETOBJECT, WNDCLASSW, WS_CAPTION,
+    WS_POPUP,
 };
-use windows::core::Interface;
+use windows::core::{Interface, PCWSTR, w};
 
 use crate::driver::DriverError;
 use crate::lease::WINDOW_MOVED_TOLERANCE_PT;
@@ -175,6 +178,76 @@ impl Search<'_> {
             }
         }
         Ok(found)
+    }
+}
+
+static THUMBNAIL_SIGNAL: OnceLock<Option<usize>> = OnceLock::new();
+
+unsafe extern "system" fn thumbnail_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // SAFETY: Default handling for our own message-only window.
+    unsafe { DefWindowProcW(hwnd, msg, w, l) }
+}
+
+/// A message-only window of the taskbar thumbnail class, on a thread that pumps it for the process lifetime.
+fn thumbnail_signal() -> Option<HWND> {
+    let raw = THUMBNAIL_SIGNAL.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("chromium-thumbnail-signal".into())
+            .spawn(move || {
+                let name = w!("TaskListThumbnailWnd");
+                // SAFETY: Registers a process-local class and creates a message-only window owned by this thread.
+                let hwnd = unsafe {
+                    let module = super::GetModuleHandleW(PCWSTR::null());
+                    let class = WNDCLASSW { lpfnWndProc: Some(thumbnail_proc), hInstance: module, lpszClassName: name, ..Default::default() };
+                    RegisterClassW(&class);
+                    CreateWindowExW(
+                        WINDOW_EX_STYLE::default(),
+                        name,
+                        PCWSTR::null(),
+                        WINDOW_STYLE::default(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        Some(HWND_MESSAGE),
+                        None,
+                        Some(module),
+                        None,
+                    )
+                    .ok()
+                };
+                if tx.send(hwnd.map(|h| h.0 as usize)).is_err() {
+                    return;
+                }
+                let mut msg = MSG::default();
+                // SAFETY: Standard message pump for this thread's own window.
+                while hwnd.is_some() && unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+                    // SAFETY: Dispatches a message retrieved by GetMessageW on this thread.
+                    unsafe { DispatchMessageW(&msg) };
+                }
+            })
+            .ok()?;
+        rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
+    });
+    raw.map(|h| HWND(h as *mut _))
+}
+
+/// Chromium's Windows occlusion tracker hides a fully covered window's renderer, which then builds no
+/// web accessibility tree. It counts every window as visible while the taskbar's thumbnail view
+/// (`TaskListThumbnailWnd`) is shown, so a message-only window of that class announces a show. Nothing
+/// changes on screen, in z-order or in focus; `hide_occluded_chromium_windows` ends it.
+pub(super) fn show_occluded_chromium_windows() {
+    if let Some(hwnd) = thumbnail_signal() {
+        // SAFETY: Raises a WinEvent for our own live window.
+        unsafe { NotifyWinEvent(EVENT_OBJECT_SHOW, hwnd, OBJID_WINDOW.0, CHILDID_SELF as i32) };
+    }
+}
+
+pub(super) fn hide_occluded_chromium_windows() {
+    if let Some(hwnd) = THUMBNAIL_SIGNAL.get().copied().flatten().map(|h| HWND(h as *mut _)) {
+        // SAFETY: Raises a WinEvent for our own live window.
+        unsafe { NotifyWinEvent(EVENT_OBJECT_HIDE, hwnd, OBJID_WINDOW.0, CHILDID_SELF as i32) };
     }
 }
 
@@ -401,6 +474,10 @@ pub(super) fn observe(
         walk.visit(el, None, 0, path, cached_root)?;
         Some((walk.nodes, walk.metas, walk.used_ids, walk.complete))
     };
+    let is_chromium = window::is_chromium_or_webview_window(hwnd, pid);
+    if is_chromium {
+        show_occluded_chromium_windows();
+    }
     let Some((mut nodes, mut metas, mut used_ids, mut complete)) =
         run_walk(&el, &cache, &mut id_table, &mut path, root_children_cached, deadline)
     else {
@@ -411,7 +488,6 @@ pub(super) fn observe(
     // first accessibility client probe. When a Chromium window exposes only chrome/titlebar nodes
     // without a populated web `document`, trigger an explicit UIA + WM_GETOBJECT(OBJID_CLIENT) wake
     // and poll within a strict wall-clock budget so multi-Electron desktops expose full web trees.
-    let is_chromium = window::is_chromium_or_webview_window(hwnd, pid);
     if chromium_needs_warmup(is_first_walk, surface, root_children_cached, is_chromium, &nodes) {
         let warmup_deadline = Instant::now() + Duration::from_millis(CHROMIUM_WARMUP_BUDGET_MS);
         wake_chromium_accessibility(&uia, hwnd, pid, &el);

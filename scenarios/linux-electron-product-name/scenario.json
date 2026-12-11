@@ -3,38 +3,41 @@
   "class": "unpacked Electron app identity",
   "os": "linux",
   "fixture": "electron",
-  "status": "known-failing",
+  "status": "pass",
   "expected": "the app is listed once under its package.json product name, with both its windows",
   "recorded": {
-    "result": "fail",
+    "result": "pass",
     "observed": {
       "apps": [
-        "computahfixture (computahfixture)",
-        "fixture-cover (fixture-cover)"
+        "ComputahFixture (ComputahFixture)",
+        "Fixture Cover (Fixture Cover)"
       ],
-      "windows": []
+      "windows": [
+        "Fixture Notes",
+        "Fixture Web"
+      ]
     },
     "witness": {
       "focusStole": false,
       "cursorMoved": false,
-      "samples": 15,
+      "samples": 16,
       "frontBefore": {
-        "pid": 47041,
+        "pid": 66344,
         "window": 18874370,
         "x": 720,
         "y": 450
       },
       "frontAfter": {
-        "pid": 47041,
+        "pid": 66344,
         "window": 18874370,
         "x": 720,
         "y": 450
       }
     },
-    "ms": 2547,
+    "ms": 2543,
     "build": "unknown",
     "dirty": false,
     "os": "linux 6.8.0-117-generic",
-    "at": "2026-12-11T00:42:57.109Z"
+    "at": "2026-12-11T00:52:43.933Z"
   }
 }

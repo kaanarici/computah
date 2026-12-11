@@ -1543,9 +1543,19 @@ impl SurfaceDriver for LinuxDriver {
 
         if surface == ObserveSurface::Window {
             let mut target = target;
+            let chromium = atspi::read_proc_exe(pid).is_some_and(|e| identity::is_chromium_or_electron_exe(&e));
+            // A real `FullyObscured` from the server can land after ours (the covering window mapped or
+            // restacked late on a busy machine), so every wake cycle below repeats it.
+            let visible_xid = target.surface.compositor_window_id.filter(|_| !target.minimized);
+            let unobscure = |web: bool| {
+                if web && let Some(xid) = visible_xid {
+                    self.with_x(|c| c.send_unobscured(xid));
+                }
+            };
+            unobscure(chromium);
             if let Some(conn) = a11y.as_ref()
                 && target.surface.atspi.is_none()
-                && atspi::read_proc_exe(pid).is_some_and(|e| identity::is_chromium_or_electron_exe(&e))
+                && chromium
             {
                 // Cold Chromium/Electron processes register on AT-SPI2 asynchronously after
                 // `org.a11y.Status.IsEnabled`/`ScreenReaderEnabled` flips. Wait briefly for the
@@ -1598,6 +1608,10 @@ impl SurfaceDriver for LinuxDriver {
                 return Err(unproven("AT-SPI2 window is no longer owned by the target PID".to_string()));
             }
             let app_obj = target.surface.atspi_app.clone().or_else(|| atspi::parent(conn, root));
+            let is_web = chromium || atspi::is_lazy_web_engine(conn, app_obj.as_ref(), root, pid);
+            if !chromium {
+                unobscure(is_web);
+            }
             // Trigger Chromium/Electron lazy renderer accessibility (`trycua/cua#4768`) before walk.
             atspi::wake_accessible_tree(conn, app_obj.as_ref(), root);
             let (mut tree, empty_docs) = self.walk_tree_inner(
@@ -1608,10 +1622,10 @@ impl SurfaceDriver for LinuxDriver {
                 (whole, deadline, true),
                 (snapshot_slot, observe_epoch),
             );
-            let is_web = atspi::is_lazy_web_engine(conn, app_obj.as_ref(), root, pid);
             if atspi::tree_needs_web_settle(&tree.nodes, is_web) {
                 let initial_win_kids = tree.nodes.first().map_or(0, |n| n.children.len());
                 let woke = atspi::settle_woken_web_tree(
+                    &|| unobscure(true),
                     conn,
                     app_obj.as_ref(),
                     root,

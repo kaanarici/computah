@@ -1,0 +1,39 @@
+{
+  "id": "windows-electron-click-background",
+  "class": "background click on a Chromium/Electron control",
+  "os": "win32",
+  "fixture": "electron",
+  "status": "pass",
+  "expected": "a background click on a web button in a covered Electron window lands without its window ever becoming the foreground window, or is refused with a foreground hint",
+  "strictWitness": true,
+  "recorded": {
+    "result": "pass",
+    "observed": {
+      "clickLanded": true,
+      "refused": null
+    },
+    "witness": {
+      "focusStole": false,
+      "cursorMoved": false,
+      "samples": 282,
+      "foreignForeground": [],
+      "frontBefore": {
+        "pid": 5788,
+        "window": 65778,
+        "x": 640,
+        "y": 400
+      },
+      "frontAfter": {
+        "pid": 5788,
+        "window": 65778,
+        "x": 640,
+        "y": 400
+      }
+    },
+    "ms": 13531,
+    "build": "unknown",
+    "dirty": false,
+    "os": "win32 10.0.26200",
+    "at": "2026-12-11T09:32:41.168Z"
+  }
+}
