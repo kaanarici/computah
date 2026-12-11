@@ -1,0 +1,10 @@
+{
+  "id": "linux-electron-first-run",
+  "class": "Chromium/Electron app started before desktop accessibility was on",
+  "os": "linux",
+  "fixture": "electron",
+  "status": "pass",
+  "expected": "reading the app returns its web content or an error saying the app must be restarted, never an empty tree, without taking focus",
+  "strictWitness": true,
+  "user": "a11y-off"
+}

@@ -20,6 +20,10 @@
 
 The macOS (`objc_rt.rs`, `cf_helpers.rs`, `ffi.rs`) and Linux X11 (`xlib.rs`, `x11.rs`) layers bind directly to system libraries (`CoreFoundation`, `CoreGraphics`, `ApplicationServices`, `ScreenCaptureKit`, `libX11`, `libXtst`, `libXcomposite`, `libXrandr`) rather than pulling in heavy wrapper crate trees. This keeps the release binary at ~2.4 MB, avoids transitive ABI churn, lets optional private macOS SPIs load strictly via `dlsym` with public fallbacks, and enforces `unsafe_op_in_unsafe_fn = "deny"` and `undocumented_unsafe_blocks = "warn"` with `catch_unwind` across native callbacks.
 
+## Linux Desktop Accessibility Setting
+
+On first use computah turns on the desktop accessibility setting (`org.a11y.Status.IsEnabled` on the AT-SPI2 bus, which `at-spi-bus-launcher` stores as GNOME's `toolkit-accessibility`) and leaves it on when it exits. It only restores `ScreenReaderEnabled`, which can start Orca. Chromium and Electron read the setting only at startup, so an app that was already open while it was off never joins the accessibility bus: reading it returns an error asking for a restart rather than an empty tree. Apps computah launches itself always start with accessibility on.
+
 ## Snapshot Pinning & Safety Floor
 
 - Every `observe` returns a `snapshot_id` and per-element `element_token` bound to `(lease_id, generation, window_bounds)`. Actions refuse to run (`stale_snapshot`, `stale_element`, `window_moved`) if the window moved or the target element is gone since the agent last looked. Content changes inside the window are not detected.
