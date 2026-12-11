@@ -3,7 +3,7 @@
   "class": "multi-line text in a RichEdit control (Windows Notepad's editor)",
   "os": "win32",
   "fixture": "richedit",
-  "status": "known-failing",
+  "status": "pass",
   "expected": "typing a value with a newline into a RichEdit control is confirmed and reads back as two lines, without taking focus",
   "strictWitness": true
 }

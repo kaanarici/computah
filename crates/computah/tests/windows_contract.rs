@@ -647,6 +647,11 @@ fn combobox_option_matching_and_value_pattern_readback_enforce_fail_closed_contr
         })
     );
     assert!(evaluate_value_pattern_readback(7, "line1\nline2", Some("line1\r\nline2"), None).is_confirmed());
+    // RichEdit (Windows Notepad) ends each paragraph with a bare \r.
+    assert!(evaluate_value_pattern_readback(7, "line1\nline2", Some("line1\rline2"), None).is_confirmed());
+    assert!(evaluate_value_pattern_readback(7, "line1\nline2", Some("line1\rline2\r"), None).is_confirmed());
+    assert!(!evaluate_value_pattern_readback(7, "line1\nline2", Some("line1\rline2\r\r"), None).is_confirmed());
+    assert!(!evaluate_value_pattern_readback(7, "line1\nline2", Some("line1 line2"), None).is_confirmed());
 
     // Provider error HRESULT that still applied the value confirms instead of risking duplicate retries.
     let quirk_err = ActionEffect::unverifiable("UIA SetValue returned E_FAIL");

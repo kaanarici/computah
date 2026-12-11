@@ -1,4 +1,5 @@
 import { Context, Data, Effect, Layer } from 'effect';
+import { MISSING_DRIVER_HINT } from './helper-bundle.ts';
 import type { ActionReceipt, Permission, WindowId } from './protocol.ts';
 
 // The desktop side of computer use. A driver reads apps through the accessibility tree and acts on their elements; it
@@ -204,7 +205,7 @@ export class Driver extends Context.Service<
   }
 >()('computah/Driver') {}
 
-const none = () => Effect.fail(new DriverError({ message: 'no desktop driver is installed in this build' }));
+const none = () => Effect.fail(new DriverError({ message: MISSING_DRIVER_HINT }));
 
 /** No desktop driver: every action fails (an OS without a helper binary, or default when uninstalled). */
 export const NoDriver = Layer.succeed(Driver, {
@@ -214,6 +215,7 @@ export const NoDriver = Layer.succeed(Driver, {
       accessibility: process.platform === 'darwin' ? 'not-checked' : 'unsupported',
       screen: process.platform === 'darwin' ? 'not-checked' : 'unsupported',
     }),
+  displays: none,
   apps: none,
   windows: none,
   open: none,

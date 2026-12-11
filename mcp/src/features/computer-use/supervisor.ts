@@ -94,6 +94,8 @@ export type ActiveLease = {
   readonly generation?: number;
   readonly targetApp: string;
   readonly bundleId?: string;
+  /** The id the helper resolved the app to, which a launched Linux app may change (`org.gnome.gedit` -> `gedit`). */
+  readonly appId?: string;
   readonly displayName?: string;
   readonly sessionKey: string;
   lastKeepaliveAt: number;
@@ -780,11 +782,13 @@ export class HelperSupervisor {
         message: 'The person stopped computer use while the lease was starting.',
       });
     }
+    const resolvedId = asJsonObject(obj?.app ?? null)?.app_id;
     const lease: ActiveLease = {
       leaseId,
       ...(generation !== undefined ? { generation } : {}),
       targetApp: options.targetApp,
       bundleId: appId,
+      ...(typeof resolvedId === 'string' ? { appId: resolvedId } : {}),
       ...(options.displayName !== undefined ? { displayName: options.displayName } : {}),
       sessionKey: options.sessionKey,
       lastKeepaliveAt: this.#timers.now(),

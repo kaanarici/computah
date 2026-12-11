@@ -552,6 +552,43 @@ pub struct ScreenLockInputs {
     pub logind_locked_hint: Option<bool>,
     /// True if the screen-lock wall-clock budget elapsed or a probe timed out before completing.
     pub timed_out: bool,
+    /// True if no screensaver service owns its D-Bus name (the probe still has to be complete).
+    pub no_locker_service: bool,
+    /// True if a known screen locker process runs (`i3lock`, `xsecurelock`, `xscreensaver`, ...).
+    pub locker_process_running: bool,
+    /// True if the X display answered just now. A dead display proves nothing about lockers.
+    pub display_reachable: bool,
+}
+
+/// Screen lockers by `/proc/<pid>/comm` (kernel-truncated to 15 bytes). None of the non-D-Bus ones
+/// can be asked whether they are locked, so any of them running keeps the fail-closed answer.
+const LOCKER_PROCESSES: &[&str] = &[
+    "i3lock",
+    "i3lock-color",
+    "xsecurelock",
+    "slock",
+    "xlock",
+    "xtrlock",
+    "physlock",
+    "sxlock",
+    "alock",
+    "xscreensaver",
+    "light-locker",
+    "gnome-screensav",
+    "mate-screensave",
+    "cinnamon-screen",
+    "xfce4-screensav",
+    "kscreenlocker_g",
+    "betterlockscree",
+];
+
+/// True if any process on this machine is a known screen locker.
+pub(super) fn locker_process_running() -> bool {
+    let Ok(dir) = fs::read_dir("/proc") else { return true };
+    dir.flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())))
+        .filter_map(|e| fs::read_to_string(e.path().join("comm")).ok())
+        .any(|comm| LOCKER_PROCESSES.contains(&comm.trim_end()))
 }
 
 /// Pure fail-closed Linux screen-lock decision:
@@ -560,6 +597,7 @@ pub struct ScreenLockInputs {
 ///   `GetActive == false` never survives a later timeout or owned-locker failure).
 /// - On a real desktop, `LockedHint == Some(false)` NEVER overrides a missing/unverified screensaver;
 ///   unlock requires at least one authoritative `GetActive == false` with all other lockers clean.
+/// - A reachable desktop with no screensaver service and no known locker process has nothing that could lock it.
 /// - Only a live verified headless `Xvfb` display is exempt when no locker reports locked.
 #[must_use]
 pub fn evaluate_screen_locked(inputs: ScreenLockInputs) -> bool {
@@ -569,7 +607,7 @@ pub fn evaluate_screen_locked(inputs: ScreenLockInputs) -> bool {
     if inputs.any_owned_locker_failed || inputs.timed_out {
         return !inputs.verified_xvfb;
     }
-    if inputs.session_probed_completely && inputs.any_locker_unlocked {
+    if inputs.session_probed_completely && (inputs.any_locker_unlocked || (inputs.no_locker_service && inputs.display_reachable && !inputs.locker_process_running)) {
         return false;
     }
     !inputs.verified_xvfb
@@ -578,13 +616,14 @@ pub fn evaluate_screen_locked(inputs: ScreenLockInputs) -> bool {
 /// Checks Linux desktop lock-screen state via cached session `ScreenSaver.GetActive` (GNOME,
 /// freedesktop, MATE, Cinnamon, XFCE) and cached system `org.freedesktop.login1` `LockedHint`,
 /// strictly bounded by `SCREEN_LOCK_BUDGET` (450 ms).
-pub(super) fn is_screen_locked(pool: &DbusPool, verified_xvfb: bool) -> bool {
+pub(super) fn is_screen_locked(pool: &DbusPool, verified_xvfb: bool, display_reachable: bool) -> bool {
     let deadline = Instant::now() + SCREEN_LOCK_BUDGET;
-    let mut inputs = ScreenLockInputs { verified_xvfb, ..ScreenLockInputs::default() };
+    let mut inputs = ScreenLockInputs { verified_xvfb, display_reachable, ..ScreenLockInputs::default() };
 
     let rem = || deadline.saturating_duration_since(Instant::now());
     if let Ok(session) = pool.session_within(rem()) {
         let mut all_checked = true;
+        let mut any_owned = false;
         for &(bus, path, iface) in SCREENSAVER_SERVICES {
             if Instant::now() >= deadline {
                 inputs.timed_out = true;
@@ -624,6 +663,7 @@ pub(super) fn is_screen_locked(pool: &DbusPool, verified_xvfb: bool) -> bool {
             if !owned {
                 continue;
             }
+            any_owned = true;
             if Instant::now() >= deadline {
                 inputs.timed_out = true;
                 all_checked = false;
@@ -658,6 +698,7 @@ pub(super) fn is_screen_locked(pool: &DbusPool, verified_xvfb: bool) -> bool {
             }
         }
         inputs.session_probed_completely = all_checked;
+        inputs.no_locker_service = all_checked && !any_owned;
     } else if Instant::now() >= deadline {
         inputs.timed_out = true;
     }
@@ -728,6 +769,9 @@ pub(super) fn is_screen_locked(pool: &DbusPool, verified_xvfb: bool) -> bool {
         }
     }
 
+    if inputs.no_locker_service && display_reachable && !verified_xvfb {
+        inputs.locker_process_running = locker_process_running();
+    }
     evaluate_screen_locked(inputs)
 }
 

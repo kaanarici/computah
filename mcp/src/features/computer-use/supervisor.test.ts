@@ -782,6 +782,10 @@ test('open on a closed app asks Rust to launch it, and passes refusals and faile
             return send({ type: 'result', request_id, ok: false, error: { code: 'blocked_app', message: 'Terminal is blocked' } });
           }
           if (params.launch_if_closed && params.app_id === 'com.example.notes') running.add(params.app_id);
+          if (params.launch_if_closed && params.app_id === 'org.gnome.gedit') {
+            running.add('gedit');
+            return send({ type: 'result', request_id, ok: true, result: { lease_id: 'lease-' + seq++, app: { app_id: 'gedit', name: 'Gedit', pid: 9 } } });
+          }
           return send({ type: 'result', request_id, ok: true, result: { lease_id: 'lease-' + seq++ } });
         }
         send({ type: 'result', request_id, ok: true, result: {} });
@@ -800,6 +804,7 @@ test('open on a closed app asks Rust to launch it, and passes refusals and faile
 
   await open('com.example.running');
   await open('com.example.notes');
+  await open('org.gnome.gedit'); // launched by its desktop id, runs as `gedit`
   assert.equal((await openFails('com.apple.Terminal')).code, 'blocked_app', 'structured refusals pass through');
   assert.match((await openFails('com.example.never')).message, /com\.example\.never is not running/);
 
@@ -812,13 +817,14 @@ test('open on a closed app asks Rust to launch it, and passes refusals and faile
     [
       ['com.example.running', false],
       ['com.example.notes', true],
+      ['org.gnome.gedit', true],
       ['com.apple.Terminal', true],
       ['com.example.never', true],
     ],
   );
   assert.deepEqual(
     sup.activeLeases().map((l) => l.bundleId).sort(),
-    ['com.example.notes', 'com.example.running'],
+    ['com.example.notes', 'com.example.running', 'org.gnome.gedit'],
     'the lease on the app that never started was dropped',
   );
 });

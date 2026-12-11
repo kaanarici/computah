@@ -3,6 +3,7 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Effect } from 'effect';
+import { MISSING_DRIVER_HINT } from '../features/computer-use/helper-bundle.ts';
 import {
   HelperSupervisor,
   resolveInstalledHelperPathSync,
@@ -20,8 +21,7 @@ import {
   type InstallOptions,
 } from './install-client.ts';
 
-export const RELEASES_URL = 'https://github.com/kaanarici/computah/releases';
-export const MISSING_DRIVER_HINT = `Download the native driver from ${RELEASES_URL} and set COMPUTAH_BIN=/absolute/path/to/computah (or build from source: cargo build --release)`;
+export { MISSING_DRIVER_HINT, RELEASES_URL } from '../features/computer-use/helper-bundle.ts';
 const PACKAGE_NAME = 'computah-driver';
 
 /** How a client should launch this server: npx (stable across npx cache wipes) and/or a pinned COMPUTAH_BIN. */
@@ -40,10 +40,19 @@ export function resolveInstallLaunch(
   };
 }
 
-export function installOptionsWithLaunch<T extends InstallOptions>(options: T, launch: InstallLaunch): T {
+export function installOptionsWithLaunch<T extends InstallOptions>(
+  options: T,
+  launch: InstallLaunch,
+  platform: NodeJS.Platform = process.platform,
+): T {
+  // Windows clients spawn without a shell, and `npx` there is `npx.cmd`, so it needs `cmd /c`.
+  const npx =
+    platform === 'win32'
+      ? { command: 'cmd', commandPrefixArgs: ['/c', 'npx', '-y', launch.npxPackage!] }
+      : { command: 'npx', commandPrefixArgs: ['-y', launch.npxPackage!] };
   return {
     ...options,
-    ...(launch.npxPackage ? { command: 'npx', commandPrefixArgs: ['-y', launch.npxPackage] } : {}),
+    ...(launch.npxPackage ? npx : {}),
     ...(launch.helperBin ? { env: { ...options.env, COMPUTAH_BIN: launch.helperBin } } : {}),
   };
 }
@@ -295,6 +304,7 @@ function formatDoctorHuman(report: Record<string, unknown>, missing: readonly st
   if (perms) {
     lines.push(`[${mark(perms.accessibility_trusted !== false)}] Accessibility permission`);
     lines.push(`[${mark(perms.screen_recording_trusted !== false)}] Screen recording / capture`);
+    lines.push(`[${mark(perms.screen_locked !== true)}] Screen unlocked`);
     if (report.platform === 'darwin') {
       const im = perms.input_monitoring_trusted === true;
       lines.push(`[${im ? 'PASS' : 'INFO'}] Input Monitoring (optional; enables hardware Escape foreground lock)`);
@@ -304,7 +314,7 @@ function formatDoctorHuman(report: Record<string, unknown>, missing: readonly st
     lines.push(`[${mark(report.displayCount > 0)}] Displays detected: ${report.displayCount}`);
   }
   if (typeof report.runningApps === 'number') {
-    lines.push(`[${mark(report.runningApps > 0)}] Live app probe: ${report.runningApps} running app(s)`);
+    lines.push(`[${report.runningApps > 0 ? 'PASS' : 'INFO'}] Live app probe: ${report.runningApps} running app(s)`);
   }
   if (missing.length > 0) {
     lines.push('', 'Next steps:');
@@ -364,6 +374,14 @@ export async function runDoctor(helperPathOverride: string | undefined, asJson: 
         );
       }
     }
+    // Every action refuses while the driver sees the screen as locked, so doctor must not say Ready.
+    if (perms.screen_locked === true) {
+      missing.push(
+        process.platform === 'linux'
+          ? 'The screen reads as locked, so every action will be refused. Unlock it. If it is not locked, a screen locker computah cannot query is running (it asks GNOME, KDE, Cinnamon, MATE and XFCE over D-Bus; xscreensaver, i3lock and similar count as locked); stop it or switch to one of those.'
+          : 'The screen is locked, so every action will be refused. Unlock it and run doctor again.',
+      );
+    }
     report.ok = missing.filter((m) => !m.startsWith('Optional')).length === 0;
     report.status = statusObj;
     report.displayCount = Array.isArray(displays) ? displays.length : 0;
@@ -390,11 +408,10 @@ async function main() {
       ...(args.allowHostApp ? { allowHostApp: true } : {}),
       ...(args.scrubCards ? { scrubCards: true } : {}),
     };
-    const launch = resolveInstallLaunch(
-      realpathSync(fileURLToPath(import.meta.url)),
-      args.helperArgs === undefined ? args.helperPath : undefined,
-      packageVersion(),
-    );
+    // Pin the driver the client will need: the explicit one, else whatever this machine resolves now.
+    const helper = args.helperArgs === undefined ? (args.helperPath ?? resolveInstalledHelperPathSync()) : undefined;
+    if (args.helperArgs === undefined && !helper) process.stderr.write(`Warning: ${MISSING_DRIVER_HINT}\n`);
+    const launch = resolveInstallLaunch(realpathSync(fileURLToPath(import.meta.url)), helper, packageVersion());
     const launchOpts = installOptionsWithLaunch(installOpts, launch);
     const out = args.applyInstall
       ? applyInstallConfig(args.installClient, launchOpts)

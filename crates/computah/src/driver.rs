@@ -122,6 +122,10 @@ pub trait SurfaceDriver: Send + Sync {
     ) -> Result<(), DriverError> {
         Err(DriverError::refused(RefusalCode::UnsupportedPlatform, "background app launch is unsupported here"))
     }
+    /// Other ids the app launched for `bundle_id` may run under (Linux: `org.gnome.gedit` runs as `gedit`).
+    fn launched_app_aliases(&self, _bundle_id: &str) -> Vec<String> {
+        Vec::new()
+    }
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, DriverError> {
         Ok(Vec::new())
     }

@@ -436,8 +436,10 @@ async function openClosedApp(supervisor: HelperSupervisor, targetApp: string, le
   if (!supervisor.running || (helperPid !== undefined && supervisor.pid !== helperPid)) {
     throw new DriverError({ message: `Helper disconnected while launching ${targetApp}.` });
   }
+  // The launched app may run under another id than the one launched (Linux `org.gnome.gedit` runs as `gedit`).
+  const ids = new Set([targetApp, helperLease?.appId].filter((id) => id !== undefined).map(normalizeAppId));
   const apps = parseHelperApps(await supervisor.request('apps', {}, undefined, pinned));
-  if (apps.some((a) => a.running && normalizeAppId(a.id) === normalizeAppId(targetApp))) return;
+  if (apps.some((a) => a.running && ids.has(normalizeAppId(a.id)))) return;
   if (helperLease) await supervisor.stopLease(helperLease.leaseId, { timeoutMs: 1_000, ...(helperPid !== undefined ? { expectedPid: helperPid } : {}) }).catch(() => undefined);
   throw new DriverError({ message: `${targetApp} is not running` });
 }

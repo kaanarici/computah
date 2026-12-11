@@ -65,12 +65,14 @@ impl ComputerEngine {
         }
         let deadline = Instant::now() + LAUNCH_WAIT;
         self.inner.driver.launch_app_background(bundle_id, deadline, &self.inner.shutting_down)?;
+        let ids: Vec<String> =
+            std::iter::once(bundle_id.to_string()).chain(self.inner.driver.launched_app_aliases(bundle_id)).collect();
         loop {
             if self.inner.shutting_down.load(Ordering::Acquire) {
                 return Err(DriverError::refused(RefusalCode::LeaseRevoked, "helper is shutting down"));
             }
             if let Ok(apps) = self.inner.driver.list_apps()
-                && let Ok(app) = resolve_app(&apps, Some(bundle_id), None)
+                && let Some(app) = ids.iter().find_map(|id| resolve_app(&apps, Some(id), None).ok())
             {
                 if self.inner.shutting_down.load(Ordering::Acquire) {
                     return Err(DriverError::refused(RefusalCode::LeaseRevoked, "helper is shutting down"));

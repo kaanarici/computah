@@ -1051,6 +1051,43 @@ impl SurfaceDriver for WindowsDriver {
             guard.remove(snapshot_slot);
         }
     }
+
+    fn read_element_text(
+        &self,
+        pid: u32,
+        window_id: u64,
+        snapshot_slot: &str,
+        element_id: u32,
+        from: usize,
+        max_chars: usize,
+    ) -> Result<Option<(String, Option<usize>, bool)>, DriverError> {
+        let stale = || {
+            DriverError::refused(
+                RefusalCode::StaleElement,
+                format!("element [{element_id}] handle is no longer retained; read the window again"),
+            )
+        };
+        let meta = self
+            .element_metas
+            .lock()
+            .ok()
+            .and_then(|slots| {
+                let snap = slots.get(snapshot_slot)?;
+                (snap.pid == pid && snap.window_id == window_id).then(|| snap.elements.get(&element_id).cloned())?
+            })
+            .ok_or_else(stale)?;
+        let hwnd = window::verified_hwnd(window_id, pid)?;
+        let uia = uia::cached_uia()?;
+        // Live value, so a read after typing sees what was typed, with its newlines.
+        let el = uia::resolve_target(&uia, hwnd, pid, Some(&meta), DeliveryMode::Background).map_err(|_| stale())?;
+        // SAFETY: Read-only UIA property query on the resolved element.
+        if !unsafe { el.CurrentIsPassword() }.is_ok_and(|p| !p.as_bool()) {
+            return Err(DriverError::refused(RefusalCode::PasswordField, "cannot read text from a password field"));
+        }
+        let Some(text) = uia::current_editable_value(&el) else { return Ok(None) };
+        let (sliced, total, truncated) = crate::engine::slice_chars_window(&text, from, max_chars);
+        Ok(Some((sliced, Some(total), truncated)))
+    }
 }
 
 impl WindowsDriver {

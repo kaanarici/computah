@@ -31,7 +31,7 @@ use super::logic::{
     background_type_text_next_value, can_accept_container_ancestor_hit, can_dispatch_semantic_click,
     can_fallback_semantic_click_for_chrome_obstruction, element_needs_scroll_into_view,
     evaluate_value_pattern_readback, hwnd_matches_target, is_native_win32_checkbox, is_native_win32_combobox_class,
-    is_native_win32_edit_class, is_native_win32_pushbutton, is_native_win32_radiobutton,
+    is_native_richedit_class, is_native_win32_edit_class, is_native_win32_pushbutton, is_native_win32_radiobutton,
     is_win32_edit_writable_non_password, normalize_uia_name, option_label_matches, point_in_rect_with_tolerance,
     point_to_screen_pixel_with_dwm_tolerance, select_rebind_candidate, splice_text_pattern_selection,
     visible_point_in_window_with_tolerance, window_root_identity_valid,
@@ -1383,7 +1383,7 @@ fn verified_parent_hwnd(root: &WindowRoot<'_>, child: HWND) -> Option<HWND> {
     (!parent.0.is_null() && owned_by_frame_or_core(parent, root.pid, root.core_pid)).then_some(parent)
 }
 
-fn current_editable_value(el: &IUIAutomationElement) -> Option<String> {
+pub(super) fn current_editable_value(el: &IUIAutomationElement) -> Option<String> {
     // SAFETY: Read-only UIA queries on a verified element.
     unsafe {
         if let Ok(pattern) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
@@ -1443,7 +1443,7 @@ fn try_native_win32_edit_set_value(
     let cls = class_name(hwnd);
     let combo = is_native_win32_combobox_class(&cls);
     let edit_hwnd = if combo { native_combo_edit_hwnd(root, hwnd, &cls)? } else { hwnd };
-    if !combo && !is_native_win32_edit_class(&cls) {
+    if !combo && !is_native_win32_edit_class(&cls) && !is_native_richedit_class(&cls) {
         return Ok(None);
     }
     let (style, _) = window_styles(edit_hwnd);

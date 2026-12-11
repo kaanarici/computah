@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { childEnv } from '../../domain/child-env.ts';
 
 const DEFAULT_RUNTIME_HELPER_APP = 'Computah.app';
+export const RELEASES_URL = 'https://github.com/kaanarici/computah/releases';
+export const MISSING_DRIVER_HINT = `No native computah driver found. Extract it from ${RELEASES_URL} into ~/.computah/runtime, or set COMPUTAH_BIN=/absolute/path/to/computah (or build from source: cargo build --release)`;
 const DEFAULT_HELPER_BINARY_NAME = 'computah';
 const NON_NATIVE_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.json']);
 
@@ -81,6 +83,7 @@ export type HelperDiscoveryOptions = {
   readonly repoRoot?: string;
   readonly platform?: NodeJS.Platform;
   readonly envHelperPath?: string;
+  readonly pathEnv?: string;
 };
 
 /**
@@ -88,7 +91,8 @@ export type HelperDiscoveryOptions = {
  * 1. Explicit override (`--helper` / `COMPUTAH_BIN`)
  * 2. Bundled beside the package/entrypoint (`bin/`, `scriptDir`, `execDir`)
  * 3. Workspace release build (`target/release-quick`, `target/release`)
- * 4. Fixed installed runtime location (`~/.computah/runtime/...`)
+ * 4. `computah` on PATH
+ * 5. Fixed installed runtime location (`~/.computah/runtime/...`)
  */
 export function resolveHelperBinaryCandidates(options: HelperDiscoveryOptions = {}): readonly string[] {
   const platform = options.platform ?? process.platform;
@@ -125,6 +129,11 @@ export function resolveHelperBinaryCandidates(options: HelperDiscoveryOptions = 
   // 2. Built release artifacts inside the workspace checkout.
   pushUnique(join(repoRoot, 'target', 'release-quick', binName));
   pushUnique(join(repoRoot, 'target', 'release', binName));
+
+  const pathEnv = options.pathEnv ?? process.env.PATH ?? '';
+  for (const dir of pathEnv.split(platform === 'win32' ? ';' : ':')) {
+    if (dir.trim()) pushUnique(join(dir.trim(), binName));
+  }
 
   // 3. Fixed installed runtime path (never shadows a freshly built workspace binary).
   const runtimeDir = join(home, '.computah', 'runtime');

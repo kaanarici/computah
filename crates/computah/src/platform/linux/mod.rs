@@ -605,6 +605,10 @@ impl LinuxDriver {
         Some(result)
     }
 
+    fn screen_locked(&self, live_xvfb: bool) -> bool {
+        identity::is_screen_locked(&self.dbus, live_xvfb, self.with_x(|_| ()).is_some())
+    }
+
     fn surface(&self, window_id: u64) -> Option<LinuxWindowSurface> {
         self.window_surfaces.lock().ok().and_then(|g| g.get(&window_id).cloned())
     }
@@ -1242,14 +1246,14 @@ impl SurfaceDriver for LinuxDriver {
             accessibility_trusted: self.dbus.has_a11y(),
             screen_recording_trusted: self.with_x(|_| ()).is_some(),
             input_monitoring_trusted: false,
-            screen_locked: identity::is_screen_locked(&self.dbus, live_xvfb),
+            screen_locked: self.screen_locked(live_xvfb),
             secure_input_active: false,
             responsible_self: true,
         }
     }
 
     fn session_security(&self) -> (bool, bool) {
-        (identity::is_screen_locked(&self.dbus, self.is_live_xvfb()), false)
+        (self.screen_locked(self.is_live_xvfb()), false)
     }
 
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, DriverError> {
@@ -1341,6 +1345,47 @@ impl SurfaceDriver for LinuxDriver {
             primary_title_by_pid.into_iter().map(|(pid, (_, _, _, _, title))| (pid, title)).collect();
         disambiguate_linux_apps(&mut apps, &title_by_pid);
         Ok(apps)
+    }
+
+    fn read_element_text(
+        &self,
+        pid: u32,
+        window_id: u64,
+        snapshot_slot: &str,
+        element_id: u32,
+        from: usize,
+        max_chars: usize,
+    ) -> Result<Option<(String, Option<usize>, bool)>, DriverError> {
+        let r = self
+            .retained
+            .lock()
+            .ok()
+            .and_then(|slots| {
+                let snap = slots.get(snapshot_slot)?;
+                (snap.pid == pid && snap.window_id == window_id).then(|| snap.elements.get(&element_id).cloned())?
+            })
+            .ok_or_else(|| {
+                DriverError::refused(
+                    RefusalCode::StaleElement,
+                    format!("element [{element_id}] handle is no longer retained; read the window again"),
+                )
+            })?;
+        if r.is_password {
+            return Err(DriverError::refused(RefusalCode::PasswordField, "cannot read text from a password field"));
+        }
+        // Live text, so a read after typing sees what was typed, with its newlines.
+        let Some(text) = input::read_text_if_supported(&self.connect_a11y()?, &r.obj) else { return Ok(None) };
+        let (sliced, total, truncated) = crate::engine::slice_chars_window(&text, from, max_chars);
+        Ok(Some((sliced, Some(total), truncated)))
+    }
+
+    fn launched_app_aliases(&self, bundle_id: &str) -> Vec<String> {
+        resolve_launch_command(bundle_id, self.home_dir.as_deref())
+            .ok()
+            .and_then(|(program, _)| std::path::Path::new(&program).file_name()?.to_str().map(str::to_string))
+            .filter(|bin| !bin.eq_ignore_ascii_case(bundle_id) && !["env", "sh", "bash", "flatpak", "snap"].contains(&bin.as_str()))
+            .into_iter()
+            .collect()
     }
 
     fn launch_app_background(
@@ -1707,7 +1752,7 @@ impl SurfaceDriver for LinuxDriver {
 
     fn capture_window(&self, pid: u32, window_id: u64, max_side: u32) -> Result<CapturedImage, DriverError> {
         let live_xvfb = self.is_live_xvfb();
-        if identity::is_screen_locked(&self.dbus, live_xvfb) {
+        if self.screen_locked(live_xvfb) {
             return Err(DriverError::refused(RefusalCode::ScreenLocked, "Linux desktop session is locked or unproven"));
         }
         let surface = self.surface(window_id).or_else(|| {
