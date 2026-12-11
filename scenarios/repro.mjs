@@ -9,11 +9,11 @@
 //   repro guard [--base <ref>]         PR check: no vanished, relabelled, or edited-to-pass scenarios
 //   repro list                         every scenario with its status and last recorded result
 import { spawn, execFile, execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { release } from 'node:os';
+import { release, tmpdir } from 'node:os';
 import * as bench from '../bench/lib.mjs';
 
 const DIR = dirname(fileURLToPath(import.meta.url));
@@ -171,7 +171,35 @@ function evalRepl(code) {
 const setA11y = (on) =>
   execFileSync('dbus-send', ['--session', '--print-reply', '--dest=org.a11y.Bus', '/org/a11y/bus', 'org.freedesktop.DBus.Properties.Set', 'string:org.a11y.Status', 'string:IsEnabled', `variant:boolean:${on}`], { stdio: 'ignore' });
 
-// Puts the desktop into the user state a scenario needs: `before` the fixture launches, `after` it is up.
+// A real X11 desktop with no screen locker (a desktop VM, a plain Xorg + window manager session). The driver
+// tells Xvfb apart by the X server's binary name, so a renamed Xvfb stands in for Xorg. Returns a cleanup.
+function x11Desktop() {
+  const bin = join(tmpdir(), 'Xorg-computah-repro');
+  copyFileSync(execFileSync('sh', ['-c', 'command -v Xvfb'], { encoding: 'utf8' }).trim(), bin);
+  chmodSync(bin, 0o755);
+  const display = ':98';
+  const env = { ...process.env, DISPLAY: display };
+  const x = spawn(bin, [display, '-screen', '0', '1440x900x24', '-ac', '+extension', 'Composite', '+extension', 'RANDR'], { stdio: 'ignore', detached: true });
+  for (let i = 0; ; i++) {
+    try {
+      execFileSync('xdpyinfo', ['-display', display], { stdio: 'ignore' });
+      break;
+    } catch (e) {
+      if (i > 50) throw new Error(`X server ${display} never came up`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    }
+  }
+  const wm = spawn('openbox', [], { env, stdio: 'ignore', detached: true });
+  const prev = process.env.DISPLAY;
+  process.env.DISPLAY = display;
+  return () => {
+    process.env.DISPLAY = prev;
+    for (const p of [wm, x]) try { process.kill(-p.pid, 'SIGKILL'); } catch {}
+  };
+}
+
+// Puts the desktop into the user state a scenario needs: `before` the fixture launches (it may return a
+// cleanup that runs after the scenario), `after` it is up.
 const userStates = {
   // The user sits on the macOS desktop: Finder frontmost with no Finder windows.
   'finder-no-windows': {
@@ -180,6 +208,8 @@ const userStates = {
   },
   // A Linux machine where computah never ran: desktop accessibility is off when the user's app starts.
   'a11y-off': { before: () => setA11y(false) },
+  // A Linux X11 desktop that is not Xvfb and runs no screen locker.
+  'x11-no-locker': { before: () => (setA11y(true), x11Desktop()) },
 };
 
 // Result: "pass" (script returned pass: true), "fail" (pass: false, or the driver threw), or
@@ -190,8 +220,9 @@ async function runOne(s, { plant = false } = {}) {
   // These change the real desktop (e.g. close every Finder window), so they only run on CI unless asked.
   if (s.user && !process.env.CI && !process.env.REPRO_DESKTOP) return { result: 'error', observed: `user state ${s.user} changes the desktop; set REPRO_DESKTOP=1 to run it here`, witness: null, ms: 0 };
   // Unless a scenario says otherwise, the user's apps started with desktop accessibility on, whatever ran before.
+  let cleanup;
   try {
-    if (OS === 'linux') (state.before ?? (() => setA11y(true)))();
+    if (OS === 'linux') cleanup = (state.before ?? (() => setA11y(true)))();
   } catch (e) {
     return { result: 'error', observed: `setup: desktop accessibility setting: ${e.message}`, witness: null, ms: 0 };
   }
@@ -253,6 +284,7 @@ async function runOne(s, { plant = false } = {}) {
   } finally {
     w.close();
     fixture.kill();
+    if (typeof cleanup === 'function') cleanup();
     await new Promise((r) => setTimeout(r, 300));
   }
 }
