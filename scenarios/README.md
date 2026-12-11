@@ -41,6 +41,7 @@ Flags: `--strict-witness` fails a passing run that stole focus or moved the poin
 `--restores-front` requires the frontmost app to be the same before and after (and errors if the
 scenario never took frontmost); `--user finder-no-windows` closes every Finder window and activates
 Finder after the fixture is up; `--user a11y-off` turns the Linux desktop accessibility setting off before
-the fixture launches, like a machine where computah never ran (both CI only unless `REPRO_DESKTOP=1`).
+the fixture launches, like a machine where computah never ran; `--user x11-no-locker` runs the fixture on an X
+server that is not Xvfb, with no screen locker, like a plain Xorg desktop (all CI only unless `REPRO_DESKTOP=1`).
 Otherwise Linux runs turn that setting on before each fixture launches, so no scenario depends on what ran before it. A script returns `{ setupError }` when a
 precondition fails, which counts as an error rather than a bug result.

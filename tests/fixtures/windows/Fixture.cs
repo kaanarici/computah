@@ -1,9 +1,30 @@
-// WinForms fixture for scenarios/. Usage: ComputahFixture.exe <modal|list|combo>. Prints READY once shown.
+// WinForms fixture for scenarios/. Usage: ComputahFixture.exe <modal|list|combo|richedit>. Prints READY once shown.
 // Build: tests/fixtures/windows/build.ps1 (csc.exe from .NET Framework 4, present on every Windows).
 using System;
 using System.Diagnostics;
 using System.Drawing;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
+
+// A bare RichEdit 4.1+ control (msftedit.dll), the editor Notepad is built on. WinForms answers
+// WM_GETOBJECT with its own accessible object; handing it to RichEdit keeps RichEdit's own UIA provider,
+// whose value ends each paragraph with a bare \r.
+class RichEdit50 : Control {
+    [DllImport("kernel32", CharSet = CharSet.Unicode)] static extern IntPtr LoadLibrary(string name);
+    static RichEdit50() { LoadLibrary("msftedit.dll"); }
+    protected override CreateParams CreateParams {
+        get {
+            var cp = base.CreateParams;
+            cp.ClassName = "RICHEDIT50W";
+            cp.Style |= 0x0004 | 0x0040 | 0x1000 | 0x00200000; // ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL
+            return cp;
+        }
+    }
+    protected override void WndProc(ref Message m) {
+        if (m.Msg == 0x003D) { DefWndProc(ref m); return; } // WM_GETOBJECT
+        base.WndProc(ref m);
+    }
+}
 
 static class Fixture {
     static Form Window(string title) {
@@ -109,6 +130,13 @@ static class Fixture {
                 t.Tick += (s2, e2) => { t.Stop(); armed = true; Console.WriteLine("READY"); Console.Out.Flush(); };
                 t.Start();
             };
+            Application.Run(f);
+            return 0;
+        }
+        if (mode == "richedit") {
+            var f = Window("Fixture RichEdit");
+            Stack(f).Controls.Add(new RichEdit50 { Width = 380, Height = 200 });
+            Ready(f);
             Application.Run(f);
             return 0;
         }
