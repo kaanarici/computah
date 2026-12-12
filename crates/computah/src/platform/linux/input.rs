@@ -17,7 +17,7 @@ use super::x11::{SelectionEvent, XConn, new_wake_pipe, signal_wake_pipe};
 use crate::driver::RevocationFence;
 use crate::platform::planner::{drag_duration_secs, smootherstep};
 use crate::policy::{is_password_node, is_sensitive_field_label, normalize_key_chord, plain_label};
-use crate::protocol::{ActionKind, MouseButton, Rect, ScrollDirection, TextSelectionMode};
+use crate::protocol::{ActionKind, ActionTarget, MouseButton, Rect, ScrollDirection, TextSelectionMode};
 use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode, TextWant, text_readback};
 
 const XK_SHIFT_L: u64 = 0xffe1;
@@ -490,6 +490,7 @@ fn build_live_atspi_ref(
         label,
         bounds,
         is_password: false,
+        sheet_cell: false,
         supports_action,
         supports_editable: has(".EditableText"),
     }
@@ -639,7 +640,7 @@ pub(super) fn resolve_live_or_rebind(
 ) -> Result<AtSpiRef, ActionEffect> {
     match live_guard(conn, &cached.obj, editable) {
         Ok(_) => Ok(cached.clone()),
-        Err(eff) if eff.refusal_code() == Some(RefusalCode::StaleElement) => {
+        Err(eff) if !cached.sheet_cell && eff.refusal_code() == Some(RefusalCode::StaleElement) => {
             rebind_stale_atspi_element(conn, win, pid, cached, expected_role, expected_label, expected_bounds, editable)
                 .ok_or(eff)
         }
@@ -694,20 +695,15 @@ fn option_label(conn: &Connection, o: &Obj) -> Option<String> {
     None
 }
 
-/// Read the trimmed label of `Selection.GetSelectedChild(0)` on `sel_target`, if any.
-fn selected_child_label(conn: &Connection, sel_target: &Obj) -> Option<String> {
-    let (bus, path) = call::<(String, OwnedObjectPath)>(
-        conn,
-        sel_target,
-        "org.a11y.atspi.Selection",
-        "GetSelectedChild",
-        &(0_i32,),
-    )?;
-    let p = path.as_str();
-    if bus.is_empty() || p.is_empty() || p == "/org/a11y/atspi/null" {
-        return None;
-    }
-    option_label(conn, &Obj::new(bus, p))
+fn selected_child(conn: &Connection, parent: &Obj) -> Option<Obj> {
+    let (bus, path): (String, OwnedObjectPath) =
+        call(conn, parent, "org.a11y.atspi.Selection", "GetSelectedChild", &(0_i32,))?;
+    let path = path.as_str();
+    (!bus.is_empty() && !path.is_empty() && path != "/org/a11y/atspi/null").then(|| Obj::new(bus, path))
+}
+
+fn selected_child_label(conn: &Connection, parent: &Obj) -> Option<String> {
+    option_label(conn, &selected_child(conn, parent)?)
 }
 
 /// Check whether `combo` (or its `Selection` / child entry / toggle-button display) currently
@@ -2545,6 +2541,42 @@ fn has_proven_keyboard_focus(t: &XTarget<'_>) -> bool {
     t.conn.active_client_window() == Some((t.xid, t.pid)) && t.conn.focus_window_pid() == Some(t.pid)
 }
 
+fn focus_calc_cell(target: &XTarget<'_>, conn: &Connection, cell: &AtSpiRef) -> Result<bool, ActionEffect> {
+    let (role, states) = live_guard(conn, &cell.obj, true)?;
+    if role != "table cell" || !editable_state_allows_write(states)
+        || atspi::name(conn, &cell.obj).as_ref() != Some(&cell.label)
+    {
+        return Err(refused(RefusalCode::InvalidAction, "Calc cell changed or is not editable"));
+    }
+    let Some(table) = atspi::parent(conn, &cell.obj).filter(|parent| parent.bus == cell.obj.bus) else {
+        return Err(refused(RefusalCode::StaleElement, "Calc table is no longer available"));
+    };
+    let single = || match atspi::prop::<i32>(conn, &table, "org.a11y.atspi.Selection", "NSelectedChildren") {
+        Some(0) => true,
+        Some(1) => selected_child(conn, &table).as_ref() == Some(&cell.obj),
+        _ => false,
+    };
+    let idle = || atspi::parent(conn, &table).is_some_and(|doc| {
+        doc.bus == cell.obj.bus && atspi::role_name(conn, &doc) == "document spreadsheet"
+            && atspi::prop::<i32>(conn, &doc, "org.a11y.atspi.Accessible", "ChildCount") == Some(1)
+    });
+    if !single() || !idle() {
+        return Err(refused(RefusalCode::InvalidAction, "finish the current edit and select a single Calc cell first"));
+    }
+    let grid_focused = || has_proven_keyboard_focus(target)
+        && atspi::states(conn, &table).is_some_and(|states| states.has(state::FOCUSED));
+    if !grid_focused() {
+        return Err(refused(RefusalCode::CoveredTarget, "Calc grid does not have keyboard focus"));
+    }
+    grab_focus(conn, &cell.obj, true, target.fence)?;
+    if !grid_focused() || !single() || !idle() || atspi::name(conn, &cell.obj).as_ref() != Some(&cell.label)
+        || !atspi::states(conn, &cell.obj).is_some_and(|states| states.has(state::FOCUSED))
+    {
+        return Err(refused(RefusalCode::CoveredTarget, "Calc did not focus the requested cell"));
+    }
+    target.fence.check().map(|()| !states.has(state::FOCUSED))
+}
+
 /// Prove keyboard focus is inside the target top-level, moving it there first if needed.
 fn ensure_keyboard_focus(t: &XTarget<'_>) -> Result<(), ActionEffect> {
     if has_proven_keyboard_focus(t) {
@@ -2588,6 +2620,7 @@ pub(super) fn dispatch_xtest(
     point: Option<(f64, f64)>,
     secondary: Option<(f64, f64)>,
     click_to_focus: bool,
+    calc_cell: Option<(&Connection, &AtSpiRef)>,
 ) -> ActionEffect {
     if !t.conn.has_xtest() {
         return refused(RefusalCode::BackgroundUnavailable, "the X server does not offer the XTEST extension");
@@ -2595,29 +2628,45 @@ pub(super) fn dispatch_xtest(
     if t.conn.window_pid(t.xid) != Some(t.pid) {
         return refused(RefusalCode::SurfaceIdentityUnproven, "X11 window is no longer owned by the leased PID");
     }
+    if point.is_some() && calc_cell.is_none() && (click_to_focus || matches!(kind, ActionKind::SetValue { .. })) {
+        if let Err(effect) = click(t, point, MouseButton::Left, 1, &[]) {
+            return effect;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
     let result = match kind {
-        ActionKind::Click { button, click_count, modifiers, .. } => click(t, point, *button, *click_count, modifiers),
+        ActionKind::Click { target, button, click_count, modifiers } => match (calc_cell, target) {
+            (Some((conn, cell)), ActionTarget::Element(reference)) => focus_calc_cell(t, conn, cell).map(|changed| {
+                let element_id = reference.element_id;
+                ActionEffect::confirmed_one(if changed {
+                    ReadbackEvidence::FocusChanged {
+                        element_id: Some(element_id), observed_role: Some(cell.role.clone()),
+                        observed_label: Some(cell.label.clone()),
+                    }
+                } else {
+                    ReadbackEvidence::ValueReadback {
+                        element_id, observed_value: "focused".into(), expected_value: Some("focused".into()),
+                    }
+                })
+            }),
+            _ => click(t, point, *button, *click_count, modifiers),
+        },
         ActionKind::Hover { .. } => hover(t, point),
         ActionKind::Drag { .. } => drag(t, point, secondary),
         ActionKind::Scroll { direction, amount, .. } => scroll(t, point, *direction, *amount),
-        ActionKind::TypeText { text, newline_mode, .. } => (|| {
-            if click_to_focus && point.is_some() {
-                click(t, point, MouseButton::Left, 1, &[])?;
-                thread::sleep(Duration::from_millis(30));
-            }
-            type_text(t, text, *newline_mode)
-        })(),
-        ActionKind::PressKey { chord, .. } => (|| {
-            if click_to_focus && point.is_some() {
-                click(t, point, MouseButton::Left, 1, &[])?;
-                thread::sleep(Duration::from_millis(30));
-            }
-            press_chord(t, chord)
-        })(),
+        ActionKind::TypeText { text, newline_mode, .. } => type_text(t, text, *newline_mode),
+        ActionKind::PressKey { chord, .. } => press_chord(t, chord),
         ActionKind::SetValue { value, .. } => (|| {
-            if point.is_some() {
-                click(t, point, MouseButton::Left, 1, &[])?;
-                thread::sleep(Duration::from_millis(30));
+            if let Some((conn, cell)) = calc_cell {
+                if value.chars().any(char::is_control) {
+                    return Err(refused(RefusalCode::InvalidAction, "Calc values cannot contain control characters"));
+                }
+                focus_calc_cell(t, conn, cell)?;
+                return if value.is_empty() {
+                    press_chord(t, "delete")
+                } else {
+                    type_text(t, &format!("{value}\n"), crate::protocol::NewlineMode::Enter)
+                };
             }
             press_chord(t, "ctrl+a")?;
             thread::sleep(Duration::from_millis(20));
@@ -2630,9 +2679,7 @@ pub(super) fn dispatch_xtest(
         })(),
         _ => Err(refused(RefusalCode::InvalidAction, "action has no XTest route")),
     };
-    match result {
-        Ok(eff) | Err(eff) => eff,
-    }
+    result.unwrap_or_else(std::convert::identity)
 }
 
 fn click(
@@ -2769,26 +2816,21 @@ fn type_text(
         }
         let sym = char_keysym(c);
         let (code, raw_shifted) = match keycode_for(t.conn, sym) {
-            Some(found) => found,
-            None => {
+            Some((code, shifted)) if !t.conn.key_is_pressed(code) => (code, shifted),
+            _ => {
                 if scratch.is_none() {
-                    scratch = Some(ScratchKeyGuard::acquire(t.conn).ok_or_else(|| {
-                        fail_or_partial(refused(
-                            RefusalCode::BackgroundUnavailable,
-                            "no spare keycode for Unicode input",
-                        ))
-                    })?);
+                    scratch = ScratchKeyGuard::acquire(t.conn);
                 }
                 let Some(guard) = scratch.as_mut() else {
                     return Err(fail_or_partial(refused(
                         RefusalCode::BackgroundUnavailable,
-                        "no spare keycode for Unicode input",
+                        "no spare keycode for text input",
                     )));
                 };
-                if !guard.bind_sym(sym) {
+                if t.conn.key_is_pressed(guard.code) || !guard.bind_sym(sym) {
                     return Err(fail_or_partial(refused(
                         RefusalCode::BackgroundUnavailable,
-                        "keyboard remap for Unicode input failed",
+                        "keyboard remap for text input unavailable",
                     )));
                 }
                 (guard.code, false)

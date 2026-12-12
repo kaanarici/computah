@@ -231,7 +231,9 @@ pub const GEOMETRY_BATCH_ATTR_NAMES: &[&str] = &[
 #[derive(Clone)]
 pub(super) struct RetainedElement {
     pub handle: CfRef,
+    pub editor: Option<CfRef>,
     pub text_stamp: Option<u64>,
+    pub table_stamp: Option<u64>,
 }
 
 pub(super) fn text_stamp(value: &str) -> u64 {
@@ -1210,6 +1212,11 @@ impl AxWalker<'_> {
 
         let stamp = value.as_deref().filter(|_| settable && is_text_input_role(&role)
             && num_chars.is_none_or(|total| total <= LONG_TEXT_THRESHOLD)).map(text_stamp);
+        let table_stamp = match role.as_str() {
+            "AXTable" | "AXGrid" => title.as_deref().filter(|name| !name.is_empty()).map(text_stamp),
+            "AXTextField" => parent_id.and_then(|parent| self.elements.get(&parent)?.table_stamp),
+            _ => None,
+        };
         let node_idx = self.nodes.len();
         self.nodes.push(AxNode {
             id,
@@ -1236,7 +1243,7 @@ impl AxWalker<'_> {
             secondary_actions,
             children: Vec::new(),
         });
-        self.elements.insert(id, RetainedElement { handle: el.clone(), text_stamp: stamp });
+        self.elements.insert(id, RetainedElement { handle: el.clone(), editor: None, text_stamp: stamp, table_stamp });
 
         let (mut child_elements, children_complete) = if role == "AXWebArea" {
             self.saw_web_area = true;
@@ -1320,12 +1327,20 @@ impl AxWalker<'_> {
 
         let child_is_menubar = role == "AXMenuBar";
         let child_in_web = in_web_area || role == "AXWebArea";
+        let combo = role == "AXComboBox" && stamp.is_some() && children_complete && child_elements.len() == 1;
         let mut child_ids = Vec::with_capacity(child_elements.len());
         for child in child_elements {
             self.visit_into(&child, Some(id), depth + 1, raw_depth + 1, child_is_menubar, child_in_web, &mut child_ids);
             if self.exhausted {
                 break;
             }
+        }
+        if combo && let [child] = child_ids.as_slice()
+            && self.nodes.get(node_idx + 1).is_some_and(|node| node.id == *child && node.role == "AXTextArea" && node.flags.enabled)
+            && let Some(editor) = self.elements.get(child).filter(|item| item.text_stamp == stamp).map(|item| item.handle.clone())
+            && let Some(parent) = self.elements.get_mut(&id)
+        {
+            parent.editor = Some(editor);
         }
         if let Some(node) = self.nodes.get_mut(node_idx) {
             node.children = child_ids;

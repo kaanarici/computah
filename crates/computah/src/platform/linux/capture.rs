@@ -4,14 +4,13 @@
 
 use std::time::Duration;
 
-use base64::Engine as _;
 use zbus::blocking::Connection;
 
 use super::atspi::{Obj, prop};
 use super::x11::{Geometry, Redirect, XConn};
 use crate::driver::DriverError;
 use crate::lease::WINDOW_MOVED_TOLERANCE_PT;
-use crate::platform::planner::{compute_downscale_dimensions, compute_scale_factors};
+use crate::platform::planner::compute_downscale_dimensions;
 use crate::platform::png;
 use crate::protocol::{CapturedImage, Rect};
 use crate::receipt::RefusalCode;
@@ -115,22 +114,15 @@ pub fn encode_capture(
     max_side: u32,
     backend: &str,
 ) -> Result<CapturedImage, DriverError> {
-    let (dw, dh) = compute_downscale_dimensions(width, height, max_side);
-    let scaled = downscale_rgb(rgb, width as usize, height as usize, dw as usize, dh as usize)
-        .ok_or_else(|| DriverError::new("captured pixel buffer does not match window geometry"))?;
-    let png = png::encode_rgb(dw, dh, &scaled, png::PNG_BUDGET).ok_or_else(|| DriverError::new("PNG encoding failed"))?;
-    let (scale_x, scale_y) = compute_scale_factors(bounds, dw, dh);
-    Ok(CapturedImage {
-        data_url: format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png)),
-        width: dw,
-        height: dh,
-        scale_x,
-        scale_y,
-        window_id,
-        captured_bounds: bounds,
-        capture_backend: Some(backend.to_string()),
-        frame_hash: None,
-        unchanged: false,
+    Ok(encode_region(rgb, (width, height), bounds, window_id, max_side, backend, None)?.0)
+}
+
+pub(super) fn encode_region(
+    rgb: &[u8], size: (u32, u32), bounds: Rect, window_id: u64, max_side: u32, backend: &str, region: Option<Rect>,
+) -> Result<png::WindowCapture, DriverError> {
+    let full = compute_downscale_dimensions(size.0, size.1, max_side);
+    png::window_capture(window_id, bounds, backend, full, region, None, || {
+        downscale_rgb(rgb, size.0 as usize, size.1 as usize, full.0 as usize, full.1 as usize)
     })
 }
 

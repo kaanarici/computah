@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, S_FALSE, S_OK, WPARAM};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
@@ -10,8 +11,8 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GA_ROOT, GetAncestor, GetDlgCtrlID, GetParent, PostMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK,
-    SendMessageTimeoutW, WM_COMMAND, WM_SETTEXT,
+    CWP_SKIPINVISIBLE, ChildWindowFromPointEx, FindWindowExW, GA_ROOT, GetAncestor, GetDlgCtrlID, GetParent,
+    PostMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_COMMAND, WM_SETTEXT, WS_CHILD,
 };
 use windows::core::{BSTR, Interface, PCWSTR, w};
 
@@ -540,6 +541,12 @@ impl<'a> WindowRoot<'a> {
         };
         // SAFETY: Walks read-only COM interfaces. A missing or unverifiable ancestor rejects the destination.
         unsafe {
+            if mode == DeliveryMode::Background && el.CurrentControlType().ok() == Some(UIA_ButtonControlTypeId)
+                && (!el.CurrentIsEnabled().is_ok_and(|enabled| enabled.as_bool())
+                    || !el.CurrentNativeWindowHandle().is_ok_and(|hwnd| hwnd.0.is_null() || IsWindowEnabled(hwnd).as_bool()))
+            {
+                return Err(refuse("background button is disabled or its enabled state cannot be verified"));
+            }
             let mut current = el.clone();
             let mut matched = expected.is_none();
             for _ in 0..=ANCESTOR_LIMIT {
@@ -661,17 +668,12 @@ impl<'a> WindowRoot<'a> {
             let hit_is_ancestor = hit_hosts_expected_hwnd || is_ancestor_of(self.uia, &self.walker, hit, exp);
             let exp_enabled = exp.CurrentIsEnabled().is_ok_and(|b| b.as_bool());
             let exp_offscreen = !exp.CurrentIsOffscreen().is_ok_and(|b| !b.as_bool());
-            let exp_bounds = exp
-                .CurrentBoundingRectangle()
-                .ok()
-                .map(rect_from_raw)
-                .filter(|r| r.width > 0.0 && r.height > 0.0);
             can_accept_container_ancestor_hit(
                 hit_is_ancestor,
                 hit_ct,
                 exp_enabled,
                 exp_offscreen,
-                exp_bounds,
+                live_bounds(exp),
                 (f64::from(point.x), f64::from(point.y)),
             )
         };
@@ -1328,9 +1330,14 @@ const CB_FINDSTRINGEXACT: u32 = 0x0158;
 const CBN_SELCHANGE: u16 = 1;
 const CBN_EDITCHANGE: u16 = 5;
 const CBN_EDITUPDATE: u16 = 6;
+const CBN_SELENDOK: u16 = 9;
 const CBS_TYPE_MASK: u32 = 0x0003;
 const CBS_DROPDOWNLIST: u32 = 0x0003;
+const BM_GETCHECK: u32 = 0x00F0;
 const BM_SETCHECK: u32 = 0x00F1;
+const BS_CHECKBOX: u32 = 2;
+const BS_AUTOCHECKBOX: u32 = 3;
+const BS_3STATE: u32 = 5;
 const BN_CLICKED: u16 = 0;
 
 fn send_msg_timeout(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<usize> {
@@ -1352,7 +1359,7 @@ fn send_msg_timeout(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Opt
 
 /// Resolve and verify `el`'s direct native Win32 control HWND when it belongs to `root`'s PID,
 /// is enabled, and lives under `root.hwnd` or an owned popup.
-fn verified_native_control_hwnd(root: &WindowRoot<'_>, el: &IUIAutomationElement) -> Option<HWND> {
+pub(super) fn verified_native_control_hwnd(root: &WindowRoot<'_>, el: &IUIAutomationElement) -> Option<HWND> {
     // SAFETY: Read-only UIA/Win32 queries verifying native control ownership and enabled state.
     unsafe {
         let native = el.CurrentNativeWindowHandle().ok()?;
@@ -1367,20 +1374,110 @@ fn verified_native_control_hwnd(root: &WindowRoot<'_>, el: &IUIAutomationElement
     }
 }
 
-/// Send `WM_COMMAND(MAKEWPARAM(ctrl_id, code), control)` to a verified control's same-PID parent.
-fn notify_parent(root: &WindowRoot<'_>, control: HWND, code: u16) {
-    if let Some(parent) = verified_parent_hwnd(root, control) {
-        // SAFETY: Read-only control ID query on a verified same-PID child HWND.
-        let ctrl_id = unsafe { GetDlgCtrlID(control) } as u16;
-        let wparam = WPARAM((usize::from(code) << 16) | usize::from(ctrl_id));
-        let _ = send_msg_timeout(parent, WM_COMMAND, wparam, LPARAM(control.0 as isize));
+pub(super) const BUTTON_POSTED: &str = "Win32 WM_COMMAND(BN_CLICKED) posted in background without effect read-back";
+
+pub(super) fn covered_button_command(
+    root: &WindowRoot<'_>, button: HWND, bounds: Rect, origin: POINT,
+) -> Result<(HWND, WPARAM), ActionEffect> {
+    let unproven = || refuse("cannot verify covered WinForms pushbutton");
+    // SAFETY: Read-only native handle query on the verified element.
+    unsafe {
+        let el = root.uia.ElementFromHandle(button).map_err(|_| unproven())?;
+        root.check(&el, None, DeliveryMode::Background)?;
+        let style = window_styles(button).0;
+        if el.CurrentControlType().ok() != Some(UIA_ButtonControlTypeId)
+            || el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).is_err()
+            || !el.CurrentIsOffscreen().is_ok_and(|off| !off.as_bool())
+            || verified_native_control_hwnd(root, &el) != Some(button)
+            || live_bounds(&el) != Some(bounds) || window_bounds(button) != Some(bounds)
+            || style & WS_CHILD.0 == 0 || !is_native_win32_pushbutton(&class_name(button), style)
+        {
+            return Err(unproven());
+        }
+        let command = parent_command(root, button, BN_CLICKED).ok_or_else(unproven)?;
+        let mut child = button;
+        for _ in 0..ANCESTOR_LIMIT {
+            let parent = verified_parent_hwnd(root, child).ok_or_else(unproven)?;
+            let mut point = origin;
+            if !IsWindowEnabled(parent).as_bool() || !ScreenToClient(parent, &mut point).as_bool()
+                || ChildWindowFromPointEx(parent, point, CWP_SKIPINVISIBLE) != child
+            {
+                return Err(unproven());
+            }
+            if parent == root.hwnd {
+                return parent_command(root, button, BN_CLICKED).filter(|&live| live == command).ok_or_else(unproven);
+            }
+            child = parent;
+        }
+        Err(unproven())
     }
+}
+
+fn parent_command(root: &WindowRoot<'_>, control: HWND, code: u16) -> Option<(HWND, WPARAM)> {
+    let parent = verified_parent_hwnd(root, control)?;
+    // SAFETY: Read-only control ID query on a verified same-PID child HWND.
+    let ctrl_id = unsafe { GetDlgCtrlID(control) } as u16;
+    Some((parent, WPARAM((usize::from(code) << 16) | usize::from(ctrl_id))))
+}
+
+/// Send `WM_COMMAND(MAKEWPARAM(ctrl_id, code), control)` to a verified control's same-PID parent.
+fn notify_parent(root: &WindowRoot<'_>, control: HWND, code: u16) -> bool {
+    parent_command(root, control, code).is_some_and(|(parent, wparam)| {
+        send_msg_timeout(parent, WM_COMMAND, wparam, LPARAM(control.0 as isize)).is_some()
+    })
 }
 
 fn verified_parent_hwnd(root: &WindowRoot<'_>, child: HWND) -> Option<HWND> {
     // SAFETY: Read-only parent query on a verified same-PID child control HWND.
     let parent = unsafe { GetParent(child) }.ok()?;
     (!parent.0.is_null() && owned_by_frame_or_core(parent, root.pid, root.core_pid)).then_some(parent)
+}
+
+fn click_win32_checkbox(
+    root: &WindowRoot<'_>,
+    el: &IUIAutomationElement,
+    button: HWND,
+    before: Option<bool>,
+    fence: &RevocationFence,
+) -> Result<(), ActionEffect> {
+    let command = parent_command(root, button, BN_CLICKED).ok_or_else(|| refuse("cannot verify checkbox parent"))?;
+    let style = window_styles(button).0;
+    if style & WS_CHILD.0 == 0 || !matches!(style & 0x0f, BS_CHECKBOX | BS_AUTOCHECKBOX | BS_3STATE) {
+        return Err(refuse("this native checkbox requires foreground()"));
+    }
+    let verify = || {
+        root.check(el, None, DeliveryMode::Background)?;
+        if verified_native_control_hwnd(root, el) != Some(button)
+            || parent_command(root, button, BN_CLICKED) != Some(command)
+            || !class_name(button).eq_ignore_ascii_case("Button")
+            || window_styles(button).0 != style
+        {
+            return Err(refuse("checkbox changed before activation"));
+        }
+        super::desktop::require_unlocked().map_err(super::as_effect)?;
+        fence.check()
+    };
+    verify()?;
+    if style & 0x0f == BS_AUTOCHECKBOX {
+        let checked = before.ok_or_else(|| refuse("checkbox state is unavailable"))?;
+        let state = || send_msg_timeout(button, BM_GETCHECK, WPARAM(0), LPARAM(0));
+        if state() != Some(usize::from(checked)) {
+            return Err(refuse("checkbox changed before activation"));
+        }
+        verify()?;
+        let desired = usize::from(!checked);
+        if send_msg_timeout(button, BM_SETCHECK, WPARAM(desired), LPARAM(0)).is_none()
+            || state() != Some(desired)
+            || verify().is_err()
+        {
+            return Err(ActionEffect::unverifiable("checkbox activation interrupted; verify the current state"));
+        }
+    }
+    let (parent, wparam) = command;
+    if send_msg_timeout(parent, WM_COMMAND, wparam, LPARAM(button.0 as isize)).is_none() {
+        return Err(ActionEffect::unverifiable("checkbox notification was not acknowledged"));
+    }
+    Ok(())
 }
 
 pub(super) fn current_editable_value(el: &IUIAutomationElement) -> Option<String> {
@@ -1568,6 +1665,11 @@ pub(super) fn try_scroll_into_view(
     }
 }
 
+pub(super) fn live_bounds(el: &IUIAutomationElement) -> Option<Rect> {
+    // SAFETY: Read-only bounding rect query to avoid clicking stale coordinates when live bounds are off-window.
+    unsafe { el.CurrentBoundingRectangle() }.ok().map(rect_from_raw).filter(|rect| rect.width > 0.0 && rect.height > 0.0)
+}
+
 /// Read an in-window physical screen pixel for `el` from its live `GetClickablePoint` or
 /// `CurrentBoundingRectangle` clipped to `target_bounds`.
 pub(super) fn live_element_point(
@@ -1580,11 +1682,7 @@ pub(super) fn live_element_point(
         if require_onscreen && el.CurrentIsOffscreen().is_ok_and(|b| b.as_bool()) {
             return None;
         }
-        let live_rect = el
-            .CurrentBoundingRectangle()
-            .ok()
-            .map(rect_from_raw)
-            .filter(|r| r.width > 0.0 && r.height > 0.0);
+        let live_rect = live_bounds(el);
         let mut clickable = POINT::default();
         if el.GetClickablePoint(&mut clickable).is_ok_and(|ok| ok.as_bool()) {
             let pt = (f64::from(clickable.x), f64::from(clickable.y));
@@ -1891,9 +1989,6 @@ impl Drop for CollapseOnDrop<'_> {
     }
 }
 
-/// Select an option directly on a native Win32/WinForms `ComboBox` or `ComboBoxEx32` HWND via
-/// `CB_FINDSTRINGEXACT` + `CB_SETCURSEL` + `WM_COMMAND(CBN_SELCHANGE)` with ZERO dropdown popup
-/// and ZERO foreground focus steal.
 fn try_native_win32_combobox_select(
     root: &WindowRoot<'_>,
     el: &IUIAutomationElement,
@@ -1919,82 +2014,61 @@ fn try_native_win32_combobox_select(
     } else {
         cb_hwnd
     };
-    let count = send_msg_timeout(inner_cb, CB_GETCOUNT, WPARAM(0), LPARAM(0))
-        .map(|raw| raw as isize)
-        .unwrap_or(-1);
-    if count < 0 {
-        return Err(refuse("could not read the combo box options; inspect the current window before retrying"));
-    }
-
-    let trimmed = wanted.trim();
-    let wide: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut found_idx = send_msg_timeout(
-        inner_cb,
-        CB_FINDSTRINGEXACT,
-        WPARAM(usize::MAX),
-        LPARAM(wide.as_ptr() as isize),
-    )
-    .map(|raw| raw as isize)
-    .filter(|&idx| idx >= 0 && idx < count);
-
-    if found_idx.is_none() {
-        let limit = count.min(2048);
-        for idx in 0..limit {
-            let Some(len) = send_msg_timeout(inner_cb, CB_GETLBTEXTLEN, WPARAM(idx as usize), LPARAM(0))
-                .map(|raw| raw as isize)
-                .filter(|&n| (0..=4096).contains(&n))
-            else {
-                continue;
-            };
-            let mut buf = vec![0u16; len as usize + 1];
-            let Some(copied) = send_msg_timeout(
-                inner_cb,
-                CB_GETLBTEXT,
-                WPARAM(idx as usize),
-                LPARAM(buf.as_mut_ptr() as isize),
-            )
-            .map(|raw| raw as isize)
-            .filter(|&n| n >= 0) else {
-                continue;
-            };
-            let text = String::from_utf16_lossy(&buf[..(copied as usize).min(buf.len())]);
-            if option_label_matches(&text, wanted) {
-                found_idx = Some(idx);
-                break;
-            }
-        }
-    }
-
-    let Some(idx) = found_idx else {
+    let send = |msg, index, data| send_msg_timeout(inner_cb, msg, WPARAM(index), LPARAM(data));
+    let count = send(CB_GETCOUNT, 0, 0)
+        .filter(|&count| count <= i32::MAX as usize)
+        .ok_or_else(|| refuse("could not read the combo box options; inspect the current window before retrying"))?;
+    let label = |index| {
+        let len = send(CB_GETLBTEXTLEN, index, 0).filter(|&len| len <= 4096)?;
+        let mut buf = vec![0u16; len + 1];
+        let copied = send(CB_GETLBTEXT, index, buf.as_mut_ptr() as isize)?;
+        Some(String::from_utf16_lossy(buf.get(..copied)?))
+    };
+    let wide: Vec<u16> = wanted.trim().encode_utf16().chain(std::iter::once(0)).collect();
+    let index = send(CB_FINDSTRINGEXACT, usize::MAX, wide.as_ptr() as isize)
+        .filter(|&index| index < count)
+        .or_else(|| {
+            (0..count.min(2048)).find(|&index| label(index).is_some_and(|text| option_label_matches(&text, wanted)))
+        });
+    let Some(index) = index else {
         return Err(ActionEffect::refused(
             RefusalCode::InvalidAction,
             format!("option {:?} was not found in combo box; check the listed labels", plain_label(wanted, 80)),
         ));
     };
 
-    root.check(el, None, mode)?;
-    super::desktop::require_unlocked().map_err(super::as_effect)?;
-    fence.check()?;
-
-    if send_msg_timeout(inner_cb, CB_SETCURSEL, WPARAM(idx as usize), LPARAM(0)) != Some(idx as usize) {
+    let command = parent_command(root, cb_hwnd, CBN_SELCHANGE).ok_or_else(|| refuse("cannot verify combo box parent"))?;
+    let verify = || {
+        root.check(el, None, mode)?;
+        if verified_native_control_hwnd(root, el) != Some(cb_hwnd)
+            || parent_command(root, cb_hwnd, CBN_SELCHANGE) != Some(command)
+            || (inner_cb != cb_hwnd && verified_parent_hwnd(root, inner_cb) != Some(cb_hwnd))
+        {
+            return Err(refuse("combo box changed before selection"));
+        }
+        super::desktop::require_unlocked().map_err(super::as_effect)?;
+        fence.check()
+    };
+    verify()?;
+    if send(CB_SETCURSEL, index, 0) != Some(index) {
         return Ok(Some(ActionEffect::unverifiable("combo box did not confirm selection; read it before retrying")));
     }
-
-    notify_parent(root, inner_cb, CBN_SELCHANGE);
-    if inner_cb != cb_hwnd {
-        notify_parent(root, cb_hwnd, CBN_SELCHANGE);
+    for code in [CBN_SELENDOK, CBN_SELCHANGE] {
+        if send(CB_GETCURSEL, 0, 0) != Some(index) || combo_selection_matches(el, wanted) == Some(false) {
+            return Ok(Some(ActionEffect::suspected_noop("combo box selection changed before notification")));
+        }
+        if verify().is_err() || !notify_parent(root, inner_cb, code) {
+            return Ok(Some(ActionEffect::unverifiable("combo box notification interrupted; verify the current state")));
+        }
     }
-
-    let cur_sel = send_msg_timeout(inner_cb, CB_GETCURSEL, WPARAM(0), LPARAM(0)).map(|raw| raw as isize);
-    let uia_matches = combo_selection_matches(el, wanted);
-    let effect = if cur_sel == Some(idx) || uia_matches == Some(true) {
-        readback(element_id, wanted)
-    } else if uia_matches == Some(false) {
-        ActionEffect::suspected_noop("Win32 combo box selection did not stick after CB_SETCURSEL")
-    } else {
-        ActionEffect::unverifiable("Win32 combo box CB_SETCURSEL dispatched without read-back confirmation")
-    };
-    Ok(Some(effect))
+    if inner_cb != cb_hwnd && (verify().is_err() || !notify_parent(root, cb_hwnd, CBN_SELCHANGE)) {
+        return Ok(Some(ActionEffect::unverifiable("combo box parent notification interrupted")));
+    }
+    Ok(Some(match combo_selection_matches(el, wanted) {
+        Some(true) => readback(element_id, wanted),
+        Some(false) => ActionEffect::suspected_noop("combo box selection did not stick after notification"),
+        None => ActionEffect::unverifiable("combo box selected without label confirmation"),
+    }))
 }
 
 fn select_option_dispatch(
@@ -2164,40 +2238,15 @@ pub(super) fn dispatch(
     mode: DeliveryMode,
     fence: &RevocationFence,
 ) -> ActionEffect {
-    let mutate = |name, call: &dyn Fn() -> windows::core::Result<()>| {
-        root.check(el, None, mode)?;
-        super::desktop::require_unlocked().map_err(super::as_effect)?;
-        fence.check()?;
-        call().map_err(|error| {
-            if is_disconnected_error(&error) {
-                invalidate_uia();
-            }
-            ActionEffect::unverifiable(format!("UIA {name} returned {error}; effect not proven"))
-        })
-    };
+    let mutate = |name, call: &dyn Fn() -> windows::core::Result<()>| fenced_mutate(root, el, mode, fence, name, call);
     if let Err(effect) = fence.check().and_then(|()| root.check(el, None, mode)) {
         return effect;
     }
     // Best-effort scroll into view for offscreen or out-of-viewport semantic controls.
-    if matches!(
-        op,
-        UiaOp::Invoke
-            | UiaOp::Select
-            | UiaOp::Toggle
-            | UiaOp::Check(_)
-            | UiaOp::Expand(_)
-            | UiaOp::ExpandToggle
-    ) {
+    if matches!(op, UiaOp::Invoke | UiaOp::Select | UiaOp::Toggle | UiaOp::Check(_) | UiaOp::Expand(_) | UiaOp::ExpandToggle) {
         // SAFETY: Read-only offscreen and bounding-rect queries on the verified element.
-        let (is_offscreen, el_bounds) = unsafe {
-            let off = el.CurrentIsOffscreen().is_ok_and(|b| b.as_bool());
-            let rect = el
-                .CurrentBoundingRectangle()
-                .ok()
-                .map(rect_from_raw)
-                .filter(|r| r.width > 0.0 && r.height > 0.0);
-            (off, rect)
-        };
+        let is_offscreen = unsafe { el.CurrentIsOffscreen() }.is_ok_and(|off| off.as_bool());
+        let el_bounds = live_bounds(el);
         let needs_scroll = window_bounds(root.hwnd)
             .map_or(is_offscreen, |wb| element_needs_scroll_into_view(is_offscreen, el_bounds, wb));
         if needs_scroll {
@@ -2215,41 +2264,47 @@ pub(super) fn dispatch(
     }
     // SAFETY: Patterns are obtained from the resolved element; every mutating pattern checks the fence.
     let result = unsafe {
+        let default_action = |hint: &str| {
+            let legacy = el
+                .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
+                .ok()
+                .filter(|pattern| pattern.CurrentDefaultAction().is_ok_and(|action| !action.to_string().trim().is_empty()))
+                .ok_or_else(|| refuse(hint))?;
+            mutate("LegacyIAccessible.DoDefaultAction", &|| legacy.DoDefaultAction())
+        };
         (|| -> Result<ActionEffect, ActionEffect> {
             match op {
                 UiaOp::Invoke => {
                     // In background mode, UIA InvokePattern on native Win32/WinForms pushbuttons
                     // sends BM_CLICK, which MSDN documents fails on inactive dialogs and calls
                     // SetFocus/SetCapture. Post WM_COMMAND(BN_CLICKED) directly to the parent HWND.
-                    if mode == DeliveryMode::Background
-                        && el.CurrentControlType().ok() == Some(UIA_ButtonControlTypeId)
+                    let background_button = mode == DeliveryMode::Background
+                        && el.CurrentControlType().ok() == Some(UIA_ButtonControlTypeId);
+                    if background_button
                         && let Some(btn_hwnd) = verified_native_control_hwnd(root, el)
                         && is_native_win32_pushbutton(&class_name(btn_hwnd), window_styles(btn_hwnd).0)
-                        && let Some(parent_hwnd) = verified_parent_hwnd(root, btn_hwnd)
+                        && let Some((parent_hwnd, wparam)) = parent_command(root, btn_hwnd, BN_CLICKED)
                     {
-                        let ctrl_id = GetDlgCtrlID(btn_hwnd) as u16;
-                        let wparam = WPARAM((usize::from(BN_CLICKED) << 16) | usize::from(ctrl_id));
                         mutate("Win32.WM_COMMAND(BN_CLICKED)", &|| {
                             PostMessageW(Some(parent_hwnd), WM_COMMAND, wparam, LPARAM(btn_hwnd.0 as isize))
                         })?;
-                        return Ok(ActionEffect::unverifiable(
-                            "Win32 WM_COMMAND(BN_CLICKED) posted in background without effect read-back",
-                        ));
+                        return Ok(ActionEffect::unverifiable(BUTTON_POSTED));
                     }
                     // Chromium's UIA Invoke (through the MSAA proxy) focuses the renderer HWND, which brings a
                     // background window to the front; accDoDefaultAction clicks without activating it.
-                    if mode == DeliveryMode::Background
-                        && super::window::is_chromium_window(root.hwnd)
-                    {
-                        let legacy = el
-                            .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
-                            .ok()
-                            .filter(|p| p.CurrentDefaultAction().is_ok_and(|a| !a.to_string().trim().is_empty()))
-                            .ok_or_else(|| refuse(CHROMIUM_BACKGROUND_CLICK_HINT))?;
-                        mutate("LegacyIAccessible.DoDefaultAction", &|| legacy.DoDefaultAction())?;
+                    if mode == DeliveryMode::Background && super::window::is_chromium_window(root.hwnd) {
+                        default_action(CHROMIUM_BACKGROUND_CLICK_HINT)?;
                         return Ok(ActionEffect::unverifiable(
                             "Chromium accDoDefaultAction dispatched without effect read-back",
                         ));
+                    }
+                    if background_button
+                        && let Ok(parent) = root.walker.GetParentElement(el)
+                        && parent.CurrentControlType().ok() == Some(UIA_ComboBoxControlTypeId)
+                        && verified_native_control_hwnd(root, &parent)
+                            .is_some_and(|hwnd| is_native_win32_combobox_class(&class_name(hwnd)))
+                    {
+                        return Err(refuse("opening a native combo box can take focus; use select(comboBox, option)"));
                     }
                     if let Ok(pattern) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
                         mutate("Invoke", &|| pattern.Invoke())?;
@@ -2278,10 +2333,8 @@ pub(super) fn dispatch(
                         && selected_now.as_ref().is_ok_and(|v| !v.as_bool())
                         && let Some(btn_hwnd) = verified_native_control_hwnd(root, el)
                         && is_native_win32_radiobutton(&class_name(btn_hwnd), window_styles(btn_hwnd).0)
-                        && let Some(parent_hwnd) = verified_parent_hwnd(root, btn_hwnd)
+                        && let Some((parent_hwnd, wparam)) = parent_command(root, btn_hwnd, BN_CLICKED)
                     {
-                        let ctrl_id = GetDlgCtrlID(btn_hwnd) as u16;
-                        let wparam = WPARAM((usize::from(BN_CLICKED) << 16) | usize::from(ctrl_id));
                         let _ = send_msg_timeout(btn_hwnd, BM_SETCHECK, WPARAM(1), LPARAM(0));
                         drop(PostMessageW(Some(parent_hwnd), WM_COMMAND, wparam, LPARAM(btn_hwnd.0 as isize)));
                         selected_now = pattern.CurrentIsSelected();
@@ -2298,45 +2351,49 @@ pub(super) fn dispatch(
                         .map_err(|_| refuse("live UIA target does not support TogglePattern"))?;
                     let read = || pattern.CurrentToggleState().ok().and_then(toggle_state);
                     let before = read();
-                    let fallback_native_checkbox = |desired: bool| -> Option<bool> {
-                        if mode != DeliveryMode::Background {
-                            return read();
-                        }
-                        let btn_hwnd = verified_native_control_hwnd(root, el)?;
-                        if !is_native_win32_checkbox(&class_name(btn_hwnd), window_styles(btn_hwnd).0) {
-                            return read();
-                        }
-                        let parent_hwnd = verified_parent_hwnd(root, btn_hwnd)?;
-                        let ctrl_id = GetDlgCtrlID(btn_hwnd) as u16;
-                        let wparam = WPARAM((usize::from(BN_CLICKED) << 16) | usize::from(ctrl_id));
-                        let _ = send_msg_timeout(btn_hwnd, BM_SETCHECK, WPARAM(usize::from(desired)), LPARAM(0));
-                        drop(PostMessageW(Some(parent_hwnd), WM_COMMAND, wparam, LPARAM(btn_hwnd.0 as isize)));
-                        read()
-                    };
-                    if let UiaOp::Check(desired) = op {
-                        return Ok(set_binary_state(element_id, BinaryState::Checked, before, desired, || {
-                            mutate("Toggle", &|| pattern.Toggle())?;
-                            let after = read();
-                            if after != Some(desired) {
-                                return Ok(fallback_native_checkbox(desired));
+                    let toggle = || -> Result<Option<bool>, ActionEffect> {
+                        let native = if mode == DeliveryMode::Background
+                            && el.CurrentControlType().ok() == Some(UIA_CheckBoxControlTypeId)
+                        {
+                            verified_native_control_hwnd(root, el).map(|button| (button, class_name(button)))
+                        } else {
+                            None
+                        };
+                        match native {
+                            Some((button, class)) if class.eq_ignore_ascii_case("Button") => {
+                                if !root.uia
+                                    .ElementFromHandle(button)
+                                    .and_then(|native| root.uia.CompareElements(el, &native))
+                                    .is_ok_and(|same| same.as_bool())
+                                {
+                                    return Err(refuse("checkbox is not the native button itself"));
+                                }
+                                click_win32_checkbox(root, el, button, before, fence)?;
                             }
-                            Ok(after)
-                        }));
-                    }
-                    mutate("Toggle", &|| pattern.Toggle())?;
-                    let mut after = read();
-                    if let (Some(b), Some(a)) = (before, after)
-                        && b == a
-                    {
-                        after = fallback_native_checkbox(!b);
-                    }
-                    Ok(match (before, after) {
-                        (Some(before), Some(after)) if before != after => {
-                            ActionEffect::confirmed_one(ReadbackEvidence::CheckedFlipped { element_id, before, after })
+                            Some((button, class)) if is_native_win32_checkbox(&class, window_styles(button).0) => {
+                                default_action("WinForms checkbox has no accessible background action")?;
+                            }
+                            _ => mutate("Toggle", &|| pattern.Toggle())?,
                         }
-                        (Some(_), Some(_)) => ActionEffect::suspected_noop("UIA toggle state did not change"),
-                        _ => ActionEffect::unverifiable("UIA Toggle dispatched without binary read-back"),
-                    })
+                        let deadline = Instant::now() + Duration::from_millis(350);
+                        let mut after = read();
+                        while mode == DeliveryMode::Background && before.is_some() && after == before && Instant::now() < deadline
+                        {
+                            std::thread::sleep(Duration::from_millis(15));
+                            fence.check()?;
+                            after = read();
+                        }
+                        Ok(after)
+                    };
+                    let desired = match (op, before) {
+                        (UiaOp::Check(desired), _) => desired,
+                        (_, Some(checked)) => !checked,
+                        (_, None) => {
+                            toggle()?;
+                            return Ok(ActionEffect::unverifiable("UIA Toggle dispatched without binary read-back"));
+                        }
+                    };
+                    Ok(set_binary_state(element_id, BinaryState::Checked, before, desired, toggle))
                 }
                 UiaOp::Expand(desired) => {
                     let pattern: IUIAutomationExpandCollapsePattern = el

@@ -1,0 +1,43 @@
+{
+  "id": "linux-bg-dialog-while-user-types",
+  "class": "the user typing in their own window makes the focus guard stand down, so the app's new dialog takes the focus",
+  "os": "linux",
+  "fixture": "dialog-later",
+  "status": "pass",
+  "expected": "while the user keeps typing in their own window, a background click opens the app's dialog and a background click closes it, and the user's window stays the active window with the keyboard focus throughout: no other window becomes active, however briefly",
+  "user": "xfwm4-user-types",
+  "strictWitness": true,
+  "activeWitness": true,
+  "recorded": {
+    "result": "pass",
+    "observed": {
+      "windowsAfterClose": [
+        "Fixture Opener"
+      ]
+    },
+    "witness": {
+      "focusStole": false,
+      "cursorMoved": false,
+      "samples": 99,
+      "foreignForeground": [],
+      "activated": [],
+      "frontBefore": {
+        "pid": 130943,
+        "window": 10485763,
+        "x": 720,
+        "y": 450
+      },
+      "frontAfter": {
+        "pid": 130943,
+        "window": 10485763,
+        "x": 720,
+        "y": 450
+      }
+    },
+    "ms": 3041,
+    "build": "e65c8ad981ab",
+    "dirty": false,
+    "os": "linux 7.0.0-44-generic",
+    "at": "2026-12-12T09:14:22.575Z"
+  }
+}

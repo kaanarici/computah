@@ -31,6 +31,26 @@ impl DriverError {
     }
 }
 
+pub(crate) fn clamp_screenshot_region(region: Rect, full_w: u32, full_h: u32) -> Result<Rect, DriverError> {
+    if ![region.x, region.y, region.width, region.height].into_iter().all(f64::is_finite)
+        || region.width <= 0.0 || region.height <= 0.0
+    {
+        return Err(DriverError::refused(RefusalCode::InvalidCoordinate, "screenshot region requires finite positive width and height"));
+    }
+    let (width, height) = (f64::from(full_w), f64::from(full_h));
+    let left = region.x.clamp(0.0, width);
+    let top = region.y.clamp(0.0, height);
+    let width = ((region.x + region.width).clamp(0.0, width) - left).floor();
+    let height = ((region.y + region.height).clamp(0.0, height) - top).floor();
+    if width < 8.0 || height < 8.0 {
+        return Err(DriverError::refused(
+            RefusalCode::InvalidCoordinate,
+            format!("screenshot region does not intersect the {full_w}x{full_h} window screenshot"),
+        ));
+    }
+    Ok(Rect { x: left.floor(), y: top.floor(), width, height })
+}
+
 /// In-flight revocation fence armed under the lease lock for exactly one `act`.
 ///
 /// The lease manager flips it when the acting lease is stopped/replaced or (for foreground

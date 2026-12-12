@@ -1372,9 +1372,12 @@ pub(crate) fn is_win32_edit_writable_non_password(style: u32) -> bool {
     (style & WIN_ES_READONLY) == 0 && (style & WIN_ES_PASSWORD) == 0
 }
 
+pub(super) fn is_winforms_button_class(class_name: &str) -> bool {
+    class_name.trim().to_ascii_lowercase().starts_with("windowsforms10.button.")
+}
+
 fn is_win32_button_class(class_name: &str) -> bool {
-    let c = class_name.trim().to_ascii_lowercase();
-    c == "button" || c.starts_with("windowsforms10.button.")
+    class_name.trim().eq_ignore_ascii_case("button") || is_winforms_button_class(class_name)
 }
 
 /// True when `(class_name, style)` is a native Win32/WinForms pushbutton (`BS_PUSHBUTTON`,
@@ -1384,11 +1387,11 @@ pub(crate) fn is_native_win32_pushbutton(class_name: &str, style: u32) -> bool {
     is_win32_button_class(class_name) && matches!(style & 0x0f, 0x00 | 0x01 | 0x0b | 0x0e | 0x0f)
 }
 
-/// True when `(class_name, style)` is a native Win32/WinForms checkbox (`BS_CHECKBOX`,
-/// `BS_AUTOCHECKBOX`, `BS_3STATE`, `BS_AUTO3STATE`).
 #[allow(dead_code, reason = "consumed by windows/uia.rs on target_os = windows and tested cross-platform")]
 pub(crate) fn is_native_win32_checkbox(class_name: &str, style: u32) -> bool {
-    is_win32_button_class(class_name) && matches!(style & 0x0f, 0x02 | 0x03 | 0x05 | 0x06)
+    is_win32_button_class(class_name)
+        && (matches!(style & 0x0f, 0x02 | 0x03 | 0x05 | 0x06)
+            || (style & 0x0f == 0x0b && !class_name.trim().eq_ignore_ascii_case("Button")))
 }
 
 /// True when `(class_name, style)` is a native Win32/WinForms radio button (`BS_RADIOBUTTON`,
@@ -1592,6 +1595,9 @@ mod tests {
         assert!(!is_native_win32_pushbutton("Button", 0x5001_0003)); // BS_AUTOCHECKBOX
         assert!(is_native_win32_checkbox("Button", 0x5001_0003));
         assert!(!is_native_win32_checkbox("Button", 0x5001_0000));
+        assert!(is_native_win32_checkbox("WindowsForms10.BUTTON.app.0.1", 0x4601_000b));
+        assert!(is_native_win32_checkbox("WindowsForms10.BUTTON.app.0.1", 0x4601_2d05));
+        assert!(!is_native_win32_checkbox("Button", 0x5001_000b));
         assert!(is_native_win32_radiobutton("Button", 0x5001_0009));
         assert!(!is_native_win32_radiobutton("Button", 0x5001_0000));
     }

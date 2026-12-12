@@ -191,7 +191,7 @@ fn security_guards_block_apps_passwords_secure_input_lock_chords_and_identity() 
         .foreground(&ForegroundRequest {
             lease_id: lease_id.clone(),
             reason: "stale pid".to_string(),
-            max_duration_ms: None,
+            ..ForegroundRequest::default()
         })
         .err()
         .ok_or("expected foreground refusal when target pid exited/changed")?;

@@ -37,7 +37,7 @@ check_digests "$dist" "${archives[@]}" "$tgz"
 published=$(npm view computah-driver versions --json 2>/dev/null) || die "can't ask npm which versions exist"
 jq -e --arg v "$version" '[.] | flatten | index($v) | not' <<<"$published" >/dev/null || die "computah-driver@$version is already on npm"
 existing=; gh release view "$tag" -R "$repo" >/dev/null 2>&1 && existing=1 # a re-run after a failed npm publish resumes
-tag_commit=$(gh api "repos/$repo/git/ref/tags/$tag" --jq .object.sha 2>/dev/null || true)
+tag_commit=$(gh api "repos/$repo/git/matching-refs/tags/$tag" | jq -r --arg ref "refs/tags/$tag" '.[] | select(.ref == $ref) | .object.sha') || die "cannot check tag $tag"
 [ -n "$existing" ] || [ -z "$tag_commit" ] || die "$repo has tag $tag but no release; delete the tag or release it by hand"
 commit=$(gh api "repos/$repo/commits/$ref" --jq .sha)
 [ "$(gh api "repos/$repo/git/commits/$commit" --jq .tree.sha)" = "$tree" ] ||

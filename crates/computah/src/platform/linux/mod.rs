@@ -454,8 +454,8 @@ pub struct LinuxDriver {
     owned_virtual: bool,
     focus_fence: Mutex<Option<FocusFence>>,
     focus_notices: Arc<Mutex<Notices>>,
-    /// The focus guard could not start, and that was reported.
-    focus_fence_failed: AtomicBool,
+    /// The sessions told that the focus guard could not start, since it last ran.
+    focus_fence_failed: Mutex<HashSet<String>>,
 }
 
 impl Drop for LinuxDriver {
@@ -526,7 +526,7 @@ impl LinuxDriver {
             owned_virtual: snap.owned_virtual,
             focus_fence: Mutex::new(None),
             focus_notices: Arc::default(),
-            focus_fence_failed: AtomicBool::new(false),
+            focus_fence_failed: Mutex::default(),
         }
     }
 
@@ -969,29 +969,27 @@ impl LinuxDriver {
         }
     }
 
-    fn stateful(&self, ctx: &ActionContext<'_>, which: Stateful, desired: bool) -> ActionEffect {
+    fn pinned_control(&self, ctx: &ActionContext<'_>) -> Result<(Connection, AtSpiRef), ActionEffect> {
         let pid = ctx.lease.app.pid;
         let surface = self.surface(ctx.snapshot.window_id).filter(|s| s.pid == pid);
-        let (Some(r), Some(win)) = (self.retained_ref(ctx), surface.and_then(|s| s.atspi)) else {
-            return ActionEffect::refused(
-                RefusalCode::SurfaceIdentityUnproven,
-                "set_checked/set_expanded needs a snapshot-pinned AT-SPI2 element",
-            );
+        let (Some(control), Some(win)) = (self.retained_ref(ctx), surface.and_then(|s| s.atspi)) else {
+            return Err(ActionEffect::refused(RefusalCode::SurfaceIdentityUnproven, "expected a snapshot-pinned AT-SPI2 element"));
         };
-        let Ok(conn) = self.connect_a11y() else {
-            return ActionEffect::refused(RefusalCode::BackgroundUnavailable, "AT-SPI2 D-Bus connection lost");
-        };
-        if r.obj.bus != win.bus || atspi::bus_pid(&conn, &r.obj.bus) != Some(pid) {
-            return ActionEffect::refused(
-                RefusalCode::SurfaceIdentityUnproven,
-                "element no longer belongs to the leased PID",
-            );
+        let conn = self.connect_a11y().map_err(|_| {
+            ActionEffect::refused(RefusalCode::BackgroundUnavailable, "AT-SPI2 D-Bus connection lost")
+        })?;
+        if control.obj.bus != win.bus || atspi::bus_pid(&conn, &win.bus) != Some(pid) {
+            return Err(ActionEffect::refused(RefusalCode::SurfaceIdentityUnproven, "element no longer belongs to the leased PID"));
         }
-        if r.is_password {
-            return ActionEffect::refused(RefusalCode::PasswordField, "AT-SPI2 password field cannot be automated");
-        }
-        let r = match self.resolve_semantic_ref(&conn, &win, pid, &r, ctx, false) {
-            Ok(fresh) => fresh,
+        let editable = matches!(ctx.kind, ActionKind::SelectText { .. })
+            || (matches!(ctx.kind, ActionKind::SelectOption { .. }) && control.supports_editable);
+        let fresh = self.resolve_semantic_ref(&conn, &win, pid, &control, ctx, editable)?;
+        Ok((conn, fresh))
+    }
+
+    fn stateful(&self, ctx: &ActionContext<'_>, which: Stateful, desired: bool) -> ActionEffect {
+        let (conn, r) = match self.pinned_control(ctx) {
+            Ok(pair) => pair,
             Err(eff) => return eff,
         };
         if !r.supports_action {
@@ -999,6 +997,15 @@ impl LinuxDriver {
         }
         let element_id = ctx.resolved_element.map_or(0, |e| e.element_id);
         input::set_state(&conn, &r.obj, element_id, which, desired, ctx.fence)
+    }
+
+    fn calc_action(ctx: &ActionContext<'_>, node: &AtSpiRef) -> bool {
+        node.sheet_cell && ctx.lease.app.app_id == identity::LIBREOFFICE_APP_ID && match ctx.kind {
+            ActionKind::SetValue { .. } => true,
+            ActionKind::Click { target: ActionTarget::Element(_), button: MouseButton::Left, click_count: 1, modifiers }
+                => modifiers.is_empty(),
+            _ => false,
+        }
     }
 
     fn xtest(
@@ -1020,15 +1027,9 @@ impl LinuxDriver {
                 | ActionKind::SetValue { .. }
         );
         let editable = matches!(ctx.kind, ActionKind::TypeText { .. } | ActionKind::SetValue { .. });
-        // Prefer semantic AT-SPI2 EditableText.InsertText for targeted editable TypeText (zero keymap
-        // mutation, full Unicode fidelity); fall back cleanly to XTest if unavailable or control keys.
-        if let (ActionKind::TypeText { text, target: Some(_), .. }, Some((conn, r))) = (ctx.kind, semantic)
-            && r.supports_editable
-        {
-            let element_id = ctx.resolved_element.map_or(0, |e| e.element_id);
-            if let Some(effect) = input::try_insert_text(conn, &r.obj, element_id, text, ctx.fence) {
-                return effect;
-            }
+        let calc_cell = semantic.filter(|(_, node)| Self::calc_action(ctx, node));
+        if calc_cell.is_some() && ctx.delivery_mode != DeliveryMode::Foreground {
+            return ActionEffect::refused(RefusalCode::BackgroundUnavailable, "Calc cell actions require foreground()");
         }
         // Element without a cached in-window center: fall back to its live AT-SPI2 extents.
         let point = ctx.resolved_point.or_else(|| {
@@ -1036,7 +1037,7 @@ impl LinuxDriver {
             ctx.snapshot.window_bounds.contained_point(atspi::extents(conn, &r.obj)?.center())
         });
         let mut click_to_focus = false;
-        if targeted {
+        if targeted && calc_cell.is_none() {
             let Some((conn, r)) = semantic else {
                 return ActionEffect::refused(
                     RefusalCode::BackgroundUnavailable,
@@ -1060,8 +1061,8 @@ impl LinuxDriver {
         let auto_newline;
         let kind = match ctx.kind {
             ActionKind::TypeText { text, target, newline_mode: NewlineMode::Auto } => {
-                let multi_line =
-                    semantic.and_then(|(conn, r)| atspi::states(conn, &r.obj)).is_some_and(|st| st.has(state::MULTI_LINE));
+                let multi_line = semantic.filter(|(_, node)| !node.sheet_cell)
+                    .and_then(|(conn, node)| atspi::states(conn, &node.obj)).is_some_and(|st| st.has(state::MULTI_LINE));
                 let newline_mode = if multi_line { NewlineMode::ShiftEnter } else { NewlineMode::Enter };
                 auto_newline = ActionKind::TypeText { text: text.clone(), target: target.clone(), newline_mode };
                 &auto_newline
@@ -1074,7 +1075,7 @@ impl LinuxDriver {
         let effect = self
             .with_x(|c| {
                 let target = XTarget { conn: c, xid, pid, fence: ctx.fence, escape_gate: Some(&self.escape_gate) };
-                input::dispatch_xtest(&target, kind, point, ctx.secondary_point, click_to_focus)
+                input::dispatch_xtest(&target, kind, point, ctx.secondary_point, click_to_focus, calc_cell)
             })
             .unwrap_or_else(|| {
                 ActionEffect::refused(RefusalCode::BackgroundUnavailable, "X11 display connection unavailable")
@@ -1194,16 +1195,18 @@ impl LinuxDriver {
             *slot = FocusFence::start(display, Arc::clone(&self.focus_notices));
         }
         let Some(fence) = slot.as_ref() else {
-            // Said once, not on every action, until the guard starts.
-            if !self.focus_fence_failed.swap(true, Ordering::AcqRel) {
+            // Said once to each session, not on every action, until the guard starts.
+            if self.focus_fence_failed.lock().is_ok_and(|mut told| told.insert(ctx.lease.session_id.clone())) {
                 self.note_focus(ctx, 0, "the focus guard could not start, so a window the app opens may take the user's focus");
             }
             return None;
         };
-        if died && !self.focus_fence_failed.load(Ordering::Acquire) {
+        if died {
             self.note_focus(ctx, 0, "the focus guard had stopped; computah restarted it for this action");
         }
-        self.focus_fence_failed.store(false, Ordering::Release);
+        if let Ok(mut told) = self.focus_fence_failed.lock() {
+            told.clear();
+        }
         Some(fence.arm(ctx.lease.app.pid, &ctx.lease.session_id, ctx.action_id))
     }
 
@@ -1769,6 +1772,12 @@ impl SurfaceDriver for LinuxDriver {
     }
 
     fn capture_window(&self, pid: u32, window_id: u64, max_side: u32) -> Result<CapturedImage, DriverError> {
+        Ok(self.capture_window_with_options(pid, window_id, max_side, 1.0, false, None)?.0)
+    }
+
+    fn capture_window_with_options(
+        &self, pid: u32, window_id: u64, max_side: u32, _: f64, _: bool, region: Option<Rect>,
+    ) -> Result<crate::platform::png::WindowCapture, DriverError> {
         let live_xvfb = self.is_live_xvfb();
         if self.screen_locked(live_xvfb) {
             return Err(DriverError::refused(RefusalCode::ScreenLocked, "Linux desktop session is locked or unproven"));
@@ -1802,33 +1811,20 @@ impl SurfaceDriver for LinuxDriver {
                     "Weston headless capture needs a screencopy client, which is not attached",
                 ))
             }
-            Ok(LinuxCaptureMethod::X11XCompositeWindow { window_id: xid, .. }) => {
-                let grabbed = self
-                    .with_x(|c| capture::grab_x11_pixels(c, xid, pid, live_xvfb))
-                    .unwrap_or_else(|| Err(DriverError::new("X11 display connection unavailable")))?;
-                capture::encode_capture(
-                    &grabbed.rgb,
-                    grabbed.width,
-                    grabbed.height,
-                    grabbed.bounds,
-                    window_id,
-                    max_side,
-                    grabbed.backend,
-                )
-            }
-            Ok(LinuxCaptureMethod::HeadlessFramebuffer { compositor: VirtualCompositor::Xvfb, .. }) => {
+            Ok(LinuxCaptureMethod::X11XCompositeWindow { .. }
+                | LinuxCaptureMethod::HeadlessFramebuffer { compositor: VirtualCompositor::Xvfb, .. }) => {
                 let xid = xid.ok_or_else(|| DriverError::refused(RefusalCode::SurfaceIdentityUnproven, "no XID"))?;
                 let grabbed = self
                     .with_x(|c| capture::grab_x11_pixels(c, xid, pid, live_xvfb))
                     .unwrap_or_else(|| Err(DriverError::new("X11 display connection unavailable")))?;
-                capture::encode_capture(
+                capture::encode_region(
                     &grabbed.rgb,
-                    grabbed.width,
-                    grabbed.height,
+                    (grabbed.width, grabbed.height),
                     grabbed.bounds,
                     window_id,
                     max_side,
                     grabbed.backend,
+                    region,
                 )
             }
         }
@@ -1895,30 +1891,8 @@ impl SurfaceDriver for LinuxDriver {
             ActionKind::SetChecked { checked, .. } => return self.stateful(ctx, Stateful::Checked, *checked),
             ActionKind::SetExpanded { expanded, .. } => return self.stateful(ctx, Stateful::Expanded, *expanded),
             ActionKind::SelectText { text, prefix, suffix, mode, .. } => {
-                let surface = self.surface(ctx.snapshot.window_id).filter(|s| s.pid == pid);
-                let (Some(r), Some(win)) = (self.retained_ref(ctx), surface.and_then(|s| s.atspi)) else {
-                    return ActionEffect::refused(
-                        RefusalCode::SurfaceIdentityUnproven,
-                        "select_text needs a snapshot-pinned AT-SPI2 element",
-                    );
-                };
-                let Ok(conn) = self.connect_a11y() else {
-                    return ActionEffect::refused(RefusalCode::BackgroundUnavailable, "AT-SPI2 D-Bus connection lost");
-                };
-                if r.obj.bus != win.bus || atspi::bus_pid(&conn, &r.obj.bus) != Some(pid) {
-                    return ActionEffect::refused(
-                        RefusalCode::SurfaceIdentityUnproven,
-                        "element no longer belongs to the leased PID",
-                    );
-                }
-                if r.is_password {
-                    return ActionEffect::refused(
-                        RefusalCode::PasswordField,
-                        "AT-SPI2 password field cannot be automated",
-                    );
-                }
-                let r = match self.resolve_semantic_ref(&conn, &win, pid, &r, ctx, true) {
-                    Ok(fresh) => fresh,
+                let (conn, r) = match self.pinned_control(ctx) {
+                    Ok(pair) => pair,
                     Err(eff) => return eff,
                 };
                 let element_id = ctx.resolved_element.map_or(0, |e| e.element_id);
@@ -1935,30 +1909,8 @@ impl SurfaceDriver for LinuxDriver {
                 );
             }
             ActionKind::SelectOption { value, .. } => {
-                let surface = self.surface(ctx.snapshot.window_id).filter(|s| s.pid == pid);
-                let (Some(r), Some(win)) = (self.retained_ref(ctx), surface.and_then(|s| s.atspi)) else {
-                    return ActionEffect::refused(
-                        RefusalCode::SurfaceIdentityUnproven,
-                        "select_option needs a snapshot-pinned AT-SPI2 element",
-                    );
-                };
-                let Ok(conn) = self.connect_a11y() else {
-                    return ActionEffect::refused(RefusalCode::BackgroundUnavailable, "AT-SPI2 D-Bus connection lost");
-                };
-                if r.obj.bus != win.bus || atspi::bus_pid(&conn, &r.obj.bus) != Some(pid) {
-                    return ActionEffect::refused(
-                        RefusalCode::SurfaceIdentityUnproven,
-                        "element no longer belongs to the leased PID",
-                    );
-                }
-                if r.is_password {
-                    return ActionEffect::refused(
-                        RefusalCode::PasswordField,
-                        "AT-SPI2 password field cannot be automated",
-                    );
-                }
-                let r = match self.resolve_semantic_ref(&conn, &win, pid, &r, ctx, r.supports_editable) {
-                    Ok(fresh) => fresh,
+                let (conn, r) = match self.pinned_control(ctx) {
+                    Ok(pair) => pair,
                     Err(eff) => return eff,
                 };
                 let element_id = ctx.resolved_element.map_or(0, |e| e.element_id);
@@ -2067,6 +2019,7 @@ impl SurfaceDriver for LinuxDriver {
         }
         if let (ActionKind::SetValue { value, .. }, Some((conn, r))) = (ctx.kind, semantic)
             && !r.supports_editable
+            && !(r.sheet_cell && ctx.lease.app.app_id == identity::LIBREOFFICE_APP_ID)
         {
             let element_id = ctx.resolved_element.map_or(0, |e| e.element_id);
             if let Some(effect) = input::try_set_numeric_value(conn, &r.obj, element_id, value, ctx.fence) {
@@ -2128,6 +2081,8 @@ impl SurfaceDriver for LinuxDriver {
         let element_id = ctx.resolved_element.map_or(0, |e| e.element_id);
         match (plan, semantic) {
             (LinuxDispatchPlan::Refuse { code, reason }, _) => ActionEffect::refused(code, reason),
+            (LinuxDispatchPlan::BackgroundAtSpiAction { .. }, Some((_, node))) if Self::calc_action(ctx, node) =>
+                self.xtest(ctx, xid, semantic),
             (LinuxDispatchPlan::BackgroundAtSpiAction { action_name, .. }, Some((conn, node))) => {
                 let obj = &node.obj;
                 if matches!(node.role.as_str(), "push button" | "menu item")
@@ -2269,36 +2224,43 @@ impl SurfaceDriver for LinuxDriver {
         if !is_live() {
             return Ok(());
         }
-        let xid = match window_id {
-            Some(wid) => {
-                let surface = self.surface(wid).or_else(|| {
-                    self.collect_windows(Some(pid));
-                    self.surface(wid)
-                });
-                self.proven_xid(surface.as_ref(), pid)
-            }
-            None => self
-                .collect_windows(Some(pid))
-                .into_iter()
-                .filter(|w| w.surface.compositor_window_id.is_some())
-                .max_by_key(|w| (w.viewable && !w.minimized, w.focused))
-                .and_then(|w| self.proven_xid(Some(&w.surface), pid)),
+        if self.x_display.is_none() {
+            return Ok(());
+        }
+        let selected = match window_id {
+            Some(wid) => self.surface(wid).or_else(|| {
+                self.collect_windows(Some(pid));
+                self.surface(wid)
+            }),
+            None => self.collect_windows(Some(pid)).into_iter()
+                .filter(|win| win.surface.compositor_window_id.is_some())
+                .max_by_key(|win| (win.viewable && !win.minimized, win.focused))
+                .map(|win| win.surface),
         };
-        let Some(xid) = xid else { return Ok(()) };
+        let target = self.proven_xid(selected.as_ref(), pid);
         // Counts only once the app holds the focus, in any of its top-levels (the WM may give it to a modal).
         self.with_x(|c| {
-            if !is_live() || c.window_pid(xid) != Some(pid) {
-                return Ok(());
-            }
-            if c.minimized(xid) || !c.geometry(xid).is_some_and(|g| g.viewable) {
-                let _ = c.map(xid);
-            }
-            let top = c.top_level(xid).unwrap_or(xid);
-            let _ = c.request_active(xid);
-            let _ = c.raise(top);
-            if !c.has_wm() {
-                let _ = c.set_focus(xid);
-            }
+            let xid = if let Some((xid, geometry)) = target.and_then(|id| c.geometry(id).map(|geo| (id, geo))) {
+                if !is_live() || c.window_pid(xid) != Some(pid) {
+                    return Err(FOREGROUND_KEPT);
+                }
+                if c.minimized(xid) || !geometry.viewable {
+                    let _ = c.map(xid);
+                }
+                let top = c.top_level(xid).unwrap_or(xid);
+                let _ = c.request_active(xid);
+                let _ = c.raise(top);
+                if !c.has_wm() {
+                    let _ = c.set_focus(xid);
+                }
+                xid
+            } else {
+                let (active, owner) = c.active_client_window().ok_or(FOREGROUND_KEPT)?;
+                if owner != pid || !c.focus_within(active) {
+                    return Err(FOREGROUND_KEPT);
+                }
+                active
+            };
             let now = || match (c.sync(), c.focus_top_level()) {
                 _ if !is_live() || c.is_dead() => ForegroundNow::Other,
                 (_, None) => ForegroundNow::Nobody,
@@ -2314,7 +2276,7 @@ impl SurfaceDriver for LinuxDriver {
                 }
             }
         })
-        .unwrap_or(Ok(()))
+        .unwrap_or(Err(FOREGROUND_KEPT))
     }
 
     fn leave_foreground(&self, foreground_id: &str) {

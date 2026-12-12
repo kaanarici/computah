@@ -1,0 +1,9 @@
+{
+  "id": "windows-checkbox-background",
+  "class": "background checkbox activation and application-owned state",
+  "os": "win32",
+  "fixture": "checks",
+  "status": "pass",
+  "expected": "check and click change only the requested covered checkbox once, wait for an asynchronous save, and report an app veto without retrying, forging state or moving focus",
+  "strictWitness": true
+}

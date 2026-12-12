@@ -252,9 +252,8 @@ fn menu_refusal(role: &str, label: &str, typing: bool) -> Option<ActionEffect> {
 /// Dispatch an action using background semantic AX / `CGEventPostToPid` or explicit foreground HID.
 pub(super) fn dispatch_action(
     ctx: &ActionContext<'_>,
-    ax_element: Option<&CfRef>,
-    text_stamp: Option<u64>,
-    secondary_ax_element: Option<&CfRef>,
+    primary: Option<&super::ax::RetainedElement>,
+    secondary: Option<&super::ax::RetainedElement>,
     last_self_input: &Mutex<Option<Instant>>,
     make_key: &MakeKeyState,
 ) -> ActionEffect {
@@ -270,27 +269,34 @@ pub(super) fn dispatch_action(
     // timeout before dispatch-time live security checks, and capture the verified live primary role.
     // If a dynamic web/Electron/GTK/AppKit UI invalidated either handle (`StaleElement` / `-25202`),
     // safely rebind once (verifying PID, window, security policy, role, label, bounds) before failing closed.
-    let mut primary_owned: Option<CfRef> = None;
-    let live_primary_role = if let Some(el) = ax_element {
-        match resolve_live_or_rebind(pid, window_id, win_bounds, el, ctx.resolved_point, ctx.resolved_element, mode) {
-            Ok((live_el, role)) => {
-                primary_owned = Some(live_el);
-                Some(role)
+    let text_stamp = primary.and_then(|item| item.text_stamp);
+    let resolve = |item: &super::ax::RetainedElement, point, summary| {
+        let (live, role) = resolve_live_or_rebind(pid, window_id, win_bounds, &item.handle, point, summary, mode)?;
+        if let Some(expected) = item.table_stamp {
+            let table = match role.as_str() {
+                "AXTextField" => super::ax_filters::copy_ax_ui_element(live.as_ptr(), "AXParent")
+                    .filter(|parent| matches!(copy_ax_string(parent.as_ptr(), "AXRole").as_deref(), Some("AXTable" | "AXGrid"))),
+                "AXTable" | "AXGrid" => Some(live.clone()),
+                _ => None,
+            };
+            let title = table.and_then(|parent| copy_ax_string(parent.as_ptr(), "AXTitle"));
+            if title.as_deref().map(super::ax::text_stamp) != Some(expected) {
+                return Err(ActionEffect::refused(RefusalCode::StaleElement, "The table changed. Read the current sheet before editing."));
             }
-            Err(eff) => return eff,
         }
-    } else {
-        None
+        Ok((live, role))
     };
-    let mut secondary_owned: Option<CfRef> = None;
-    if let Some(el) = secondary_ax_element {
-        match resolve_live_or_rebind(pid, window_id, win_bounds, el, ctx.secondary_point, ctx.secondary_element, mode) {
-            Ok((live_el, _)) => secondary_owned = Some(live_el),
-            Err(eff) => return eff,
-        }
-    }
-    let ax_element = primary_owned.as_ref().or(ax_element);
-    let secondary_ax_element = secondary_owned.as_ref().or(secondary_ax_element);
+    let primary_owned = match primary.map(|item| resolve(item, ctx.resolved_point, ctx.resolved_element)).transpose() {
+        Ok(target) => target,
+        Err(effect) => return effect,
+    };
+    let secondary_owned = match secondary.map(|item| resolve(item, ctx.secondary_point, ctx.secondary_element)).transpose() {
+        Ok(target) => target,
+        Err(effect) => return effect,
+    };
+    let ax_element = primary_owned.as_ref().map(|(handle, _)| handle);
+    let live_primary_role = primary_owned.as_ref().map(|(_, role)| role.as_str());
+    let secondary_ax_element = secondary_owned.as_ref().map(|(handle, _)| handle);
 
     // Protect ALL element-targeted mutations (not only AXButton) from silently acting behind an
     // attached modal sheet, covering same-app panel, or in-window modal dialog/overlay.
@@ -308,7 +314,7 @@ pub(super) fn dispatch_action(
             | ActionKind::SecondaryAction { .. }
     ) && let (Some(el), Some(summary)) = (ax_element, ctx.resolved_element)
     {
-        let role_str = live_primary_role.as_deref().unwrap_or(summary.role.as_str());
+        let role_str = live_primary_role.unwrap_or(summary.role.as_str());
         if mode == DeliveryMode::Background
             && matches!(ctx.kind, ActionKind::Click { .. } | ActionKind::SecondaryAction { .. })
             && let Some(refusal) = background_menu_refusal(pid, role_str, &summary.label)
@@ -321,6 +327,7 @@ pub(super) fn dispatch_action(
     }
 
     let rebind_primary_once = || {
+        if primary.is_some_and(|item| item.table_stamp.is_some()) { return Ok(None); }
         try_mid_dispatch_rebind(pid, window_id, win_bounds, ctx.resolved_point, ctx.resolved_element, mode)
     };
 
@@ -332,8 +339,21 @@ pub(super) fn dispatch_action(
             let Some(el) = ax_element else { return stale(target.element_id); };
             let mut active_el = el.clone();
             let set = |element: &CfRef| perform_ax_set_value(element.as_ptr(), target.element_id, value, mode, text_stamp);
+            let embedded = primary.and_then(|item| item.editor.as_ref());
+            if let Some(editor) = embedded {
+                set_ax_timeout_secs(editor.as_ptr(), 0.25);
+                let parent = super::ax_filters::copy_ax_ui_element(editor.as_ptr(), "AXParent");
+                if live_primary_role != Some("AXComboBox") || super::ax::element_window_id(editor.as_ptr()) != Some(window_id)
+                    || !parent.is_some_and(|parent| super::verify::same_element(&parent, el))
+                    || copy_ax_string(editor.as_ptr(), "AXRole").as_deref() != Some("AXTextArea")
+                    || copy_ax_string(el.as_ptr(), "AXValue").as_deref().map(super::ax::text_stamp) != text_stamp
+                {
+                    return ActionEffect::refused(RefusalCode::StaleSnapshot, "Combo editor changed since the read. Read it again.");
+                }
+                active_el = editor.clone();
+            }
             let mut ax_effect = set(&active_el);
-            if ax_effect.refusal_code() == Some(RefusalCode::StaleElement) {
+            if embedded.is_none() && ax_effect.refusal_code() == Some(RefusalCode::StaleElement) {
                 match rebind_primary_once() {
                     Ok(Some((fresh, _))) => {
                         active_el = fresh;
@@ -347,17 +367,8 @@ pub(super) fn dispatch_action(
                 && let Some(summary) = ctx.resolved_element
             {
                 return fallback_set_value_via_keys(
-                    pid,
-                    window_id,
-                    win_bounds,
-                    &active_el,
-                    summary,
-                    value,
-                    point(ctx.resolved_point, Some(&active_el)),
-                    mode,
-                    last_self_input,
-                    make_key,
-                    ax_effect,
+                    pid, window_id, win_bounds, &active_el, summary, value,
+                    point(ctx.resolved_point.filter(|_| embedded.is_none()), Some(&active_el)), mode, last_self_input, make_key, ax_effect,
                 );
             }
             ax_effect
@@ -538,7 +549,7 @@ pub(super) fn dispatch_action(
                         if !toggle_or_tab_noop {
                             return effect;
                         }
-                    } else if let Some(ref cur_el) = active_el {
+                    } else if let Some(ref cur_el) = active_el && primary.is_none_or(|item| item.table_stamp.is_none()) {
                         // For non-pressable grid/list items (e.g. virtual spreadsheet cells inside
                         // an AXTable), prefer standard `AXSelectedChildren = [el]` on the direct
                         // container when settable so background selection works even in toolkits
@@ -564,7 +575,7 @@ pub(super) fn dispatch_action(
                     && crate::policy::is_menu_role(&summary.role)
                     && let Some(ref cur_el) = active_el
                 {
-                    let Some(live_role) = live_primary_role.as_deref() else {
+                    let Some(live_role) = live_primary_role else {
                         return ActionEffect::refused(
                             RefusalCode::StaleElement,
                             format!("menu element [{}] live role could not be confirmed", summary.element_id),
@@ -1041,7 +1052,9 @@ fn click_sequence(
             };
         }
         let mut pressed = PressedButton::new(target, up_type, cg_btn, ev_num, pt);
-        thread::sleep(Duration::from_millis(10));
+        if target.mode == DeliveryMode::Background || button != MouseButton::Left || click_count != 1 || flags != 0 {
+            thread::sleep(Duration::from_millis(10));
+        }
         if pressed.release(i64::from(idx), flags, last_self_input).is_err() {
             return Err(ActionEffect::unverifiable("click interrupted after mouse-down; verify before retrying"));
         }
@@ -1289,47 +1302,51 @@ fn fallback_set_value_via_keys(
     const KEYCODE_BACKSPACE: u16 = 51;
 
     let before_val = copy_ax_string(el.as_ptr(), "AXValue");
-    let scope = match acquire_keyboard_target(
-        pid,
-        window_id,
-        win_bounds,
-        mode,
-        last_self_input,
-        make_key,
-        Some(el),
-        "set_value fallback",
-    ) {
-        Ok(s) => s,
-        Err(_) => {
-            let Some(pt) = fallback_pt else {
-                return original_noop;
-            };
+    let acquire = || acquire_keyboard_target(
+        pid, window_id, win_bounds, mode, last_self_input, make_key, Some(el), "set_value fallback",
+    );
+    let selected = || copy_ax_bool_or_int(el.as_ptr(), "AXSelected");
+    let cell = super::verify::element_inside_virtual_table(el) && selected().is_some();
+    if cell && value.contains(['\t', '\n', '\r']) {
+        return ActionEffect::refused(RefusalCode::InvalidAction, "a cell edit cannot navigate; set one value per cell");
+    }
+    if cell && selected() == Some(false)
+        && let Err(effect) = try_select_via_parent_selected_children(el.as_ptr(), Some(&["AXTable", "AXOutline", "AXGrid"]), 1)
+    {
+        return effect;
+    }
+    let scope = match acquire() {
+        Ok(scope) if !cell || selected() == Some(true) => scope,
+        Err(effect) if effect.refusal_code() != Some(RefusalCode::BackgroundUnavailable) => return effect,
+        retry => {
+            drop(retry);
+            let Some(pt) = fallback_pt else { return original_noop; };
             let target = MouseTarget { pid, window_id, win_bounds, mode };
-            let click_res = perform_pointer_click(&target, pt, MouseButton::Left, 1, 0, last_self_input, make_key, None);
+            let click_res = perform_pointer_click(&target, pt, MouseButton::Left, 1, 0, last_self_input, make_key, Some((el, summary)));
             if click_res.refusal_code().is_some() {
-                return original_noop;
+                return click_res;
             }
-            thread::sleep(Duration::from_millis(25));
-            match acquire_keyboard_target(
-                pid,
-                window_id,
-                win_bounds,
-                mode,
-                last_self_input,
-                make_key,
-                Some(el),
-                "set_value fallback",
-            ) {
-                Ok(s) => s,
-                Err(_) => return original_noop,
+            if cell {
+                if poll_toggle_or_selected_change(el.as_ptr(), None, Some(false)).1 != Some(true) {
+                    return ActionEffect::refused(RefusalCode::CoveredTarget, "could not verify the selected cell");
+                }
+            } else {
+                thread::sleep(Duration::from_millis(25));
+            }
+            match acquire() {
+                Ok(scope) => scope,
+                Err(effect) => return effect,
             }
         }
     };
     let background = mode == DeliveryMode::Background;
-    if recheck_keyboard_recipient(pid, window_id, background, Some(el)).is_err() {
+    if let Err(effect) = recheck_keyboard_recipient(pid, window_id, background, Some(el)) {
+        return effect;
+    }
+    if cell && selected() != Some(true) {
         return original_noop;
     }
-    let in_virtual_table = focused_is_virtual_table_container(pid, mode, el);
+    let in_virtual_table = cell || focused_is_virtual_table_container(pid, mode, el);
     if !in_virtual_table {
         if let Err(eff) = post_key_pair(pid, window_id, mode, KEYCODE_A, K_CG_EVENT_FLAG_MASK_COMMAND, None) {
             return eff;
@@ -1337,10 +1354,8 @@ fn fallback_set_value_via_keys(
         thread::sleep(Duration::from_millis(15));
     }
     if value.is_empty() {
-        if let Err(eff) = recheck_keyboard_recipient(pid, window_id, background, Some(el)) {
-            return eff;
-        }
-        if let Err(eff) = post_key_pair(pid, window_id, mode, KEYCODE_BACKSPACE, 0, None) {
+        if let Err(eff) = recheck_keyboard_recipient(pid, window_id, background, Some(el))
+            .and_then(|()| post_key_pair(pid, window_id, mode, KEYCODE_BACKSPACE, 0, None)) {
             return eff;
         }
         if let Ok(mut guard) = last_self_input.lock() {
@@ -1358,13 +1373,7 @@ fn fallback_set_value_via_keys(
             value
         };
         let typed = post_unicode_text_acquired(
-            pid,
-            window_id,
-            payload,
-            crate::protocol::NewlineMode::Enter,
-            mode,
-            last_self_input,
-            Some((el, summary)),
+            pid, window_id, payload, crate::protocol::NewlineMode::Enter, mode, last_self_input, Some((el, summary)),
         );
         drop(scope);
         // Typing confirms only that the text landed; whether it replaced the old value is judged below.

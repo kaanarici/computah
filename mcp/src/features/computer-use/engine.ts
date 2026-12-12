@@ -86,11 +86,12 @@ type EngineRuntime = {
   readonly reads: Map<string, Read>;
   readonly appMetaById: Map<string, AppInfo>;
   readonly windowTitles: Map<string, string>;
+  readonly priorWindows: WeakMap<Read, readonly WindowId[]>;
   readonly bareWindows: Set<string>;
   readonly bareApps: Set<string>;
   readonly sessionPrefix: string;
   appsCache?: { readonly at: number; readonly apps: readonly AppInfo[] };
-  lastSelectedText?: { readonly appId: string; readonly nodeId: string };
+  lastSelectedText?: { readonly appId: string; readonly windowId: WindowId | undefined; readonly nodeId: string };
   activeForeground: ActiveForeground | null;
   readSeq: number;
 };
@@ -278,6 +279,14 @@ export function isBareWindowTree(tree: Tree): boolean {
   return true;
 }
 
+function describeWindows(rt: EngineRuntime, windows: readonly AppWindow[], untitled = 'untitled') {
+  return windows.map(({ id, title, bounds }) => {
+    if (title.trim()) return `id=${id} “${rt.scrubber.scrub(plain(title.trim(), 80))}”`;
+    const dims = bounds ? ` ${Math.round(bounds.width)}×${Math.round(bounds.height)}` : '';
+    return `id=${id} (${untitled}${dims})`;
+  }).join(', ');
+}
+
 function otherVisibleWindowsNote(
   rt: EngineRuntime,
   app: AppInfo,
@@ -294,14 +303,7 @@ function otherVisibleWindowsNote(
       .filter((w) => isNoteworthyWindow(w) && !sameWindowId(w.id, observedWindowId))
       .slice(0, 4);
     if (others.length === 0) return '';
-    const desc = others
-      .map((w) => {
-        const title = w.title.trim();
-        if (title.length > 0) return `id=${w.id} “${rt.scrubber.scrub(plain(title, 80))}”`;
-        const dims = w.bounds ? `${Math.round(w.bounds.width)}×${Math.round(w.bounds.height)}` : 'dialog';
-        return `id=${w.id} (untitled ${dims})`;
-      })
-      .join(', ');
+    const desc = describeWindows(rt, others);
     return `\nOther visible windows in ${app.name}: ${desc} (pass { windowId } to inspect or act on them).`;
   });
 }
@@ -396,6 +398,7 @@ function rebindRecreatedWindowId(
 function formatAndScrubOcr(
   rt: EngineRuntime,
   boxes: readonly OcrBox[] | undefined,
+  windowId: WindowId | undefined,
   query?: string,
 ): { readonly paused: boolean; readonly text: string; readonly items: Json[] } {
   if (!boxes || boxes.length === 0) return { paused: false, text: '', items: [] };
@@ -420,6 +423,7 @@ function formatAndScrubOcr(
     chars += line.length + 1;
   }
   const items: Json[] = scrubbed.map((box) => ({
+    ...(windowId !== undefined ? { windowId } : {}),
     text: box.text,
     label: box.text,
     role: 'ocr_text',
@@ -455,30 +459,22 @@ function attachBareWindowScreenshot(
   return Effect.gen(function* () {
     rememberWindowTitle(rt, app.id, tree.windowId, tree.title);
     rememberBareWindow(rt, app.id, tree);
-    const fallbackRecord = () =>
-      recordRead(rt.reads, () => String(++rt.readSeq), app, 'window', tree, (s) => rt.scrubber.scrub(s));
-    if (!isBareWindowTree(tree) || rt.scrubber.isScreenshotPaused()) {
-      const recorded = fallbackRecord();
+    const fallback = Effect.gen(function* () {
+      const recorded = recordRead(rt.reads, () => String(++rt.readSeq), app, 'window', tree, (s) => rt.scrubber.scrub(s));
       const sibNote = yield* otherVisibleWindowsNote(rt, app, tree.windowId, meta, allowed);
       return {
         text: joinWithinObservationCap(prefix ? `${prefix}\n${recorded.text}` : recorded.text, sibNote),
         details: recorded.details,
       } satisfies ToolResult;
-    }
+    });
+    if (!isBareWindowTree(tree) || rt.scrubber.isScreenshotPaused()) return yield* fallback;
     const shotMeta: CallMeta = {
       ...meta,
       includeOcr: true,
       ...(tree.windowId !== undefined ? { windowId: tree.windowId } : {}),
     };
     const shotRes = yield* Effect.result(useDriver(rt, (d) => d.screenshot(app.id, shotMeta), allowed));
-    if (shotRes._tag !== 'Success' || rt.scrubber.isScreenshotPaused()) {
-      const recorded = fallbackRecord();
-      const sibNote = yield* otherVisibleWindowsNote(rt, app, tree.windowId, meta, allowed);
-      return {
-        text: joinWithinObservationCap(prefix ? `${prefix}\n${recorded.text}` : recorded.text, sibNote),
-        details: recorded.details,
-      } satisfies ToolResult;
-    }
+    if (shotRes._tag !== 'Success' || rt.scrubber.isScreenshotPaused()) return yield* fallback;
     const shot = shotRes.success;
     const baseTree = shot.tree ?? tree;
     rememberWindowTitle(rt, app.id, baseTree.windowId, baseTree.title);
@@ -500,7 +496,7 @@ function attachBareWindowScreenshot(
       calibratedTree,
       (s) => rt.scrubber.scrub(s),
     );
-    const ocrResult = formatAndScrubOcr(rt, shot.ocr ?? baseTree.ocr);
+    const ocrResult = formatAndScrubOcr(rt, shot.ocr ?? baseTree.ocr, calibratedTree.windowId ?? shotMeta.windowId);
     const sibNote = yield* otherVisibleWindowsNote(rt, app, calibratedTree.windowId, meta, allowed);
     if (ocrResult.paused || rt.scrubber.isScreenshotPaused()) {
       return {
@@ -524,6 +520,11 @@ function readTree(rt: EngineRuntime, app: AppInfo, surface: Surface, meta: CallM
       recordRead(rt.reads, () => String(++rt.readSeq), app, surface, t, (s) => rt.scrubber.scrub(s)),
     ),
   );
+}
+
+function dwell(timeout = 1000) {
+  const ms = Math.max(50, Math.min(5000, timeout));
+  return Effect.as(Effect.sleep(ms), { text: `Waited ${ms} ms.` });
 }
 
 function readUntil(
@@ -647,6 +648,11 @@ export function mayOpenDialog(planned: Pick<Planned, 'what'>, summary: string): 
 
 const OPENED_WINDOW_POLL_MS = [60, 120, 220] as const;
 
+function newlyVisible(windows: readonly AppWindow[], known: readonly WindowId[], acted?: WindowId) {
+  return windows.filter(win => isNoteworthyWindow(win) && !sameWindowId(win.id, acted)
+    && !known.some(id => sameWindowId(id, win.id))).slice(0, 3);
+}
+
 /**
  * Diff the app's window ids before/after one click or press. Renamed windows keep their id, so they never count;
  * sheets and dialogs are their own CG windows, so they do. When the action may open a dialog, wait briefly for it
@@ -655,14 +661,13 @@ const OPENED_WINDOW_POLL_MS = [60, 120, 220] as const;
 function openedWindowsNote(
   rt: EngineRuntime,
   app: AppInfo,
-  before: readonly AppWindow[],
+  known: readonly WindowId[],
   actedWindow: WindowId | undefined,
   meta: CallMeta,
   allowed: Effect.Effect<boolean>,
   dialogPolls: readonly number[],
 ) {
   return Effect.gen(function* () {
-    const known = before.map((w) => w.id);
     const isBare = rt.bareApps.has(normalizeAppId(app.id));
     const delays = [0, ...(dialogPolls.length || !isBare ? dialogPolls : OPENED_WINDOW_POLL_MS)];
     for (const delay of delays) {
@@ -670,20 +675,9 @@ function openedWindowsNote(
       const res = yield* Effect.result(useDriver(rt, (d) => d.windows(app.id, meta), allowed));
       if (res._tag !== 'Success') return '';
       for (const w of res.success) rememberWindowTitle(rt, app.id, w.id, w.title);
-      const opened = res.success.filter(
-        (w) =>
-          isNoteworthyWindow(w) && !sameWindowId(w.id, actedWindow) && !known.some((id) => sameWindowId(id, w.id)),
-      );
+      const opened = newlyVisible(res.success, known, actedWindow);
       if (opened.length === 0) continue;
-      const desc = opened
-        .slice(0, 3)
-        .map((w) => {
-          const title = w.title.trim();
-          if (title.length > 0) return `id=${w.id} “${rt.scrubber.scrub(plain(title, 80))}”`;
-          const dims = w.bounds ? ` ${Math.round(w.bounds.width)}×${Math.round(w.bounds.height)}` : '';
-          return `id=${w.id} (untitled sheet or dialog${dims})`;
-        })
-        .join(', ');
+      const desc = describeWindows(rt, opened, 'untitled sheet or dialog');
       return `\nOpened window in ${app.name}: ${desc} (pass { windowId } to inspect or act on it).`;
     }
     return '';
@@ -697,7 +691,7 @@ function runSteps(
   steps: readonly Planned[],
   meta: CallMeta,
   allowed: Effect.Effect<boolean>,
-  { expect, readback }: Pick<Params, 'expect' | 'readback'>,
+  { expect, readback, windowId }: Pick<Params, 'expect' | 'readback' | 'windowId'>,
 ) {
   return Effect.gen(function* () {
     let done = 0;
@@ -711,21 +705,41 @@ function runSteps(
     let attemptedWindow: WindowId | undefined;
     const outcomes: Json[] = [];
     let effect: string | undefined;
-    const onlyVerb = steps.length === 1 ? steps[0]!.step.verb : undefined;
-    let windowsBefore: readonly AppWindow[] | undefined;
-    if (readback === 'none' && !expect && (onlyVerb === 'click' || onlyVerb === 'press')) {
-      const before = yield* Effect.result(useDriver(rt, (d) => d.windows(app.id, meta), allowed));
-      if (before._tag === 'Success') windowsBefore = before.success;
-    }
-
+    const implicit = ({ node, step }: Planned) => windowId === undefined && !node && ['press', 'type', 'paste'].includes(step.verb);
+    const guardBatch = steps.length > 1 && steps.some(implicit);
+    const watch = guardBatch || (!expect && readback === 'none' &&
+      steps.some(({ step }) => step.verb === 'click' || step.verb === 'press'));
+    const latest = latestWindowReadForApp(rt.reads, app.id);
+    const known = latest && rt.priorWindows.get(latest);
+    let windowsBefore: readonly WindowId[] | undefined;
     for (const s of steps) {
       attemptedWindow = s.read?.windowId;
+      const prior = implicit(s) && (known ?? windowsBefore);
+      if ((watch && !done) || prior) {
+        const before = yield* Effect.result(useDriver(rt, (driver) => driver.windows(app.id, meta), allowed));
+        if (before._tag === 'Failure' && before.failure instanceof Revoked) return yield* fail('revoked', { app: app.name });
+        if (prior || guardBatch) {
+          const opened = before._tag === 'Success' && prior ? newlyVisible(before.success, prior, attemptedWindow) : [];
+          if (before._tag === 'Failure' || opened.length) {
+            const why = opened.length ? `New window in ${app.name}: ${describeWindows(rt, opened)}` : 'Could not check for new windows';
+            const progress = done ? `Did ${done} of ${steps.length} steps. No further input sent.` : 'No input sent.';
+            const message = `${why}. ${progress} Read the intended window with { windowId } first.`;
+            return { ...refuse({ code: 'failed', params: { message } }), details: { outcomes } };
+          }
+        }
+        if (!done && watch && before._tag === 'Success') {
+          windowsBefore = before.success.map(win => win.id);
+          if (latest && !known) rt.priorWindows.set(latest, windowsBefore);
+        }
+      }
       const prevSel = rt.lastSelectedText;
+      rt.lastSelectedText = undefined;
       const effectiveStep: Step =
         s.step.verb === 'type' &&
         s.step.mode === undefined &&
         prevSel &&
         prevSel.appId === app.id &&
+        sameWindowId(prevSel.windowId, attemptedWindow) &&
         s.node?.id === prevSel.nodeId
           ? { ...s.step, mode: 'keys' }
           : s.step;
@@ -736,7 +750,6 @@ function runSteps(
           effectiveStep.mode === 'keys' ||
           (s.node.flags !== undefined && !s.node.flags.includes('settable')));
       if (isEmptyKeystrokeNoop) {
-        rt.lastSelectedText = undefined;
         done += 1;
         effect = 'unverifiable';
         lastSummary = 'skipped empty keystroke text';
@@ -768,11 +781,6 @@ function runSteps(
         refusal = routed.code === 'failed' ? { ...routed, params: { message: failure } } : routed;
         break;
       }
-      if (effectiveStep.verb === 'select_text' && s.node) {
-        rt.lastSelectedText = { appId: app.id, nodeId: s.node.id };
-      } else {
-        rt.lastSelectedText = undefined;
-      }
       const outcome = r.success;
       effect = outcome.effect;
       const rawSummary =
@@ -797,6 +805,9 @@ function runSteps(
           `Paused at step ${done + 1} (${s.what}) in ${app.name}: ${outcome.effect}${delivered}${lastSummary ? ` (${lastSummary})` : ''}. Verify the fresh state before continuing or retrying.`,
         );
         break;
+      }
+      if (effectiveStep.verb === 'select_text' && s.node) {
+        rt.lastSelectedText = { appId: app.id, windowId: attemptedWindow, nodeId: s.node.id };
       }
       done++;
     }
@@ -857,7 +868,7 @@ function runSteps(
       const openedNote = windowsBefore
         ? yield* openedWindowsNote(rt, app, windowsBefore, attemptedWindow, meta, allowed, polls)
         : '';
-      return { text: `${summary}.${openedNote}`, details: { outcomes } };
+      return { text: `${summary}.${openedNote}`, details: { outcomes }, ...(openedNote ? { notice: openedNote.trim() } : {}) };
     }
     const afterMeta: CallMeta = {
       ...meta,
@@ -942,6 +953,7 @@ export function createComputerEngine(
     reads: new Map(),
     appMetaById: new Map(),
     windowTitles: new Map(),
+    priorWindows: new WeakMap(),
     bareWindows: new Set(),
     bareApps: new Set(),
     sessionPrefix: `standalone:${randomBytes(4).toString('hex')}`,
@@ -1019,11 +1031,7 @@ export function createComputerEngine(
         }
 
         if (!app) {
-          if (p.action === 'wait') {
-            const ms = Math.max(50, Math.min(5000, p.timeoutMs ?? 1000));
-            yield* Effect.sleep(ms);
-            return { text: `Waited ${ms} ms.` } satisfies ToolResult;
-          }
+          if (p.action === 'wait') return yield* dwell(p.timeoutMs);
           if (p.action === 'displays') {
             const displays = yield* listDisplaysNow(rt).pipe(
               Effect.mapError((e): Refusal => ({ code: 'failed', params: { message: e.message } })),
@@ -1152,6 +1160,7 @@ export function createComputerEngine(
                       bundleId: app.id,
                       action: 'foreground',
                       sessionKey,
+                      ...(p.windowId !== undefined ? { windowId: p.windowId } : {}),
                     }),
                   catch: (e) =>
                     e instanceof DriverError
@@ -1162,7 +1171,7 @@ export function createComputerEngine(
               rt.activeForeground = { bundleId: app.id, targetApp: app.name };
             }),
           );
-        const after = yield* Effect.result(readTree(rt, app, 'window', { ...meta, disableDiffing: true }, allowed));
+          const after = yield* Effect.result(readTree(rt, app, 'window', { ...meta, disableDiffing: true }, allowed));
           return (
             after._tag === 'Success'
               ? { text: `Foreground screen control active on ${app.name}.\n${after.success.text}`, details: after.success.details }
@@ -1238,7 +1247,7 @@ export function createComputerEngine(
           const observed = shot.tree
             ? recordRead(rt.reads, () => String(++rt.readSeq), app, 'window', shot.tree, (s) => rt.scrubber.scrub(s))
             : undefined;
-          const ocrResult = formatAndScrubOcr(rt, shot.ocr ?? shot.tree?.ocr, p.query);
+          const ocrResult = formatAndScrubOcr(rt, shot.ocr ?? shot.tree?.ocr, shot.tree?.windowId ?? shotMeta.windowId, p.query);
           // Sibling titles are scrubbed too and can arm the pause, so check only after reading them.
           const sibNote = yield* otherVisibleWindowsNote(
             rt,
@@ -1311,7 +1320,7 @@ export function createComputerEngine(
           const observed = recordRead(rt.reads, () => String(++rt.readSeq), app, 'window', ocrTree, (s) =>
             rt.scrubber.scrub(s),
           );
-          const ocrResult = formatAndScrubOcr(rt, ocrTree.ocr, p.query);
+          const ocrResult = formatAndScrubOcr(rt, ocrTree.ocr, ocrTree.windowId ?? ocrMeta.windowId, p.query);
           if (ocrResult.paused || rt.scrubber.isScreenshotPaused()) {
             return yield* fail('sensitive-screen', { app: app.name });
           }
@@ -1453,13 +1462,11 @@ export function createComputerEngine(
           const want = p.text ?? '';
           if (!want) {
             if (p.state !== undefined) return yield* fail('invalid', { message: 'wait with state requires text' });
-            const ms = Math.max(50, Math.min(5000, p.timeoutMs ?? 1000));
+            const waited = yield* dwell(p.timeoutMs);
             if (!(yield* allowed)) return yield* fail('revoked', { app: app.name });
-            yield* Effect.sleep(ms);
-            const recorded = yield* readTree(rt, app, p.surface ?? 'window', meta, allowed).pipe(
-              Effect.mapError(failed),
-            );
-            return { text: `Waited ${ms} ms.\n${recorded.text}`, details: recorded.details } satisfies ToolResult;
+            if (!p.surface && p.windowId === undefined && (!p.readback || p.readback === 'none')) return waited;
+            const recorded = yield* readTree(rt, app, p.surface ?? 'window', meta, allowed).pipe(Effect.mapError(failed));
+            return { text: `${waited.text}\n${recorded.text}`, details: recorded.details } satisfies ToolResult;
           }
           const ms = p.timeoutMs ?? 5000;
           const present = (p.state ?? 'present') === 'present';
@@ -1490,21 +1497,13 @@ export function createComputerEngine(
           if (autoRead._tag === 'Success') {
             const latest = latestWindowReadForApp(rt.reads, app.id, p.windowId);
             if (latest) {
-              effectiveSteps = [
-                {
-                  ...steps[0]!,
-                  read: latest,
-                  step: {
-                    ...steps[0]!.step,
-                    ...(latest.snapshotPin ? { snapshotPin: latest.snapshotPin } : {}),
-                  },
-                },
-              ];
+              const first = steps[0]!;
+              const step = latest.snapshotPin ? { ...first.step, snapshotPin: latest.snapshotPin } : first.step;
+              effectiveSteps = [{ ...first, read: latest, step }];
             }
           }
         }
-        const stepResult: ToolResult = yield* runSteps(rt, callId, app, effectiveSteps, meta, allowed, p);
-        return stepResult;
+        return yield* runSteps(rt, callId, app, effectiveSteps, meta, allowed, p);
       }).pipe(Effect.catch((r: Refusal) => Effect.succeed(refuse(r)))),
     );
 

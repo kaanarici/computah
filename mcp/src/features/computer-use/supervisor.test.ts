@@ -1101,12 +1101,9 @@ test('supervisor forwards whole on observe, parses image dims, and hands off sam
     targetApp: 'Calc',
     bundleId: 'org.example.calc',
     sessionKey: 'sess:org.example.calc',
+    windowId: '9007199254740993',
   });
-  await supervisor.beginForeground({
-    targetApp: 'Calendar',
-    bundleId: 'org.example.cal',
-    sessionKey: 'sess:org.example.cal',
-  });
+  await supervisor.beginForeground({ targetApp: 'Calendar', bundleId: 'org.example.cal', sessionKey: 'sess:org.example.cal' });
   const health = (await supervisor.request('health', {})) as {
     seen: { method: string; params: Record<string, Json> }[];
   };
@@ -1115,8 +1112,9 @@ test('supervisor forwards whole on observe, parses image dims, and hands off sam
   const endFg = methods.indexOf('end_foreground', firstFg + 1);
   const secondFg = methods.indexOf('foreground', endFg + 1);
   assert.ok(firstFg >= 0 && endFg > firstFg && secondFg > endFg, `expected end_foreground handoff: ${methods}`);
-  const obsCall = health.seen.find((s) => s.method === 'observe');
-  assert.equal(obsCall?.params.whole, true);
+  assert.equal(health.seen[firstFg]?.params.window_id, '9007199254740993');
+  assert.equal(health.seen[secondFg]?.params.window_id, undefined);
+  assert.equal(health.seen.find((call) => call.method === 'observe')?.params.whole, true);
 });
 
 test('helperEnv forwards OS display/accessibility vars on Linux and Windows while stripping secrets', () => {

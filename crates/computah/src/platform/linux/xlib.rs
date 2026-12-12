@@ -69,6 +69,14 @@ pub(super) const XDAMAGE_REPORT_NON_EMPTY: c_int = 3;
 pub(super) const XI_ALL_MASTER_DEVICES: c_int = 1;
 pub(super) const XI_RAW_KEY_PRESS: c_int = 13;
 pub(super) const XI_RAW_BUTTON_PRESS: c_int = 15;
+pub(super) const CW_SIBLING: c_uint = 1 << 5;
+pub(super) const CW_STACK_MODE: c_uint = 1 << 6;
+pub(super) const STACK_BELOW: c_int = 1;
+/// Pointer buttons 1 to 5 in the X key-button mask.
+pub(super) const BUTTONS: c_uint = 0x1f00;
+/// Control, Mod1 (Alt), Mod3 and Mod4 (Super): held, they make a key press a shortcut, which the window manager may
+/// turn into a focus change. Shift, Lock, Mod2 (Num Lock) and Mod5 (AltGr on most layouts) only change what is typed.
+pub(super) const SHORTCUT_MODIFIERS: c_uint = 0x04 | 0x08 | 0x20 | 0x40;
 pub(super) const XKB_USE_CORE_KBD: c_uint = 0x0100;
 
 #[repr(C)]
@@ -150,6 +158,19 @@ pub(super) struct XImage {
     pub(super) blue_mask: c_ulong,
     pub(super) obdata: *mut c_char,
     pub(super) funcs: XImageFuncs,
+}
+
+/// `XWindowChanges`, for a stacking request relative to a sibling.
+#[repr(C)]
+#[derive(Default)]
+pub(super) struct XWindowChanges {
+    pub(super) x: c_int,
+    pub(super) y: c_int,
+    pub(super) width: c_int,
+    pub(super) height: c_int,
+    pub(super) border_width: c_int,
+    pub(super) sibling: Window,
+    pub(super) stack_mode: c_int,
 }
 
 /// Storage for any `XEvent` (the C union is 24 longs).
@@ -420,7 +441,7 @@ x_api!(XApi from "libX11.so.6" {
     create_simple_window = "XCreateSimpleWindow": fn(*mut XDisplay, Window, c_int, c_int, c_uint, c_uint, c_uint, c_ulong, c_ulong) -> Window;
     destroy_window = "XDestroyWindow": fn(*mut XDisplay, Window) -> c_int;
     raise_window = "XRaiseWindow": fn(*mut XDisplay, Window) -> c_int;
-    lower_window = "XLowerWindow": fn(*mut XDisplay, Window) -> c_int;
+    reconfigure_wm_window = "XReconfigureWMWindow": fn(*mut XDisplay, Window, c_int, c_uint, *mut XWindowChanges) -> c_int;
     map_window = "XMapWindow": fn(*mut XDisplay, Window) -> c_int;
     unmap_window = "XUnmapWindow": fn(*mut XDisplay, Window) -> c_int;
     move_resize_window = "XMoveResizeWindow": fn(*mut XDisplay, Window, c_int, c_int, c_uint, c_uint) -> c_int;

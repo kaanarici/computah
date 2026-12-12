@@ -112,6 +112,7 @@ export type Tree = {
   readonly incompleteReason?: string;
   readonly truncated?: boolean;
   readonly shownNodes?: number;
+  readonly totalNodes?: number;
   readonly captureBackend?: string;
   readonly ocr?: readonly OcrBox[];
   readonly screenshotRegion?: Rect;

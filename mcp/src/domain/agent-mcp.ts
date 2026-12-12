@@ -22,6 +22,7 @@ export type ToolImage = { readonly data: string; readonly mimeType: string };
 
 export type ToolResult = {
   readonly text: string;
+  readonly notice?: string;
   readonly isError?: boolean;
   readonly details?: Json;
   readonly images?: readonly ToolImage[];
@@ -102,7 +103,7 @@ function formatToolResult(result: ToolResult) {
     ? result.images.map((img) => ({ type: 'image' as const, data: img.data, mimeType: img.mimeType }))
     : [];
   return {
-    content: [{ type: 'text' as const, text: result.text }, ...images],
+    content: [{ type: 'text' as const, text: result.text }, ...(result.notice ? [{ type: 'text' as const, text: result.notice }] : []), ...images],
     isError: result.isError ?? false,
   };
 }
