@@ -358,11 +358,43 @@ const quietly = (cmd, args) => {
     execFileSync(cmd, args, { stdio: 'ignore' });
   } catch {}
 };
-// macOS: the user works in TextEdit, a normal app with a document window, frontmost.
+// macOS: the user works in TextEdit, a normal app with a document window, frontmost. `open` hands TextEdit a document
+// through LaunchServices, with no Apple Events of ours: a machine that never granted Automation for TextEdit (a fresh
+// GitHub runner) holds `tell application "TextEdit"` for a consent nobody gives, until it times out (-1712). With a
+// document TextEdit skips its launch open panel; -F skips restoring old windows. A failed setup quits it, so it never
+// stays frontmost over later scenarios.
 const textEditFront = () => {
-  execFileSync('osascript', ['-e', 'tell application "TextEdit" to activate', '-e', 'tell application "TextEdit" to make new document']);
-  waitMacFront('com.apple.TextEdit');
-  return () => quietly('osascript', ['-e', 'tell application "TextEdit" to quit saving no']);
+  const doc = join(tmpdir(), 'repro-user-document.txt');
+  writeFileSync(doc, 'The user works here.\n');
+  const leave = () => quietly('pkill', ['-x', 'TextEdit']);
+  leave();
+  try {
+    execFileSync('open', ['-F', '-a', 'TextEdit', doc]);
+    waitMacFront('com.apple.TextEdit');
+  } catch (e) {
+    leave();
+    throw e;
+  }
+  return leave;
+};
+// macOS: another app's on-screen window stacked above one of the fixture's windows and overlapping it, if any. Menu bar
+// and status layers, the Dock's click-through backdrop and the Computah* helper apps a fixture starts on purpose don't
+// count. JXA reads the window list locally, so it needs no Automation consent.
+const JXA_WINDOWS = `ObjC.import('CoreGraphics'); JSON.stringify(ObjC.deepUnwrap(ObjC.castRefToObject(
+  $.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly | $.kCGWindowListExcludeDesktopElements, 0))))`;
+const macForeignCover = (pid) => {
+  const seen = [];
+  const hit = (a, b) => a.X < b.X + b.Width && b.X < a.X + a.Width && a.Y < b.Y + b.Height && b.Y < a.Y + a.Height;
+  for (const w of JSON.parse(execFileSync('osascript', ['-l', 'JavaScript', '-e', JXA_WINDOWS], { encoding: 'utf8' }))) {
+    const b = w.kCGWindowBounds;
+    if (w.kCGWindowOwnerPID === pid) {
+      const cover = seen.find((s) => hit(s.kCGWindowBounds, b));
+      if (cover) return `${cover.kCGWindowOwnerName} window "${cover.kCGWindowName ?? ''}" (layer ${cover.kCGWindowLayer}, ${JSON.stringify(cover.kCGWindowBounds)}) covers the fixture's`;
+    } else if (w.kCGWindowLayer >= 0 && w.kCGWindowLayer < 24 && w.kCGWindowAlpha > 0 && w.kCGWindowOwnerName !== 'Dock' && !/^Computah/.test(w.kCGWindowOwnerName)) {
+      seen.push(w);
+    }
+  }
+  return null;
 };
 const LSREGISTER = '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister';
 
@@ -494,6 +526,10 @@ async function runOne(s, { plant = false } = {}) {
     await fixture.ready;
     leave = await state.after?.();
     await new Promise((r) => setTimeout(r, 500));
+    // Without a user state the fixture's windows start uncovered; a window something else left on screen (a stuck
+    // consent prompt, an app an earlier setup failed to quit) is a dirty desktop, not a driver result.
+    const cover = OS === 'darwin' && !s.user && macForeignCover(fixture.pid);
+    if (cover) return { result: 'error', observed: `setup: ${cover}`, witness: null, ms: Date.now() - t0 };
     const front = await w.snapshot();
     // With stackWitness, a Linux run also fails when the app keeps a window above the user's, another app's front
     // window, for longer than RAISE_TOLERANCE_MS.

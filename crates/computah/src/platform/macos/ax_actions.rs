@@ -292,19 +292,19 @@ pub(super) fn check_element_not_occluded_by_modal(
                 ),
             ));
         }
-        // An app-modal window (`runModal`, alerts) swallows input to every other window of the app,
-        // wherever it sits, so AXPress there "succeeds" without doing anything.
-        if let Some((modal_wid, title)) = app_modal_window(pid)
-            && element_window_id(el) != Some(modal_wid)
-        {
-            return Err(ActionEffect::refused(
-                RefusalCode::CoveredTarget,
-                format!(
-                    "{role} [{element_id}] is blocked by app-modal window {modal_wid} (\"{title}\"); call \
-                     read({{ windowId: {modal_wid} }}) to inspect or dismiss it"
-                ),
-            ));
-        }
+    }
+    // An app-modal window (`runModal`, alerts) swallows input to every other window of the app wherever it
+    // sits, even below the parent (an inactive app's can), so AXPress there "succeeds" without doing anything.
+    if let Some((modal_wid, title)) = app_modal_window(pid)
+        && element_window_id(el) != Some(modal_wid)
+    {
+        return Err(ActionEffect::refused(
+            RefusalCode::CoveredTarget,
+            format!(
+                "{role} [{element_id}] is blocked by app-modal window {modal_wid} (\"{title}\"); call \
+                 read({{ windowId: {modal_wid} }}) to inspect or dismiss it"
+            ),
+        ));
     }
     let Some(el_bounds) = read_element_bounds(el) else {
         return Ok(());

@@ -1,4 +1,4 @@
-// Small AppKit fixture for scenarios/. Usage: ComputahFixture <modal|popup|list|drag|cover|steal|form|secure|grab>
+// Small AppKit fixture for scenarios/. Usage: ComputahFixture <modal|modal-under|popup|list|drag|cover|steal|form|secure|grab>
 // Prints READY once its windows are on screen. Each mode reproduces one bug class. ComputahGrab, launched by bundle
 // id with no arguments, runs mode grab.
 import AppKit
@@ -32,14 +32,21 @@ var handlers: [Handler] = []
 // Prints `ready` once the window numbers in `top` head the on-screen app windows front to back, calling `raise` until
 // they do. An app activating while a window comes up (ours at launch, or the cover) can leave it under another app's
 // window, which would then cover what the scenario treats as uncovered.
-func readyOnTop(_ top: [Int], _ ready: String, raise: @escaping () -> Void, tries: Int = 0) {
+// With `above`, the windows must head this app's on-screen windows at every layer instead.
+func readyOnTop(_ top: [Int], _ ready: String, above: Bool = false, raise: @escaping () -> Void, tries: Int = 0) {
     let order = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? [])
-        .filter { ($0[kCGWindowLayer as String] as? Int) == 0 }
+        .filter { above ? ($0[kCGWindowOwnerPID as String] as? Int32) == getpid() : ($0[kCGWindowLayer as String] as? Int) == 0 }
         .compactMap { $0[kCGWindowNumber as String] as? Int }
     if order.prefix(top.count).elementsEqual(top) { print(ready); fflush(stdout); return }
     if tries == 40 { FileHandle.standardError.write("windows \(top) not on top: \(order)\n".data(using: .utf8)!); exit(3) }
     raise()
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { readyOnTop(top, ready, raise: raise, tries: tries + 1) }
+    later(0.05) { readyOnTop(top, ready, above: above, raise: raise, tries: tries + 1) }
+}
+
+// Runs `fn` after `seconds` on the main run loop, also inside `runModal` (whose mode the main queue doesn't serve).
+func later(_ seconds: Double, _ fn: @escaping () -> Void) {
+    let t = Timer(timeInterval: seconds, repeats: false) { _ in fn() }
+    for m: RunLoop.Mode in [.common, .modalPanel] { RunLoop.main.add(t, forMode: m) }
 }
 
 func button(_ title: String, _ fn: @escaping () -> Void) -> NSButton {
@@ -137,8 +144,9 @@ case "file-panel":
         }
         readyOnTop([panel.windowNumber], "READY") { panel.makeKeyAndOrderFront(nil) }
     }
-case "modal":
-    // A parent window with a counter, then an app-modal dialog over it.
+case "modal", "modal-under":
+    // A parent window with a counter, then an app-modal dialog over it. modal-under then stacks the parent above the
+    // dialog, as an inactive app's modal window can end up: still app-modal, but no window of the app is above the parent.
     let label = NSTextField(labelWithString: "Parent clicks: 0")
     var clicks = 0
     let parent = window("Fixture Parent", NSRect(x: 200, y: 300, width: 420, height: 220))
@@ -148,8 +156,14 @@ case "modal":
     stack([NSTextField(labelWithString: "Modal dialog"), button("Close Dialog") { app.stopModal(); dialog.close() }], in: dialog)
     keep = [parent, dialog]
     DispatchQueue.main.async {
-        print("READY"); fflush(stdout)
+        if mode == "modal" { print("READY"); fflush(stdout) }
         app.runModal(for: dialog)
+    }
+    if mode == "modal-under" { // runs inside the modal session
+        later(0.1) {
+            dialog.level = .normal
+            readyOnTop([parent.windowNumber], "READY", above: true) { parent.orderFrontRegardless(); dialog.order(.below, relativeTo: parent.windowNumber) }
+        }
     }
 case "popup":
     // A main window plus a borderless same-PID popup panel above it.
