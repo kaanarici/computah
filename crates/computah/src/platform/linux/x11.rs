@@ -48,7 +48,8 @@ pub(crate) enum FenceEvent {
     Mapped(Window),
     Gone(Window),
     ActiveChanged,
-    /// A physical or XTest key or button press (XInput2 raw event).
+    /// A physical or XTest button press, or key press with Control, Alt or Super held (XInput2 raw event): input that
+    /// can move the focus. A key typed into the focused window can't, so it is not reported.
     UserInput,
     Other,
 }
@@ -1149,11 +1150,13 @@ impl XConn {
         })
     }
 
-    /// Ask the window manager to lower `w` (a `ConfigureRequest` with stack mode `Below`).
-    pub(crate) fn lower(&self, w: u64) -> bool {
-        // SAFETY: live Display; BadWindow is trapped.
+    /// Ask the window manager to stack `w` just below `sibling`, another top-level client. Not a sibling in the X
+    /// tree (each sits in its frame), so `XReconfigureWMWindow` sends the request to the window manager (ICCCM 4.1.5).
+    pub(crate) fn stack_below(&self, w: u64, sibling: u64) -> bool {
+        let mut changes = XWindowChanges { sibling, stack_mode: STACK_BELOW, ..XWindowChanges::default() };
+        // SAFETY: live Display; `changes` is a live XWindowChanges; BadWindow is trapped.
         self.trapped(|| unsafe {
-            (self.x().lower_window)(self.d(), w);
+            (self.x().reconfigure_wm_window)(self.d(), w, self.screen, CW_SIBLING | CW_STACK_MODE, &mut changes);
         })
     }
 
@@ -1234,7 +1237,7 @@ impl XConn {
         // SAFETY: out-params are live locals; the Display is live.
         unsafe { (self.x().get_input_focus)(self.d(), &mut focus, &mut revert) };
         let outside = (!self.io_failed()).then(|| focus <= POINTER_ROOT || self.window_pid(focus) != Some(pid));
-        if outside == Some(true) && restamp && !self.user_input_held() {
+        if outside == Some(true) && restamp && !self.modifiers().is_none_or(|m| m & (BUTTONS | SHORTCUT_MODIFIERS) != 0) {
             // SAFETY: live Display; BadWindow/BadMatch from a focus window that just went away is trapped.
             self.trapped(|| unsafe {
                 (self.x().set_input_focus)(self.d(), focus, revert, 0);
@@ -1246,16 +1249,14 @@ impl XConn {
         outside
     }
 
-    /// True while any pointer button or key is down.
-    fn user_input_held(&self) -> bool {
+    /// The pointer buttons and modifiers held now (the X key-button mask), None when it can't be read.
+    fn modifiers(&self) -> Option<c_uint> {
         let (mut root, mut child, mut rx, mut ry, mut wx, mut wy, mut mask) = (0, 0, 0, 0, 0, 0, 0);
-        let mut keys = [0 as c_char; 32];
-        // SAFETY: out-params are live locals and `keys` is the 32-byte buffer `XQueryKeymap` needs; Display is live.
-        unsafe {
-            (self.x().query_pointer)(self.d(), self.root, &mut root, &mut child, &mut rx, &mut ry, &mut wx, &mut wy, &mut mask);
-            (self.x().query_keymap)(self.d(), keys.as_mut_ptr());
-        }
-        mask & 0x1f00 != 0 || keys.iter().any(|&k| k != 0)
+        // SAFETY: out-params are live locals; the Display is live.
+        let ok = unsafe {
+            (self.x().query_pointer)(self.d(), self.root, &mut root, &mut child, &mut rx, &mut ry, &mut wx, &mut wy, &mut mask)
+        };
+        (!self.io_failed() && ok != 0).then_some(mask)
     }
 
     pub(crate) fn select_input(&self, w: u64, mask: c_long) -> bool {
@@ -1304,8 +1305,9 @@ impl XConn {
                 GENERIC_EVENT => {
                     // Xlib frees the cookie data of a generic event nobody claimed at the next event read.
                     let cookie = &*words.cast::<XGenericEventCookie>();
+                    let shortcut = || self.modifiers().is_none_or(|m| m & SHORTCUT_MODIFIERS != 0);
                     if Some(cookie.extension) == self.xi_opcode
-                        && matches!(cookie.evtype, XI_RAW_KEY_PRESS | XI_RAW_BUTTON_PRESS)
+                        && (cookie.evtype == XI_RAW_BUTTON_PRESS || (cookie.evtype == XI_RAW_KEY_PRESS && shortcut()))
                     {
                         FenceEvent::UserInput
                     } else {

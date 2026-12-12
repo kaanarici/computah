@@ -1092,6 +1092,7 @@ export class HelperSupervisor {
 
   async beginForeground(options: {
     readonly targetApp: string;
+    readonly windowId?: WindowId;
     readonly bundleId?: string;
     readonly action?: string;
     readonly sessionKey: string;
@@ -1113,6 +1114,7 @@ export class HelperSupervisor {
       const sendForeground = (active: ActiveLease) =>
         this.#sendRaw('foreground', {
           lease_id: active.leaseId,
+          ...(options.windowId !== undefined ? { window_id: options.windowId } : {}),
           reason: options.action ?? 'foreground action',
           max_duration_ms: maxDurationMs,
           target_app: appId,

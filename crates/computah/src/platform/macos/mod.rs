@@ -884,14 +884,7 @@ impl SurfaceDriver for MacOsDriver {
                 self.cursor_overlay.emit_action(&ctx.lease.lease_id, kind, pt, ripple);
             }
         }
-        let effect = input::dispatch_action(
-            ctx,
-            retained_el.as_ref().map(|item| &item.handle),
-            retained_el.as_ref().and_then(|item| item.text_stamp),
-            secondary_el.as_ref().map(|item| &item.handle),
-            &self.last_self_input,
-            &self.make_key,
-        );
+        let effect = input::dispatch_action(ctx, retained_el.as_ref(), secondary_el.as_ref(), &self.last_self_input, &self.make_key);
         if matches!(ctx.kind, ActionKind::Drag { .. })
             && let Some(end_pt) = ctx.secondary_point
         {

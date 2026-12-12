@@ -4,7 +4,6 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
 use std::time::Duration;
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
@@ -18,8 +17,8 @@ use windows::core::BOOL;
 
 use crate::driver::DriverError;
 use crate::lease::WINDOW_MOVED_TOLERANCE_PT;
-use crate::platform::planner::{WgcCaptureDecision, compute_scale_factors, plan_windows_capture};
-use crate::protocol::{CapturedImage, Rect};
+use crate::platform::planner::{WgcCaptureDecision, plan_windows_capture};
+use crate::protocol::Rect;
 use crate::receipt::RefusalCode;
 
 use super::logic::{MAX_CAPTURE_OVERLAYS, UNPAINTED_BGRA, composite_bgra_overlay, is_overlay_popup_candidate};
@@ -310,7 +309,7 @@ fn composite_popups(base_hwnd: HWND, pid: u32, base_bounds: Rect, base_pixels: &
     }
 }
 
-pub(super) fn capture(pid: u32, id: u64, max_side: u32) -> Result<CapturedImage, DriverError> {
+pub(super) fn capture(pid: u32, id: u64, max_side: u32, region: Option<Rect>) -> Result<png::WindowCapture, DriverError> {
     desktop::require_unlocked()?;
     let _physical_pixels = window::PhysicalPixels::enter()?;
     let hwnd = window::verified_hwnd(id, pid)?;
@@ -355,18 +354,10 @@ pub(super) fn capture(pid: u32, id: u64, max_side: u32) -> Result<CapturedImage,
     };
     let (encoded, target_w, target_h) = png::fit_bgra(&pixels, (sw, sh), (target_w, target_h), png::PNG_BUDGET)
         .ok_or_else(|| unavailable("PNG encoding failed within the screenshot budget"))?;
+    let full = (target_w, target_h);
+    let shot = png::window_capture(id, before, "print_window", full, region, Some(encoded), || {
+        png::rgb_from_bgra(&pixels, (sw, sh), full)
+    })?;
     validate()?;
-    let (scale_x, scale_y) = compute_scale_factors(before, target_w, target_h);
-    Ok(CapturedImage {
-        data_url: format!("data:image/png;base64,{}", STANDARD.encode(encoded)),
-        width: target_w,
-        height: target_h,
-        scale_x,
-        scale_y,
-        window_id: id,
-        captured_bounds: before,
-        capture_backend: Some("print_window".to_string()),
-        frame_hash: None,
-        unchanged: false,
-    })
+    Ok(shot)
 }

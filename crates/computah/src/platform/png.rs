@@ -1,3 +1,38 @@
+use crate::driver::{DriverError, clamp_screenshot_region};
+use crate::protocol::{CapturedImage, OcrBox, Rect};
+use base64::{Engine, engine::general_purpose::STANDARD};
+
+pub type WindowCapture = (CapturedImage, Vec<OcrBox>, Option<Rect>);
+
+pub fn window_capture(
+    window_id: u64, bounds: Rect, backend: &str, full: (u32, u32), region: Option<Rect>,
+    encoded: Option<Vec<u8>>, pixels: impl FnOnce() -> Option<Vec<u8>>,
+) -> Result<WindowCapture, DriverError> {
+    let applied = region.map(|rect| clamp_screenshot_region(rect, full.0, full.1)).transpose()?;
+    let (scale_x, scale_y) = super::planner::compute_scale_factors(bounds, full.0, full.1);
+    let (width, height) = applied.map_or(full, |rect| (rect.width as u32, rect.height as u32));
+    let encode = || {
+        let mut rgb = pixels()?;
+        if let Some(rect) = applied {
+            let stride = full.0 as usize * 3;
+            let row_bytes = width as usize * 3;
+            if rgb.len() != stride.checked_mul(full.1 as usize)? { return None; }
+            for row in 0..height as usize {
+                let start = (rect.y as usize + row) * stride + rect.x as usize * 3;
+                rgb.copy_within(start..start + row_bytes, row * row_bytes);
+            }
+            rgb.truncate(row_bytes * height as usize);
+        }
+        encode_rgb(width, height, &rgb, PNG_BUDGET)
+    };
+    let png = encoded.filter(|_| applied.is_none()).or_else(encode).ok_or_else(|| DriverError::new("PNG encoding failed"))?;
+    let image = CapturedImage {
+        data_url: format!("data:image/png;base64,{}", STANDARD.encode(png)), width, height, scale_x, scale_y,
+        window_id, captured_bounds: bounds, capture_backend: Some(backend.to_string()), frame_hash: None, unchanged: false,
+    };
+    Ok((image, Vec::new(), applied))
+}
+
 pub fn rgb_from_bgra(bgra: &[u8], source: (u32, u32), target: (u32, u32)) -> Option<Vec<u8>> {
     let (sw, sh) = (usize::try_from(source.0).ok()?, usize::try_from(source.1).ok()?);
     let (tw, th) = (usize::try_from(target.0).ok()?, usize::try_from(target.1).ok()?);

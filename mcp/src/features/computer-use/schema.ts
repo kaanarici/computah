@@ -109,7 +109,7 @@ export const Params = Schema.Struct({
       .check(Schema.makeFilter((id) => readWindowId(id) !== undefined))
       .annotate({
         description:
-          'ID from windows. Selects a read, screenshot or wait target. On an action it only cross-checks the window of the ref or screenshot.',
+          'ID from windows. Selects a read, screenshot, wait or foreground target. On input it cross-checks the window of the ref or screenshot.',
       }),
   ),
   query: Schema.optionalKey(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(300))),

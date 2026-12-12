@@ -458,9 +458,10 @@ async function main() {
       const result = await server.target.engine.runTool(1, 'repl', { code });
       const text = result.text ?? '';
       if (args.json) {
-        process.stdout.write(`${JSON.stringify({ ok: !result.isError, text, images: result.images?.length ?? 0 }, null, 2)}\n`);
-      } else if (text) {
-        process.stdout.write(`${text.endsWith('\n') ? text : `${text}\n`}`);
+        process.stdout.write(`${JSON.stringify({ ok: !result.isError, text, notice: result.notice, images: result.images?.length ?? 0 }, null, 2)}\n`);
+      } else {
+        if (text) process.stdout.write(text.endsWith('\n') ? text : `${text}\n`);
+        if (result.notice) process.stderr.write(`${result.notice}\n`);
       }
       if (result.isError) process.exitCode = 1;
     } finally {

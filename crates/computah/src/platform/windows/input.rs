@@ -7,9 +7,9 @@ use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Accessibility::{IUIAutomation, IUIAutomationElement};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetClientRect, GetCursorPos, GetLastActivePopup, GetPropW, GetSystemMetrics, IsIconic, IsWindowVisible,
+    GetClientRect, GetCursorPos, GetLastActivePopup, GetPropW, GetSystemMetrics, IsIconic, IsWindowVisible,
     PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WHEEL_DELTA,
-    WM_CANCELMODE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_CANCELMODE, WM_COMMAND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
 };
 
 use crate::driver::ActionContext;
@@ -453,12 +453,7 @@ pub(super) fn foreground(
                     if let Some(pt) = pt_opt {
                         return Ok((pt, did_scroll));
                     }
-                    // SAFETY: Read-only bounding rect query to avoid clicking stale coordinates when live bounds are off-window.
-                    let has_live_bounds = unsafe { el.CurrentBoundingRectangle() }
-                        .ok()
-                        .map(window::rect_from_raw)
-                        .is_some_and(|r| r.width > 0.0 && r.height > 0.0);
-                    if has_live_bounds {
+                    if uia::live_bounds(el).is_some() {
                         return Err(invalid_point());
                     }
                 }
@@ -711,42 +706,20 @@ fn window_framework_id(uia: &IUIAutomation, hwnd: HWND) -> Option<String> {
     unsafe { uia.ElementFromHandle(hwnd).ok()?.CurrentFrameworkId().ok().map(|id| id.to_string()) }
 }
 
-fn resolve_background_click_target(
-    hwnd: HWND,
-    pid: u32,
-    core_pid: Option<u32>,
-    point: POINT,
-    expected: Option<&IUIAutomationElement>,
-) -> Option<(HWND, POINT)> {
-    // If the resolved UIA element owns a verified same-PID child HWND covering `point`, prefer it
-    // (handles sibling GroupBox overlaps cleanly).
-    if let Some(el) = expected
-        // SAFETY: Read-only native handle query on the verified element.
-        && let Ok(native) = unsafe { el.CurrentNativeWindowHandle() }
-        && !native.0.is_null()
-        && window::owned_by_frame_or_core(native, pid, core_pid)
-        // SAFETY: Read-only root-ancestor and visibility/enabled checks on the verified child HWND.
-        && unsafe {
-            let ga = GetAncestor(native, GA_ROOT);
-            (ga == hwnd || window::owns_popup(hwnd, ga, pid))
-                && IsWindowVisible(native).as_bool()
-                && IsWindowEnabled(native).as_bool()
-        }
-    {
-        let mut client = point;
-        let mut rect = RECT::default();
-        // SAFETY: Client coordinate conversion on the verified same-PID child HWND.
-        let in_child = unsafe {
-            ScreenToClient(native, &mut client).as_bool()
-                && GetClientRect(native, &mut rect).is_ok()
-                && (rect.left..rect.right).contains(&client.x)
-                && (rect.top..rect.bottom).contains(&client.y)
-        };
-        if in_child {
-            return Some((native, client));
-        }
+fn visible_control(root: &WindowRoot<'_>, el: &IUIAutomationElement) -> Option<HWND> {
+    uia::verified_native_control_hwnd(root, el).filter(|&native| window_state(native).0)
+}
+
+fn client_hit(native: HWND, mut point: POINT) -> Option<(HWND, POINT)> {
+    let mut rect = RECT::default();
+    // SAFETY: Client coordinate conversion on the verified same-PID child HWND.
+    unsafe {
+        (ScreenToClient(native, &mut point).as_bool()
+            && GetClientRect(native, &mut rect).is_ok()
+            && (rect.left..rect.right).contains(&point.x)
+            && (rect.top..rect.bottom).contains(&point.y))
+            .then_some((native, point))
     }
-    window::resolve_child_hwnd_at_point(hwnd, pid, core_pid, point)
 }
 
 fn snapshot_point_protection_refusal(ctx: &ActionContext<'_>, point: POINT) -> Option<ActionEffect> {
@@ -757,16 +730,15 @@ fn snapshot_point_protection_refusal(ctx: &ActionContext<'_>, point: POINT) -> O
             continue;
         }
         if el.secure || el.role == "password" {
-            return Some(ActionEffect::refused(
-                RefusalCode::PasswordField,
-                "target coordinate lies inside a password field",
-            ));
+            return Some(ActionEffect::refused(RefusalCode::PasswordField, "target coordinate lies inside a password field"));
         }
         if el.sensitive {
-            return Some(ActionEffect::refused(
-                RefusalCode::SensitiveField,
-                "target coordinate lies inside a sensitive field",
-            ));
+            return Some(ActionEffect::refused(RefusalCode::SensitiveField, "target coordinate lies inside a sensitive field"));
+        }
+        if ctx.resolved_element.is_none() && matches!(ctx.kind, ActionKind::Click { .. })
+            && el.role == "button" && bounds.contains(pt.0, pt.1) && el.flags.iter().any(|flag| flag == "disabled")
+        {
+            return Some(ActionEffect::refused(RefusalCode::BackgroundUnavailable, "target button is disabled"));
         }
     }
     None
@@ -819,14 +791,12 @@ pub(super) fn background_endpoint(
             return Err(err);
         }
     }
-    let hit = if matches!(ctx.kind, ActionKind::Drag { .. }) {
-        window::resolve_child_hwnd_at_point(hwnd, pid, core_pid, point)
-    } else {
-        resolve_background_click_target(hwnd, pid, core_pid, point, expected)
-    };
-    let Some((target_hwnd, client)) = hit else {
-        return Err(invalid_point());
-    };
+    let (target_hwnd, client) = expected
+        .filter(|_| !matches!(ctx.kind, ActionKind::Drag { .. }))
+        .and_then(|el| visible_control(&root, el))
+        .and_then(|native| client_hit(native, point))
+        .or_else(|| window::resolve_child_hwnd_at_point(hwnd, pid, core_pid, point))
+        .ok_or_else(invalid_point)?;
     let framework = window_framework_id(uia, hwnd);
     let uwp = window::is_uwp_or_winui3_window(hwnd, framework.as_deref(), Some(target_hwnd));
     let (visible, minimized, enabled) = window_state(hwnd);
@@ -914,7 +884,7 @@ pub(super) fn background_pointer(
     secondary: Option<&IUIAutomationElement>,
     click_count: u8,
 ) -> ActionEffect {
-    let result = (|| -> Delivery {
+    let result = (|| -> Delivery<&'static str> {
         let pid = ctx.lease.app.pid;
         let core_pid = window::uwp_core_window_pid(hwnd);
         let (target_hwnd, start, origin) = background_endpoint(hwnd, ctx, uia, expected, ctx.resolved_point)?;
@@ -929,7 +899,7 @@ pub(super) fn background_pointer(
         };
         let from = packed_point(start)?;
         let to = packed_point(end.unwrap_or(start))?;
-        let post = |message, buttons, position| -> Delivery {
+        let post_to = |recipient, message, wparam, position| -> Delivery {
             if !window::owned_by_frame_or_core(target_hwnd, pid, core_pid) || !window::owned_by(hwnd, pid) {
                 return Err(covered());
             }
@@ -938,16 +908,31 @@ pub(super) fn background_pointer(
             {
                 return Err(ActionEffect::refused(RefusalCode::WindowMoved, "target HWND moved after observe"));
             }
-            if end.is_some() && (!local_drag_only(target_hwnd) || window::resolve_child_hwnd_at_point(hwnd, pid, core_pid, origin)
-                .is_none_or(|(child, local)| child != target_hwnd || local.x != start.x || local.y != start.y))
+            if (end.is_some() && !local_drag_only(target_hwnd))
+                || ((end.is_some() || message == WM_COMMAND)
+                    && window::resolve_child_hwnd_at_point(hwnd, pid, core_pid, origin) != Some((target_hwnd, start)))
             {
                 return Err(covered());
             }
             super::desktop::require_unlocked().map_err(super::as_effect)?;
             ctx.fence.check()?;
-            // SAFETY: Carries only client coordinates (no pointers) to the verified child HWND.
-            unsafe { PostMessageW(Some(target_hwnd), message, WPARAM(buttons), position) }.map_err(|_| denied())
+            // SAFETY: Carries only client coordinates or a verified control notification (no pointers).
+            unsafe { PostMessageW(Some(recipient), message, wparam, position) }.map_err(|_| denied())
         };
+        if end.is_none() && expected.is_none() && target_hwnd != hwnd
+            && !window::hit_is_in_window(hwnd, pid, origin)
+            && super::logic::is_winforms_button_class(&window::class_name(target_hwnd))
+        {
+            let root = WindowRoot::new(uia, hwnd, pid)?;
+            let bounds = window::bounds(target_hwnd).ok_or_else(covered)?;
+            if click_count != 1 || !ctx.snapshot.elements.values().any(|el| el.role == "button" && el.bounds == Some(bounds)) {
+                return Err(ActionEffect::refused(RefusalCode::BackgroundUnavailable, "cannot verify covered WinForms click"));
+            }
+            let (parent, command) = uia::covered_button_command(&root, target_hwnd, bounds, origin)?;
+            post_to(parent, WM_COMMAND, command, LPARAM(target_hwnd.0 as isize))?;
+            return Ok(uia::BUTTON_POSTED);
+        }
+        let post = |message, buttons, position| post_to(target_hwnd, message, WPARAM(buttons), position);
         post(WM_MOUSEMOVE, 0, from)?;
         for index in 0..click_count {
             post(if index == 0 { WM_LBUTTONDOWN } else { WM_LBUTTONDBLCLK }, 1, from)?;
@@ -964,12 +949,9 @@ pub(super) fn background_pointer(
             })?;
             down.pressed = false;
         }
-        Ok(())
+        Ok("pointer messages queued to child HWND without application read-back")
     })();
-    result.map_or_else(
-        |effect| effect,
-        |()| ActionEffect::unverifiable("pointer messages queued to child HWND without application read-back"),
-    )
+    result.map_or_else(|effect| effect, ActionEffect::unverifiable)
 }
 
 pub(super) fn background_press_key(
@@ -997,8 +979,7 @@ pub(super) fn background_press_key(
         {
             return Err(ActionEffect::refused(RefusalCode::WindowMoved, "target HWND moved after observe"));
         }
-        // SAFETY: Read-only Win32 window state queries on the verified HWND.
-        if unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() || !IsWindowEnabled(hwnd).as_bool() } {
+        if window_state(hwnd) != (true, false, true) {
             return Err(ActionEffect::refused(
                 RefusalCode::BackgroundUnavailable,
                 "target HWND is hidden, minimized, or disabled",
@@ -1014,19 +995,7 @@ pub(super) fn background_press_key(
         let root = WindowRoot::new(uia, hwnd, pid)?;
         let target_hwnd = if let Some(el) = expected {
             root.check(el, None, ctx.delivery_mode)?;
-            // SAFETY: Read-only native handle query on the verified element.
-            let direct_native = unsafe { el.CurrentNativeWindowHandle() }.ok().filter(|&h| {
-                !h.0.is_null()
-                    && window::owned_by_frame_or_core(h, pid, core_pid)
-                    // SAFETY: Read-only root-ancestor and visibility/enabled checks on the verified child HWND.
-                    && unsafe {
-                        let ga = GetAncestor(h, GA_ROOT);
-                        (ga == hwnd || window::owns_popup(hwnd, ga, pid))
-                            && IsWindowVisible(h).as_bool()
-                            && IsWindowEnabled(h).as_bool()
-                    }
-            });
-            direct_native
+            visible_control(&root, el)
                 .or_else(|| {
                     uia::live_element_point(el, ctx.snapshot.window_bounds, false)
                         .and_then(|pt| window::resolve_child_hwnd_at_point(hwnd, pid, core_pid, pt))

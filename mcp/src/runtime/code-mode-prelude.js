@@ -129,10 +129,9 @@ const { computer } = (function (__tools) {
   function parseNodes(text) {
     if (typeof text !== "string" || !text) return [];
     const out = [];
-    const lines = text.split("\n");
     const lineRe = /^(\s*)(?:[-+~]\s*)?\[(@[0-9a-f]+:e\d+)\]\s+([^\s]+)\s+(?:\u201c([^\u201d]*)\u201d|"([^"]*)")(.*)$/;
-    for (let i = 0; i < lines.length; i++) {
-      const m = lineRe.exec(lines[i]);
+    for (const line of text.split("\n")) {
+      const m = lineRe.exec(line);
       if (!m) continue;
       const indent = m[1] ? Math.floor(m[1].length / 2) : 0;
       const ref = m[2];
@@ -180,70 +179,49 @@ const { computer } = (function (__tools) {
   function matchesField(actual, expected) {
     if (expected === undefined) return true;
     const str = actual === undefined || actual === null ? "" : String(actual);
-    if (expected instanceof RegExp) return expected.test(str);
+    if (expected instanceof RegExp) {
+      return (expected.global || expected.sticky ? new RegExp(expected) : expected).test(str);
+    }
     return str.toLowerCase().includes(String(expected).toLowerCase());
   }
 
   function matchNode(node, matcher) {
     if (matcher === undefined || matcher === null) return true;
     if (typeof matcher === "function") return Boolean(matcher(node));
-    if (matcher instanceof RegExp) {
-      return (
-        matcher.test(node.label || "") ||
-        matcher.test(node.value || "") ||
-        matcher.test(node.role || "") ||
-        matcher.test(node.ref || "")
-      );
+    if (typeof matcher === "string" || matcher instanceof RegExp) {
+      return [node.label, node.value, node.role, node.ref].some(field => matchesField(field, matcher));
     }
-    if (typeof matcher === "string") {
-      const needle = matcher.toLowerCase();
-      return (
-        String(node.label || "").toLowerCase().includes(needle) ||
-        String(node.value || "").toLowerCase().includes(needle) ||
-        String(node.role || "").toLowerCase().includes(needle) ||
-        String(node.ref || "").toLowerCase().includes(needle)
-      );
-    }
-    if (typeof matcher === "object") {
-      if (matcher.role !== undefined && !matchesField(node.role, matcher.role)) return false;
-      if (matcher.label !== undefined && !matchesField(node.label, matcher.label)) return false;
-      if (matcher.title !== undefined && !matchesField(node.label, matcher.title) && !matchesField(node.value, matcher.title)) return false;
-      if (matcher.name !== undefined && !matchesField(node.label, matcher.name) && !matchesField(node.value, matcher.name)) return false;
-      if (matcher.value !== undefined && !matchesField(node.value, matcher.value)) return false;
-      if (matcher.ref !== undefined && !matchesField(node.ref, matcher.ref)) return false;
-      if (matcher.text !== undefined) {
-        if (!matchesField(node.label, matcher.text) && !matchesField(node.value, matcher.text)) return false;
+    if (typeof matcher !== "object") return false;
+    const flags = node.flags ?? [];
+    return Object.keys(matcher).every(key => {
+      const value = matcher[key];
+      if (value === undefined || key === "windowId" || key === "surface") return true;
+      if (key === "query") return matchNode(node, value);
+      if (["role", "label", "value", "ref"].includes(key)) return matchesField(node[key], value);
+      if (["title", "name", "text"].includes(key)) return matchesField(node.label, value) || matchesField(node.value, value);
+      if (key === "flag") return flags.includes(value);
+      if (key === "verb") return node.verbs?.includes(value);
+      if (!["focused", "selected", "settable", "enabled", "disabled", "checked", "expanded", "scrollable", "busy"].includes(key)) {
+        throw new TypeError(`Unknown find() filter: ${key}. Use role, label, value, flag, verb or a predicate.`);
       }
-      if (matcher.query !== undefined && !matchNode(node, matcher.query)) {
-        return false;
-      }
-      if (matcher.flag !== undefined) {
-        const flags = Array.isArray(node.flags) ? node.flags : [];
-        if (!flags.includes(matcher.flag)) return false;
-      }
-      if (matcher.verb !== undefined) {
-        const verbs = Array.isArray(node.verbs) ? node.verbs : [];
-        if (!verbs.includes(matcher.verb)) return false;
-      }
-      return true;
-    }
-    return false;
+      if (typeof value !== "boolean") throw new TypeError(`find() expects a boolean for ${key}`);
+      if (!node.ref) return false;
+      if (key === "checked") return flags.includes(value ? "checked" : "unchecked");
+      if (key === "expanded") return flags.includes(value ? "expanded" : "collapsed");
+      if (key === "enabled") return !flags.includes("disabled") === value;
+      return flags.includes(key) === value;
+    });
   }
 
-  function buildReadArgs(appId, surfaceOrOpts, extraOpts) {
-    if (typeof surfaceOrOpts === "string") {
-      const base =
-        extraOpts && typeof extraOpts === "object" && extraOpts.disableDiffing !== undefined
-          ? { action: "read", app: appId, surface: surfaceOrOpts }
-          : { action: "read", app: appId, surface: surfaceOrOpts, disableDiffing: true };
-      return mergeOpts(base, extraOpts);
+  function buildReadArgs(appId, surfaceOrOpts, extraOpts, matcher) {
+    const options = typeof surfaceOrOpts === "string" ? { surface: surfaceOrOpts } : surfaceOrOpts;
+    const merged = mergeOpts(options, extraOpts);
+    for (const key of ["windowId", "surface"]) {
+      const targets = [matcher?.[key], options?.[key], extraOpts?.[key]].filter(value => value !== undefined);
+      if (new Set(targets.map(String)).size > 1) throw new TypeError(`Conflicting ${key} values. Specify one target.`);
+      if (targets.length) merged[key] = targets[0];
     }
-    const merged = mergeOpts(surfaceOrOpts, extraOpts);
-    const base =
-      merged.disableDiffing !== undefined
-        ? { action: "read", app: appId }
-        : { action: "read", app: appId, disableDiffing: true };
-    return mergeOpts(base, merged);
+    return { ...merged, action: "read", app: appId, disableDiffing: merged.disableDiffing ?? true };
   }
 
   async function readStructured(args) {
@@ -260,38 +238,17 @@ const { computer } = (function (__tools) {
       const text = typeof raw === "string" ? raw : String(raw);
       result = { text, nodes: parseNodes(text) };
     }
-    if (result && typeof result === "object" && Array.isArray(result.nodes)) {
-      for (const n of result.nodes) {
-        if (n && typeof n === "object" && typeof n.label === "string") {
-          if (!Object.prototype.hasOwnProperty.call(n, "name")) {
-            Object.defineProperty(n, "name", {
-              get() {
-                return this.label;
-              },
-              enumerable: false,
-              configurable: true,
-            });
-          }
-          if (!Object.prototype.hasOwnProperty.call(n, "title")) {
-            Object.defineProperty(n, "title", {
-              get() {
-                return this.label;
-              },
-              enumerable: false,
-              configurable: true,
-            });
-          }
+    for (const node of result.nodes) {
+      if (typeof node?.label !== "string") continue;
+      for (const alias of ["name", "title"]) {
+        if (!hasOwn.call(node, alias)) {
+          Object.defineProperty(node, alias, { get() { return this.label; }, configurable: true });
         }
       }
-      Object.defineProperty(result, Symbol.iterator, {
-        value() {
-          return this.nodes[Symbol.iterator]();
-        },
-        enumerable: false,
-        configurable: true,
-      });
     }
-    return result;
+    return Object.defineProperty(result, Symbol.iterator, {
+      value() { return this.nodes[Symbol.iterator](); }, configurable: true,
+    });
   }
 
   function isBareRef(value) {
@@ -304,36 +261,18 @@ const { computer } = (function (__tools) {
 
   function isPassiveRole(role) {
     const r = String(role || "").toLowerCase();
-    return (
-      r === "axstatictext" ||
-      r === "static_text" ||
-      r === "statictext" ||
-      r === "label" ||
-      r === "text" ||
-      r === "axgroup" ||
-      r === "group" ||
-      r === "axgeneric" ||
-      r === "panel" ||
-      r === "filler" ||
-      r === "axheading" ||
-      r === "heading"
-    );
+    return ["axstatictext", "static_text", "statictext", "label", "text", "axgroup", "group", "axgeneric",
+      "panel", "filler", "axheading", "heading"].includes(r);
   }
 
   function matchPriority(node, matcher) {
     const hasVerbs = Array.isArray(node.verbs) && node.verbs.length > 0;
-    const interactive = hasVerbs && !isPassiveRole(node.role);
-    let labelMatched = false;
-    if (typeof matcher === "string" || matcher instanceof RegExp) {
-      labelMatched = matchesField(node.label, matcher);
-    } else if (matcher && typeof matcher === "object") {
-      const target = matcher.name ?? matcher.title ?? matcher.label ?? matcher.text ?? matcher.query;
-      labelMatched = target !== undefined ? matchesField(node.label, target) : true;
-    }
-    if (interactive && labelMatched) return 0;
-    if (interactive) return 1;
-    if (labelMatched) return 2;
-    return 3;
+    const interactive = hasVerbs && (!isPassiveRole(node.role) || node.verbs.includes("type"));
+    const target = typeof matcher === "string" || matcher instanceof RegExp
+      ? matcher : matcher?.name ?? matcher?.title ?? matcher?.label ?? matcher?.text ?? matcher?.query;
+    const exact = typeof target === "string" && node.label?.toLowerCase() === target.toLowerCase();
+    const labelRank = exact ? 0 : matchesField(node.label, target) ? 1 : 2;
+    return (node.flags?.includes("disabled") ? 6 : 0) + (interactive ? 0 : 3) + labelRank;
   }
 
   function rankFoundNodes(nodes, matcher) {
@@ -370,17 +309,21 @@ const { computer } = (function (__tools) {
     );
   }
 
-  function unwrapNodeTarget(value, verb) {
+  function unwrapNodeTarget(value, verb, ...options) {
     if (Array.isArray(value)) {
-      if (value.length === 1) {
-        if (isNodeObject(value[0])) return value[0].ref;
-        if (isOcrBoxObject(value[0])) return { x: value[0].cx, y: value[0].cy };
+      if (value.length !== 1 || !(isNodeObject(value[0]) || isOcrBoxObject(value[0]))) {
+        throw new TypeError(verb + "() received an array of " + value.length + " items (for example from find()); pass match[0] or match[0].ref instead.");
       }
-      throw new TypeError(
-        verb + "() received an array of " + value.length + " items (for example from find()); pass match[0] or match[0].ref instead.",
-      );
+      value = value[0];
     }
-    if (isOcrBoxObject(value)) return { x: value.cx, y: value.cy };
+    if (isOcrBoxObject(value)) {
+      const { cx: x, cy: y, windowId } = value;
+      if (windowId === undefined) return { x, y };
+      if (options.some(option => option?.windowId !== undefined && option.windowId !== windowId)) {
+        throw new TypeError(`${verb}() OCR hit belongs to window ${windowId}. Read the intended window again.`);
+      }
+      return { x, y, windowId };
+    }
     return isNodeObject(value) ? value.ref : value;
   }
 
@@ -479,7 +422,7 @@ const { computer } = (function (__tools) {
     ) {
       return buildPressArgs(refOrKeyOrOpts, keyOrOpts, maybeOpts, fourthOpts);
     }
-    refOrKeyOrOpts = unwrapNodeTarget(refOrKeyOrOpts, "press");
+    refOrKeyOrOpts = unwrapNodeTarget(refOrKeyOrOpts, "press", maybeOpts);
     const appBase = appId ? { action: "press", app: appId } : { action: "press" };
     if (refOrKeyOrOpts && typeof refOrKeyOrOpts === "object") {
       if (typeof keyOrOpts === "string" && refOrKeyOrOpts.key === undefined) {
@@ -528,7 +471,7 @@ const { computer } = (function (__tools) {
     ) {
       return buildTextInputArgs(action, refOrTextOrOpts, textOrOpts, maybeOpts, fourthOpts);
     }
-    refOrTextOrOpts = unwrapNodeTarget(refOrTextOrOpts, action);
+    refOrTextOrOpts = unwrapNodeTarget(refOrTextOrOpts, action, maybeOpts);
     const appBase = appId ? { action, app: appId } : { action };
     if (refOrTextOrOpts === undefined || refOrTextOrOpts === null) {
       throw new TypeError(action + "() received undefined/null target (check that find() matched an element).");
@@ -619,7 +562,7 @@ const { computer } = (function (__tools) {
     ) {
       return buildPointerArgs(action, refOrAppOrOpts, opts, maybeOpts);
     }
-    refOrAppOrOpts = unwrapNodeTarget(refOrAppOrOpts, action);
+    refOrAppOrOpts = unwrapNodeTarget(refOrAppOrOpts, action, opts);
     if (refOrAppOrOpts === undefined || refOrAppOrOpts === null) {
       throw new TypeError(action + "() received undefined/null target (check that find() matched an element).");
     }
@@ -699,8 +642,8 @@ const { computer } = (function (__tools) {
         return buildDragArgs(appId, src, dst, extraOpts);
       }
     }
-    from = unwrapNodeTarget(from, "drag");
-    toRefOrPoint = toRefOrPoint !== undefined ? unwrapNodeTarget(toRefOrPoint, "drag") : toRefOrPoint;
+    from = unwrapNodeTarget(from, "drag", opts, toRefOrPoint);
+    toRefOrPoint = unwrapNodeTarget(toRefOrPoint, "drag", opts, from);
     if (from === undefined || from === null) {
       throw new TypeError("drag() received undefined/null source target (check that find() matched an element).");
     }
@@ -718,7 +661,7 @@ const { computer } = (function (__tools) {
   }
 
   function buildScrollArgs(appId, refOrAppOrOpts, directionOrOpts, amountOrOpts, maybeOpts) {
-    refOrAppOrOpts = unwrapNodeTarget(refOrAppOrOpts, "scroll");
+    refOrAppOrOpts = unwrapNodeTarget(refOrAppOrOpts, "scroll", directionOrOpts, amountOrOpts, maybeOpts);
     const directions = ['up', 'down', 'left', 'right'];
     if (
       appId &&
@@ -863,10 +806,7 @@ const { computer } = (function (__tools) {
   }
 
   function extractFindQuery(matcher) {
-    if (typeof matcher === "string") {
-      const q = matcher.trim();
-      return q.length > 0 ? q : null;
-    }
+    if (typeof matcher === "string") return matcher.trim() || null;
     if (!matcher || typeof matcher !== "object" || matcher instanceof RegExp) return null;
     for (const key of ["query", "text", "label", "name", "title", "value"]) {
       const v = matcher[key];
@@ -876,25 +816,31 @@ const { computer } = (function (__tools) {
   }
 
   async function findForApp(appId, matcher, surfaceOrOpts, extraOpts) {
-    const readOpts =
-      surfaceOrOpts === undefined && extraOpts === undefined && matcher && typeof matcher === "object" && !(matcher instanceof RegExp)
-        ? {
-            ...(matcher.windowId !== undefined ? { windowId: matcher.windowId } : {}),
-            ...(matcher.surface !== undefined ? { surface: matcher.surface } : {}),
-          }
-        : surfaceOrOpts;
-    const readArgs = buildReadArgs(appId, readOpts, extraOpts);
+    const readArgs = buildReadArgs(appId, surfaceOrOpts, extraOpts, matcher);
     const data = await readStructured(readArgs);
+    if (readArgs.windowId !== undefined && String(data.windowId) !== String(readArgs.windowId)) {
+      throw new Error("The requested window changed. Read the current windows before searching again.");
+    }
     const hits = findMatchingNodesOrOcr(data, matcher);
     if (hits.length > 0 || readArgs.query !== undefined) return hits;
     const query = extractFindQuery(matcher);
     if (!query) return hits;
     try {
-      const qData = await readStructured({ ...readArgs, query });
-      return findMatchingNodesOrOcr(qData, matcher);
+      const closedMenu = matcher?.role === "AXMenuItem" && readArgs.surface === undefined && readArgs.windowId === undefined
+        && data.nodes.some(node => node.role === "AXMenuBar") && !data.nodes.some(node => node.role === "AXMenuItem");
+      const surface = closedMenu ? "menubar" : readArgs.surface;
+      const qData = await readStructured({ ...readArgs, surface, windowId: data.windowId, query });
+      return qData.windowId === data.windowId ? findMatchingNodesOrOcr(qData, matcher) : hits;
     } catch {
       return hits;
     }
+  }
+
+  async function readOcr(appId, opts) {
+    if (!appId) throw new Error('ocr() requires an app: call app.ocr() or computer.ocr("AppName").');
+    const res = await __computerStructured(mergeOpts({ action: "ocr", app: appId }, opts));
+    const list = Array.isArray(res?.details?.ocr) ? res.details.ocr.slice() : [];
+    return Object.defineProperty(list, "text", { value: res?.text ?? "", configurable: true });
   }
 
   function makeAppHandle(appId) {
@@ -927,15 +873,8 @@ const { computer } = (function (__tools) {
         async find(matcher, surfaceOrOpts, extraOpts) {
           return findForApp(appId, matcher, surfaceOrOpts, extraOpts);
         },
-        async ocr(opts) {
-          const res = await __computerStructured(mergeOpts({ action: "ocr", app: appId }, opts));
-          const list = Array.isArray(res && res.details && res.details.ocr) ? res.details.ocr.slice() : [];
-          Object.defineProperty(list, "text", {
-            value: res && typeof res.text === "string" ? res.text : "",
-            enumerable: false,
-            configurable: true,
-          });
-          return list;
+        ocr(opts) {
+          return readOcr(appId, opts);
         },
         zoom(region, opts) {
           return callTool("computer", mergeOpts({ action: "screenshot", app: appId, region, ocr: true }, opts));
@@ -1079,29 +1018,10 @@ const { computer } = (function (__tools) {
         return findForApp(appId, matcher, surfaceOrOpts, extraOpts);
       },
       async ocr(appId, opts) {
-        if (appId && typeof appId === "object") {
-          const targetApp = appId.app || lastAppId;
-          if (!targetApp) throw new Error('ocr() requires an app: call app.ocr() or computer.ocr("AppName").');
-          const res = await __computerStructured(mergeOpts({ action: "ocr", app: targetApp }, appId));
-          const list = Array.isArray(res && res.details && res.details.ocr) ? res.details.ocr.slice() : [];
-          Object.defineProperty(list, "text", {
-            value: res && typeof res.text === "string" ? res.text : "",
-            enumerable: false,
-            configurable: true,
-          });
-          return list;
-        }
+        if (appId && typeof appId === "object") return readOcr(appId.app || lastAppId, appId);
         const targetApp = typeof appId === "string" && appId.trim() ? appId : lastAppId;
-        if (!targetApp) throw new Error('ocr() requires an app: call app.ocr() or computer.ocr("AppName").');
         rememberApp(targetApp);
-        const res = await __computerStructured(mergeOpts({ action: "ocr", app: targetApp }, opts));
-        const list = Array.isArray(res && res.details && res.details.ocr) ? res.details.ocr.slice() : [];
-        Object.defineProperty(list, "text", {
-          value: res && typeof res.text === "string" ? res.text : "",
-          enumerable: false,
-          configurable: true,
-        });
-        return list;
+        return readOcr(targetApp, opts);
       },
       zoom(appId, region, opts) {
         if (typeof appId === "string" && appId.trim()) {

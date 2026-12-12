@@ -98,13 +98,13 @@ case "editor":
     let field = NSTextField(string: "Blue")
     field.setAccessibilityLabel("Draft")
     field.widthAnchor.constraint(equalToConstant: 280).isActive = true
-    stack([field, button("Local Edit") { field.stringValue = "Gold" }], in: document)
+    let details = Handler { DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { inspector.orderFrontRegardless() } }
+    stack([field, button("Local Edit") { field.stringValue = "Gold" }, button("Inspect") { details.fire() }], in: document)
     stack([button("Done") { inspector.close() }], in: inspector)
     let bar = NSMenu()
     bar.addItem(withTitle: "Fixture", action: nil, keyEquivalent: "").submenu = NSMenu(title: "Fixture")
     let menu = NSMenu(title: "View")
     bar.addItem(withTitle: "View", action: nil, keyEquivalent: "").submenu = menu
-    let details = Handler { DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { inspector.orderFrontRegardless() } }
     let mark = Handler { document.title = "Marked Draft" }
     handlers += [details, mark]
     menu.addItem(withTitle: "Show Details", action: #selector(Handler.fire), keyEquivalent: "i").target = details
@@ -241,6 +241,21 @@ case "cover":
     w.orderFrontRegardless()
     keep = [w]
     DispatchQueue.main.async { readyOnTop([w.windowNumber], "READY \(w.windowNumber)") { w.orderFrontRegardless() } }
+case "advance":
+    let document = window("New entry", NSRect(x: 200, y: 300, width: 380, height: 200))
+    let heading = NSTextField(string: "")
+    let subtitle = NSTextField(string: "")
+    heading.setAccessibilityLabel("Heading")
+    subtitle.setAccessibilityLabel("Subtitle")
+    for field in [heading, subtitle] { field.widthAnchor.constraint(equalToConstant: 300).isActive = true }
+    stack([heading, subtitle], in: document)
+    _ = NotificationCenter.default.addObserver(forName: NSControl.textDidChangeNotification, object: heading, queue: nil) { _ in
+        if heading.stringValue.count == 3 { document.makeFirstResponder(subtitle) }
+    }
+    document.makeKeyAndOrderFront(nil)
+    document.makeFirstResponder(heading)
+    keep = [document]
+    print("READY"); fflush(stdout)
 case "form":
     // An empty "Name" field and an NSSecureTextField "Password"; the label polls the password's length, so it
     // counts text however it arrived (keys, AX value, paste).

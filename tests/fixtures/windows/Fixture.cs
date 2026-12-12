@@ -26,6 +26,25 @@ class RichEdit50 : Control {
     }
 }
 
+class NativeOptions : Panel {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateWindowEx(int ex, string cls, string text, int style, int left, int top,
+        int width, int height, IntPtr parent, IntPtr id, IntPtr instance, IntPtr data);
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr window, int msg, IntPtr wp, IntPtr lp);
+    IntPtr preview, policy;
+    static int State(IntPtr box) { return (int)SendMessage(box, 0xf0, IntPtr.Zero, IntPtr.Zero); }
+    public string States { get { return String.Format("{0}{1}", State(preview), State(policy)); } }
+    protected override void OnHandleCreated(EventArgs evt) {
+        base.OnHandleCreated(evt);
+        preview = CreateWindowEx(0, "Button", "Preview", 0x50010003, 0, 0, 130, 26, Handle, (IntPtr)1, IntPtr.Zero, IntPtr.Zero);
+        policy = CreateWindowEx(0, "Button", "Policy", 0x50010002, 140, 0, 130, 26, Handle, (IntPtr)2, IntPtr.Zero, IntPtr.Zero);
+    }
+    protected override void WndProc(ref Message msg) {
+        if (msg.Msg == 0x111 && (msg.LParam == preview || msg.LParam == policy)) OnClick(EventArgs.Empty);
+        base.WndProc(ref msg);
+    }
+}
+
 static class Fixture {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool SetProp(IntPtr window, string property, IntPtr value);
     static Form Window(string title) {
@@ -149,6 +168,37 @@ static class Fixture {
                 cover.Show();
                 cover.Activate();
                 form.Activated += (owner, activation) => { activations++; pad.Text = "Activated"; };
+                Console.WriteLine("READY"); Console.Out.Flush();
+            };
+            Application.Run(form);
+            return 0;
+        }
+        if (mode == "checks") {
+            var form = Window("Fixture Preferences");
+            var panel = Stack(form);
+            var alerts = new CheckBox { Text = "Alerts" };
+            var sync = new CheckBox { Text = "Sync", FlatStyle = FlatStyle.System, AutoCheck = false };
+            var managed = new CheckBox { Text = "Managed", FlatStyle = FlatStyle.System, AutoCheck = false };
+            var native = new NativeOptions { Width = 300, Height = 30 };
+            var status = new Label { AutoSize = true };
+            panel.Controls.AddRange(new Control[] { new TextBox(), alerts, sync, managed, native, status });
+            int clicks = 0, moves = 0;
+            Action report = () => status.Text = String.Format("Settings: {0}{1}{2}{3} clicks {4} focus {5}",
+                alerts.Checked ? 1 : 0, sync.Checked ? 1 : 0, managed.Checked ? 1 : 0, native.States, clicks, moves);
+            var save = new Timer { Interval = 100 };
+            save.Tick += (sender, evt) => { save.Stop(); sync.Checked = !sync.Checked; report(); };
+            sync.Click += (sender, evt) => save.Start();
+            var user = Window("Fixture Work");
+            user.Controls.Add(new TextBox());
+            form.Shown += (sender, evt) => {
+                user.Show();
+                user.Activate();
+                form.Activated += (src, change) => { moves++; report(); };
+                foreach (var box in new Control[] { alerts, sync, managed, native }) {
+                    box.GotFocus += (src, change) => { moves++; report(); };
+                    box.Click += (src, change) => { clicks++; report(); };
+                }
+                report();
                 Console.WriteLine("READY"); Console.Out.Flush();
             };
             Application.Run(form);

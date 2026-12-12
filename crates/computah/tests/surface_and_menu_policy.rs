@@ -407,6 +407,7 @@ fn menu_items_enforce_blocked_policy_transient_surfaces_preserve_lease_window_an
         .foreground(&ForegroundRequest {
             lease_id: started.lease_id.clone(),
             reason: "clipboard test".to_string(),
+            window_id: None,
             max_duration_ms: Some(5_000),
         })
         .map_err(|e| e.message)?;

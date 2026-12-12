@@ -33,7 +33,7 @@ fn start(session: &str, app_id: &str, launch_if_closed: bool) -> StartRequest {
 }
 
 fn fg(lease_id: &str, max_duration_ms: Option<u64>) -> ForegroundRequest {
-    ForegroundRequest { lease_id: lease_id.to_string(), reason: "test".to_string(), max_duration_ms }
+    ForegroundRequest { lease_id: lease_id.to_string(), reason: "test".to_string(), max_duration_ms, window_id: None }
 }
 
 fn end(lease_id: &str, foreground_id: Option<String>) -> EndForegroundRequest {
@@ -67,17 +67,17 @@ fn same_lease_reacquire_is_idempotent_same_session_hands_off_and_cross_session_i
     }
     let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
     let (lease, _, _, _) = start_and_observe(&e)?;
+    let missing = e.foreground(&ForegroundRequest { window_id: Some(43), ..fg(&lease, None) });
+    assert_eq!(missing.err().and_then(|err| err.refusal), Some(RefusalCode::WindowMoved));
     let first = e.foreground(&fg(&lease, None)).map_err(|err| err.message)?;
     // Re-acquiring foreground for the same lease is idempotent: reuses the existing native lock
     // and re-activates the leased app/window without orphaning a second lock.
-    let again = e.foreground(&fg(&lease, Some(30_000))).map_err(|err| err.message)?;
+    let renewal = ForegroundRequest { window_id: Some(42), ..fg(&lease, Some(30_000)) };
+    let again = e.foreground(&renewal).map_err(|err| err.message)?;
     assert_eq!(again.foreground_id, first.foreground_id);
     assert_eq!(d.foreground_entries.load(Ordering::SeqCst), 1, "no second native lock may be engaged");
-    assert_eq!(
-        d.foreground_activations.lock().map(|g| g.len()).unwrap_or(0),
-        2,
-        "foreground acquisition and renewal must both activate the leased app"
-    );
+    let calls = d.foreground_activations.lock().map_err(|err| err.to_string())?.clone();
+    assert_eq!(calls, vec![(5001, Some(42)), (5001, Some(42))]);
     assert_eq!(e.status().foreground_lease.as_deref(), Some(lease.as_str()));
 
     // A different session's lease is STILL refused with ForegroundBusy.

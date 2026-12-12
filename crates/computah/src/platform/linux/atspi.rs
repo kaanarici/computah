@@ -52,6 +52,7 @@ pub mod state {
     pub const ENABLED: u32 = 8;
     pub const EXPANDABLE: u32 = 9;
     pub const EXPANDED: u32 = 10;
+    pub const FOCUSABLE: u32 = 11;
     pub const FOCUSED: u32 = 12;
     pub const HORIZONTAL: u32 = 14;
     pub const ICONIFIED: u32 = 15;
@@ -153,6 +154,7 @@ pub(super) struct AtSpiRef {
     pub label: String,
     pub bounds: Option<Rect>,
     pub is_password: bool,
+    pub sheet_cell: bool,
     pub supports_action: bool,
     pub supports_editable: bool,
 }
@@ -775,6 +777,12 @@ pub(super) fn managed_children_bounded(
 
     let has = |suffix: &str| ifaces.iter().any(|i| i.ends_with(suffix));
 
+    let n_sel = if has(".Selection") && Instant::now() < deadline {
+        prop::<i32>(conn, o, "org.a11y.atspi.Selection", "NSelectedChildren").unwrap_or(0).clamp(0, 16)
+    } else {
+        0
+    };
+
     // 1. Table interface: selected rows/columns + bounded top-left cells via `Table.GetAccessibleAt`.
     if has(".Table") && Instant::now() < deadline && out.len() < MAX_MANAGED_CHILDREN {
         let n_rows = prop::<i32>(conn, o, "org.a11y.atspi.Table", "NRows").unwrap_or(0);
@@ -782,7 +790,8 @@ pub(super) fn managed_children_bounded(
         let sel_rows = call::<Vec<i32>>(conn, o, "org.a11y.atspi.Table", "GetSelectedRows", &()).unwrap_or_default();
         let sel_cols =
             call::<Vec<i32>>(conn, o, "org.a11y.atspi.Table", "GetSelectedColumns", &()).unwrap_or_default();
-        for (row, col) in select_table_probe_coords(n_rows, n_cols, &sel_rows, &sel_cols, MAX_MANAGED_CHILDREN) {
+        let probes = MAX_MANAGED_CHILDREN - n_sel as usize;
+        for (row, col) in select_table_probe_coords(n_rows, n_cols, &sel_rows, &sel_cols, probes) {
             if out.len() >= MAX_MANAGED_CHILDREN || Instant::now() >= deadline {
                 break;
             }
@@ -795,17 +804,14 @@ pub(super) fn managed_children_bounded(
     }
 
     // 2. Selection interface: bounded selected children (`Selection.GetSelectedChild`).
-    if has(".Selection") && Instant::now() < deadline && out.len() < MAX_MANAGED_CHILDREN {
-        let n_sel = prop::<i32>(conn, o, "org.a11y.atspi.Selection", "NSelectedChildren").unwrap_or(0).clamp(0, 16);
-        for idx in 0..n_sel {
-            if out.len() >= MAX_MANAGED_CHILDREN || Instant::now() >= deadline {
-                break;
-            }
-            if let Some((bus, path)) =
-                call::<(String, OwnedObjectPath)>(conn, o, "org.a11y.atspi.Selection", "GetSelectedChild", &(idx,))
-            {
-                record_managed_child(&mut out, &mut seen, &self_key, MAX_MANAGED_CHILDREN, bus, path);
-            }
+    for idx in 0..n_sel {
+        if out.len() >= MAX_MANAGED_CHILDREN || Instant::now() >= deadline {
+            break;
+        }
+        if let Some((bus, path)) =
+            call::<(String, OwnedObjectPath)>(conn, o, "org.a11y.atspi.Selection", "GetSelectedChild", &(idx,))
+        {
+            record_managed_child(&mut out, &mut seen, &self_key, MAX_MANAGED_CHILDREN, bus, path);
         }
     }
 
@@ -1648,41 +1654,6 @@ fn fetch_cache_items(conn: &Connection, bus: &str) -> AtSpiCache {
     cache
 }
 
-/// Roles whose geometry is skipped during fast (`whole == false`) walks because they are
-/// structural layout/chrome containers or plain text leaves rather than interactive click targets.
-fn is_non_interactive_layout_role(role: &str) -> bool {
-    matches!(
-        role,
-        "panel"
-            | "filler"
-            | "section"
-            | "paragraph"
-            | "group"
-            | "grouping"
-            | "landmark"
-            | "table"
-            | "table row"
-            | "list"
-            | "scroll pane"
-            | "tool bar"
-            | "page tab list"
-            | "menu bar"
-            | "status bar"
-            | "separator"
-            | "static"
-            | "label"
-            | "heading"
-            | "document web"
-            | "document frame"
-            | "frame"
-            | "layered pane"
-            | "root pane"
-            | "split pane"
-            | "splitter"
-            | "viewport"
-    )
-}
-
 /// Roles that represent selectable items inside a parent container exposing `Selection`.
 #[must_use]
 pub(super) fn is_selectable_item_role(role: &str) -> bool {
@@ -1706,29 +1677,14 @@ pub(super) fn is_selectable_item_role(role: &str) -> bool {
 /// outer window/document chrome containers during fast walks.
 #[must_use]
 pub fn should_read_node_extents(include_geometry: bool, role: &str, supports_action: bool, label: &str) -> bool {
-    if include_geometry || !is_non_interactive_layout_role(role) {
-        return true;
+    include_geometry || match role {
+        "frame" | "root pane" | "layered pane" | "document web" | "document frame" | "scroll pane"
+        | "viewport" | "filler" | "menu bar" | "tool bar" | "status bar" | "separator" | "split pane"
+        | "splitter" => false,
+        "panel" | "section" | "paragraph" | "group" | "grouping" | "landmark" | "table" | "table row"
+        | "list" | "page tab list" | "static" | "label" | "heading" => supports_action && !label.trim().is_empty(),
+        _ => true,
     }
-    supports_action
-        && !label.trim().is_empty()
-        && !matches!(
-            role,
-            "frame"
-                | "window"
-                | "root pane"
-                | "layered pane"
-                | "document web"
-                | "document frame"
-                | "scroll pane"
-                | "viewport"
-                | "filler"
-                | "menu bar"
-                | "tool bar"
-                | "status bar"
-                | "separator"
-                | "split pane"
-                | "splitter"
-        )
 }
 
 /// Roles that can meaningfully expose secondary AT-SPI2 actions beyond default click/activate.
@@ -1812,7 +1768,7 @@ impl<'a> Walk<'a> {
         index_in_parent: usize,
     ) -> Option<u32> {
         let mut out = Vec::with_capacity(1);
-        self.visit_into(o, parent_id, depth, 0, index_in_parent, false, false, &mut out);
+        self.visit_into(o, parent_id, depth, 0, index_in_parent, false, false, false, &mut out);
         out.into_iter().next()
     }
 
@@ -1825,6 +1781,7 @@ impl<'a> Walk<'a> {
         raw_depth: usize,
         index_in_parent: usize,
         in_web_doc: bool,
+        in_sheet: bool,
         parent_has_selection: bool,
         out_ids: &mut Vec<u32>,
     ) {
@@ -1888,12 +1845,10 @@ impl<'a> Walk<'a> {
             || (parent_has_selection && (st.has(state::SELECTABLE) || is_selectable_item_role(&role)));
 
         let mut is_password = is_password_node(&role, false);
-        let value_bearing = supports_editable || is_text_input_role(&role);
+        let sheet_cell = in_sheet && role == "table cell";
+        let value_bearing = supports_editable || is_text_input_role(&role) || (sheet_cell && has(".Text"));
         let sensitive = value_bearing && is_sensitive_field_label(&label);
 
-        // Collapse unlabeled, non-interactive DOM layout wrappers (and leaf static-text nodes
-        // whose label duplicates their parent's label) inside web documents BEFORE querying
-        // `GetExtents` over D-Bus, saving both node budget and IPC round-trips.
         let non_stateful_leaf = !is_password
             && !sensitive
             && !value_bearing
@@ -1919,25 +1874,15 @@ impl<'a> Walk<'a> {
                     .is_some_and(|p| p.label.trim() == label.trim());
                 parent_matches && (!supports_action || self.refs.get(&pid).is_some_and(|r| r.supports_action))
             });
-        let skippable_web_wrapper = (in_web_doc
-            && plain_flags
-            && matches!(
-                role.as_str(),
-                "section"
-                    | "panel"
-                    | "filler"
-                    | "group"
-                    | "grouping"
-                    | "paragraph"
-                    | "table"
-                    | "table row"
-                    | "table cell"
-                    | "list"
-            )
-            && label.is_empty())
-            || dup_parent_text;
-
-        let emitted = if skippable_web_wrapper {
+        let layout_only = plain_flags && label.is_empty() && match role.as_str() {
+            "panel" | "filler" => in_web_doc || (!self.include_geometry && parent_id.is_some()
+                && !self_has_selection && !has(".Text") && !has(".Value")
+                && !st.has(state::FOCUSABLE) && !st.has(state::SELECTABLE) && !st.has(state::MANAGES_DESCENDANTS)
+                && (st.has(state::ENABLED) || st.has(state::SENSITIVE))),
+            "section" | "group" | "grouping" | "paragraph" | "table" | "table row" | "table cell" | "list" => in_web_doc,
+            _ => false,
+        };
+        let emitted = if layout_only || dup_parent_text {
             None
         } else {
             // Never trust a cached `GetItems` role to authorize `GetText` on an editable/text-input
@@ -2089,6 +2034,7 @@ impl<'a> Walk<'a> {
                     label,
                     bounds,
                     is_password,
+                    sheet_cell,
                     supports_action,
                     supports_editable,
                 },
@@ -2151,29 +2097,17 @@ impl<'a> Walk<'a> {
                 self.complete = false;
                 break;
             }
-            if emitted.is_some() {
-                self.visit_into(
-                    &child,
-                    next_parent,
-                    next_depth,
-                    raw_depth + 1,
-                    child_idx,
-                    child_in_web,
-                    self_has_selection,
-                    &mut child_ids,
-                );
-            } else {
-                self.visit_into(
-                    &child,
-                    next_parent,
-                    next_depth,
-                    raw_depth + 1,
-                    child_idx,
-                    child_in_web,
-                    self_has_selection,
-                    out_ids,
-                );
-            }
+            self.visit_into(
+                &child,
+                next_parent,
+                next_depth,
+                raw_depth + 1,
+                child_idx,
+                child_in_web,
+                role == "document spreadsheet" || (in_sheet && role == "table"),
+                self_has_selection,
+                if emitted.is_some() { &mut child_ids } else { out_ids },
+            );
         }
         if let Some((_, idx)) = emitted
             && let Some(node) = self.nodes.get_mut(idx)

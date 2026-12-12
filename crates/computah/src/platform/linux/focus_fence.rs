@@ -5,20 +5,26 @@
 //! window while the focus is in another app, and whenever that window changes before it is mapped, the fence re-sets
 //! the focus where it is, stamped with the server's current time (`XConn::focus_outside`): the focus does not move and
 //! no focus event is sent, but the window manager's request then fails. Window managers that focus with `CurrentTime`
-//! (fluxbox) are not stopped this way; there the backstop gives the focus back to the window that had it.
+//! (fluxbox) are not stopped this way; there the backstop gives the focus back to the window that had it. Under xfwm4
+//! the restamp still loses about 1 time in 30: xfwm4 holds a server grab while it maps the window, so a window it maps
+//! before the fence's first restamp, or in the same millisecond, takes the focus until the backstop gives it back.
 //!
 //! The user's own focus changes win. A window created while the focus is in the app itself (the user pressed Ctrl+O
-//! there) is left alone. The restamp is skipped while a key or button is held or within `QUIET` of a raw key or button
-//! press, so a click the window manager is about to turn into a focus change is not refused. The backstop acts only
-//! when no key or button was pressed since the window was created, and never without XInput2 to see presses.
+//! there) is left alone. The restamp is skipped while a button or a shortcut modifier (Control, Alt, Super) is held or
+//! within `QUIET` of a click or a shortcut key press, so a click or Alt+Tab the window manager is about to turn into a
+//! focus change is not refused. The backstop acts only when there was no click or shortcut key press since the window
+//! was created, and never without XInput2 to see them. Plain typing does not count: a key typed into the focused
+//! window can't move the focus, and a user typing on in their own window while the app opens one is the user the
+//! fence is for (scenario linux-bg-dialog-while-user-types).
 //!
 //! Some window managers also raise the window they map (xfwm4 raises a modal dialog and its parent, fluxbox any new
-//! window), and none of them offers a hint that stops it. Right after the map, `lower_raised` lowers the app's windows
-//! the window manager stacked above the user's: under xfwm4 they were above it for a median 0.1 ms (up to 8 ms),
-//! measured. The contract (scenario linux-bg-dialog-raised-over-user) is that none stays above for more than 20 ms.
-//! Fluxbox raises later and ignores the request; the backstop checks the stacking when it gives the focus back, and
-//! reports the raise, not fixed. Reacting to every stacking change instead made the fence lose the focus race (9 of
-//! 64 runs), so it does not.
+//! window), and none of them offers a hint that stops it. Right after the map, `lower_raised` restacks the app's
+//! windows the map put above the user's just below the user's window: under xfwm4 they were above it for a median
+//! 0.1 ms (up to 8 ms), measured. Windows that were above it before stay where they are. The contract (scenario
+//! linux-bg-dialog-raised-over-user) is that none stays above for more than 20 ms. Fluxbox raises later and ignores
+//! the request; the backstop checks the stacking when it gives the focus back, and reports the raise, not fixed.
+//! Reacting to every stacking change instead made the fence lose the focus race (9 of 64 runs), so it does not.
+//! Neither the give-back nor the restack blocks the fence: each is checked on later turns of its loop, for `SETTLE`.
 //!
 //! Not guarded: a dialog the app unmaps and shows again (no new window is created), an existing window the app
 //! re-activates after the action (only `restore_x11_focus_if_stolen` during the action covers that), and windows
@@ -40,8 +46,10 @@ const ARMED_FOR: Duration = Duration::from_secs(10);
 const AUTO_FOCUS: Duration = Duration::from_millis(1500);
 /// Marks a stacking notice's window key, so it is reported apart from a focus notice for the same window.
 const RAISE_KEY: u64 = 1 << 63;
-/// No restamp this soon after a raw key or button press.
+/// No restamp this soon after a click or shortcut key press.
 const QUIET: Duration = Duration::from_millis(100);
+/// How long a give-back or restack has to take before its notice says it did not.
+const SETTLE: Duration = Duration::from_millis(200);
 
 /// The background action that armed the fence for an app.
 #[derive(Clone)]
@@ -71,9 +79,11 @@ impl Notices {
             }
             self.reported.push_back(window);
         }
-        // A session that never acts again never takes its notices: keep only the newest.
-        if self.pending.len() >= 64 {
-            self.pending.remove(0);
+        // A session that never acts again never takes its notices: keep only its newest.
+        if self.pending.iter().filter(|n| n.0 == session).count() >= 64
+            && let Some(oldest) = self.pending.iter().position(|n| n.0 == session)
+        {
+            self.pending.remove(oldest);
         }
         self.pending.push((session.to_string(), action.to_string(), text));
     }
@@ -86,30 +96,33 @@ impl Notices {
     }
 }
 
-#[derive(Default)]
-struct Shared {
-    arms: HashMap<u32, Arm>,
-}
-
-impl Shared {
-    fn live(&self, pid: u32) -> Option<Arm> {
-        self.arms.get(&pid).filter(|a| a.until > Instant::now()).cloned()
-    }
-}
+type Shared = HashMap<u32, Arm>;
 
 struct NewWindow {
     pid: u32,
     arm: Arm,
     /// The window that was active when this one was created, which the backstop gives the focus back to.
     before: Option<(u64, u32)>,
+    /// The windows stacked above `before` when this one was created: the map did not put them there.
+    above: Vec<u64>,
     inputs: u64,
     created: Instant,
     /// The window and the app's windows it is transient for, top first.
     ours: Vec<u64>,
     mapped: bool,
-    /// The window manager stacked it above the user's window and computah asked to lower it, once.
+    /// The window manager stacked it above the user's window and computah asked to restack it, once.
     stacked: bool,
     handled: bool,
+    /// A give-back in flight: the window given the focus, when, and what the notice says happened before it.
+    back: Option<(u64, Instant, String)>,
+    /// A restack in flight, since when.
+    below: Option<Instant>,
+}
+
+impl NewWindow {
+    fn settling(&self) -> bool {
+        self.back.is_some() || self.below.is_some()
+    }
 }
 
 pub(super) struct FocusFence {
@@ -150,15 +163,15 @@ impl FocusFence {
     /// `session`. Returns the arm this replaces, for `restore`.
     pub(super) fn arm(&self, pid: u32, session: &str, action: &str) -> Option<Arm> {
         let arm = Arm { session: session.to_string(), action: action.to_string(), until: Instant::now() + ARMED_FOR };
-        self.shared.lock().ok()?.arms.insert(pid, arm)
+        self.shared.lock().ok()?.insert(pid, arm)
     }
 
     /// Put back the arm `arm` replaced, after the action that armed it was refused.
     pub(super) fn restore(&self, pid: u32, previous: Option<Arm>) {
         if let Ok(mut s) = self.shared.lock() {
             match previous {
-                Some(a) => drop(s.arms.insert(pid, a)),
-                None => drop(s.arms.remove(&pid)),
+                Some(arm) => drop(s.insert(pid, arm)),
+                None => drop(s.remove(&pid)),
             }
         }
     }
@@ -179,89 +192,100 @@ fn run(conn: &XConn, wake: &OwnedFd, shared: &Mutex<Shared>, notices: &Mutex<Not
     conn.flush();
     let mut fresh: HashMap<u64, NewWindow> = HashMap::new();
     let (mut inputs, mut last_input) = (0u64, None::<Instant>);
-    while matches!(conn.wait_readable_or_wake(wake.as_raw_fd(), 500), WaitOutcome::Readable | WaitOutcome::Timeout) {
+    let mut wait = 500;
+    while matches!(conn.wait_readable_or_wake(wake.as_raw_fd(), wait), WaitOutcome::Readable | WaitOutcome::Timeout) {
         while let Some(event) = conn.next_fence_event() {
             let quiet = last_input.is_none_or(|t| t.elapsed() > QUIET);
             match event {
                 FenceEvent::UserInput => (inputs, last_input) = (inputs + 1, Some(Instant::now())),
                 FenceEvent::Created(w) => {
-                    if shared.lock().map_or(true, |s| s.arms.is_empty()) {
+                    if shared.lock().map_or(true, |arms| arms.is_empty()) {
                         continue;
                     }
                     let Some(pid) = conn.window_pid(w) else { continue };
-                    let Some(arm) = shared.lock().ok().and_then(|s| s.live(pid)) else { continue };
+                    let candidate = shared.lock().ok().and_then(|arms| arms.get(&pid).cloned());
+                    let Some(arm) = candidate.filter(|arm| arm.until > Instant::now()) else { continue };
                     if conn.focus_outside(pid, quiet) != Some(true) {
                         continue;
                     }
                     let before = conn.active_client_window().filter(|a| a.1 != pid);
                     conn.select_input(w, PROPERTY_CHANGE_MASK | STRUCTURE_NOTIFY_MASK);
-                    let created = Instant::now();
-                    let ours = vec![w];
-                    let window = NewWindow { pid, arm, before, inputs, created, ours, mapped: false, stacked: false, handled: false };
+                    let above = before.map_or_else(Vec::new, |(user, _)| stacked_over(conn, user));
+                    let (created, ours) = (Instant::now(), vec![w]);
+                    let (mapped, stacked, handled, back, below) = (false, false, false, None, None);
+                    let window = NewWindow { pid, arm, before, above, inputs, created, ours, mapped, stacked, handled, back, below };
                     fresh.insert(w, window);
                 }
                 FenceEvent::Touched(w) | FenceEvent::Mapped(w) => {
                     if let Some(f) = fresh.get_mut(&w).filter(|f| !f.mapped && f.inputs == inputs) {
                         f.mapped = matches!(event, FenceEvent::Mapped(_));
-                        // Lower first: every round trip before it is time the window spends above the user's.
-                        let lowered = if f.mapped { lower_raised(conn, f) } else { None };
+                        // Restack first: every round trip before it is time the window spends above the user's.
+                        if f.mapped {
+                            lower_raised(conn, f);
+                        }
                         conn.focus_outside(f.pid, quiet);
+                        // The window manager can map it before the fence selects its events: no MapNotify then.
                         if !f.mapped {
                             f.ours = app_stack(conn, w, f.pid);
-                        }
-                        // The window manager can map it before the fence selects its events: no MapNotify then.
-                        let lowered = match lowered {
-                            None if !f.mapped && conn.geometry(w).is_some_and(|g| g.viewable) => {
+                            if conn.geometry(w).is_some_and(|g| g.viewable) {
                                 f.mapped = true;
-                                lower_raised(conn, f)
+                                lower_raised(conn, f);
                             }
-                            l => l,
-                        };
-                        if let Some(at) = lowered {
-                            report_below(conn, w, f, at, notices);
                         }
                     }
                 }
-                FenceEvent::Gone(w) => drop(fresh.remove(&w)),
+                FenceEvent::Gone(w) => {
+                    if let Some(mut f) = fresh.remove(&w) {
+                        settle(conn, w, &mut f, notices, true);
+                    }
+                }
                 FenceEvent::ActiveChanged if sees_input && !fresh.is_empty() => {
                     if let Some((w, pid)) = conn.active_client_window()
                         && let Some(f) = fresh.get_mut(&w).filter(|f| f.pid == pid && !f.handled && f.inputs == inputs)
                     {
                         f.handled = true;
-                        let text = give_back(conn, w, pid, f.before);
-                        if let Ok(mut n) = notices.lock() {
-                            n.add(&f.arm.session, &f.arm.action, w, text);
-                        }
+                        give_back(conn, w, f, notices);
                         // A window manager that focused it may also have raised it after the map (fluxbox).
-                        if !f.stacked
-                            && let Some(at) = lower_raised(conn, f)
-                        {
-                            report_below(conn, w, f, at, notices);
+                        if !f.stacked {
+                            lower_raised(conn, f);
                         }
                     }
                 }
                 FenceEvent::ActiveChanged | FenceEvent::Other => {}
             }
         }
-        fresh.retain(|_, f| f.created.elapsed() < AUTO_FOCUS);
+        for (&w, f) in &mut fresh {
+            settle(conn, w, f, notices, false);
+        }
+        fresh.retain(|_, f| f.created.elapsed() < AUTO_FOCUS || f.settling());
+        wait = if fresh.values().any(NewWindow::settling) { 5 } else { 500 };
         if let Ok(mut s) = shared.lock() {
-            s.arms.retain(|_, a| a.until > Instant::now());
+            s.retain(|_, arm| arm.until > Instant::now());
         }
     }
 }
 
-/// The window manager focused the app's new window `w` with no key or button pressed since it was created: give the
-/// focus back to `before`, the window active when `w` was created, if it still exists and has the same owner.
-fn give_back(conn: &XConn, w: u64, pid: u32, before: Option<(u64, u32)>) -> String {
+fn notify(notices: &Mutex<Notices>, f: &NewWindow, key: u64, text: String) {
+    if let Ok(mut n) = notices.lock() {
+        n.add(&f.arm.session, &f.arm.action, key, text);
+    }
+}
+
+/// The window manager focused the app's new window `w` with no click or shortcut key since it was created: give the
+/// focus back to the window active when `w` was created, if it still exists and has the same owner. `settle` checks
+/// that it moved.
+fn give_back(conn: &XConn, w: u64, f: &mut NewWindow, notices: &Mutex<Notices>) {
     let opened = format!(
         "the app opened window {w} (\"{}\") and the window manager gave it the keyboard focus",
         conn.title(w)
     );
-    let Some((prev, prev_pid)) = before else {
-        return format!("{opened}; no other window was active before it, so computah left the focus there");
+    let Some((prev, prev_pid)) = f.before else {
+        let text = format!("{opened}; no other window was active before it, so computah left the focus there");
+        return notify(notices, f, w, text);
     };
     if conn.window_pid(prev) != Some(prev_pid) || !conn.geometry(prev).is_some_and(|g| g.viewable) {
-        return format!("{opened}; window {prev}, which had the focus, is gone, so computah left the focus there");
+        let text = format!("{opened}; window {prev}, which had the focus, is gone, so computah left the focus there");
+        return notify(notices, f, w, text);
     }
     let started = Instant::now();
     conn.request_active(prev);
@@ -269,14 +293,36 @@ fn give_back(conn: &XConn, w: u64, pid: u32, before: Option<(u64, u32)>) -> Stri
         conn.set_focus(prev);
     }
     conn.flush();
-    let back = (0..40).any(|_| {
-        thread::sleep(Duration::from_millis(5));
-        conn.active_client_window().is_some_and(|(a, _)| a == prev) && conn.focus_outside(pid, false) == Some(true)
-    });
-    if back {
-        format!("{opened}; computah gave the focus back to window {prev} after {} ms", started.elapsed().as_millis())
-    } else {
-        format!("{opened}; computah asked to give the focus back to window {prev}, but it had not moved after 200 ms")
+    f.back = Some((prev, started, opened));
+}
+
+/// Leave the notice for a give-back or restack in flight once it took, or once it has not after `SETTLE`, or now
+/// when `last` (its window is gone).
+fn settle(conn: &XConn, w: u64, f: &mut NewWindow, notices: &Mutex<Notices>, last: bool) {
+    let late = |at: Instant| if last { "by the time the window closed".to_string() } else { format!("after {} ms", at.elapsed().as_millis()) };
+    if let Some((prev, at, opened)) = f.back.take() {
+        let back = conn.active_client_window().is_some_and(|(a, _)| a == prev) && conn.focus_outside(f.pid, false) == Some(true);
+        if back {
+            let text = format!("{opened}; computah gave the focus back to window {prev} after {} ms", at.elapsed().as_millis());
+            notify(notices, f, w, text);
+        } else if last || at.elapsed() >= SETTLE {
+            let text = format!("{opened}; computah asked to give the focus back to window {prev}, but it had not moved {}", late(at));
+            notify(notices, f, w, text);
+        } else {
+            f.back = Some((prev, at, opened));
+        }
+    }
+    let (Some(at), Some((user, _))) = (f.below, f.before) else { return };
+    let below = raised(conn, f, user).is_empty();
+    if below || last || at.elapsed() >= SETTLE {
+        f.below = None;
+        let what = format!("the window manager stacked the app's new window {w} (\"{}\") above the user's window", conn.title(w));
+        let text = if below {
+            format!("{what}; computah put it back below within {} ms", at.elapsed().as_millis().max(1))
+        } else {
+            format!("{what}; computah asked to put it below, but it was still above {}", late(at))
+        };
+        notify(notices, f, w | RAISE_KEY, text);
     }
 }
 
@@ -293,51 +339,36 @@ fn app_stack(conn: &XConn, w: u64, pid: u32) -> Vec<u64> {
     ours
 }
 
-/// Which of `ours` the window manager stacks above `user`.
-fn over(conn: &XConn, ours: &[u64], user: u64) -> Vec<u64> {
+/// The windows the window manager stacks above `user`.
+fn stacked_over(conn: &XConn, user: u64) -> Vec<u64> {
     let s = conn.stacking();
-    s.iter().position(|&x| x == user).map_or_else(Vec::new, |i| ours.iter().copied().filter(|o| s[i..].contains(o)).collect())
+    s.iter().position(|&x| x == user).map_or_else(Vec::new, |i| s[i + 1..].to_vec())
+}
+
+/// Which of `f.ours` the window manager stacks above `user` that were not above it when `f` was created.
+fn raised(conn: &XConn, f: &NewWindow, user: u64) -> Vec<u64> {
+    stacked_over(conn, user).into_iter().filter(|o| f.ours.contains(o) && !f.above.contains(o)).collect()
 }
 
 /// Some window managers raise a window they map, and xfwm4 raises a modal dialog's parent with it, with no hint that
-/// stops it. If the window manager stacked the new window or the app's windows it is transient for above the window
-/// that was active when it was created, ask it to lower them, parents first (a lowered transient lands just above its
-/// parent), once. Returns when it asked.
-fn lower_raised(conn: &XConn, f: &mut NewWindow) -> Option<Instant> {
+/// stops it. If the map put the new window or the app's windows it is transient for above the window that was active
+/// when it was created, ask the window manager to stack them just below that window, parents first (so the new
+/// window ends up right below it, above its parents), once. `settle` checks that they went.
+fn lower_raised(conn: &XConn, f: &mut NewWindow) {
     let at = Instant::now();
-    let user = f.before?.0;
+    let Some((user, _)) = f.before else { return };
     if f.ours.len() == 1 {
         f.ours = app_stack(conn, f.ours[0], f.pid);
     }
-    let raised = over(conn, &f.ours, user);
+    let raised = raised(conn, f, user);
     if raised.is_empty() {
-        return None;
+        return;
     }
     for &x in f.ours.iter().rev().filter(|x| raised.contains(x)) {
-        conn.lower(x);
+        conn.stack_below(x, user);
     }
     conn.flush();
-    f.stacked = true;
-    Some(at)
-}
-
-/// Wait up to 200 ms for `lower_raised` to take, and leave a notice of what happened.
-fn report_below(conn: &XConn, w: u64, f: &NewWindow, at: Instant, notices: &Mutex<Notices>) {
-    let Some((user, _)) = f.before else { return };
-    let below = over(conn, &f.ours, user).is_empty()
-        || (0..40).any(|_| {
-            thread::sleep(Duration::from_millis(5));
-            over(conn, &f.ours, user).is_empty()
-        });
-    let what = format!("the window manager stacked the app's new window {w} (\"{}\") above the user's window", conn.title(w));
-    let text = if below {
-        format!("{what}; computah lowered it below again within {} ms", at.elapsed().as_millis().max(1))
-    } else {
-        format!("{what}; computah asked to lower it, but it was still above after 200 ms")
-    };
-    if let Ok(mut n) = notices.lock() {
-        n.add(&f.arm.session, &f.arm.action, w | RAISE_KEY, text);
-    }
+    (f.stacked, f.below) = (true, Some(at));
 }
 
 #[cfg(test)]
@@ -355,7 +386,13 @@ mod tests {
         for i in 0..70 {
             n.add("gone", "a", 0, format!("n{i}"));
         }
+        n.add("live", "b", 0, "mine".to_string());
         let kept = n.take("gone");
         assert_eq!((kept.len(), kept[0].1.as_str()), (64, "n6"));
+        // The cap is per session: another session's flood does not push this one's out.
+        for i in 0..70 {
+            n.add("gone", "a", 0, format!("n{i}"));
+        }
+        assert_eq!(n.take("live"), vec![("b".to_string(), "mine".to_string())]);
     }
 }

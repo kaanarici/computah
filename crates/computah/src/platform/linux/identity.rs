@@ -190,10 +190,8 @@ pub fn disambiguate_linux_apps(apps: &mut [AppInfo], primary_titles: &HashMap<u3
             || (is_generic_runtime(exe_name) && a.name.eq_ignore_ascii_case(exe_name));
         if count > 1 {
             a.app_id = format!("{}#{}", a.app_id, a.pid);
-            if let Some(title) = primary_titles.get(&a.pid).filter(|t| !t.trim().is_empty()) {
-                a.name = plain_label(title, 80);
-            }
-        } else if generic
+        }
+        if generic
             && let Some(title) = primary_titles.get(&a.pid).filter(|t| !t.trim().is_empty())
         {
             a.name = plain_label(title, 80);
@@ -233,26 +231,25 @@ fn package_name_at(app: &Path) -> Option<String> {
         return None;
     }
     let parsed: serde_json::Value = serde_json::from_str(&fs::read_to_string(&pkg_path).ok()?).ok()?;
-    let candidate = parsed
-        .get("productName")
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| parsed.get("name").and_then(serde_json::Value::as_str))?;
+    let candidate = parsed["productName"].as_str().or_else(|| parsed["name"].as_str())?;
     let cleaned = plain_label(candidate, 80);
     (!cleaned.is_empty() && !is_generic_runtime(&cleaned)).then_some(cleaned)
 }
 
 fn read_electron_package_name(pid: u32, exe: Option<&str>) -> Option<String> {
-    let exe_base = exe
-        .and_then(|p| Path::new(p).file_name())
-        .and_then(|n| n.to_str())
-        .unwrap_or("");
-    if !exe_base.eq_ignore_ascii_case("electron") {
+    let exe = Path::new(exe?);
+    if !exe.file_name()?.to_str()?.eq_ignore_ascii_case("electron") {
         return None;
     }
-    let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    if bytes.len() > 16 * 1024 {
+    let resources = exe.parent()?.join("resources");
+    if resources.join("app.asar").try_exists().ok()? {
         return None;
     }
+    let app = resources.join("app");
+    if app.is_dir() {
+        return package_name_at(&app);
+    }
+    let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok().filter(|bytes| bytes.len() <= 16 * 1024)?;
     let cwd = fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
     read_electron_package_name_from_cmdline(&bytes, &cwd)
 }
@@ -272,6 +269,15 @@ pub(super) fn wm_class_specificity_rank(cls: &str) -> u8 {
     }
 }
 
+const OFFICE_COMPONENTS: [(&str, &str); 6] = [
+    ("libreoffice-calc", "LibreOffice Calc"),
+    ("libreoffice-writer", "LibreOffice Writer"),
+    ("libreoffice-impress", "LibreOffice Impress"),
+    ("libreoffice-draw", "LibreOffice Draw"),
+    ("libreoffice-base", "LibreOffice Base"),
+    ("libreoffice-math", "LibreOffice Math"),
+];
+
 fn is_libreoffice_suite_wrapper(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     matches!(
@@ -282,12 +288,9 @@ fn is_libreoffice_suite_wrapper(name: &str) -> bool {
             | "libreoffice-startcenter"
             | "vclsalframe"
             | "vclsalframe.documentwindow"
-    ) || lower.starts_with("libreoffice ") && !lower.contains("calc")
-        && !lower.contains("writer")
-        && !lower.contains("impress")
-        && !lower.contains("draw")
-        && !lower.contains("base")
-        && !lower.contains("math")
+    ) || lower.starts_with("libreoffice ") && !OFFICE_COMPONENTS.iter().any(|(id, _)| {
+        id.strip_prefix("libreoffice-").is_some_and(|part| lower.contains(part))
+    })
 }
 
 /// Infer the specific LibreOffice component (`libreoffice-calc`, `libreoffice-writer`, etc.) from
@@ -295,22 +298,9 @@ fn is_libreoffice_suite_wrapper(name: &str) -> bool {
 /// without component flags and its X11 `WM_CLASS` stayed on a suite wrapper.
 #[must_use]
 pub fn infer_libreoffice_component_from_title(title: &str) -> Option<&'static str> {
-    let lower = title.to_ascii_lowercase();
-    if lower.contains("libreoffice calc") {
-        Some("libreoffice-calc")
-    } else if lower.contains("libreoffice writer") {
-        Some("libreoffice-writer")
-    } else if lower.contains("libreoffice impress") {
-        Some("libreoffice-impress")
-    } else if lower.contains("libreoffice draw") {
-        Some("libreoffice-draw")
-    } else if lower.contains("libreoffice base") {
-        Some("libreoffice-base")
-    } else if lower.contains("libreoffice math") {
-        Some("libreoffice-math")
-    } else {
-        None
-    }
+    OFFICE_COMPONENTS.into_iter().find_map(|(id, product)| {
+        title.as_bytes().windows(product.len()).any(|part| part.eq_ignore_ascii_case(product.as_bytes())).then_some(id)
+    })
 }
 
 /// Stable `app_id` of the LibreOffice suite process (`soffice.bin`), which hosts every component.
@@ -323,18 +313,10 @@ fn is_libreoffice_exe(exe_name: &str) -> bool {
 /// Product name (`"LibreOffice Calc"`) for a component id or class (`libreoffice-calc`, `LibreOffice Calc`).
 #[must_use]
 pub fn libreoffice_product_name(component: &str) -> Option<&'static str> {
-    let lower = component.trim().to_ascii_lowercase();
-    let part = lower.strip_prefix("libreoffice-").or_else(|| lower.strip_prefix("libreoffice "))?;
-    [
-        ("calc", "LibreOffice Calc"),
-        ("writer", "LibreOffice Writer"),
-        ("impress", "LibreOffice Impress"),
-        ("draw", "LibreOffice Draw"),
-        ("base", "LibreOffice Base"),
-        ("math", "LibreOffice Math"),
-    ]
-    .into_iter()
-    .find_map(|(k, v)| (k == part).then_some(v))
+    let name = component.trim();
+    OFFICE_COMPONENTS.into_iter().find_map(|(id, product)| {
+        (name.eq_ignore_ascii_case(id) || name.eq_ignore_ascii_case(product)).then_some(product)
+    })
 }
 
 /// Infer the specific LibreOffice component (`libreoffice-calc`, `libreoffice-writer`, etc.) from
@@ -347,17 +329,10 @@ pub(super) fn read_libreoffice_component_from_cmdline(cmdline: &[u8]) -> Option<
     for arg in args {
         let s = arg.trim();
         let lower = s.to_ascii_lowercase();
-        let explicit = match lower.as_str() {
-            "--calc" | "-calc" => Some("libreoffice-calc"),
-            "--writer" | "-writer" => Some("libreoffice-writer"),
-            "--impress" | "-impress" => Some("libreoffice-impress"),
-            "--draw" | "-draw" => Some("libreoffice-draw"),
-            "--base" | "-base" => Some("libreoffice-base"),
-            "--math" | "-math" => Some("libreoffice-math"),
-            _ => None,
-        };
-        if let Some(comp) = explicit {
-            return Some(comp.to_string());
+        if let Some(flag) = lower.strip_prefix("--").or_else(|| lower.strip_prefix('-'))
+            && let Some((id, _)) = OFFICE_COMPONENTS.iter().find(|(id, _)| id.strip_prefix("libreoffice-") == Some(flag))
+        {
+            return Some((*id).to_string());
         }
         if from_ext.is_none() && !s.starts_with('-') {
             let ext = Path::new(s).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);

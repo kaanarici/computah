@@ -324,7 +324,7 @@ export function planCall(ctx: PlanContext, p: Params) {
       });
     }
     if (p.query !== undefined && p.action !== 'read' && p.action !== 'screenshot' && p.action !== 'ocr') {
-      return yield* fail('invalid', { message: 'query is only available for read, screenshot, or ocr' });
+      return yield* fail('invalid', { message: 'query is read-only. Use await app.find({label:"…"}), check the matches, then pass the intended node to the action.' });
     }
     if (p.whole !== undefined && p.action !== 'read') {
       return yield* fail('invalid', { message: 'whole is only available for read' });

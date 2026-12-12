@@ -439,12 +439,7 @@ fn verify_untargeted_focused_element(pid: u32, window_id: u64, mode: DeliveryMod
             thread::sleep(Duration::from_millis(25));
             check_fence()?;
         }
-        let focused = if mode == DeliveryMode::Background {
-            app_focused_element(pid)
-        } else {
-            system_focused_element().or_else(|| app_focused_element(pid))
-        };
-        let res = if let Some(focused_el) = focused {
+        let res = if let Some(focused_el) = keyboard_focus(pid, mode) {
             verify_focused_element(pid, window_id, &focused_el, None, mode)
         } else {
             verify_window_level_keyboard_focus(pid, window_id)
@@ -474,18 +469,13 @@ pub(super) fn recheck_keyboard_recipient(
             thread::sleep(Duration::from_millis(25));
         }
         check_fence()?;
-        let focused = if background {
-            app_focused_element(pid)
-        } else {
-            if frontmost_application_pid() != Some(pid) {
-                return Err(ActionEffect::refused(
-                    RefusalCode::CoveredTarget,
-                    format!("leased app pid {pid} lost frontmost status mid-typing"),
-                ));
-            }
-            system_focused_element().or_else(|| app_focused_element(pid))
-        };
-        if let Some(focused) = focused {
+        if !background && frontmost_application_pid() != Some(pid) {
+            return Err(ActionEffect::refused(
+                RefusalCode::CoveredTarget,
+                format!("leased app pid {pid} lost frontmost status mid-typing"),
+            ));
+        }
+        if let Some(focused) = keyboard_focus(pid, mode) {
             match verify_focused_element(pid, window_id, &focused, target_el, mode) {
                 Err(eff) if attempt == 0 && eff.refusal_code() == Some(RefusalCode::StaleElement) => continue,
                 other => return other,
@@ -496,6 +486,11 @@ pub(super) fn recheck_keyboard_recipient(
         }
     }
     Err(ActionEffect::refused(RefusalCode::CoveredTarget, "keyboard recipient could not be re-verified mid-typing"))
+}
+
+pub(super) fn keyboard_focus(pid: u32, mode: DeliveryMode) -> Option<CfRef> {
+    if mode == DeliveryMode::Background { app_focused_element(pid) }
+    else { system_focused_element().or_else(|| app_focused_element(pid)) }
 }
 
 fn app_focused_element(pid: u32) -> Option<CfRef> {
@@ -702,12 +697,7 @@ pub(super) fn focused_is_virtual_table_container(pid: u32, mode: DeliveryMode, e
     if element_inside_virtual_table(expected) {
         return true;
     }
-    let focused = if mode == DeliveryMode::Background {
-        app_focused_element(pid)
-    } else {
-        system_focused_element().or_else(|| app_focused_element(pid))
-    };
-    let Some(focused) = focused else {
+    let Some(focused) = keyboard_focus(pid, mode) else {
         return false;
     };
     if element_matches_or_descends_from(&focused, expected) {
@@ -718,7 +708,7 @@ pub(super) fn focused_is_virtual_table_container(pid: u32, mode: DeliveryMode, e
         && element_matches_or_descends_from(expected, &focused)
 }
 
-fn element_inside_virtual_table(expected: &CfRef) -> bool {
+pub(super) fn element_inside_virtual_table(expected: &CfRef) -> bool {
     if copy_ax_string(expected.as_ptr(), "AXRole").as_deref() == Some("AXTextArea") {
         return false;
     }

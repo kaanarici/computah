@@ -348,15 +348,10 @@ pub(super) fn observe(
     // `ElementFromHandle`, retry once against the remaining visible windows via `select_default_window`.
     let (base, base_hwnd, base_root) = match acquire_base(initial_base_id) {
         Ok(acquired) => acquired,
-        Err(first_err) => {
-            if let Some(fallback_id) =
-                select_fallback_observe_window(&candidates, initial_base_id, explicit_window, surface)
-            {
-                acquire_base(fallback_id)?
-            } else {
-                return Err(first_err);
-            }
-        }
+        Err(first_err) => match select_fallback_observe_window(&candidates, initial_base_id, explicit_window, surface) {
+            Some(fallback_id) => acquire_base(fallback_id)?,
+            None => return Err(first_err),
+        },
     };
     let focused = if surface == ObserveSurface::Focused {
         // SAFETY: Read-only UIA focus query, transparently reconnecting once if COM disconnected.
@@ -472,13 +467,14 @@ pub(super) fn observe(
                     dl: Instant| {
         let mut walk = TreeWalk::new(cache, id_table, pid, core_pid, dl);
         walk.visit(el, None, 0, path, cached_root)?;
-        Some((walk.nodes, walk.metas, walk.used_ids, walk.complete))
+        let stalled = !walk.complete && Instant::now() >= dl; // cut short by a busy app, not a size cap
+        Some((walk.nodes, walk.metas, walk.used_ids, walk.complete, stalled))
     };
     let is_chromium = window::is_chromium_or_webview_window(hwnd, pid);
     if is_chromium {
         show_occluded_chromium_windows();
     }
-    let Some((mut nodes, mut metas, mut used_ids, mut complete)) =
+    let Some((mut nodes, mut metas, mut used_ids, mut complete, mut stalled)) =
         run_walk(&el, &cache, &mut id_table, &mut path, root_children_cached, deadline)
     else {
         put_id_table(table_key, id_table);
@@ -503,15 +499,11 @@ pub(super) fn observe(
             let retry_deadline = Instant::now() + Duration::from_secs(2);
             if let Ok(fresh_root) = element_from_handle_build_cache_resilient(&mut uia, &mut cache, hwnd)
                 && verify_window_root(&uia, &fresh_root, hwnd, pid)
-                && let Some((n2, m2, u2, c2)) =
-                    run_walk(&fresh_root, &cache, &mut id_table, &mut Vec::new(), true, retry_deadline)
+                && let Some(walk) = run_walk(&fresh_root, &cache, &mut id_table, &mut Vec::new(), true, retry_deadline)
             {
-                let has_dom = has_populated_document(&n2);
-                if has_dom || n2.len() > nodes.len() {
-                    nodes = n2;
-                    metas = m2;
-                    used_ids = u2;
-                    complete = c2;
+                let has_dom = has_populated_document(&walk.0);
+                if has_dom || walk.0.len() > nodes.len() {
+                    (nodes, metas, used_ids, complete, stalled) = walk;
                 }
                 if has_dom {
                     break;
@@ -521,6 +513,19 @@ pub(super) fn observe(
                     wake_chromium_accessibility(&uia, hwnd, pid, &fresh_root);
                 }
             }
+        }
+    }
+    // A busy app cuts the walk short, silently dropping whole subtrees: walk again until it completes or 3 s pass.
+    let settle = Instant::now() + Duration::from_secs(3);
+    while stalled && root_children_cached && Instant::now() < settle {
+        std::thread::sleep(Duration::from_millis(50));
+        let walk_deadline = (Instant::now() + Duration::from_millis(1500)).min(settle);
+        if let Ok(root) = element_from_handle_build_cache_resilient(&mut uia, &mut cache, hwnd)
+            && verify_window_root(&uia, &root, hwnd, pid)
+            && let Some(walk) = run_walk(&root, &cache, &mut id_table, &mut Vec::new(), true, walk_deadline)
+            && (walk.3 || walk.0.len() >= nodes.len())
+        {
+            (nodes, metas, used_ids, complete, stalled) = walk;
         }
     }
     let retained = retained_ids_for(table_key);

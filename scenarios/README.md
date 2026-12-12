@@ -44,6 +44,8 @@ that takes the foreground mid-run in each strict-witness `pass` scenario and req
 On Linux, `"stackWitness": true` in `scenario.json` also follows every change of the window manager's stacking order
 (`xprop -spy`), records each time the fixture's windows were stacked above the user's front window and for how long,
 and fails a passing run in which they stayed above for more than 20 ms, or were still above at the end. <!-- not-a-measurement -->
+`"activeWitness": true` follows `_NET_ACTIVE_WINDOW` the same way and fails a passing run in which any window other
+than the user's front window became active, however briefly (the 50 Hz sampler can miss a flash of a few ms).
 
 Flags: `--strict-witness` fails a passing run that stole focus or moved the pointer;
 `--restores-front` requires the frontmost app to be the same before and after (and errors if the
@@ -53,6 +55,8 @@ the fixture launches, like a machine where computah never ran; `--user x11-no-lo
 server that is not Xvfb, with no screen locker, like a plain Xorg desktop; `--user other-app-front` keeps another
 Windows app's window in front for the whole run, like a user working in it; `--user elevated-app-front` makes that app
 elevated and runs the fixture and computah unelevated, so the OS won't hand them the foreground; `--user focus-thief` runs
-an X11 client that takes the keyboard focus straight back whenever it loses it (all CI only unless `REPRO_DESKTOP=1`).
+an X11 client that takes the keyboard focus straight back whenever it loses it; `--user xfwm4-user-types` runs xfwm4
+with the user typing into their own window (XTest, about 8 keys a second) for the whole run (all CI only unless
+`REPRO_DESKTOP=1`).
 Otherwise Linux runs turn that setting on before each fixture launches, so no scenario depends on what ran before it. A script returns `{ setupError }` when a
 precondition fails, which counts as an error rather than a bug result.

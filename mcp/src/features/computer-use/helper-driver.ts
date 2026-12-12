@@ -182,6 +182,8 @@ export function parseHelperWindows(raw: Json): readonly AppWindow[] {
   });
 }
 
+const validCount = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+
 function parseHelperTree(raw: Json): Tree {
   const obj = asJsonObject(raw);
   const title = typeof obj?.title === 'string' ? obj.title : '';
@@ -204,9 +206,8 @@ function parseHelperTree(raw: Json): Tree {
       ? { incompleteReason: obj.incomplete_reason }
       : {}),
     ...(typeof obj?.truncated === 'boolean' ? { truncated: obj.truncated } : {}),
-    ...(typeof obj?.shown_nodes === 'number' && Number.isSafeInteger(obj.shown_nodes) && obj.shown_nodes >= 0
-      ? { shownNodes: obj.shown_nodes }
-      : {}),
+    ...(validCount(obj?.shown_nodes) ? { shownNodes: obj.shown_nodes } : {}),
+    ...(validCount(obj?.total_nodes) ? { totalNodes: obj.total_nodes } : {}),
     ...(bounds !== undefined ? { bounds } : {}),
     ...(typeof obj?.scale_x === 'number' ? { scaleX: obj.scale_x } : {}),
     ...(typeof obj?.scale_y === 'number' ? { scaleY: obj.scale_y } : {}),

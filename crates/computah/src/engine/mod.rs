@@ -422,12 +422,15 @@ impl ComputerEngine {
         self.inner.check_expired_foreground_now();
         let max_duration_ms =
             req.max_duration_ms.unwrap_or(DEFAULT_FOREGROUND_DURATION_MS).clamp(50, MAX_FOREGROUND_DURATION_MS);
-        let precheck_app = self
-            .lock_leases()?
-            .get_lease(&req.lease_id)
-            .map(|l| l.app.clone());
+        let precheck_app = self.lock_leases()?.get_lease(&req.lease_id).map(|lease| lease.app.clone());
         if let Some(app) = precheck_app {
             self.verify_lease_app_identity(&app)?;
+            if let Some(wid) = req.window_id {
+                let windows = self.inner.driver.list_windows(Some(app.pid))?;
+                if !windows.iter().any(|win| win.pid == app.pid && win.window_id == wid) {
+                    return Err(DriverError::refused(RefusalCode::WindowMoved, "the requested window is unavailable"));
+                }
+            }
         }
         let (acquisition, target_pid, target_window_id) = {
             let mut guard = self.lock_leases()?;
@@ -436,40 +439,11 @@ impl ComputerEngine {
                 .map_err(violation_to_error)?;
             let lease = guard.get_lease(&req.lease_id);
             let pid = lease.map(|l| l.app.pid);
-            let wid = lease.and_then(|l| l.window_id);
+            let wid = req.window_id.or_else(|| lease.and_then(|lease| lease.window_id));
             (acq, pid, wid)
         };
+        let renewing = matches!(acquisition, ForegroundAcquisition::AlreadyHeld(_));
         let lock = match acquisition {
-            ForegroundAcquisition::AlreadyHeld(lock) => {
-                let live = self.inner.leases.lock().is_ok_and(|guard| {
-                    let live = guard.foreground_is_live(&lock.foreground_id);
-                    if live {
-                        self.inner.arm_watchdog(lock.foreground_id.clone(), lock.expires_at);
-                    }
-                    live
-                });
-                if !live {
-                    return Err(DriverError::refused(
-                        RefusalCode::LeaseRevoked,
-                        format!("foreground reservation {} was revoked while renewing", lock.foreground_id),
-                    ));
-                }
-                let activated = self.activate(&lock.foreground_id, target_pid, target_window_id);
-                if !self.inner.leases.lock().is_ok_and(|guard| guard.foreground_is_live(&lock.foreground_id)) {
-                    return Err(DriverError::refused(
-                        RefusalCode::LeaseRevoked,
-                        format!("foreground reservation {} was revoked while activating", lock.foreground_id),
-                    ));
-                }
-                if let Err(why) = activated {
-                    return Err(self.not_activated(&lock.foreground_id, why));
-                }
-                return Ok(ForegroundResponse {
-                    foreground_id: lock.foreground_id,
-                    lease_id: lock.lease_id,
-                    active: true,
-                });
-            }
             ForegroundAcquisition::HandedOff { previous, current } => {
                 self.inner.cancel_watchdog(Some(&previous.foreground_id));
                 self.inner.driver.leave_foreground(&previous.foreground_id);
@@ -480,9 +454,9 @@ impl ComputerEngine {
                 });
                 current
             }
-            ForegroundAcquisition::Acquired(lock) => lock,
+            ForegroundAcquisition::Acquired(lock) | ForegroundAcquisition::AlreadyHeld(lock) => lock,
         };
-        if let Err(err) = self.inner.driver.enter_foreground(&lock.foreground_id, &req.reason) {
+        if !renewing && let Err(err) = self.inner.driver.enter_foreground(&lock.foreground_id, &req.reason) {
             if let Ok(mut guard) = self.inner.leases.lock() {
                 drop(guard.release_foreground_matching(&lock.foreground_id));
             }
@@ -499,15 +473,30 @@ impl ComputerEngine {
             live
         });
         if !live {
-            self.inner.driver.leave_foreground(&lock.foreground_id);
+            if !renewing {
+                self.inner.driver.leave_foreground(&lock.foreground_id);
+            }
             return Err(DriverError::refused(
                 RefusalCode::LeaseRevoked,
                 format!("foreground reservation {} was revoked while the OS lock was engaging", lock.foreground_id),
             ));
         }
-        let activated = self.activate(&lock.foreground_id, target_pid, target_window_id);
+        let activated = target_pid.ok_or("the leased app disappeared").and_then(|pid| {
+            self.inner.driver.activate_foreground_app(&lock.foreground_id, pid, target_window_id)?;
+            if let Some(wid) = req.window_id {
+                let focused = self.inner.driver.list_windows(Some(pid)).is_ok_and(|windows| {
+                    windows.iter().any(|win| win.pid == pid && win.window_id == wid && win.focused)
+                });
+                if !focused {
+                    return Err("the requested window did not take focus");
+                }
+            }
+            Ok(())
+        });
         if !self.inner.leases.lock().is_ok_and(|guard| guard.foreground_is_live(&lock.foreground_id)) {
-            self.inner.driver.leave_foreground(&lock.foreground_id);
+            if !renewing {
+                self.inner.driver.leave_foreground(&lock.foreground_id);
+            }
             return Err(DriverError::refused(
                 RefusalCode::LeaseRevoked,
                 format!("foreground reservation {} was revoked while activating", lock.foreground_id),
@@ -517,10 +506,6 @@ impl ComputerEngine {
             return Err(self.not_activated(&lock.foreground_id, why));
         }
         Ok(ForegroundResponse { foreground_id: lock.foreground_id, lease_id: lock.lease_id, active: true })
-    }
-
-    fn activate(&self, foreground_id: &str, pid: Option<u32>, window_id: Option<u64>) -> Result<(), &'static str> {
-        pid.map_or(Ok(()), |pid| self.inner.driver.activate_foreground_app(foreground_id, pid, window_id))
     }
 
     /// The target did not get the foreground. End the reservation, so focus-only actions stay refused.

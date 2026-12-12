@@ -1,0 +1,10 @@
+{
+  "id": "macos-background-unicode-typing",
+  "class": "Background Unicode text across a key event boundary",
+  "os": "darwin",
+  "fixture": "form",
+  "user": "textedit-front",
+  "strictWitness": true,
+  "status": "pass",
+  "expected": "Keyboard entry preserves a supplementary character within a long non-ASCII run without moving focus or the cursor."
+}

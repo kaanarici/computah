@@ -5,6 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSy
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
 import { PassThrough, Writable } from 'node:stream';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -318,6 +319,51 @@ test('standalone MCP handles an unexpected rejection without logging its payload
   assert.equal(stderr.includes(marker), false);
 });
 
+test('only implicit screenshots of the same window fold repeated rows; current refs, focus and images survive', async (context) => {
+  const nodes = Array.from({ length: 60 }, (_, index) => ({
+    id: String(index + 1), role: 'AXButton', label: `Choice ${index}`, depth: 0, verbs: ['click' as const],
+    flags: index === 0 ? ['focused'] : [],
+  }));
+  const tree = { title: 'Picker', windowId: 12, nodes };
+  const shot: Shot = { data: 'iVBORw0KGgo=', mimeType: 'image/png', width: 800, height: 600, tree };
+  const apps = [{ id: 'org.example.picker', name: 'Picker', signer: '', running: true }];
+  const session = await createComputah({ driver: makeFakeDriver({ apps, tree, shot }) });
+  context.after(() => session.close());
+  const code = 'await computer.getApp("Picker").screenshot()';
+  assert.match((await session.eval(code)).text, /Choice 59/);
+  nodes[3]!.label = 'Updated';
+  const repeat = await session.eval(code);
+  assert.equal(repeat.images.length, 1);
+  assert.match(repeat.text, /unchanged rows/);
+  assert.match(repeat.text, /Choice 0.*focused/);
+  assert.match(repeat.text, /@2:e4.*Updated/);
+  assert.doesNotMatch(repeat.text, /Choice 59/);
+  tree.windowId++;
+  assert.match((await session.eval(code)).text, /Choice 59/);
+  assert.match((await session.eval('return ' + code)).text, /Choice 59/);
+  assert.match((await session.eval(code)).text, /Choice 59/);
+  assert.match((await session.eval(code.replace('()', '({disableDiffing:true})'))).text, /Choice 59/);
+});
+
+test('implicit grid screenshots group only plain fields and keep all refs', async (context) => {
+  const fields = Array.from({ length: 40 }, (_, index) => ({
+    id: String(index + 2), role: 'AXTextField', label: `A${index + 1}`, depth: 1,
+    verbs: ['type' as const], flags: ['settable'], value: index === 3 ? 'Orchid' : '',
+  }));
+  fields[1]!.label = 'B1';
+  const tree: Tree = { title: 'Grid', windowId: 12, nodes: [{ id: '1', role: 'AXTable', label: 'North', depth: 0, verbs: [] }, ...fields] };
+  const shot: Shot = { data: 'iVBORw0KGgo=', mimeType: 'image/png', width: 800, height: 600, tree };
+  const apps = [{ id: 'org.example.grid', name: 'Grid', signer: '', running: true }];
+  const session = await createComputah({ driver: makeFakeDriver({ apps, tree, shot }) });
+  context.after(() => session.close());
+  const code = 'await computer.getApp("Grid").screenshot()';
+  const { text } = await session.eval(code);
+  assert.match(text, /\[@1:e2\] A1 \[@1:e3\] B1\n/);
+  assert.match(text, /\[@1:e5\] AXTextField “A4” = "Orchid"/);
+  assert.equal(new Set(text.match(/@1:e\d+/g)).size, 41);
+  assert.match((await session.eval('return ' + code)).text, /\[@2:e2\] AXTextField “A1”/);
+});
+
 test('MCP computer-use adapter: serveStdio exposes only repl, forwards screenshot images, and enforces allowed_apps', async (t) => {
   const touchedApps: string[] = [];
   const actions: string[] = [];
@@ -362,21 +408,9 @@ test('MCP computer-use adapter: serveStdio exposes only repl, forwards screensho
   // 1. Test full stdio JSON-RPC framing through agent-mcp.ts serveStdio()
   const input = new PassThrough();
   const output = new PassThrough();
-  const readyLines: string[] = [];
-  const waiters: ((line: string) => void)[] = [];
-  let buf = '';
-  output.on('data', (chunk: Buffer) => {
-    buf += chunk.toString('utf8');
-    let nl = buf.indexOf('\n');
-    while (nl >= 0) {
-      const line = buf.slice(0, nl);
-      buf = buf.slice(nl + 1);
-      const next = waiters.shift();
-      if (next) next(line);
-      else readyLines.push(line);
-      nl = buf.indexOf('\n');
-    }
-  });
+  const lines = createInterface({ input: output });
+  t.after(() => lines.close());
+  const replies = lines[Symbol.asyncIterator]();
   const serving = server.serveStdio({ input, output });
 
   type RpcReply = {
@@ -396,22 +430,18 @@ test('MCP computer-use adapter: serveStdio exposes only repl, forwards screensho
     readonly error?: { readonly code: number; readonly message: string };
   };
 
-  const nextLine = () =>
-    readyLines.length > 0
-      ? Promise.resolve(readyLines.shift()!)
-      : new Promise<string>((resolve) => {
-          waiters.push(resolve);
-        });
-
   const send = async (
     msg: { readonly jsonrpc: '2.0'; readonly id?: string | number; readonly method: string; readonly params?: object },
     expectReply = true,
   ): Promise<RpcReply | undefined> => {
     input.write(`${JSON.stringify(msg)}\n`);
     if (!expectReply) return undefined;
-    // SAFETY: `serveStdio` emits JSON-RPC 2.0 reply envelopes matching `RpcReply`.
-    return JSON.parse(await nextLine()) as RpcReply;
+    const reply = await replies.next();
+    assert.ok(!reply.done);
+    return JSON.parse(reply.value) as RpcReply;
   };
+  const repl = async (id: string | number, code: string) =>
+    (await send({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'repl', arguments: { code } } }))!;
 
   const init = (await send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }))!;
   assert.equal(init.result?.instructions, COMPUTER_MCP_INSTRUCTIONS);
@@ -438,66 +468,36 @@ test('MCP computer-use adapter: serveStdio exposes only repl, forwards screensho
   );
 
   // 2. computer.listApps() returns ONLY SampleApp — WatcherApp, 1Password, Finder are hidden!
-  const appsRes = (await send({
-    jsonrpc: '2.0',
-    id: 5,
-    method: 'tools/call',
-    params: { name: 'repl', arguments: { code: 'return await computer.listApps();' } },
-  }))!;
+  const appsRes = await repl(5, 'return await computer.listApps();');
   const appsText = appsRes.result?.content?.[0]?.text ?? '';
   assert.match(appsText, /SampleApp/);
   assert.doesNotMatch(appsText, /WatcherApp|1Password|Finder/);
 
   // 3. Attempting to read/open WatcherApp, Terminal, or 1Password fails closed without touching driver!
   for (const forbidden of ['WatcherApp', 'com.example.watcher', '1Password', 'Terminal']) {
-    const denied = (await send({
-      jsonrpc: '2.0',
-      id: `deny-${forbidden}`,
-      method: 'tools/call',
-      params: { name: 'repl', arguments: { code: `return await computer.read(${JSON.stringify(forbidden)});` } },
-    }))!;
+    const denied = await repl(`deny-${forbidden}`, `return await computer.read(${JSON.stringify(forbidden)});`);
     assert.equal(denied.result?.isError, true, `${forbidden} must be refused`);
   }
   assert.deepEqual(touchedApps, [], 'disallowed apps must never reach underlying driver');
 
   // 4. Allowed app SampleApp: read + bare/full ref click succeed unattended. (Password and lock-chord refusals are
   // native: security_and_wire.rs; the TS mapping: engine.test `native refusals carry their block and code`.)
-  const readRes = (await send({
-    jsonrpc: '2.0',
-    id: 6,
-    method: 'tools/call',
-    params: { name: 'repl', arguments: { code: 'return await computer.getApp("SampleApp").read();' } },
-  }))!;
+  const readRes = await repl(6, 'return await computer.getApp("SampleApp").read();');
   const readText = readRes.result?.content?.[0]?.text ?? '';
   const nameRef = /\[(@[0-9a-f]+:e1)\]/.exec(readText)?.[1];
   const submitRef = /\[(@[0-9a-f]+:e2)\]/.exec(readText)?.[1];
   assert.ok(nameRef && submitRef, `expected refs in read output:\n${readText}`);
 
-  const submitRes = (await send({
-    jsonrpc: '2.0',
-    id: 7,
-    method: 'tools/call',
-    params: { name: 'repl', arguments: { code: `return await computer.click(${JSON.stringify(submitRef)});` } },
-  }))!;
+  const submitRes = await repl(7, `return await computer.click(${JSON.stringify(submitRef)});`);
   assert.equal(submitRes.result?.isError, false);
   assert.ok(actions.includes('com.example.sampleapp:click:2'));
 
   // Bare ref e2 on app handle resolves against SampleApp's latest read cleanly.
-  const bareSubmitRes = (await send({
-    jsonrpc: '2.0',
-    id: '7b',
-    method: 'tools/call',
-    params: { name: 'repl', arguments: { code: 'return await computer.getApp("SampleApp").click("e2");' } },
-  }))!;
+  const bareSubmitRes = await repl('7b', 'return await computer.getApp("SampleApp").click("e2");');
   assert.equal(bareSubmitRes.result?.isError, false, bareSubmitRes.result?.content?.[0]?.text);
 
   // 5. Screenshot via repl forwards native MCP image content block!
-  const shotRes = (await send({
-    jsonrpc: '2.0',
-    id: 10,
-    method: 'tools/call',
-    params: { name: 'repl', arguments: { code: 'return await computer.getApp("SampleApp").screenshot();' } },
-  }))!;
+  const shotRes = await repl(10, 'return await computer.getApp("SampleApp").screenshot();');
   const shotContent = shotRes.result?.content ?? [];
   assert.equal(shotContent[0]?.type, 'text');
   assert.deepEqual(shotContent[1], { type: 'image', data: fakePngB64, mimeType: 'image/png' });
@@ -1158,28 +1158,23 @@ test('REPL exposes structured readNodes/find, preserves store() writes when a la
       apps: () => Effect.succeed([app]),
       windows: () => Effect.succeed([{ id: 12, title: 'Budget.csv', focused: true, minimized: false }]),
       open: () => Effect.void,
-      read: (_app, _surface, meta) =>
+      read: (_app, surface, meta) =>
         Effect.succeed({
           title: 'Budget.csv',
           windowId: meta?.windowId ?? 12,
-          nodes: [
+          nodes: surface === 'menubar' ? [{ id: '4', role: 'AXMenuItem', label: 'Inspect layout', depth: 0, verbs: ['click'] }] : [
             {
               id: '1',
               role: 'AXTextField',
               label: 'Search Field',
-              value: 'Q1',
+              value: meta?.windowId === 91 ? 'Other draft' : 'Q1',
               depth: 0,
               flags: ['settable'],
               verbs: ['click', 'type'],
               bounds: { x: 10, y: 10, width: 80, height: 24 },
             },
-            {
-              id: '2',
-              role: 'AXButton',
-              label: 'Save',
-              depth: 0,
-              verbs: ['click'],
-            },
+            { id: '2', role: 'AXButton', label: 'Save', depth: 0, verbs: ['click'] },
+            { id: '3', role: 'AXMenuBar', label: '', depth: 0, verbs: [] },
           ],
         }),
       act: () => Effect.succeed({ effect: 'unverifiable' as const, summary: 'dispatched' }),
@@ -1228,6 +1223,22 @@ test('REPL exposes structured readNodes/find, preserves store() writes when a la
   assert.deepEqual(parsed.foundVerbs, ['click', 'type']);
   assert.equal(parsed.head, 'SheetPad');
   assert.equal(parsed.fgHasWindow, true);
+  const scoped = await runRepl(`
+    const app = computer.getApp('SheetPad');
+    const target = { label: 'Search Field', windowId: 91 };
+    return [(await app.find(target, 'window', {disableDiffing:true}))[0].value,
+      await app.find(target, {windowId:77}).catch(error => error.message),
+      await app.find({...target,surface:'menubar'}, 'window').catch(error => error.message)];
+  `);
+  assert.match(scoped.text, /Other draft.*Conflicting windowId.*Conflicting surface/s);
+  const menus = await runRepl(`
+    const app = computer.getApp('SheetPad');
+    const command = {role:'AXMenuItem', text:'Inspect layout'};
+    return [(await app.find(command))[0].label, (await app.find(command, 'window')).length,
+      (await app.find({...command, windowId:12})).length, (await app.find(command.text)).length];
+  `);
+  assert.equal(menus.isError, false, menus.text);
+  assert.deepEqual(JSON.parse(menus.text), ['Inspect layout', 0, 0, 0]);
 
   // 2. store() writes survive a later throw in the same repl call!
   const threw = await runRepl(`
@@ -2236,6 +2247,11 @@ test('bare windows surface calibrated OCR, app.ocr()/app.zoom()/find() OCR fallb
         nodes: [
           { id: '1', role: 'AXStaticText', label: 'Room', value: 'Room', depth: 1, verbs: [] },
           { id: '2', role: 'AXTextField', label: 'Room', value: 'A1', depth: 1, flags: ['settable'], verbs: ['click', 'type'] },
+          { id: '3', role: 'push button', label: 'Save As', depth: 1, verbs: ['click'] },
+          { id: '4', role: 'push button', label: 'Save', depth: 1, flags: ['disabled'], verbs: ['click'] },
+          { id: '5', role: 'push button', label: 'Save', depth: 1, verbs: ['click'] },
+          { id: '6', role: 'AXTextField', label: 'City', depth: 1, flags: ['settable', 'focused'], verbs: ['type'] },
+          { id: '7', role: 'check box', label: 'Later', depth: 1, flags: ['unchecked'], verbs: ['check'] },
         ],
       });
     },
@@ -2280,8 +2296,8 @@ test('bare windows surface calibrated OCR, app.ocr()/app.zoom()/find() OCR fallb
         ocr: [{ text: 'Reconcile', x: 940, y: 50, width: 90, height: 24, cx: 985, cy: 62 }],
       });
     },
-    act: (_appId, step) => {
-      seenClicks.push(step.point ?? step.node);
+    act: (_appId, step, meta) => {
+      seenClicks.push([step.point ?? step.node, meta?.windowId]);
       return Effect.succeed({ effect: 'unverifiable', summary: 'ok' });
     },
   });
@@ -2316,12 +2332,20 @@ test('bare windows surface calibrated OCR, app.ocr()/app.zoom()/find() OCR fallb
       }
       // Remember window 157 ("Reconcile"), then simulate recreation as 160
       await c.read({ windowId: 157 });
+      await c.click(ocrList[0]);
+      store("target", hits[0]);
       return "ok";
     `);
     assert.equal(canvasRes.ok, true, canvasRes.text);
+    for (const action of ['click(load("target"), {windowId:157})', 'drag(load("target"), (await c.ocr({windowId:157}))[0])', 'type(load("target"), "x", {windowId:157})']) {
+      const conflict = await cu.eval(`const c = computer.getApp("CanvasApp"); await c.${action}`);
+      assert.equal(conflict.ok, false, conflict.text);
+      assert.match(conflict.text, /OCR hit belongs to window 100/);
+    }
     assert.deepEqual(seenClicks, [
-      { x: 985, y: 62 },
-      { x: 555, y: 393 },
+      [{ x: 985, y: 62 }, 100],
+      [{ x: 555, y: 393 }, undefined],
+      [{ x: 985, y: 62 }, 100],
     ]);
     assert.deepEqual(requestedZoomRegion, { x: 400, y: 300, width: 400, height: 200 });
 
@@ -2344,6 +2368,26 @@ test('bare windows surface calibrated OCR, app.ocr()/app.zoom()/find() OCR fallb
       return "ok";
     `);
     assert.equal(formRes.ok, true, formRes.text);
+    const ranked = await cu.eval(`
+      const form = computer.getApp("FormApp");
+      const pattern = /Save/g;
+      const results = await form.find(pattern);
+      return [results.length, (await form.find({label: pattern})).length, pattern.lastIndex,
+        (await form.find("save"))[0].ref.split(":").pop(), (await form.find({name:"Save"}))[0].ref.split(":").pop()];
+    `);
+    assert.equal(ranked.ok, true, ranked.text);
+    assert.deepEqual(JSON.parse(ranked.text), [3, 3, 0, 'e5', 'e5']);
+    const filtered = await cu.eval(`
+      const form = computer.getApp("FormApp");
+      const labels = async matcher => (await form.find(matcher)).map(node => node.label);
+      return [await labels({role:"AXTextField",focused:true}), await labels({checked:false}),
+        await labels({checked:true}), await labels({enabled:false}), await labels({selected:true})];
+    `);
+    assert.equal(filtered.ok, true, filtered.text);
+    assert.deepEqual(JSON.parse(filtered.text), [['City'], ['Later'], [], ['Save'], []]);
+    const invalid = await cu.eval('return await computer.getApp("FormApp").find({focussed:true});');
+    assert.equal(invalid.ok, false);
+    assert.match(invalid.text, /Unknown find\(\) filter: focussed/);
   } finally {
     await cu.close();
   }

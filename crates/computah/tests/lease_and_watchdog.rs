@@ -128,7 +128,7 @@ fn regression_escape_stops_actual_foreground_lease_not_unrelated_caller() -> Res
         .foreground(&ForegroundRequest {
             lease_id: a.lease_id.clone(),
             reason: "drag".to_string(),
-            max_duration_ms: None,
+            ..ForegroundRequest::default()
         })
         .map_err(|err| err.message)?;
     let ob = e
@@ -186,6 +186,7 @@ fn regression_heartbeat_watchdog_auto_releases_foreground() -> Result<(), String
         .foreground(&ForegroundRequest {
             lease_id,
             reason: "heartbeat test".to_string(),
+            window_id: None,
             max_duration_ms: Some(30_000),
         })
         .map_err(|err| err.message)?;

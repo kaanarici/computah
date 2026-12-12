@@ -238,6 +238,21 @@ function linuxStackWatch(window, pid) {
     return raises;
   };
 }
+// Linux X11: every value _NET_ACTIVE_WINDOW takes while the script runs, event-driven (`xprop -spy`), so a focus flash
+// shorter than a witness sample is seen too. Returns each window other than `window`, the user's, that was active.
+function linuxActiveWatch(window) {
+  const others = [];
+  const spy = spawn('xprop', ['-root', '-spy', '_NET_ACTIVE_WINDOW'], { stdio: ['ignore', 'pipe', 'ignore'] });
+  let buf = '';
+  spy.stdout.on('data', (chunk) => {
+    buf += chunk;
+    for (let i; (i = buf.indexOf('\n')) >= 0; buf = buf.slice(i + 1)) {
+      const id = Number(/0x[0-9a-f]+/.exec(buf.slice(0, i))?.[0] ?? 0);
+      if (id && id !== window) others.push(id);
+    }
+  });
+  return () => (spy.kill(), others);
+}
 // A raise the window manager makes and computah undoes at once is not seen (decided 12 Dec: up to 8 ms measured under
 // xfwm4); one that lasts longer than this, or is still there at the end, fails a stackWitness run.
 const RAISE_TOLERANCE_MS = 20;
@@ -423,6 +438,9 @@ const USER_ACTS = [
   'sleep 0.3; xdotool mousemove --window "$o" 200 250 click 1; sleep 0.2; xdotool key --clearmodifiers ctrl+o',
 ].join('\n');
 
+// The user, for 'xfwm4-user-types': they keep typing into their own window at about 8 keys a second, through XTest.
+const USER_TYPES = 'the user keeps typing in their own window ';
+
 const userStates = {
   // The user sits on the macOS desktop: Finder frontmost with no Finder windows.
   'finder-no-windows': {
@@ -490,6 +508,29 @@ const userStates = {
       };
     },
   },
+  // The same, and the user keeps typing into their own window for the whole run.
+  'xfwm4-user-types': {
+    before: xfwm4Instead,
+    after: async () => {
+      const leave = await linuxUserFront();
+      let stopped = false;
+      const typing = new Promise((resolve) => {
+        let index = 0;
+        const next = (error) => {
+          if (stopped || error) return resolve(error);
+          const key = USER_TYPES[index++ % USER_TYPES.length];
+          execFile('xdotool', ['key', '--delay', '120', key === ' ' ? 'space' : key], next);
+        };
+        next();
+      });
+      return async () => {
+        stopped = true;
+        const error = await typing;
+        leave();
+        if (error) throw error;
+      };
+    },
+  },
   // Windows: an elevated app holds the foreground while the user's app and computah run unelevated, so the OS won't
   // hand the foreground to them. Needs an elevated runner (CI, the Boat guest), which starts that app. It takes the
   // foreground back from a system window that briefly takes it, so Windows can't pass it on to the fixture.
@@ -534,6 +575,8 @@ async function runOne(s, { plant = false } = {}) {
     // With stackWitness, a Linux run also fails when the app keeps a window above the user's, another app's front
     // window, for longer than RAISE_TOLERANCE_MS.
     const stopStack = OS === 'linux' && s.stackWitness && front?.window && front.pid !== fixture.pid ? linuxStackWatch(front.window, fixture.pid) : null;
+    // With activeWitness, a Linux run also fails when any other window became the active window, however briefly.
+    const stopActive = OS === 'linux' && s.activeWitness && front?.window ? linuxActiveWatch(front.window) : null;
     let planted;
     const watched = await w.watch(async () => {
       const steal = plant && new Promise((r) => setTimeout(r, 1000)).then(plantSteal);
@@ -543,6 +586,7 @@ async function runOne(s, { plant = false } = {}) {
     });
     const { value: res, ...wit } = watched;
     if (stopStack) wit.raises = stopStack();
+    if (stopActive) wit.activated = stopActive();
     if (plant) wit.planted = planted;
     // A witness that never sampled during the run (none on this OS, or a dead sampler) proves nothing.
     if (!(wit.samples > 2)) return { result: 'error', observed: `focus/cursor witness took ${wit.samples ?? 0} samples`, witness: wit, ms: Date.now() - t0 };
@@ -574,6 +618,9 @@ async function runOne(s, { plant = false } = {}) {
     } else if (s.stackWitness && result === 'pass' && wit.raises?.some((r) => r.open || r.ms > RAISE_TOLERANCE_MS)) {
       result = 'fail';
       observed = { witness: `background run kept the app's window above the user's window for over ${RAISE_TOLERANCE_MS} ms`, script: observed };
+    } else if (s.activeWitness && result === 'pass' && wit.activated?.length) {
+      result = 'fail';
+      observed = { witness: `background run made other windows active: ${wit.activated.join(', ')}`, script: observed };
     }
     if ((s.restoresFront || s.strictWitness) && wit.frontPids && [front.pid, ...wit.frontPids, wit.frontAfter.pid].includes(-1))
       return { result: 'error', observed: 'frontmost-app probe failed (lsappinfo)', witness: wit };
@@ -588,8 +635,11 @@ async function runOne(s, { plant = false } = {}) {
   } finally {
     w.close();
     fixture.kill();
-    if (typeof leave === 'function') leave();
-    if (typeof cleanup === 'function') cleanup();
+    try {
+      if (typeof leave === 'function') await leave();
+    } finally {
+      if (typeof cleanup === 'function') cleanup();
+    }
     await new Promise((r) => setTimeout(r, 300));
   }
 }
@@ -781,7 +831,7 @@ function cmdGuard(argv) {
     const now = load(id);
     if (readFileSync(join(DIR, id, 'repl.js'), 'utf8') !== show(`scenarios/${id}/repl.js`))
       problems.push(`${id}: repl.js changed; the oracle is frozen, add a new scenario instead`);
-    for (const k of ['id', 'os', 'fixture', 'expected', 'class', 'strictWitness', 'stackWitness', 'restoresFront', 'user'])
+    for (const k of ['id', 'os', 'fixture', 'expected', 'class', 'strictWitness', 'stackWitness', 'activeWitness', 'restoresFront', 'user'])
       if (JSON.stringify(old[k]) !== JSON.stringify(now[k])) problems.push(`${id}: "${k}" changed; the oracle is frozen`);
     if (old.status === 'pass' && now.status !== 'pass') problems.push(`${id}: pass -> ${now.status}; fix the regression instead`);
     const named = new RegExp(`(^|[^a-z0-9-])${id}([^a-z0-9-]|$)`).test(prText);

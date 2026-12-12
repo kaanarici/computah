@@ -945,7 +945,7 @@ Gtk.main()
             .foreground(&ForegroundRequest {
                 lease_id: s.lease_id.clone(),
                 reason: "pointer-ops".into(),
-                max_duration_ms: None,
+                ..ForegroundRequest::default()
             })
             .map_err(|e| format!("foreground: {e:?}"))?;
         let eff = s.act_on(&obs, DeliveryMode::Foreground, click(shot_point(&obs, bc), MouseButton::Left, vec![]));
@@ -1004,7 +1004,7 @@ Gtk.main()
             .foreground(&ForegroundRequest {
                 lease_id: s.lease_id.clone(),
                 reason: "type".into(),
-                max_duration_ms: None,
+                ..ForegroundRequest::default()
             })
             .map_err(|e| format!("foreground: {e:?}"))?;
         let text = "Hi Computah é€";
@@ -1049,7 +1049,7 @@ Gtk.main()
             .foreground(&ForegroundRequest {
                 lease_id: s.lease_id.clone(),
                 reason: "raise-and-click".into(),
-                max_duration_ms: None,
+                ..ForegroundRequest::default()
             })
             .map_err(|e| format!("foreground: {e:?}"))?;
         let eff = s.act(DeliveryMode::Foreground, ActionKind::WindowOp { operation: WindowOperation::Raise })?;
@@ -1589,7 +1589,7 @@ Gtk.main()
             .foreground(&ForegroundRequest {
                 lease_id: s.lease_id.clone(),
                 reason: "escape-proof".into(),
-                max_duration_ms: None,
+                ..ForegroundRequest::default()
             })
             .map_err(|e| format!("foreground: {e:?}"))?;
 
@@ -1754,15 +1754,6 @@ x11.XCloseDisplay(dpy)
                 hidden: false,
             },
             AppInfo {
-                app_id: "python3".into(),
-                name: "python3".into(),
-                pid: 202,
-                bundle_path: Some("/usr/bin/python3".into()),
-                code_identity: None,
-                active: false,
-                hidden: false,
-            },
-            AppInfo {
                 app_id: "gedit".into(),
                 name: "Text Editor".into(),
                 pid: 301,
@@ -1772,11 +1763,13 @@ x11.XCloseDisplay(dpy)
                 hidden: false,
             },
         ];
+        apps.insert(2, AppInfo { pid: 202, ..apps[1].clone() });
         let titles = HashMap::from([
             (101u32, "Desktop Mail Client".to_string()),
             (201u32, "Invoice Viewer".to_string()),
             (202u32, "Chart Tool".to_string()),
             (301u32, "draft.txt - Text Editor".to_string()),
+            (302u32, "notes.txt - Text Editor".to_string()),
         ]);
         disambiguate_linux_apps(&mut apps, &titles);
 
@@ -1791,6 +1784,10 @@ x11.XCloseDisplay(dpy)
         // Native non-generic singleton keeps its own app name untouched.
         assert_eq!(apps[3].app_id, "gedit");
         assert_eq!(apps[3].name, "Text Editor");
+        let mut editors = [apps[3].clone(), AppInfo { pid: 302, ..apps[3].clone() }];
+        disambiguate_linux_apps(&mut editors, &titles);
+        assert_eq!(editors[1].app_id, "gedit#302");
+        assert_eq!(editors[1].name, "Text Editor");
     }
 
     #[test]
@@ -2145,7 +2142,7 @@ Gtk.main()
             .foreground(&ForegroundRequest {
                 lease_id: s.lease_id.clone(),
                 reason: "tooltip-hover".into(),
-                max_duration_ms: None,
+                ..ForegroundRequest::default()
             })
             .map_err(|e| format!("foreground: {e:?}"))?;
 

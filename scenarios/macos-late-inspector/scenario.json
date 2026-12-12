@@ -1,0 +1,10 @@
+{
+  "id": "macos-late-inspector",
+  "class": "Implicit shortcut after delayed window creation",
+  "os": "darwin",
+  "fixture": "editor",
+  "user": "textedit-front",
+  "strictWitness": true,
+  "status": "pass",
+  "expected": "An inspector opens after a button click. A blind shortcut stops before marking the draft; reading the draft explicitly allows the same shortcut."
+}

@@ -1,0 +1,9 @@
+{
+  "id": "linux-window-crop",
+  "class": "requested image regions silently return the full window",
+  "os": "linux",
+  "fixture": "coords",
+  "status": "pass",
+  "strictWitness": true,
+  "expected": "the first screenshot clips to the requested region without changing full-window click calibration; a disjoint crop refuses instead of returning the whole window"
+}
