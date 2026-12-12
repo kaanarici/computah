@@ -12,6 +12,7 @@
 
 pub mod atspi;
 pub mod capture;
+mod focus_fence;
 pub mod identity;
 pub mod input;
 pub mod window;
@@ -30,26 +31,27 @@ use std::time::{Duration, Instant};
 use zbus::blocking::Connection;
 
 use self::atspi::{AtSpiAppCandidate, AtSpiRef, DbusPool, Obj, Walk, WindowElementIdStore, state};
+use self::focus_fence::{Arm, FocusFence, Notices};
 use self::identity::{
     PortalCapabilities, app_info, derive_surface_id, disambiguate_linux_apps, is_xvfb_display, match_x11_window,
     probe_desktop_portals, resolve_launch_command,
 };
 use self::input::{ClipboardRestoreHolder, SelfEscapeGate, Stateful, XTarget};
 use self::x11::{WaitOutcome, XConn, new_wake_pipe, signal_wake_pipe};
-use crate::driver::{ActionContext, DriverError, RevocationFence, SurfaceDriver};
+use crate::driver::{ActionContext, DriverError, FOREGROUND_KEPT, RevocationFence, SurfaceDriver};
 use crate::platform::StartupEnv;
-use crate::platform::foreground_lease::{CrossAgentForegroundLease, ForegroundLeaseConfig};
+use crate::platform::foreground_lease::{CrossAgentForegroundLease, ForegroundLeaseConfig, ForegroundNow, foreground_held};
 use crate::platform::planner::{
     LinuxCaptureMethod, LinuxDispatchPlan, LinuxDisplayBackend, LinuxSurfaceIdentity, VirtualCompositor,
     classify_linux_backend, plan_linux_action, plan_linux_capture,
 };
 use crate::policy::plain_label;
 use crate::protocol::{
-    ActionKind, ActionTarget, AppInfo, CapturedImage, DeliveryMode, DisplayInfo, MouseButton, ObserveSurface,
+    ActionKind, ActionTarget, AppInfo, CapturedImage, DeliveryMode, DisplayInfo, MouseButton, NewlineMode, ObserveSurface,
     PermissionStatus, PlatformCapabilities, Rect, RootKind, WindowInfo, WindowOperation,
 };
-use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode};
-use crate::tree::AxTree;
+use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode, TextWant};
+use crate::tree::{AxTree, NEEDS_RESTART_NOTICE};
 
 const WALK_DEADLINE: Duration = Duration::from_millis(1500);
 const WHOLE_DEADLINE: Duration = Duration::from_millis(3000);
@@ -182,6 +184,12 @@ struct WindowRecord {
     transient_for: Option<u64>,
     is_modal: bool,
     surface: LinuxWindowSurface,
+}
+
+impl WindowRecord {
+    fn has_tree_for(&self, target: &Self) -> bool {
+        self.surface.pid == target.surface.pid && self.window_id == target.window_id && self.surface.atspi.is_some()
+    }
 }
 
 struct RetainedSnapshot {
@@ -444,6 +452,10 @@ pub struct LinuxDriver {
     escape_callback: Mutex<Option<EscapeCallback>>,
     clipboard_restore: Mutex<Option<ClipboardRestoreHolder>>,
     owned_virtual: bool,
+    focus_fence: Mutex<Option<FocusFence>>,
+    focus_notices: Arc<Mutex<Notices>>,
+    /// The focus guard could not start, and that was reported.
+    focus_fence_failed: AtomicBool,
 }
 
 impl Drop for LinuxDriver {
@@ -512,6 +524,9 @@ impl LinuxDriver {
             escape_callback: Mutex::new(None),
             clipboard_restore: Mutex::new(None),
             owned_virtual: snap.owned_virtual,
+            focus_fence: Mutex::new(None),
+            focus_notices: Arc::default(),
+            focus_fence_failed: AtomicBool::new(false),
         }
     }
 
@@ -641,35 +656,24 @@ impl LinuxDriver {
             for (pid, app_obj, win) in atspi::app_windows_with_apps(conn, filter_pid) {
                 let title = atspi::name(conn, &win).map(|t| plain_label(&t, 120)).unwrap_or_default();
                 let extents = atspi::extents(conn, &win).unwrap_or_default();
-                let candidates: Vec<(u64, String, Rect)> = clients
-                    .iter()
-                    .filter(|c| c.pid == Some(pid) && !used.contains(&c.xid))
-                    .map(|c| (c.xid, plain_label(&c.title, 120), c.geometry.bounds))
-                    .collect();
+                let unmatched = clients.iter().filter(|client| client.pid == Some(pid) && !used.contains(&client.xid));
+                let candidates: Vec<_> = unmatched.clone()
+                    .map(|client| (client.xid, plain_label(&client.title, 120), client.geometry.bounds)).collect();
                 let xid = atspi::window_id_hint(conn, &win)
                     .filter(|hint| candidates.iter().any(|c| c.0 == *hint))
                     .or_else(|| match_x11_window(&candidates, &title, extents))
                     .or_else(|| {
                         // Reparenting WMs (Openbox, xfwm4) offset client geometry by `_NET_FRAME_EXTENTS`
                         // while AT-SPI2 `frame` extents often include the WM titlebar/borders.
-                        let outer_candidates: Vec<(u64, String, Rect)> = clients
-                            .iter()
-                            .filter(|c| c.pid == Some(pid) && !used.contains(&c.xid))
-                            .filter_map(|c| {
-                                let (l, r, t, b) = c.frame_extents?;
-                                let g = c.geometry.bounds;
-                                Some((
-                                    c.xid,
-                                    plain_label(&c.title, 120),
-                                    Rect {
-                                        x: g.x - f64::from(l),
-                                        y: g.y - f64::from(t),
-                                        width: g.width + f64::from(l + r),
-                                        height: g.height + f64::from(t + b),
-                                    },
-                                ))
-                            })
-                            .collect();
+                        let outer_candidates: Vec<_> = unmatched.filter_map(|client| {
+                            let (left, right, top, bottom) = client.frame_extents?;
+                            let mut bounds = client.geometry.bounds;
+                            bounds.x -= f64::from(left);
+                            bounds.y -= f64::from(top);
+                            bounds.width += f64::from(left + right);
+                            bounds.height += f64::from(top + bottom);
+                            Some((client.xid, plain_label(&client.title, 120), bounds))
+                        }).collect();
                         match_x11_window(&outer_candidates, &title, extents)
                     })
                     .or_else(|| match_x11_window_by_title_prefix(&candidates, &title));
@@ -799,21 +803,13 @@ impl LinuxDriver {
     fn walk_tree(
         &self,
         conn: &Connection,
-        (root, root_kind): (&Obj, RootKind),
+        root: (&Obj, RootKind),
         rec: &WindowRecord,
         title: String,
         (whole, deadline): (bool, Instant),
-        (snapshot_slot, observe_epoch): (&str, u64),
+        snapshot: (&str, u64),
     ) -> AxTree {
-        self.walk_tree_inner(
-            conn,
-            (root, root_kind),
-            rec,
-            title,
-            (whole, deadline, true),
-            (snapshot_slot, observe_epoch),
-        )
-        .0
+        self.walk_tree_inner(conn, root, rec, title, (whole, deadline, true), snapshot).0
     }
 
     fn retained_ref(&self, ctx: &ActionContext<'_>) -> Option<AtSpiRef> {
@@ -853,18 +849,12 @@ impl LinuxDriver {
     fn retained_web_docs(&self, snapshot_id: &str, bus: &str) -> Vec<Obj> {
         let Ok(guard) = self.retained.lock() else { return Vec::new() };
         let Some(snap) = guard.get(snapshot_id) else { return Vec::new() };
-        let mut docs = Vec::new();
         let mut seen = HashSet::new();
-        for r in snap.elements.values() {
-            if r.obj.bus == bus
-                && input::is_web_document_role(&r.role)
-                && docs.len() < 8
-                && seen.insert((r.obj.bus.clone(), r.obj.path.clone()))
-            {
-                docs.push(r.obj.clone());
-            }
-        }
-        docs
+        snap.elements.values()
+            .filter(|node| node.obj.bus == bus && input::is_web_document_role(&node.role) && seen.insert(&node.obj))
+            .take(8)
+            .map(|node| node.obj.clone())
+            .collect()
     }
 
     /// Collect bounded AT-SPI2 scroll seed candidates from the retained snapshot:
@@ -1066,44 +1056,62 @@ impl LinuxDriver {
                 }
             }
         }
+        // A newline typed into a multi-line field is a line break, not Enter: chat text areas submit on Enter.
+        let auto_newline;
+        let kind = match ctx.kind {
+            ActionKind::TypeText { text, target, newline_mode: NewlineMode::Auto } => {
+                let multi_line =
+                    semantic.and_then(|(conn, r)| atspi::states(conn, &r.obj)).is_some_and(|st| st.has(state::MULTI_LINE));
+                let newline_mode = if multi_line { NewlineMode::ShiftEnter } else { NewlineMode::Enter };
+                auto_newline = ActionKind::TypeText { text: text.clone(), target: target.clone(), newline_mode };
+                &auto_newline
+            }
+            other => other,
+        };
         let pid = ctx.lease.app.pid;
+        // What the field holds before keys land: typing at the caret replaces any selection.
+        let (before, kept) = semantic.and_then(|(conn, r)| input::text_and_kept(conn, &r.obj)).unzip();
         let effect = self
             .with_x(|c| {
                 let target = XTarget { conn: c, xid, pid, fence: ctx.fence, escape_gate: Some(&self.escape_gate) };
-                input::dispatch_xtest(&target, ctx.kind, point, ctx.secondary_point, click_to_focus)
+                input::dispatch_xtest(&target, kind, point, ctx.secondary_point, click_to_focus)
             })
             .unwrap_or_else(|| {
                 ActionEffect::refused(RefusalCode::BackgroundUnavailable, "X11 display connection unavailable")
             });
-        // Typed/set text into a known AT-SPI2 element is confirmed by reading its contents back.
-        if let (Some((conn, r)), ActionEffect::Unverifiable { .. }) = (semantic, &effect) {
-            match ctx.kind {
-                ActionKind::TypeText { text, target: Some(_), .. } => {
-                    if let Some(observed) =
-                        input::read_text_if_supported(conn, &r.obj).filter(|o| o.contains(text.as_str()))
-                    {
-                        return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
-                            element_id: ctx.resolved_element.map_or(0, |e| e.element_id),
-                            observed_value: observed,
-                            expected_value: None,
-                        });
-                    }
-                }
-                ActionKind::SetValue { value, .. } => {
-                    if let Some(observed) =
-                        input::read_text_if_supported(conn, &r.obj).filter(|o| o == value)
-                    {
-                        return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
-                            element_id: ctx.resolved_element.map_or(0, |e| e.element_id),
-                            observed_value: observed,
-                            expected_value: Some(value.clone()),
-                        });
-                    }
-                }
-                _ => {}
+        // Typed or set text in a known AT-SPI2 element is judged by reading the field back: a field left holding
+        // anything else is a structured failure, never success.
+        let Some((conn, r)) = semantic.filter(|_| matches!(effect, ActionEffect::Unverifiable { .. })) else {
+            return effect;
+        };
+        let element_id = ctx.resolved_element.map_or(0, |e| e.element_id);
+        let settle = Duration::from_millis(400);
+        match kind {
+            ActionKind::SetValue { value, .. } => {
+                input::settle_text_readback(conn, &r.obj, element_id, &TextWant::Exact(value), before.as_deref(), settle)
             }
+            // Enter and Tab are keys, not content: they may submit and clear the field or move focus, so such
+            // text is only confirmed when it is found.
+            ActionKind::TypeText { text, target: Some(_), newline_mode }
+                if kept.is_some()
+                    && !text.contains(['\t', '\r'])
+                    && (*newline_mode == NewlineMode::ShiftEnter || !text.contains('\n')) =>
+            {
+                let want = TextWant::Inserted { kept: kept.unwrap_or(0), text };
+                input::settle_text_readback(conn, &r.obj, element_id, &want, before.as_deref(), settle)
+            }
+            ActionKind::TypeText { text, target: Some(_), .. } => match input::read_text_if_supported(conn, &r.obj) {
+                Some(observed) if observed.contains(text.as_str()) => {
+                    ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                        element_id,
+                        observed_value: observed,
+                        expected_value: None,
+                    })
+                }
+                _ => effect,
+            },
+            _ => effect,
         }
-        effect
     }
 
     fn foreground_paste(&self, ctx: &ActionContext<'_>, text: &str, has_target: bool) -> ActionEffect {
@@ -1140,6 +1148,11 @@ impl LinuxDriver {
                 return eff;
             }
         }
+        let (before, kept) = semantic
+            .as_ref()
+            .filter(|_| has_target && !text.contains('\r'))
+            .and_then(|(c, r)| input::text_and_kept(c, &r.obj))
+            .unzip();
         let display = self.x_display.as_deref();
         let require_xvfb = self.started_as_xvfb;
         let outcome = self
@@ -1156,42 +1169,84 @@ impl LinuxDriver {
             old.stop();
         }
 
-        if let (Some((conn, ref r)), ActionEffect::Unverifiable { .. }) = (semantic, &outcome.effect)
-            && has_target
-            && r.supports_editable
-            && let Some(observed) = input::read_text(conn, &r.obj).filter(|o| o.contains(text))
-        {
-            return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
-                element_id: ctx.resolved_element.map_or(0, |e| e.element_id),
-                observed_value: observed,
-                expected_value: None,
-            });
+        // A pasted field is judged by reading it back, like typed text.
+        if let (Some((conn, ref r)), ActionEffect::Unverifiable { .. }, Some(kept)) = (semantic, &outcome.effect, kept) {
+            let want = TextWant::Inserted { kept, text };
+            let element_id = ctx.resolved_element.map_or(0, |e| e.element_id);
+            return input::settle_text_readback(conn, &r.obj, element_id, &want, before.as_deref(), Duration::from_millis(400));
         }
         outcome.effect
     }
 
-    fn restore_x11_focus_if_stolen(&self, prior_active: Option<(u64, u32)>, target_pid: u32, check_delayed: bool) {
-        let Some((prior_xid, prior_pid)) = prior_active else {
+    fn note_focus(&self, ctx: &ActionContext<'_>, window: u64, text: impl Into<String>) {
+        if let Ok(mut n) = self.focus_notices.lock() {
+            n.add(&ctx.lease.session_id, ctx.action_id, window, text.into());
+        }
+    }
+
+    /// Arm the focus fence for this action's app, starting it on first use and restarting it if its thread died.
+    /// Returns the arm it replaced, or None when there is no fence to arm.
+    fn arm_focus_fence(&self, ctx: &ActionContext<'_>) -> Option<Option<Arm>> {
+        let display = self.x_display.as_deref()?;
+        let mut slot = self.focus_fence.lock().ok()?;
+        let died = slot.as_ref().is_some_and(|f| !f.alive());
+        if slot.as_ref().is_none_or(|f| !f.alive()) {
+            *slot = FocusFence::start(display, Arc::clone(&self.focus_notices));
+        }
+        let Some(fence) = slot.as_ref() else {
+            // Said once, not on every action, until the guard starts.
+            if !self.focus_fence_failed.swap(true, Ordering::AcqRel) {
+                self.note_focus(ctx, 0, "the focus guard could not start, so a window the app opens may take the user's focus");
+            }
+            return None;
+        };
+        if died && !self.focus_fence_failed.load(Ordering::Acquire) {
+            self.note_focus(ctx, 0, "the focus guard had stopped; computah restarted it for this action");
+        }
+        self.focus_fence_failed.store(false, Ordering::Release);
+        Some(fence.arm(ctx.lease.app.pid, &ctx.lease.session_id, ctx.action_id))
+    }
+
+    fn restore_x11_focus_if_stolen(&self, ctx: &ActionContext<'_>, prior_active: Option<(u64, u32)>, check_delayed: bool) {
+        let target_pid = ctx.lease.app.pid;
+        let Some((prior_xid, prior_pid)) = prior_active.filter(|p| p.1 != target_pid) else {
             return;
         };
-        if prior_pid == target_pid {
-            return;
-        }
         let restore_once = || {
-            let _ = self.with_x(|c| {
-                let stolen = c.active_client_window().is_some_and(|(_, active_pid)| active_pid == target_pid)
-                    || c.focus_window_pid() == Some(target_pid);
-                if stolen
-                    && c.window_pid(prior_xid) == Some(prior_pid)
-                    && c.geometry(prior_xid).is_some_and(|g| g.viewable)
-                {
-                    let _ = c.request_active(prior_xid);
+            let notice = self
+                .with_x(|c| {
+                    let thief = match c.active_client_window() {
+                        Some((w, p)) if p == target_pid => w,
+                        _ if c.focus_window_pid() == Some(target_pid) => c.focus_top_level().unwrap_or(0),
+                        _ => return None,
+                    };
+                    let took = "the app took the keyboard focus during this background action";
+                    if c.window_pid(prior_xid) != Some(prior_pid) || !c.geometry(prior_xid).is_some_and(|g| g.viewable) {
+                        return Some((thief, format!("{took}; window {prior_xid}, which had it, is gone")));
+                    }
+                    c.request_active(prior_xid);
                     if !c.has_wm() {
-                        let _ = c.set_focus(prior_xid);
+                        c.set_focus(prior_xid);
                     }
                     c.flush();
-                }
-            });
+                    let back = (0..20).any(|_| {
+                        thread::sleep(Duration::from_millis(5));
+                        c.active_client_window().is_some_and(|(a, _)| a == prior_xid)
+                            && c.focus_window_pid() != Some(target_pid)
+                    });
+                    Some((
+                        thief,
+                        if back {
+                            format!("{took}; computah gave it back to window {prior_xid}")
+                        } else {
+                            format!("{took}; computah asked to give it back to window {prior_xid}, but it had not moved")
+                        },
+                    ))
+                })
+                .flatten();
+            if let Some((w, text)) = notice {
+                self.note_focus(ctx, w, text);
+            }
         };
         restore_once();
         if check_delayed {
@@ -1326,23 +1381,7 @@ impl SurfaceDriver for LinuxDriver {
                 ));
             }
         }
-        let mut primary_title_by_pid: HashMap<u32, (bool, bool, bool, u64, String)> = HashMap::new();
-        for w in &windows {
-            if w.title.trim().is_empty() {
-                continue;
-            }
-            let area = (w.bounds.width.max(0.0) * w.bounds.height.max(0.0)).round() as u64;
-            let key = (w.viewable && !w.minimized, w.focused, !w.is_modal && w.transient_for.is_none(), area);
-            match primary_title_by_pid.get_mut(&w.surface.pid) {
-                Some(entry) if (entry.0, entry.1, entry.2, entry.3) >= key => {}
-                Some(entry) => *entry = (key.0, key.1, key.2, key.3, w.title.clone()),
-                None => {
-                    primary_title_by_pid.insert(w.surface.pid, (key.0, key.1, key.2, key.3, w.title.clone()));
-                }
-            }
-        }
-        let title_by_pid: HashMap<u32, String> =
-            primary_title_by_pid.into_iter().map(|(pid, (_, _, _, _, title))| (pid, title)).collect();
+        let title_by_pid = primary_labels(&windows, |window| Some((&window.title, 0)));
         disambiguate_linux_apps(&mut apps, &title_by_pid);
         Ok(apps)
     }
@@ -1558,7 +1597,8 @@ impl SurfaceDriver for LinuxDriver {
         _max_chars: usize,
         snapshot_slot: &str,
     ) -> Result<AxTree, DriverError> {
-        let observe_epoch = self.element_id_store.lock().map(|s| s.epoch_for(pid)).unwrap_or(0);
+        let (observe_epoch, was_cold) = self.element_id_store.lock()
+            .map(|store| (store.epoch_for(pid), store.cold_web_pids.contains(&pid))).unwrap_or_default();
         let deadline = Instant::now() + if whole { WHOLE_DEADLINE } else { WALK_DEADLINE };
         let windows = self.collect_windows_checked(Some(pid))?;
         let observe_candidates: Vec<ObserveWindowCandidate> = windows
@@ -1600,35 +1640,17 @@ impl SurfaceDriver for LinuxDriver {
                 }
             };
             unobscure(chromium);
-            if let Some(conn) = a11y.as_ref()
-                && target.surface.atspi.is_none()
-                && chromium
-            {
-                // Cold Chromium/Electron processes register on AT-SPI2 asynchronously after
-                // `org.a11y.Status.IsEnabled`/`ScreenReaderEnabled` flips. Wait briefly for the
-                // matching top-level AT-SPI2 frame (preferring title/size match over hidden
-                // popup frames) before returning an empty X11-only tree.
-                let settle_end = Instant::now() + WEB_SETTLE_TIMEOUT;
-                let want_title = target.title.trim().to_ascii_lowercase();
+            let unregistered = || a11y.as_ref().is_some_and(|conn| {
+                !atspi::applications(conn).iter().any(|app| atspi::bus_pid(conn, &app.bus) == Some(pid))
+            });
+            let still_cold = chromium && target.surface.atspi.is_none() && was_cold && unregistered();
+            if a11y.is_some() && target.surface.atspi.is_none() && chromium && !still_cold {
+                let settle_end = deadline.min(Instant::now() + WEB_SETTLE_TIMEOUT);
                 while Instant::now() < settle_end {
-                    let wins = atspi::app_windows_with_apps(conn, Some(pid));
-                    let best = wins
-                        .into_iter()
-                        .max_by_key(|(_, _, win_obj)| {
-                            let wt = atspi::name(conn, win_obj).map(|s| plain_label(&s, 120)).unwrap_or_default();
-                            let wt_low = wt.trim().to_ascii_lowercase();
-                            let exact = !want_title.is_empty() && wt_low == want_title;
-                            let partial = !want_title.is_empty()
-                                && !wt_low.is_empty()
-                                && (wt_low.contains(&want_title) || want_title.contains(&wt_low));
-                            let area = atspi::extents(conn, win_obj)
-                                .map_or(0u64, |r| (r.width.max(0.0) * r.height.max(0.0)).round() as u64);
-                            (exact, partial, !wt_low.is_empty(), area)
-                        });
-                    if let Some((_, app_obj, win_obj)) = best {
-                        target.surface.atspi_app = Some(app_obj);
-                        target.surface.atspi = Some(win_obj);
-                        self.record_window_surface(target.window_id, target.surface.clone());
+                    if let Some(matched) =
+                        self.collect_windows_checked(Some(pid))?.into_iter().find(|record| record.has_tree_for(&target))
+                    {
+                        target = matched;
                         break;
                     }
                     let rem = settle_end.saturating_duration_since(Instant::now());
@@ -1639,20 +1661,16 @@ impl SurfaceDriver for LinuxDriver {
                 }
             }
             let (Some(conn), Some(root)) = (a11y.as_ref(), target.surface.atspi.as_ref()) else {
-                // Chromium/Electron decide at startup whether to join AT-SPI2, so one started while desktop
-                // accessibility was off has no tree to read until it restarts.
-                if chromium
-                    && let Some(conn) = a11y.as_ref()
-                    && !atspi::applications(conn).iter().any(|app| atspi::bus_pid(conn, &app.bus) == Some(pid))
+                // Chromium/Electron decide at startup whether to join AT-SPI2, so one that started while desktop
+                // accessibility was off has no tree until it restarts. That is still an empty tree, not an error, so
+                // its screenshot works; the engine fails a tree-only read with the restart notice. An X11-only client
+                // gets the same honest empty tree.
+                let cold = still_cold || (chromium && unregistered());
+                if cold && !was_cold && let Ok(mut store) = self.element_id_store.lock()
+                    && store.epoch_for(pid) == observe_epoch
                 {
-                    return Err(DriverError::new(format!(
-                        "\"{}\" (pid {pid}) started while desktop accessibility was off, so it has no accessibility tree. \
-                         computah has turned accessibility on; restart the app (quit it, then open it again or let computah \
-                         launch it) to read it. Screenshots and coordinate clicks still work.",
-                        target.title
-                    )));
+                    store.cold_web_pids.insert(pid);
                 }
-                // X11-only client: honest empty tree; screenshot + coordinates remain available.
                 return Ok(AxTree {
                     root_kind: RootKind::Window,
                     window_id: target.window_id,
@@ -1660,8 +1678,8 @@ impl SurfaceDriver for LinuxDriver {
                     bounds: target.bounds,
                     nodes: Vec::new(),
                     focused_id: None,
-                    traversal_complete: true,
-                    incomplete_reason: None,
+                    traversal_complete: !cold,
+                    incomplete_reason: cold.then(|| NEEDS_RESTART_NOTICE.to_string()),
                 });
             };
             if atspi::bus_pid(conn, &root.bus) != Some(pid) {
@@ -1848,6 +1866,10 @@ impl SurfaceDriver for LinuxDriver {
             .then(|| self.with_x(|c| c.active_client_window()).flatten())
             .flatten()
             .filter(|&(_, active_pid)| active_pid != pid);
+        // Arm before the action, for windows the app opens while it runs; after it, re-arm for ones it opens later,
+        // or put back the previous arm if the action was refused.
+        let guarded = prior_active.is_some() && !self.is_owned_virtual_display();
+        let previous_arm = guarded.then(|| self.arm_focus_fence(ctx)).flatten();
         let eff = (|| -> ActionEffect {
         self.attach_foreground_fence(ctx.fence);
         if let Err(eff) = ctx.fence.check() {
@@ -1909,6 +1931,7 @@ impl SurfaceDriver for LinuxDriver {
                     suffix.as_deref(),
                     *mode,
                     ctx.fence,
+                    || allow_popup || self.x_display.is_none() || self.with_x(|conn| conn.primary_is_free()) == Some(true),
                 );
             }
             ActionKind::SelectOption { value, .. } => {
@@ -2105,11 +2128,29 @@ impl SurfaceDriver for LinuxDriver {
         let element_id = ctx.resolved_element.map_or(0, |e| e.element_id);
         match (plan, semantic) {
             (LinuxDispatchPlan::Refuse { code, reason }, _) => ActionEffect::refused(code, reason),
-            (LinuxDispatchPlan::BackgroundAtSpiAction { bus_name, object_path, action_name }, Some((conn, _))) => {
-                let obj = Obj::new(bus_name, object_path);
-                let eff = input::invoke_action(conn, &obj, action_name.as_deref(), element_id, allow_popup, ctx.fence);
+            (LinuxDispatchPlan::BackgroundAtSpiAction { action_name, .. }, Some((conn, node))) => {
+                let obj = &node.obj;
+                if matches!(node.role.as_str(), "push button" | "menu item")
+                    && (node.label.ends_with('…') || node.label.ends_with("..."))
+                    && atspi::name(conn, obj).is_some_and(|name| name.ends_with('…') || name.ends_with("..."))
+                    && let Some(app) = surface.as_ref().and_then(|surface| surface.atspi_app.as_ref())
+                    && atspi::prop::<String>(conn, app, "org.a11y.atspi.Application", "ToolkitName").as_deref() == Some("gtk")
+                {
+                    if !allow_popup || action_name.is_some() {
+                        return ActionEffect::refused(RefusalCode::BackgroundUnavailable,
+                            "a GTK dialog can block accessibility; use foreground() and its shortcut or visible button");
+                    }
+                    if !atspi::states(conn, obj).is_some_and(|states| states.has(state::SHOWING))
+                        || !atspi::extents(conn, obj).is_some_and(|bounds| ctx.resolved_point.is_none_or(|(x, y)| bounds.contains(x, y)))
+                    {
+                        return ActionEffect::refused(RefusalCode::StaleElement,
+                            "GTK dialog control is hidden or moved; use its keyboard shortcut in foreground mode");
+                    }
+                    return self.xtest(ctx, xid, semantic);
+                }
+                let eff = input::invoke_action(conn, obj, action_name.as_deref(), element_id, allow_popup, ctx.fence);
                 match point_hit_name {
-                    Some(before) => input::confirm_by_name_change(conn, &obj, before, element_id, eff),
+                    Some(before) => input::confirm_by_name_change(conn, obj, before, element_id, eff),
                     None => eff,
                 }
             }
@@ -2147,9 +2188,23 @@ impl SurfaceDriver for LinuxDriver {
         })();
         if ctx.delivery_mode == DeliveryMode::Background && prior_active.is_some() {
             let check_delayed = matches!(ctx.kind, ActionKind::Click { .. } | ActionKind::SelectOption { .. });
-            self.restore_x11_focus_if_stolen(prior_active, pid, check_delayed);
+            self.restore_x11_focus_if_stolen(ctx, prior_active, check_delayed);
+        }
+        if let Some(previous) = previous_arm
+            && let Ok(slot) = self.focus_fence.lock()
+            && let Some(fence) = slot.as_ref()
+        {
+            if eff.refusal_code().is_some() {
+                fence.restore(pid, previous);
+            } else {
+                fence.arm(pid, &ctx.lease.session_id, ctx.action_id);
+            }
         }
         eff
+    }
+
+    fn take_focus_notices(&self, session_id: &str) -> Vec<(String, String)> {
+        self.focus_notices.lock().map(|mut n| n.take(session_id)).unwrap_or_default()
     }
 
     fn enter_foreground(&self, foreground_id: &str, _reason: &str) -> Result<(), DriverError> {
@@ -2204,7 +2259,7 @@ impl SurfaceDriver for LinuxDriver {
         }
     }
 
-    fn activate_foreground_app(&self, foreground_id: &str, pid: u32, window_id: Option<u64>) {
+    fn activate_foreground_app(&self, foreground_id: &str, pid: u32, window_id: Option<u64>) -> Result<(), &'static str> {
         let is_live = || {
             self.foreground
                 .lock()
@@ -2212,7 +2267,7 @@ impl SurfaceDriver for LinuxDriver {
                 .is_some_and(|slot| slot.active.as_ref().is_some_and(|(id, _)| id == foreground_id))
         };
         if !is_live() {
-            return;
+            return Ok(());
         }
         let xid = match window_id {
             Some(wid) => {
@@ -2229,10 +2284,11 @@ impl SurfaceDriver for LinuxDriver {
                 .max_by_key(|w| (w.viewable && !w.minimized, w.focused))
                 .and_then(|w| self.proven_xid(Some(&w.surface), pid)),
         };
-        let Some(xid) = xid else { return };
-        let _ = self.with_x(|c| {
+        let Some(xid) = xid else { return Ok(()) };
+        // Counts only once the app holds the focus, in any of its top-levels (the WM may give it to a modal).
+        self.with_x(|c| {
             if !is_live() || c.window_pid(xid) != Some(pid) {
-                return;
+                return Ok(());
             }
             if c.minimized(xid) || !c.geometry(xid).is_some_and(|g| g.viewable) {
                 let _ = c.map(xid);
@@ -2243,15 +2299,22 @@ impl SurfaceDriver for LinuxDriver {
             if !c.has_wm() {
                 let _ = c.set_focus(xid);
             }
-            let deadline = Instant::now() + Duration::from_millis(300);
-            while Instant::now() < deadline && is_live() && !c.is_dead() {
-                c.sync();
-                if c.focus_within(xid) {
-                    break;
+            let now = || match (c.sync(), c.focus_top_level()) {
+                _ if !is_live() || c.is_dead() => ForegroundNow::Other,
+                (_, None) => ForegroundNow::Nobody,
+                _ if c.focus_within(xid) || c.focus_window_pid() == Some(pid) => ForegroundNow::Target,
+                _ => ForegroundNow::Other,
+            };
+            let deadline = Instant::now() + Duration::from_millis(500);
+            loop {
+                match foreground_held(14, Duration::from_millis(4), now) {
+                    Some(held) => return held.then_some(()).ok_or(FOREGROUND_KEPT),
+                    None if Instant::now() >= deadline => return Err(FOREGROUND_KEPT),
+                    None => thread::sleep(Duration::from_millis(20)),
                 }
-                thread::sleep(Duration::from_millis(20));
             }
-        });
+        })
+        .unwrap_or(Ok(()))
     }
 
     fn leave_foreground(&self, foreground_id: &str) {
@@ -2330,29 +2393,24 @@ fn match_x11_window_by_title_prefix(candidates: &[(u64, String, Rect)], title: &
 /// component/application classes over suite wrappers (`libreoffice-startcenter`, `Soffice`) and
 /// generic runtimes, then viewable non-minimized, focused, non-modal, larger windows.
 fn pick_primary_wm_class_by_pid(windows: &[WindowRecord]) -> HashMap<u32, String> {
-    type WmClassRank = (u8, bool, bool, bool, u64);
-    let mut best: HashMap<u32, (WmClassRank, String)> = HashMap::new();
+    primary_labels(windows, |window| {
+        let class = window.wm_class.as_deref()?.trim();
+        Some((class, identity::wm_class_specificity_rank(class)))
+    })
+}
+
+fn primary_labels(windows: &[WindowRecord], label: fn(&WindowRecord) -> Option<(&str, u8)>) -> HashMap<u32, String> {
+    type Rank = (u8, bool, bool, bool, u64);
+    let mut best: HashMap<u32, (Rank, &str)> = HashMap::new();
     for w in windows {
-        let Some(cls) = w.wm_class.as_ref().map(|c| c.trim()).filter(|c| !c.is_empty()) else {
-            continue;
-        };
+        let Some((value, rank)) = label(w).filter(|(value, _)| !value.trim().is_empty()) else { continue };
         let area = (w.bounds.width.max(0.0) * w.bounds.height.max(0.0)).round() as u64;
-        let key = (
-            identity::wm_class_specificity_rank(cls),
-            w.viewable && !w.minimized,
-            w.focused,
-            !w.is_modal && w.transient_for.is_none(),
-            area,
-        );
-        match best.get_mut(&w.surface.pid) {
-            Some((existing_key, _)) if *existing_key >= key => {}
-            Some(entry) => *entry = (key, cls.to_string()),
-            None => {
-                best.insert(w.surface.pid, (key, cls.to_string()));
-            }
+        let key = (rank, w.viewable && !w.minimized, w.focused, !w.is_modal && w.transient_for.is_none(), area);
+        if best.get(&w.surface.pid).is_none_or(|(prior, _)| key > *prior) {
+            best.insert(w.surface.pid, (key, value));
         }
     }
-    best.into_iter().map(|(pid, (_, cls))| (pid, cls)).collect()
+    best.into_iter().map(|(pid, (_, value))| (pid, value.to_owned())).collect()
 }
 
 #[cfg(test)]
@@ -2373,6 +2431,20 @@ mod tests {
             is_modal: false,
             surface: LinuxWindowSurface { pid, atspi_app: None, atspi: None, compositor_window_id: Some(1) },
         }
+    }
+
+    #[test]
+    fn cold_dialog_never_borrows_a_sibling_tree() {
+        let mut dialog = win(701, "editor", true, true, 400.0, 300.0);
+        let mut main = win(701, "editor", true, false, 1200.0, 800.0);
+        dialog.window_id = 2;
+        dialog.surface.compositor_window_id = Some(2);
+        main.surface.atspi = Some(super::Obj::new(":1.42", "/main"));
+        assert!(!main.has_tree_for(&dialog));
+        assert!(!dialog.has_tree_for(&dialog));
+        let mut ready = dialog.clone();
+        ready.surface.atspi = Some(super::Obj::new(":1.42", "/dialog"));
+        assert!(ready.has_tree_for(&dialog));
     }
 
     #[test]

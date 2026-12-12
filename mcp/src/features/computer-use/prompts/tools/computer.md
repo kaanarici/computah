@@ -16,6 +16,11 @@ Operate native desktop apps through their accessibility tree and native input dr
 {app} is off limits: {why}.
 Next: do this step another way, or ask the user to handle it directly.
 
+### foreground
+
+{app} could not take the foreground: {why}.
+Next: keep working in the background where you can, or ask the user to close what holds the foreground, then call `foreground` again.
+
 ### stopped
 
 Computer use was stopped by the user.
@@ -29,7 +34,7 @@ Next: stop and ask the user to enter it directly in the app.
 ### unknown-app
 
 No app matches “{app}”. {apps}
-Next: call `listApps()` first and use an exact id or name from that list.
+Next: use an exact ID from `await computer.listApps()` (on Linux, pass `{ installed: true }` to include launchers). For a closed app, `await computer.getApp(name).open()` also checks installed apps.
 
 ### unknown-ref
 
@@ -65,6 +70,11 @@ Next: read the app to see its current state.
 
 The action failed: {message}
 Next: read the app to inspect its current state before retrying.
+
+### restart
+
+{app} started while desktop accessibility was off, so it has no accessibility tree until it restarts.
+Next: screenshots still work. On a shared display, coordinate clicks require foreground() and permission to take focus. Otherwise ask the user to save their work and reopen {app}.
 
 ### revoked
 

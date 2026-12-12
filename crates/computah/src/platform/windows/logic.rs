@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::policy::{is_sensitive_field_label, plain_label};
 use crate::protocol::{AppInfo, ObserveSurface, Rect, WindowInfo};
-use crate::receipt::{ActionEffect, ReadbackEvidence};
+use crate::receipt::{ActionEffect, ReadbackEvidence, TextWant, text_readback};
 
 /// Generic runtime host executables whose processes host arbitrary distinct desktop applications.
 /// Each PID gets a unique `<exe>#<pid>` `app_id` and a window-title-derived display `name`.
@@ -83,6 +83,32 @@ pub(crate) fn is_generic_windows_runtime(exe_or_path: &str) -> bool {
 
 /// Strip a trailing `#<digits>` PID suffix from an `app_id` (e.g. `electron.exe#4242` ->
 /// `electron.exe`) while leaving UWP AUMIDs and normal executable names untouched.
+/// One process in a parent chain, as `computah --process-ancestors` prints it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProcessLink {
+    pub(crate) pid: u32,
+    pub(crate) ppid: u32,
+    pub(crate) name: String,
+    pub(crate) exe: Option<String>,
+}
+
+/// `start` and its parents, nearest first, at most 24 deep. `parent_of(pid)` gives the parent PID and exe file name
+/// from a process snapshot; `image_path(pid)` the full path when the process can be opened.
+pub(crate) fn ancestor_chain(
+    start: u32,
+    parent_of: impl Fn(u32) -> Option<(u32, String)>,
+    image_path: impl Fn(u32) -> Option<String>,
+) -> Vec<ProcessLink> {
+    let mut chain: Vec<ProcessLink> = Vec::new();
+    let mut pid = start;
+    while chain.len() < 24 && pid != 0 && !chain.iter().any(|link| link.pid == pid) {
+        let Some((ppid, name)) = parent_of(pid) else { break };
+        chain.push(ProcessLink { pid, ppid, name, exe: image_path(pid) });
+        pid = ppid;
+    }
+    chain
+}
+
 pub(crate) fn strip_pid_suffix(app_id: &str) -> &str {
     app_id
         .rsplit_once('#')
@@ -912,13 +938,13 @@ fn values_match_with_newlines(actual: &str, expected: &str) -> bool {
 ///
 /// - Confirmed when read-back matches `expected` (allowing Win32 `\r\n` / RichEdit `\r` <-> `\n`),
 ///   even if the UIA provider returned an error HRESULT despite applying the edit.
-/// - `SuspectedNoop` when read-back returned a value that does not match `expected` (including
-///   when the field stayed unchanged at `before`).
+/// - Otherwise judged like any text read-back (`text_readback`): unchanged or other text pauses, a reformat does not.
 /// - `Unverifiable` when read-back is unavailable after a successful `SetValue`.
 /// - Propagates `write_error` when the write failed and read-back did not prove the value landed.
 pub(crate) fn evaluate_value_pattern_readback(
     element_id: u32,
     expected: &str,
+    before: Option<&str>,
     observed: Option<&str>,
     write_error: Option<ActionEffect>,
 ) -> ActionEffect {
@@ -930,18 +956,8 @@ pub(crate) fn evaluate_value_pattern_readback(
                 expected_value: Some(expected.to_string()),
             })
         }
-        Some(actual) => {
-            if let Some(err) = write_error {
-                err
-            } else {
-                let clip = |s: &str| s.chars().take(60).collect::<String>();
-                ActionEffect::suspected_noop(format!(
-                    "UIA value did not match expected text (read {:?}, expected {:?})",
-                    clip(actual),
-                    clip(expected)
-                ))
-            }
-        }
+        Some(actual) => write_error
+            .unwrap_or_else(|| text_readback(element_id, &TextWant::Exact(expected), before, Some(actual.to_string()))),
         None => write_error.unwrap_or_else(|| ActionEffect::unverifiable("UIA value read-back unavailable")),
     }
 }

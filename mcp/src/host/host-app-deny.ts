@@ -361,30 +361,17 @@ function readLinuxAncestorChain(startPid: number, maxHops = 24): readonly Proces
   return chain;
 }
 
-function readWindowsAncestorChain(startPid: number): readonly ProcessEntry[] {
-  const psScript = [
-    '$map = @{};',
-    'Get-CimInstance Win32_Process | ForEach-Object { $map[[int]$_.ProcessId] = $_ };',
-    `$cur = ${Math.trunc(startPid)}; $seen = @{}; $out = @();`,
-    'for ($i = 0; $i -lt 24 -and $cur -gt 0 -and -not $seen.ContainsKey($cur); $i++) {',
-    '  $seen[$cur] = $true;',
-    '  $p = $map[$cur]; if (-not $p) { break }',
-    '  $out += [pscustomobject]@{ pid = [int]$p.ProcessId; ppid = [int]$p.ParentProcessId; name = [string]$p.Name; exe = [string]$p.ExecutablePath };',
-    '  $next = [int]$p.ParentProcessId; if ($next -le 0 -or $next -eq $cur) { break } $cur = $next',
-    '}',
-    '$out | ConvertTo-Json -Compress',
-  ].join(' ');
+/** Windows has no fast process table in Node, so the native helper prints the chain from one process snapshot. */
+function readWindowsAncestorChain(startPid: number, helperPath: string | undefined): readonly ProcessEntry[] {
+  if (!helperPath) return [];
   try {
-    const raw = execFileSync(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', psScript],
-      {
-        encoding: 'utf8',
-        timeout: 4_000,
-        maxBuffer: 1024 * 1024,
-        stdio: ['ignore', 'pipe', 'ignore'],
-      },
-    ).trim();
+    const raw = execFileSync(helperPath, ['--process-ancestors', String(Math.trunc(startPid))], {
+      encoding: 'utf8',
+      timeout: 4_000,
+      maxBuffer: 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+    }).trim();
     if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
     const items = Array.isArray(parsed) ? parsed : [parsed];
@@ -413,6 +400,8 @@ export function detectHostAppDenyList(
     readonly allowHostApp?: boolean;
     readonly platform?: NodeJS.Platform;
     readonly parentPid?: number;
+    /** The native `computah` binary; on Windows it reads the parent chain. */
+    readonly helperPath?: string;
   } = {},
 ): HostAppDenyResult {
   if (options.allowHostApp) {
@@ -431,7 +420,7 @@ export function detectHostAppDenyList(
   } else if (platform === 'linux') {
     chain = readLinuxAncestorChain(parentPid);
   } else if (platform === 'win32') {
-    chain = readWindowsAncestorChain(parentPid);
+    chain = readWindowsAncestorChain(parentPid, options.helperPath);
   }
 
   const result = resolveHostAppsFromChain(chain, platform);

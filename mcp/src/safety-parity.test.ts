@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { Effect, Layer } from 'effect';
 import { CardScrubber, STICKY_SENSITIVE_MS, luhnCheck } from './domain/card-scrub.ts';
@@ -8,6 +11,7 @@ import {
   KNOWN_HOST_APPS_LINUX,
   KNOWN_HOST_APPS_MACOS,
   KNOWN_HOST_APPS_WINDOWS,
+  detectHostAppDenyList,
   extractOuterMacAppBundle,
   resolveHostAppsFromChain,
   walkProcessTable,
@@ -103,6 +107,27 @@ test('host auto-deny: walks parent process chains on macOS, Linux, and Windows a
   );
   assert.equal(winFallback.source, 'fallback');
   assert.deepEqual(winFallback.apps, KNOWN_HOST_APPS_WINDOWS);
+});
+
+test('safety: Windows host-app chain comes from the native helper, and no helper means the full fallback', { skip: process.platform === 'win32' }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'computah-ancestors-'));
+  try {
+    const helper = join(dir, 'computah');
+    const chain = [
+      { pid: 30, ppid: 20, name: 'node.exe', exe: 'C:\\Program Files\\nodejs\\node.exe' },
+      { pid: 20, ppid: 10, name: 'Code.exe', exe: 'C:\\Users\\me\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe' },
+    ];
+    writeFileSync(helper, `#!/bin/sh\n[ "$1 $2" = "--process-ancestors 30" ] && printf '%s' '${JSON.stringify(chain)}'\n`);
+    chmodSync(helper, 0o755);
+    const found = detectHostAppDenyList({ platform: 'win32', parentPid: 30, helperPath: helper });
+    assert.equal(found.source, 'parent-chain');
+    assert.deepEqual(found.apps, ['Code', 'Code.exe']);
+    const none = detectHostAppDenyList({ platform: 'win32', parentPid: 30 });
+    assert.equal(none.source, 'fallback');
+    assert.deepEqual(none.apps, KNOWN_HOST_APPS_WINDOWS);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('safety: REPL sandbox isolation, output cap, OOM recovery, structured discovery, and selectText->type keys upgrade', async () => {

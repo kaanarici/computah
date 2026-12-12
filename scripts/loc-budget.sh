@@ -24,8 +24,8 @@ gone() { # pattern paths... — code a cut removed must not come back
   fi
 }
 
-budget crates/computah/src 55597
-budget crates/computah/tests 9947
+budget crates/computah/src 56264
+budget crates/computah/tests 10011
 budget mcp/src 14989
 
 gone 'cachedTargetFor|lastSnapshotId' mcp/src

@@ -1,0 +1,40 @@
+{
+  "id": "linux-bg-guard-yields-to-user",
+  "class": "the focus guard a background action arms takes back focus the user moved themselves",
+  "os": "linux",
+  "fixture": "dialog-later",
+  "status": "pass",
+  "expected": "while a background click has the focus guard armed, the user's own focus changes stand: the dialog the user clicks keeps the focus, and the dialog the user opens with Ctrl+O in the app keeps it",
+  "user": "xfwm4-user-acts",
+  "recorded": {
+    "result": "pass",
+    "observed": {
+      "clickedDialogKeptFocus": true,
+      "ctrlODialogKeptFocus": true,
+      "reopened": true
+    },
+    "witness": {
+      "focusStole": true,
+      "cursorMoved": true,
+      "samples": 324,
+      "foreignForeground": [],
+      "frontBefore": {
+        "pid": 43039,
+        "window": 10485763,
+        "x": 720,
+        "y": 450
+      },
+      "frontAfter": {
+        "pid": 43030,
+        "window": 8390269,
+        "x": 710,
+        "y": 562
+      }
+    },
+    "ms": 7749,
+    "build": "3ff1ac3ca9ed",
+    "dirty": false,
+    "os": "linux 6.8.0-117-generic",
+    "at": "2026-12-12T05:26:30.666Z"
+  }
+}

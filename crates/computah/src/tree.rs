@@ -13,6 +13,11 @@ pub const MAX_ACTION_NAME_CHARS: usize = 48;
 pub const MAX_SECONDARY_ACTIONS: usize = 12;
 pub const TREE_INCOMPLETE_NOTICE: &str = "[Tree incomplete — use screenshot or query]";
 pub const EMPTY_TREE_NOTICE: &str = "[This window exposes no accessibility tree — use screenshot and coordinates]";
+/// Why a Chromium/Electron window has no tree: it started before desktop accessibility was on. An observe with a
+/// screenshot returns it as the empty tree's text; a tree-only read fails with it.
+pub const NEEDS_RESTART_NOTICE: &str = "[This app started while desktop accessibility was off, so it has no \
+     accessibility tree. computah has turned accessibility on; restart the app (quit it, then open it again) to read \
+     it. Screenshots work now; to click by coordinates before then, call foreground() first]";
 
 /// Compact boolean/tri-state accessibility flags rendered inside `(flags)`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -440,7 +445,7 @@ pub fn render_tree(tree: &AxTree, max_chars: usize) -> RenderedTree {
     let total_nodes = tree.nodes.len();
     if total_nodes == 0 {
         return RenderedTree {
-            markdown: EMPTY_TREE_NOTICE.to_string(),
+            markdown: tree.incomplete_reason.clone().unwrap_or_else(|| EMPTY_TREE_NOTICE.to_string()),
             lines: Vec::new(),
             line_by_id: HashMap::new(),
             root_children: Vec::new(),

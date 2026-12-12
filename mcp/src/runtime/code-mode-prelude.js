@@ -849,6 +849,19 @@ const { computer } = (function (__tools) {
     return mergeOpts(base, target);
   }
 
+  async function textPage(args) {
+    const { details } = await __computerStructured(args);
+    return details;
+  }
+
+  async function readText(args) {
+    const page = await textPage(args);
+    if (page.truncated && args.length === undefined) {
+      throw new RangeError('Text exceeds one page. Use textPage(ref, { from }) and advance by page.length while page.truncated is true.');
+    }
+    return page.text;
+  }
+
   function extractFindQuery(matcher) {
     if (typeof matcher === "string") {
       const q = matcher.trim();
@@ -906,7 +919,10 @@ const { computer } = (function (__tools) {
           return readStructured(buildReadArgs(appId, surfaceOrOpts, extraOpts));
         },
         text(refOrOpts, opts) {
-          return callTool("computer", buildReadTextArgs(appId, refOrOpts, opts));
+          return readText(buildReadTextArgs(appId, refOrOpts, opts));
+        },
+        textPage(refOrOpts, opts) {
+          return textPage(buildReadTextArgs(appId, refOrOpts, opts));
         },
         async find(matcher, surfaceOrOpts, extraOpts) {
           return findForApp(appId, matcher, surfaceOrOpts, extraOpts);
@@ -1025,8 +1041,8 @@ const { computer } = (function (__tools) {
         const res = await __computerStructured({ action: "remove_display", displayId: id });
         return Boolean(res && res.details && res.details.removed);
       },
-      async listApps() {
-        const res = await __computerStructured({ action: "apps" });
+      async listApps(opts) {
+        const res = await __computerStructured({ action: "apps", installed: opts?.installed === true });
         return Array.isArray(res && res.details && res.details.apps) ? res.details.apps : [];
       },
       getApp(appId) {
@@ -1053,7 +1069,10 @@ const { computer } = (function (__tools) {
         return readStructured(buildReadArgs(appId, surfaceOrOpts, extraOpts));
       },
       text(refOrAppOrOpts, optsOrRef, extraOpts) {
-        return callTool("computer", buildReadTextArgs(null, refOrAppOrOpts, optsOrRef, extraOpts));
+        return readText(buildReadTextArgs(null, refOrAppOrOpts, optsOrRef, extraOpts));
+      },
+      textPage(refOrAppOrOpts, optsOrRef, extraOpts) {
+        return textPage(buildReadTextArgs(null, refOrAppOrOpts, optsOrRef, extraOpts));
       },
       async find(appId, matcher, surfaceOrOpts, extraOpts) {
         rememberApp(appId);

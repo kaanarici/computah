@@ -1,0 +1,10 @@
+{
+  "id": "macos-stale-edit",
+  "class": "Concurrent field edits",
+  "os": "darwin",
+  "fixture": "editor",
+  "user": "textedit-front",
+  "strictWitness": true,
+  "status": "pass",
+  "expected": "A stale replacement must preserve intervening edits. A fresh replacement still works."
+}

@@ -88,6 +88,8 @@ pub struct HarnessDriver {
     pub foreground_exits: AtomicUsize,
     /// `(pid, window_id)` passed to `activate_foreground_app`.
     pub foreground_activations: Mutex<Vec<(u32, Option<u64>)>>,
+    /// The OS keeps another window in front: `activate_foreground_app` reports failure.
+    pub activation_fails: AtomicBool,
     /// `(from_slot, to_slot)` passed to `inherit_snapshot_handles`.
     pub inherited_snapshots: Mutex<Vec<(String, String)>>,
     /// Snapshot IDs passed to `release_snapshot`.
@@ -117,6 +119,10 @@ pub struct HarnessDriver {
     pub entered_ids: Mutex<Vec<String>>,
     pub left_ids: Mutex<Vec<String>>,
     pub stopped_leases: Mutex<Vec<String>>,
+    /// Returned, once, by `take_focus_notices`.
+    /// `(action_id, notice)`; an empty action id stands for the action being dispatched.
+    pub focus_notices: Mutex<Vec<(String, String)>>,
+    pub last_action_id: Mutex<String>,
 }
 
 impl HarnessDriver {
@@ -238,6 +244,7 @@ impl HarnessDriver {
             foreground_entries: AtomicUsize::new(0),
             foreground_exits: AtomicUsize::new(0),
             foreground_activations: Mutex::new(Vec::new()),
+            activation_fails: AtomicBool::new(false),
             inherited_snapshots: Mutex::new(Vec::new()),
             released_snapshots: Mutex::new(Vec::new()),
             dispatched_points: Mutex::new(Vec::new()),
@@ -255,6 +262,8 @@ impl HarnessDriver {
             entered_ids: Mutex::new(Vec::new()),
             left_ids: Mutex::new(Vec::new()),
             stopped_leases: Mutex::new(Vec::new()),
+            focus_notices: Mutex::new(Vec::new()),
+            last_action_id: Mutex::new(String::new()),
         })
     }
 
@@ -405,6 +414,9 @@ impl SurfaceDriver for HarnessDriver {
             self.fire_escape(&fg_id);
         }
         self.fence_seen_revoked.store(ctx.fence.is_revoked(), Ordering::SeqCst);
+        if let Ok(mut id) = self.last_action_id.lock() {
+            *id = ctx.action_id.to_string();
+        }
         self.dispatched_actions.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut points) = self.dispatched_points.lock() {
             points.push((ctx.resolved_point, ctx.secondary_point));
@@ -435,10 +447,11 @@ impl SurfaceDriver for HarnessDriver {
         }
         Ok(())
     }
-    fn activate_foreground_app(&self, _foreground_id: &str, pid: u32, window_id: Option<u64>) {
+    fn activate_foreground_app(&self, _foreground_id: &str, pid: u32, window_id: Option<u64>) -> Result<(), &'static str> {
         if let Ok(mut g) = self.foreground_activations.lock() {
             g.push((pid, window_id));
         }
+        if self.activation_fails.load(Ordering::SeqCst) { Err("another window kept the foreground") } else { Ok(()) }
     }
     fn leave_foreground(&self, foreground_id: &str) {
         self.foreground_exits.fetch_add(1, Ordering::SeqCst);
@@ -470,6 +483,11 @@ impl SurfaceDriver for HarnessDriver {
         if let Ok(mut g) = self.sharing_cb.lock() {
             *g = Some(callback);
         }
+    }
+    fn take_focus_notices(&self, _session_id: &str) -> Vec<(String, String)> {
+        let last = self.last_action_id.lock().map(|g| g.clone()).unwrap_or_default();
+        let taken = self.focus_notices.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
+        taken.into_iter().map(|(a, n)| (if a.is_empty() { last.clone() } else { a }, n)).collect()
     }
     fn take_escape_triggered(&self) -> Option<String> {
         if !self.escape_pressed.swap(false, Ordering::SeqCst) {

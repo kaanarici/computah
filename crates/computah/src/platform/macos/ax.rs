@@ -228,9 +228,21 @@ pub const GEOMETRY_BATCH_ATTR_NAMES: &[&str] = &[
     "AXSize",     // +1
 ];
 
+#[derive(Clone)]
+pub(super) struct RetainedElement {
+    pub handle: CfRef,
+    pub text_stamp: Option<u64>,
+}
+
+pub(super) fn text_stamp(value: &str) -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    static KEY: OnceLock<RandomState> = OnceLock::new();
+    KEY.get_or_init(RandomState::new).hash_one(value)
+}
+
 pub(super) struct WalkOutcome {
     pub tree: AxTree,
-    pub elements: HashMap<u32, CfRef>,
+    pub elements: HashMap<u32, RetainedElement>,
 }
 
 type ChromiumPidCache = Mutex<HashMap<(u32, u64, u64), bool>>;
@@ -465,7 +477,6 @@ pub(super) fn walk_surface(
         nodes: Vec::with_capacity(256),
         elements: HashMap::with_capacity(256),
         visited: HashMap::with_capacity(256),
-        focused_id: None,
         traversal_complete: true,
         incomplete_reason: None,
         exhausted: false,
@@ -519,7 +530,19 @@ pub(super) fn walk_surface(
         walker.mark_incomplete("web content still loading");
     }
 
-    let AxWalker { nodes, elements, focused_id, traversal_complete, incomplete_reason, .. } = walker;
+    let AxWalker { mut nodes, elements, traversal_complete, incomplete_reason, .. } = walker;
+    let mut focused = nodes.iter().filter(|node| node.flags.focused);
+    let mut focused_id = focused.next().map(|node| node.id);
+    if focused.next().is_some() {
+        focused_id = apply_deadline_timeout(app_el.as_ptr(), deadline)
+            .then(|| copy_ax_ui_element(app_el.as_ptr(), "AXFocusedUIElement")).flatten()
+            .and_then(|target| elements.iter().find_map(|(&id, item)| {
+                super::verify::same_element(&target, &item.handle).then_some(id)
+            }));
+        for node in &mut nodes {
+            node.flags.focused = Some(node.id) == focused_id;
+        }
+    }
     if !is_live() {
         return Err(DriverError::refused(
             RefusalCode::LeaseRevoked,
@@ -875,9 +898,8 @@ struct AxWalker<'a> {
     id_table: &'a mut WindowElementIdTable,
     used_ids: &'a mut HashSet<u32>,
     nodes: Vec<AxNode>,
-    elements: HashMap<u32, CfRef>,
+    elements: HashMap<u32, RetainedElement>,
     visited: HashMap<usize, Vec<CfRef>>,
-    focused_id: Option<u32>,
     traversal_complete: bool,
     incomplete_reason: Option<String>,
     exhausted: bool,
@@ -1183,13 +1205,11 @@ impl AxWalker<'_> {
         }
 
         let id = self.id_table.id_for(el, self.used_ids);
-        if focused {
-            self.focused_id = Some(id);
-        }
-
         let estimated = depth * 2 + role.len() + label.len() + value.as_ref().map_or(0, String::len) + 28;
         self.estimated_chars = self.estimated_chars.saturating_add(estimated);
 
+        let stamp = value.as_deref().filter(|_| settable && is_text_input_role(&role)
+            && num_chars.is_none_or(|total| total <= LONG_TEXT_THRESHOLD)).map(text_stamp);
         let node_idx = self.nodes.len();
         self.nodes.push(AxNode {
             id,
@@ -1216,12 +1236,8 @@ impl AxWalker<'_> {
             secondary_actions,
             children: Vec::new(),
         });
-        self.elements.insert(id, el.clone());
+        self.elements.insert(id, RetainedElement { handle: el.clone(), text_stamp: stamp });
 
-        // For AXWebArea, prefer `AXUIElementsForSearchPredicate`:
-        // - With `query`: native `AXSearchText` across the ENTIRE page (finds off-screen matches in ~4 ms!).
-        // - Without `query` and `!whole`: `AXVisibleOnly: true` viewport-first walk (~4 ms!) so scrolling
-        //   always updates what `read()` shows instead of re-printing rows 1..38 forever.
         let (mut child_elements, children_complete) = if role == "AXWebArea" {
             self.saw_web_area = true;
             let limit = if self.nodes.len() < self.max_nodes { MAX_WEB_PREDICATE_RESULTS } else { 0 };
@@ -1789,7 +1805,6 @@ mod tests {
             nodes: Vec::new(),
             elements: HashMap::new(),
             visited: HashMap::new(),
-            focused_id: None,
             traversal_complete: true,
             incomplete_reason: None,
             exhausted: false,

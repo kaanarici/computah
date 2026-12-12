@@ -1,20 +1,25 @@
 name: CI
 
+# A private copy of this repo runs on its own machines, as GitHub-hosted runners are unavailable there: Linux jobs on
+# every push; macOS and Windows only when scripts/ci-private.sh dispatches a run and brings up one ephemeral runner for
+# each. A public repo (and its forks) keeps the hosted runners.
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   macos:
-    runs-on: macos-latest
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    runs-on: ${{ github.event.repository.private && 'computah-macos' || 'macos-latest' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -56,20 +61,17 @@ jobs:
           target/release/computah --self-test || true
       - name: Live macOS tests that need the TCC grant
         run: |
-          # The background focus test needs an on-screen window that isn't frontmost; a fresh runner has none.
-          open -a TextEdit && sleep 2 && osascript -e 'tell application "TextEdit" to make new document' && sleep 1
-          open ~ && sleep 2  # a Finder window takes the front, leaving TextEdit's window behind it
-          lsappinfo info -only name $(lsappinfo front)
+          tests/fixtures/macos/build.sh
           cargo test --test macos_live -- --ignored --test-threads=1
       - name: Bug scenarios (scenarios/, real fixture apps)
         env:
           REPRO_VERBOSE: "1"
         run: |
-          tests/fixtures/macos/build.sh
           node scenarios/repro.mjs run
+          node scenarios/repro.mjs run --plant-steal
 
   linux:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event.repository.private && 'boat-large' || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: LOC budget and removed-code locks
@@ -83,7 +85,7 @@ jobs:
       - name: Install Xvfb, AT-SPI2, and GTK3 test dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq xvfb dbus-x11 at-spi2-core libatk-adaptor python3-gi python3-gi-cairo gir1.2-gtk-3.0 openbox xfwm4 x11-utils
+          sudo apt-get install -y -qq xvfb dbus-x11 at-spi2-core libatk-adaptor python3-gi python3-gi-cairo gir1.2-gtk-3.0 openbox xfwm4 x11-utils x11-xkb-utils xdotool
       - name: Rust clippy, tests & release build
         run: |
           cargo clippy --all-targets -- -D warnings
@@ -154,42 +156,40 @@ jobs:
           REPRO_VERBOSE: "1"
         run: |
           (cd tests/fixtures/electron && npm ci --no-audit --no-fund && node -e "require('electron')")
-          dbus-run-session -- bash -c '
-            set -euo pipefail
-            export DISPLAY=:99 GTK_MODULES=gail:atk-bridge NO_AT_BRIDGE=0 GDK_BACKEND=x11
-            unset WAYLAND_DISPLAY
-            Xvfb :99 -screen 0 1440x900x24 -ac +extension Composite +extension RANDR >/tmp/xvfb.log 2>&1 &
-            for _ in $(seq 1 30); do xdpyinfo -display :99 >/dev/null 2>&1 && break; sleep 0.2; done
-            openbox >/tmp/openbox.log 2>&1 &
-            for l in /usr/libexec/at-spi-bus-launcher /usr/lib/at-spi2-core/at-spi-bus-launcher; do
-              if [ -x "$l" ]; then "$l" --launch-immediately >/tmp/atspi.log 2>&1 & break; fi
-            done
-            sleep 0.5
-            node scenarios/repro.mjs run
-          '
+          scripts/linux-scenarios.sh run
+          scripts/linux-scenarios.sh run --plant-steal
 
   naming:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event.repository.private && 'boat' || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: No old product name anywhere
         run: "! git grep -Ii 'lu''men'"
+      - name: No public file names the private dev repo
+        run: "! git grep -Ii 'computah''-dev'"
 
   scenario-guard:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ${{ github.event.repository.private && 'boat' || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-      - name: Scenario ids are permanent and their oracles frozen
-        # Run the base branch's guard so a PR cannot loosen the guard that judges it.
+      - name: Scenario ids are permanent, their oracles frozen, safety tables append-only
+        # Run the base's guard so a change cannot loosen the guard that judges it. A push is judged against the
+        # commit it replaced.
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
         run: |
-          git show "origin/${{ github.base_ref }}:scenarios/repro.mjs" > scenarios/.base-repro.mjs 2>/dev/null || cp scenarios/repro.mjs scenarios/.base-repro.mjs
-          node scenarios/.base-repro.mjs guard --base "origin/${{ github.base_ref }}"
+          git cat-file -e "$BASE^{commit}" 2>/dev/null || BASE=HEAD~1
+          git show "$BASE:scenarios/repro.mjs" > scenarios/.base-repro.mjs 2>/dev/null || cp scenarios/repro.mjs scenarios/.base-repro.mjs
+          node scenarios/.base-repro.mjs guard --base "$BASE"
+      - name: Scenario guard and focus witness tests
+        run: node --test scenarios/guard.test.mjs scenarios/witness.test.mjs
 
   windows:
-    runs-on: windows-latest
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    runs-on: ${{ github.event.repository.private && 'computah-windows' || 'windows-latest' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable

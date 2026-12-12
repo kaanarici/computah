@@ -390,11 +390,7 @@ export function buildActionKind(step: Step, element?: CachedElementRef, secondar
     if (!step.value && step.nodeSecondaryActions?.includes('AXPick')) {
       return { action: 'secondary_action', target: elRef, action_name: 'AXPick' };
     }
-    if (step.value !== undefined && step.value !== '') {
-      if (step.nodeFlags?.includes('settable')) return { action: 'set_value', target: elRef, value: step.value };
-      return { action: 'select_option', target: elRef, value: step.value };
-    }
-    return { action: 'select_option', target: elRef, value: '' };
+    return { action: 'select_option', target: elRef, value: step.value ?? '' };
   }
   return {
     action: 'click',

@@ -305,6 +305,9 @@ function formatDoctorHuman(report: Record<string, unknown>, missing: readonly st
     lines.push(`[${mark(perms.accessibility_trusted !== false)}] Accessibility permission`);
     lines.push(`[${mark(perms.screen_recording_trusted !== false)}] Screen recording / capture`);
     lines.push(`[${mark(perms.screen_locked !== true)}] Screen unlocked`);
+    if (report.platform === 'linux' && perms.accessibility_trusted === true) {
+      lines.push('[INFO] Run doctor before opening Chromium or Electron apps. Apps opened earlier may need to be restarted.');
+    }
     if (report.platform === 'darwin') {
       const im = perms.input_monitoring_trusted === true;
       lines.push(`[${im ? 'PASS' : 'INFO'}] Input Monitoring (optional; enables hardware Escape foreground lock)`);
@@ -372,6 +375,14 @@ export async function runDoctor(helperPathOverride: string | undefined, asJson: 
         missing.push(
           'Optional (foreground Escape lock): open "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"',
         );
+      }
+    }
+    if (process.platform === 'linux') {
+      if (perms.accessibility_trusted === false) {
+        missing.push('Cannot reach AT-SPI. Run doctor in your graphical desktop session before opening Chromium or Electron apps.');
+      }
+      if (perms.screen_recording_trusted === false || !Array.isArray(displays) || !displays.length) {
+        missing.push('No X11 display available. Run doctor from a terminal on your X11 desktop.');
       }
     }
     // Every action refuses while the driver sees the screen as locked, so doctor must not say Ready.

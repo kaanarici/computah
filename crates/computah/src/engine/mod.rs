@@ -28,7 +28,7 @@ use crate::protocol::{
     StopRequest, StopResponse, TreeOutputMode, WindowInfo, WindowsRequest,
 };
 use crate::receipt::RefusalCode;
-use crate::tree::{AxTree, project_query, render_tree, resolve_char_budget, summarize_elements};
+use crate::tree::{AxTree, NEEDS_RESTART_NOTICE, project_query, render_tree, resolve_char_budget, summarize_elements};
 
 use self::state::EngineInner;
 use self::validate::{elapsed_ms, resolve_app, violation_to_error};
@@ -454,14 +454,15 @@ impl ComputerEngine {
                         format!("foreground reservation {} was revoked while renewing", lock.foreground_id),
                     ));
                 }
-                if let Some(pid) = target_pid {
-                    self.inner.driver.activate_foreground_app(&lock.foreground_id, pid, target_window_id);
-                }
+                let activated = self.activate(&lock.foreground_id, target_pid, target_window_id);
                 if !self.inner.leases.lock().is_ok_and(|guard| guard.foreground_is_live(&lock.foreground_id)) {
                     return Err(DriverError::refused(
                         RefusalCode::LeaseRevoked,
                         format!("foreground reservation {} was revoked while activating", lock.foreground_id),
                     ));
+                }
+                if let Err(why) = activated {
+                    return Err(self.not_activated(&lock.foreground_id, why));
                 }
                 return Ok(ForegroundResponse {
                     foreground_id: lock.foreground_id,
@@ -504,9 +505,7 @@ impl ComputerEngine {
                 format!("foreground reservation {} was revoked while the OS lock was engaging", lock.foreground_id),
             ));
         }
-        if let Some(pid) = target_pid {
-            self.inner.driver.activate_foreground_app(&lock.foreground_id, pid, target_window_id);
-        }
+        let activated = self.activate(&lock.foreground_id, target_pid, target_window_id);
         if !self.inner.leases.lock().is_ok_and(|guard| guard.foreground_is_live(&lock.foreground_id)) {
             self.inner.driver.leave_foreground(&lock.foreground_id);
             return Err(DriverError::refused(
@@ -514,7 +513,20 @@ impl ComputerEngine {
                 format!("foreground reservation {} was revoked while activating", lock.foreground_id),
             ));
         }
+        if let Err(why) = activated {
+            return Err(self.not_activated(&lock.foreground_id, why));
+        }
         Ok(ForegroundResponse { foreground_id: lock.foreground_id, lease_id: lock.lease_id, active: true })
+    }
+
+    fn activate(&self, foreground_id: &str, pid: Option<u32>, window_id: Option<u64>) -> Result<(), &'static str> {
+        pid.map_or(Ok(()), |pid| self.inner.driver.activate_foreground_app(foreground_id, pid, window_id))
+    }
+
+    /// The target did not get the foreground. End the reservation, so focus-only actions stay refused.
+    fn not_activated(&self, foreground_id: &str, why: &str) -> DriverError {
+        let _ = self.inner.expire_foreground(foreground_id, "not_activated");
+        DriverError::refused(RefusalCode::ForegroundBusy, format!("{why}; foreground control is not active"))
     }
 
     pub fn end_foreground(&self, req: &EndForegroundRequest) -> Result<EndForegroundResponse, DriverError> {
@@ -936,6 +948,9 @@ impl ComputerEngine {
                     req.query.as_deref(),
                 )?;
                 if !need_capture {
+                    if tree.incomplete_reason.as_deref() == Some(NEEDS_RESTART_NOTICE) {
+                        return Err(DriverError::new(NEEDS_RESTART_NOTICE));
+                    }
                     return Ok((tree, None, Vec::new(), None));
                 }
                 let out = self.inner.driver.capture_window_with_options(

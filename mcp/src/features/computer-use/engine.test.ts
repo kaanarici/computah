@@ -81,8 +81,10 @@ test('native refusals carry their block and code; uncertain or no-op single step
     [new DriverError({ code: 'password_field', message: 'secret field' }), 'person', 'password_field', /ask the user/],
     [new DriverError({ code: 'blocked_key_chord', message: 'lock chord' }), 'key', 'blocked_key_chord', /shortcut/],
     [new DriverError({ code: 'blocked_app', message: 'off limits' }), 'blocked', 'blocked_app', /off limits/],
+    [new DriverError({ code: 'foreground_busy', message: 'another window kept it' }), 'foreground', 'foreground_busy', /^Editor could not take the foreground: another window kept it\.\r?\n/],
     [new DriverError({ code: 'human_cancelled', message: 'cancelled' }), 'stopped', 'human_cancelled', /stopped/],
     [new DriverError({ code: 'stale_element', message: 'gone' }), 'failed', 'stale_element', /before retrying/],
+    [new DriverError({ code: 'background_unavailable', message: 'external/shared Xvfb' }), 'failed', 'background_unavailable', /external\/shared Xvfb.*app\.foreground\(\).*app\.endForeground\(\)/s],
     [{ effect: 'suspected_noop' }, 'suspected_noop', undefined, /Paused/],
     [{ effect: 'unverifiable', deliveryUncertain: true }, 'delivery_uncertain', undefined, /Paused/],
   ];

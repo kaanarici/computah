@@ -1,0 +1,43 @@
+{
+  "id": "macos-endforeground-normal-app",
+  "class": "endForeground focus return to a normal app",
+  "os": "darwin",
+  "fixture": "list",
+  "status": "pass",
+  "expected": "with TextEdit frontmost and a document open, foreground(), a click, then endForeground() on the fixture returns frontmost to TextEdit",
+  "restoresFront": true,
+  "user": "textedit-front",
+  "recorded": {
+    "result": "pass",
+    "observed": {
+      "clicked": true
+    },
+    "witness": {
+      "cursorMoved": true,
+      "samples": 87,
+      "foreignForeground": [],
+      "focusStole": true,
+      "frontPids": [
+        11185,
+        11176
+      ],
+      "frontBefore": {
+        "pid": 11185,
+        "bundleId": "com.apple.TextEdit",
+        "x": 10,
+        "y": 10
+      },
+      "frontAfter": {
+        "pid": 11185,
+        "bundleId": "com.apple.TextEdit",
+        "x": 10,
+        "y": 10
+      }
+    },
+    "ms": 3694,
+    "build": "4cab6d0916d0",
+    "dirty": false,
+    "os": "darwin 25.6.0",
+    "at": "2026-12-11T08:07:46.698Z"
+  }
+}

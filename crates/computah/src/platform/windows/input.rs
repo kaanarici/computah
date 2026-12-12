@@ -7,7 +7,7 @@ use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Accessibility::{IUIAutomation, IUIAutomationElement};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetClientRect, GetCursorPos, GetLastActivePopup, GetSystemMetrics, IsIconic, IsWindowVisible,
+    GA_ROOT, GetAncestor, GetClientRect, GetCursorPos, GetLastActivePopup, GetPropW, GetSystemMetrics, IsIconic, IsWindowVisible,
     PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WHEEL_DELTA,
     WM_CANCELMODE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
 };
@@ -616,22 +616,10 @@ pub(super) fn foreground(
                 check_pointer(actual_start, primary)?;
                 session.press(Held::Mouse(MouseButton::Left))?;
                 session.delivered += 1;
-                let dx = f64::from(end.x) - f64::from(start.x);
-                let dy = f64::from(end.y) - f64::from(start.y);
-                let duration = Duration::from_secs_f64(drag_duration_secs(dx.hypot(dy)));
-                let steps = duration.as_millis().div_ceil(8) as u32;
-                let started = Instant::now();
-                for step in 1..=steps {
-                    let progress = f64::from(step) / f64::from(steps);
-                    let frame_at = started + duration.mul_f64(progress);
-                    thread::sleep(frame_at.saturating_duration_since(Instant::now()));
+                drag_frames(start, end, |point| {
                     ctx.fence.check()?;
-                    let t = smootherstep(progress);
-                    session.move_to(POINT {
-                        x: (f64::from(start.x) + dx * t).round() as i32,
-                        y: (f64::from(start.y) + dy * t).round() as i32,
-                    })?;
-                }
+                    session.move_to(point)
+                })?;
                 check_pointer(end, secondary)?;
                 check_cursor(ctx, end)?;
             }
@@ -784,31 +772,78 @@ fn snapshot_point_protection_refusal(ctx: &ActionContext<'_>, point: POINT) -> O
     None
 }
 
-/// True when `hwnd` can receive a safe background `PostMessageW` mouse click at `point` (works
-/// even when `hwnd` is occluded, across Win32, Chromium/Electron, LibreOffice `SALFRAME`,
-/// GnuCash/GTK, Qt, WinForms, and WPF — while strictly refusing UWP/WinUI3/XAML islands and
-/// disabled/minimized/password targets).
-pub(super) fn background_click_eligible(
+pub(super) fn background_endpoint(
     hwnd: HWND,
     ctx: &ActionContext<'_>,
     uia: &IUIAutomation,
-    point: POINT,
     expected: Option<&IUIAutomationElement>,
-    click_count: u8,
-) -> bool {
+    fallback: Option<(f64, f64)>,
+) -> Delivery<(HWND, POINT, POINT)> {
     let pid = ctx.lease.app.pid;
     let core_pid = window::uwp_core_window_pid(hwnd);
+    let bounds = ctx.snapshot.window_bounds;
+    let root = WindowRoot::new(uia, hwnd, pid)?;
+    let point = if let Some(el) = expected {
+        root.check(el, None, ctx.delivery_mode)?;
+        if matches!(ctx.kind, ActionKind::Drag { .. }) {
+            uia::live_element_point(el, bounds, true).ok_or_else(invalid_point)?
+        } else {
+            match uia::resolve_live_element_point(&root, el, bounds, ctx.delivery_mode, ctx.fence)? {
+                Some(pt) => pt,
+                None => screen_point(fallback, bounds)?,
+            }
+        }
+    } else {
+        screen_point(fallback, bounds)?
+    };
+    if let Some(refusal) = snapshot_point_protection_refusal(ctx, point) {
+        return Err(refusal);
+    }
+    if root.point_hits_password_control(point)? {
+        return Err(ActionEffect::refused(
+            RefusalCode::PasswordField,
+            "live UIA target at background pointer coordinate is a password field",
+        ));
+    }
+    // When uncovered, run an additional live UIA hit check to catch sensitive/blocked controls;
+    // when occluded, never call global `ElementFromPoint` (which hits the occluding foreground app).
+    if expected.is_none() && window::hit_is_in_window(hwnd, pid, point) {
+        // SAFETY: Read-only UIA hit-test on an uncovered point inside `hwnd`.
+        if let Ok(hit) = unsafe { uia.ElementFromPoint(point) }
+            && let Err(err) = root.check(&hit, None, ctx.delivery_mode)
+            && matches!(
+                err.refusal_code(),
+                Some(RefusalCode::PasswordField | RefusalCode::SensitiveField | RefusalCode::BlockedKeyChord)
+            )
+        {
+            return Err(err);
+        }
+    }
+    let hit = if matches!(ctx.kind, ActionKind::Drag { .. }) {
+        window::resolve_child_hwnd_at_point(hwnd, pid, core_pid, point)
+    } else {
+        resolve_background_click_target(hwnd, pid, core_pid, point, expected)
+    };
+    let Some((target_hwnd, client)) = hit else {
+        return Err(invalid_point());
+    };
+    let framework = window_framework_id(uia, hwnd);
+    let uwp = window::is_uwp_or_winui3_window(hwnd, framework.as_deref(), Some(target_hwnd));
+    let (visible, minimized, enabled) = window_state(hwnd);
+    let count = match ctx.kind {
+        ActionKind::Click { button: MouseButton::Left, click_count, modifiers, .. } if modifiers.is_empty() => *click_count,
+        ActionKind::Drag { .. } => 1,
+        _ => return Err(invalid_point()),
+    };
+    if !can_background_post_click(uwp, visible, minimized, enabled, false, true, count, true) {
+        return Err(ActionEffect::refused(RefusalCode::BackgroundUnavailable, "unsupported Windows pointer target"));
+    }
+    Ok((target_hwnd, client, point))
+}
+
+fn window_state(hwnd: HWND) -> (bool, bool, bool) {
     // SAFETY: Read-only Win32 window state queries on the verified HWND.
-    let (visible, minimized, enabled) = unsafe {
-        (IsWindowVisible(hwnd).as_bool(), IsIconic(hwnd).as_bool(), IsWindowEnabled(hwnd).as_bool())
-    };
-    let framework_id = window_framework_id(uia, hwnd);
-    let Some((target_child, _)) = resolve_background_click_target(hwnd, pid, core_pid, point, expected) else {
-        return false;
-    };
-    let is_uwp = window::is_uwp_or_winui3_window(hwnd, framework_id.as_deref(), Some(target_child));
-    let is_protected = snapshot_point_protection_refusal(ctx, point).is_some();
-    can_background_post_click(is_uwp, visible, minimized, enabled, is_protected, true, click_count, true)
+    unsafe { (IsWindowVisible(hwnd).as_bool(), IsIconic(hwnd).as_bool(), IsWindowEnabled(hwnd).as_bool()) }
 }
 
 /// True when `hwnd` can receive a safe background `PostMessageW` navigation/submit key press.
@@ -821,15 +856,13 @@ pub(super) fn background_key_eligible(
     if !is_background_postable_key(chord) || refused_windows_chord(chord, ctx.delivery_mode).is_some() {
         return false;
     }
+    window_state(hwnd) == (true, false, true)
+        && !window::is_uwp_or_winui3_window(hwnd, window_framework_id(uia, hwnd).as_deref(), None)
+}
+
+pub(super) fn local_drag_only(hwnd: HWND) -> bool {
     // SAFETY: Read-only Win32 window state queries on the verified HWND.
-    let state_ok = unsafe {
-        IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && IsWindowEnabled(hwnd).as_bool()
-    };
-    if !state_ok {
-        return false;
-    }
-    let framework_id = window_framework_id(uia, hwnd);
-    !window::is_uwp_or_winui3_window(hwnd, framework_id.as_deref(), None)
+    unsafe { GetPropW(hwnd, windows::core::w!("Computah.LocalDragOnly.v1")).0 as usize == 1 }
 }
 
 struct PostedDown {
@@ -848,133 +881,94 @@ impl Drop for PostedDown {
     }
 }
 
-pub(super) fn background_click(
+fn drag_frames(start: POINT, end: POINT, mut send: impl FnMut(POINT) -> Delivery) -> Delivery {
+    let dx = f64::from(end.x) - f64::from(start.x);
+    let dy = f64::from(end.y) - f64::from(start.y);
+    let duration = Duration::from_secs_f64(drag_duration_secs(dx.hypot(dy)));
+    let steps = duration.as_millis().div_ceil(8) as u32;
+    let started = Instant::now();
+    for step in 1..=steps {
+        let progress = f64::from(step) / f64::from(steps);
+        let frame_at = started + duration.mul_f64(progress);
+        thread::sleep(frame_at.saturating_duration_since(Instant::now()));
+        let t = smootherstep(progress);
+        send(POINT {
+            x: (f64::from(start.x) + dx * t).round() as i32,
+            y: (f64::from(start.y) + dy * t).round() as i32,
+        })?;
+    }
+    Ok(())
+}
+
+fn packed_point(point: POINT) -> Delivery<LPARAM> {
+    let x = i16::try_from(point.x).map_err(|_| invalid_point())?;
+    let y = i16::try_from(point.y).map_err(|_| invalid_point())?;
+    Ok(LPARAM(((u32::from(y as u16) << 16) | u32::from(x as u16)) as isize))
+}
+
+pub(super) fn background_pointer(
     hwnd: HWND,
     ctx: &ActionContext<'_>,
     uia: &IUIAutomation,
     expected: Option<&IUIAutomationElement>,
+    secondary: Option<&IUIAutomationElement>,
     click_count: u8,
 ) -> ActionEffect {
     let result = (|| -> Delivery {
-        if !(1..=2).contains(&click_count) {
-            return Err(ActionEffect::refused(
-                RefusalCode::BackgroundUnavailable,
-                "background click supports single or double left click only",
-            ));
-        }
         let pid = ctx.lease.app.pid;
         let core_pid = window::uwp_core_window_pid(hwnd);
-        if !window::owned_by(hwnd, pid)
-            || window::bounds(hwnd)
-                .is_none_or(|b| b.moved_beyond(&ctx.snapshot.window_bounds, WINDOW_MOVED_TOLERANCE_PT))
-        {
-            return Err(ActionEffect::refused(RefusalCode::WindowMoved, "target HWND moved after observe"));
-        }
-        // SAFETY: Read-only Win32 window state queries on the verified HWND.
-        if unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() || !IsWindowEnabled(hwnd).as_bool() } {
-            return Err(ActionEffect::refused(
-                RefusalCode::BackgroundUnavailable,
-                "target HWND is hidden, minimized, or disabled",
-            ));
-        }
-        let framework_id = window_framework_id(uia, hwnd);
-        if window::is_uwp_or_winui3_window(hwnd, framework_id.as_deref(), None) {
-            return Err(ActionEffect::refused(
-                RefusalCode::BackgroundUnavailable,
-                "UWP/WinUI3 windows require UIA patterns or foreground mode",
-            ));
-        }
-        let root = WindowRoot::new(uia, hwnd, pid)?;
-        let point = if let Some(el) = expected {
-            root.check(el, None, ctx.delivery_mode)?;
-            match uia::resolve_live_element_point(&root, el, ctx.snapshot.window_bounds, ctx.delivery_mode, ctx.fence)?
-            {
-                Some(pt) => pt,
-                None => screen_point(ctx.resolved_point, ctx.snapshot.window_bounds)?,
+        let (target_hwnd, start, origin) = background_endpoint(hwnd, ctx, uia, expected, ctx.resolved_point)?;
+        let end = if matches!(ctx.kind, ActionKind::Drag { .. }) {
+            let (child, end, _) = background_endpoint(hwnd, ctx, uia, secondary, ctx.secondary_point)?;
+            if child != target_hwnd {
+                return Err(ActionEffect::refused(RefusalCode::BackgroundUnavailable, "drag spans different child windows"));
             }
+            Some(end)
         } else {
-            screen_point(ctx.resolved_point, ctx.snapshot.window_bounds)?
+            None
         };
-        if let Some(refusal) = snapshot_point_protection_refusal(ctx, point) {
-            return Err(refusal);
-        }
-        if root.point_hits_password_control(point)? {
-            return Err(ActionEffect::refused(
-                RefusalCode::PasswordField,
-                "live UIA target at background click coordinate is a password field",
-            ));
-        }
-        // When uncovered, run an additional live UIA hit check to catch sensitive/blocked controls;
-        // when occluded, never call global `ElementFromPoint` (which hits the occluding foreground app).
-        if expected.is_none() && window::hit_is_in_window(hwnd, pid, point) {
-            // SAFETY: Read-only UIA hit-test on an uncovered point inside `hwnd`.
-            if let Ok(hit) = unsafe { uia.ElementFromPoint(point) }
-                && let Err(err) = root.check(&hit, None, ctx.delivery_mode)
-                && matches!(
-                    err.refusal_code(),
-                    Some(RefusalCode::PasswordField | RefusalCode::SensitiveField | RefusalCode::BlockedKeyChord)
-                )
-            {
-                return Err(err);
+        let from = packed_point(start)?;
+        let to = packed_point(end.unwrap_or(start))?;
+        let post = |message, buttons, position| -> Delivery {
+            if !window::owned_by_frame_or_core(target_hwnd, pid, core_pid) || !window::owned_by(hwnd, pid) {
+                return Err(covered());
             }
-        }
-        let Some((target_hwnd, client)) = resolve_background_click_target(hwnd, pid, core_pid, point, expected) else {
-            return Err(invalid_point());
-        };
-        if window::is_uwp_or_winui3_window(hwnd, framework_id.as_deref(), Some(target_hwnd)) {
-            return Err(ActionEffect::refused(
-                RefusalCode::BackgroundUnavailable,
-                "XAML island child HWND requires UIA patterns or foreground mode",
-            ));
-        }
-        let x = i16::try_from(client.x).map_err(|_| invalid_point())?;
-        let y = i16::try_from(client.y).map_err(|_| invalid_point())?;
-        let packed = LPARAM(((u32::from(y as u16) << 16) | u32::from(x as u16)) as isize);
-
-        let post_click_pair = |down_msg: u32| -> Delivery {
-            let mut down = PostedDown { hwnd: target_hwnd, pid, core_pid, pressed: false };
-            if !window::owned_by_frame_or_core(target_hwnd, pid, core_pid) {
+            if window::bounds(hwnd)
+                .is_none_or(|bounds| bounds.moved_beyond(&ctx.snapshot.window_bounds, WINDOW_MOVED_TOLERANCE_PT))
+            {
+                return Err(ActionEffect::refused(RefusalCode::WindowMoved, "target HWND moved after observe"));
+            }
+            if end.is_some() && (!local_drag_only(target_hwnd) || window::resolve_child_hwnd_at_point(hwnd, pid, core_pid, origin)
+                .is_none_or(|(child, local)| child != target_hwnd || local.x != start.x || local.y != start.y))
+            {
                 return Err(covered());
             }
             super::desktop::require_unlocked().map_err(super::as_effect)?;
             ctx.fence.check()?;
             // SAFETY: Carries only client coordinates (no pointers) to the verified child HWND.
-            unsafe { PostMessageW(Some(target_hwnd), down_msg, WPARAM(1), packed) }.map_err(|_| denied())?;
-            down.pressed = true;
-            let up = ctx.fence.check().and_then(|()| {
-                if !window::owned_by_frame_or_core(target_hwnd, pid, core_pid) {
-                    return Err(covered());
-                }
-                super::desktop::require_unlocked().map_err(super::as_effect)?;
-                ctx.fence.check()?;
-                // SAFETY: Balances the down message delivered above to the same child HWND.
-                unsafe { PostMessageW(Some(target_hwnd), WM_LBUTTONUP, WPARAM(0), packed) }.map_err(|_| denied())?;
-                down.pressed = false;
-                Ok(())
-            });
-            up.map_err(|effect| {
-                ActionEffect::partial(1, format!("Win32 click interrupted after button down: {effect:?}"))
-                    .unwrap_or(effect)
-            })
+            unsafe { PostMessageW(Some(target_hwnd), message, WPARAM(buttons), position) }.map_err(|_| denied())
         };
-
-        if !window::owned_by_frame_or_core(target_hwnd, pid, core_pid) {
-            return Err(covered());
-        }
-        super::desktop::require_unlocked().map_err(super::as_effect)?;
-        ctx.fence.check()?;
-        // Prime hover coordinates inside the target child HWND without moving the physical cursor.
-        // SAFETY: Carries only client coordinates (no pointers) to the verified child HWND.
-        let _moved = unsafe { PostMessageW(Some(target_hwnd), WM_MOUSEMOVE, WPARAM(0), packed) };
-        post_click_pair(WM_LBUTTONDOWN)?;
-        if click_count == 2 {
-            post_click_pair(WM_LBUTTONDBLCLK)?;
+        post(WM_MOUSEMOVE, 0, from)?;
+        for index in 0..click_count {
+            post(if index == 0 { WM_LBUTTONDOWN } else { WM_LBUTTONDBLCLK }, 1, from)?;
+            let mut down = PostedDown { hwnd: target_hwnd, pid, core_pid, pressed: true };
+            let finish = || -> Delivery {
+                if let Some(end) = end {
+                    drag_frames(start, end, |point| post(WM_MOUSEMOVE, 1, packed_point(point)?))?;
+                }
+                post(WM_LBUTTONUP, 0, to)
+            };
+            finish().map_err(|effect| {
+                ActionEffect::partial(1, format!("Win32 pointer interrupted after button down: {effect:?}"))
+                    .unwrap_or(effect)
+            })?;
+            down.pressed = false;
         }
         Ok(())
     })();
     result.map_or_else(
         |effect| effect,
-        |()| ActionEffect::unverifiable("WM_LBUTTONDOWN/UP queued to child HWND without application read-back"),
+        |()| ActionEffect::unverifiable("pointer messages queued to child HWND without application read-back"),
     )
 }
 

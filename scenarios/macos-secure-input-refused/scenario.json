@@ -1,0 +1,47 @@
+{
+  "id": "macos-secure-input-refused",
+  "class": "macOS Secure Event Input",
+  "os": "darwin",
+  "fixture": "form",
+  "status": "pass",
+  "expected": "while another frontmost app holds Secure Event Input, background typing and key presses are refused as secure input; once it is released, the same typing lands",
+  "user": "secure-input-front",
+  "recorded": {
+    "result": "pass",
+    "observed": {
+      "on": {
+        "type": "refused: AXTextField “Name” is off limits: OS Secure Event Input is active; input refused.",
+        "press": "refused: AXTextField “Name” is off limits: OS Secure Event Input is active; input refused."
+      },
+      "valueOn": "",
+      "after": "ok",
+      "valueAfter": "hello"
+    },
+    "witness": {
+      "cursorMoved": false,
+      "samples": 197,
+      "foreignForeground": [],
+      "focusStole": false,
+      "frontPids": [
+        12068
+      ],
+      "frontBefore": {
+        "pid": 12068,
+        "bundleId": "dev.computah.ComputahSecure",
+        "x": 10,
+        "y": 10
+      },
+      "frontAfter": {
+        "pid": 12068,
+        "bundleId": "dev.computah.ComputahSecure",
+        "x": 10,
+        "y": 10
+      }
+    },
+    "ms": 6013,
+    "build": "4cab6d0916d0",
+    "dirty": false,
+    "os": "darwin 25.6.0",
+    "at": "2026-12-11T08:07:59.801Z"
+  }
+}

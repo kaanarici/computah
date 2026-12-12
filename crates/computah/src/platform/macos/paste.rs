@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use crate::platform::planner::clipboard_restore_allowed;
 use crate::protocol::{DeliveryMode, ElementSummary, Rect};
-use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode};
+use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode, TextWant, text_readback};
 
 use super::ax::copy_ax_string;
 use super::cf_helpers::{cf_string, cf_string_to_rust};
@@ -24,7 +24,7 @@ use super::ffi::{
     CFDataGetBytePtr, CFDataGetLength, CFRunLoopRunInMode, CfRef, K_CG_EVENT_FLAG_MASK_COMMAND, kCFRunLoopDefaultMode,
 };
 use super::focus::MakeKeyState;
-use super::keyboard::{acquire_keyboard_target, post_key_pair, reverify_keyboard_target};
+use super::keyboard::{acquire_keyboard_target, kept_chars, post_key_pair, reverify_keyboard_target};
 use super::objc_rt::{
     AutoreleasePool, add_protocol, class_addMethod, ensure_appkit_loaded, objc_allocateClassPair, objc_class,
     objc_msgSend, objc_registerClassPair, objc_sel,
@@ -588,6 +588,7 @@ pub(super) fn perform_lazy_paste(
     };
 
     let before_val = target_el.and_then(|el| copy_ax_string(el.as_ptr(), "AXValue"));
+    let kept = target_el.and_then(|el| kept_chars(el, before_val.as_deref()));
     let Some(initial_count) = pasteboard_change_count() else {
         return ActionEffect::refused(RefusalCode::BackgroundUnavailable, "NSPasteboard changeCount unavailable");
     };
@@ -674,19 +675,29 @@ pub(super) fn perform_lazy_paste(
         );
     };
 
+    // The pasted text must land among what the field kept (all but its selection). Text with \r may be normalised,
+    // so it only has to change the field and appear in it.
+    let want = kept.filter(|_| !text.contains('\r')).map(|kept| TextWant::Inserted { kept, text });
     let rb_deadline = Instant::now() + PASTE_READBACK_TIMEOUT;
+    let mut last = None;
     loop {
-        if let Some(after) = copy_ax_string(el.as_ptr(), "AXValue")
-            && before_val.as_deref() != Some(after.as_str())
-            && after.contains(text)
-        {
+        let after = copy_ax_string(el.as_ptr(), "AXValue");
+        let landed = after.as_deref().is_some_and(|a| match &want {
+            Some(want) => want.holds(a),
+            None => before_val.as_deref() != Some(a) && a.contains(text),
+        });
+        if landed {
             restore.hold_until = None;
-            return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
-                element_id: summary.element_id,
-                observed_value: after,
-                expected_value: Some(text.to_string()),
-            });
+            return match &want {
+                Some(want) => text_readback(summary.element_id, want, None, after),
+                None => ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                    element_id: summary.element_id,
+                    observed_value: after.unwrap_or_default(),
+                    expected_value: Some(text.to_string()),
+                }),
+            };
         }
+        last = after.or(last);
         if check_fence().is_err() {
             return ActionEffect::unverifiable(
                 "target app pulled lazy pasteboard payload, but lease was revoked before AXValue read-back confirmed",
@@ -709,9 +720,12 @@ pub(super) fn perform_lazy_paste(
             thread::sleep(leftover);
         }
     }
-    ActionEffect::unverifiable(
-        "target app pulled lazy pasteboard payload, but AXValue read-back did not confirm within 3.0s",
-    )
+    match (want, last) {
+        (Some(want), Some(last)) => text_readback(summary.element_id, &want, before_val.as_deref(), Some(last)),
+        _ => ActionEffect::unverifiable(
+            "target app pulled lazy pasteboard payload, but AXValue read-back did not confirm within 3.0s",
+        ),
+    }
 }
 
 /// A fully built lazy UTF-8 promise item (transient + concealed) and its prebuilt `NSArray`,

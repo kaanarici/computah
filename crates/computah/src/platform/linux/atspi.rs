@@ -56,6 +56,7 @@ pub mod state {
     pub const HORIZONTAL: u32 = 14;
     pub const ICONIFIED: u32 = 15;
     pub const MODAL: u32 = 16;
+    pub const MULTI_LINE: u32 = 17;
     pub const SELECTABLE: u32 = 22;
     pub const SELECTED: u32 = 23;
     pub const SENSITIVE: u32 = 24;
@@ -1360,6 +1361,7 @@ impl WindowElementIdTable {
 #[derive(Default)]
 pub struct WindowElementIdStore {
     unlease_epochs: HashMap<u32, u64>,
+    pub(super) cold_web_pids: HashSet<u32>,
     tables: HashMap<(u32, u64), WindowElementIdTable>,
 }
 
@@ -1398,6 +1400,7 @@ impl WindowElementIdStore {
     pub fn unlease(&mut self, pid: u32) -> u64 {
         let epoch = self.unlease_epochs.entry(pid).and_modify(|e| *e = e.wrapping_add(1)).or_insert(1);
         let new_epoch = *epoch;
+        self.cold_web_pids.remove(&pid);
         self.tables.retain(|&(p, _), _| p != pid);
         new_epoch
     }
@@ -1465,6 +1468,37 @@ pub(super) fn clean_atspi_text_value(raw: String) -> Option<String> {
     } else {
         Some(raw)
     }
+}
+
+/// Chromium's AT-SPI2 text for a multi-line field whose value ends in a newline carries one newline more than the
+/// field holds: a textarea holding "a\n" reads "a\n\n" (Electron 45, checked against the DOM value). Drops it, so
+/// reads and set/type read-backs see the field's real text. True when it dropped one.
+pub(super) fn drop_chromium_phantom_newline(conn: &Connection, o: &Obj, text: &mut String) -> bool {
+    text.ends_with('\n')
+        && strip_phantom_newline(
+            text,
+            states(conn, o).is_some_and(|s| s.has(state::MULTI_LINE)) && is_chromium_bus(conn, &o.bus),
+        )
+}
+
+fn strip_phantom_newline(text: &mut String, chromium_multi_line: bool) -> bool {
+    chromium_multi_line && text.ends_with('\n') && text.pop().is_some()
+}
+
+fn is_chromium_bus(conn: &Connection, bus: &str) -> bool {
+    static SEEN: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(Mutex::default);
+    if let Some(&known) = seen.lock().ok().as_ref().and_then(|m| m.get(bus)) {
+        return known;
+    }
+    let Some(name) = prop::<String>(conn, &Obj::new(bus, ROOT_PATH), "org.a11y.atspi.Application", "ToolkitName") else {
+        return false;
+    };
+    let chromium = name.eq_ignore_ascii_case("chromium");
+    if let Ok(mut m) = seen.lock() {
+        m.insert(bus.to_string(), chromium);
+    }
+    chromium
 }
 
 /// Read the active selected option's label on a `combo box` implementing `org.a11y.atspi.Selection`
@@ -1947,7 +1981,7 @@ impl<'a> Walk<'a> {
                 Vec::new()
             };
 
-            let (mut value, value_total_chars) =
+            let (mut value, mut value_total_chars) =
                 if !is_password && !sensitive && value_bearing && has(".Text") && live_role_verified_non_password {
                     if self.budget_exhausted() {
                         return;
@@ -2003,6 +2037,12 @@ impl<'a> Walk<'a> {
                 } else {
                     (None, None)
                 };
+            if let (Some(v), Some(total)) = (value.as_mut(), value_total_chars.as_mut())
+                && *total == v.chars().count()
+                && drop_chromium_phantom_newline(conn, o, v)
+            {
+                *total -= 1;
+            }
             if value.is_none()
                 && !is_password
                 && !sensitive
@@ -2015,7 +2055,8 @@ impl<'a> Walk<'a> {
 
             let id = self.id_table.id_for(&o.bus, &o.path, parent_id, &role, index_in_parent, &mut self.used_ids);
             let idx = self.nodes.len();
-            let is_editable_live = supports_editable && st.has(state::EDITABLE) && !st.has(state::READ_ONLY);
+            // Chromium text fields expose no EditableText; set_value replaces their text with select-all and typing.
+            let is_editable_live = value_bearing && st.has(state::EDITABLE) && !st.has(state::READ_ONLY);
             self.nodes.push(AxNode {
                 id,
                 parent_id,
@@ -2180,10 +2221,26 @@ where
 mod tests {
     use super::{
         atspi_text_read_end, clean_atspi_text_value, sanitize_atspi_extents, should_read_node_extents,
-        tree_needs_web_settle,
+        strip_phantom_newline, tree_needs_web_settle,
     };
     use crate::protocol::Rect;
     use crate::tree::{AxFlags, AxNode};
+
+    #[test]
+    fn chromium_multi_line_text_drops_only_its_one_extra_trailing_newline() {
+        let strip = |t: &str, chromium: bool| {
+            let mut t = t.to_string();
+            let dropped = strip_phantom_newline(&mut t, chromium);
+            (t, dropped)
+        };
+        assert_eq!(strip("trailing\n\n", true), ("trailing\n".into(), true));
+        assert_eq!(strip("a\n\n\n", true), ("a\n\n".into(), true));
+        assert_eq!(strip("\n\n", true), ("\n".into(), true));
+        assert_eq!(strip("a\nb", true), ("a\nb".into(), false));
+        assert_eq!(strip("", true), (String::new(), false));
+        // GTK and other toolkits report the field's text as it is.
+        assert_eq!(strip("trailing\n", false), ("trailing\n".into(), false));
+    }
 
     #[test]
     fn atspi_text_read_end_clamps_to_character_count_for_qt6_and_skips_empty() {

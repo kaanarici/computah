@@ -1,0 +1,8 @@
+{
+  "id": "linux-electron-textarea-replace",
+  "class": "set value appends to existing text and reports success",
+  "os": "linux",
+  "fixture": "electron-form",
+  "status": "pass",
+  "expected": "type() on an Electron textarea holding \"old draft\" leaves exactly the new value and reports success; a value longer than the field's maxlength never reports success unless the field holds it exactly"
+}

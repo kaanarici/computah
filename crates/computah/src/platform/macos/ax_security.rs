@@ -612,7 +612,14 @@ fn check_live_point_target_once(
         }
     }
     if !saw_menu {
-        let hit_wid = element_window_id(hit.as_ptr());
+        let mut hit_wid = element_window_id(hit.as_ptr());
+        if mode == DeliveryMode::Foreground && ancestor_wid == Some(expected_window_id)
+            && let Some(proxy) = hit_wid
+            && proxy != expected_window_id
+            && super::capture::panel_service_pid(pid, expected_window_id, proxy).is_some()
+        {
+            hit_wid = ancestor_wid;
+        }
         if let (Some(hw), Some(aw)) = (hit_wid, ancestor_wid)
             && hw != aw
             && !(saw_attached_overlay && aw == expected_window_id)

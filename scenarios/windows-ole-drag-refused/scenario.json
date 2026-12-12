@@ -1,0 +1,9 @@
+{
+  "id": "windows-ole-drag-refused",
+  "class": "background drag source can start a system drag outside the target",
+  "os": "win32",
+  "fixture": "ole",
+  "status": "pass",
+  "expected": "refuse before mouse down, with no OLE drag, entry or drop at the real cursor in a different window",
+  "strictWitness": true
+}

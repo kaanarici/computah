@@ -1,0 +1,9 @@
+{
+  "id": "windows-dropdown-background",
+  "class": "background selection in a non-editable native list",
+  "os": "win32",
+  "fixture": "combo",
+  "status": "pass",
+  "expected": "select changes the app's selected item without focus or popup, and rejects a missing option without suggesting the same action or changing the selection",
+  "strictWitness": true
+}

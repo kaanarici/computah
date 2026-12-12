@@ -1012,6 +1012,14 @@ test('canonical Rust ObserveResponse elements[] parsing and stale-ref snapshot p
   });
 });
 
+test('a settable flag does not turn option selection into a text edit', () => {
+  const element = { elementId: 7, elementToken: 'route' };
+  const target = { element_id: 7, element_token: 'route' };
+  const field = { nodeFlags: ['settable'], value: 'Canal' };
+  assert.deepEqual(buildActionKind({ verb: 'select', ...field }, element), { action: 'select_option', target, value: 'Canal' });
+  assert.deepEqual(buildActionKind({ verb: 'type', ...field }, element), { action: 'set_value', target, value: 'Canal' });
+});
+
 test('buildActionKind combines press modifiers into press_key chord without duplication', () => {
   assert.deepEqual(buildActionKind({ verb: 'press', value: 'PageDown', modifiers: ['ctrl'] }), {
     action: 'press_key',

@@ -26,6 +26,8 @@ const BLOCKED_PREFIXES: &[(&str, &str)] = &[
     ("com.siber.roboform", "password manager"),
     ("com.hicknhacksoftware.macpass", "password manager"),
     ("in.sinew.enpass.", "password manager"),
+    // GnuPG passphrase prompts: pinentry, pinentry-gnome3, pinentry-gtk-2, pinentry-qt, pinentry-mac, ...
+    ("pinentry", "system passphrase prompt"),
 ];
 
 const BLOCKED_EXACT: &[(&str, &str)] = &[
@@ -77,6 +79,18 @@ const BLOCKED_EXACT: &[(&str, &str)] = &[
     ("kwalletmanager", "password manager"),
     ("kwalletmanager5", "password manager"),
     ("kwalletmanager6", "password manager"),
+    // Passphrase prompts outside the app blocklist's password managers (GnuPG, GNOME keyring, ssh-add).
+    ("org.gpgtools.pinentry-mac", "system passphrase prompt"),
+    ("gcr-prompter", "system passphrase prompt"),
+    ("gcr-ssh-askpass", "system passphrase prompt"),
+    ("gcr4-ssh-askpass", "system passphrase prompt"),
+    ("ssh-askpass", "system passphrase prompt"),
+    ("ssh-askpass-fullscreen", "system passphrase prompt"),
+    ("gnome-ssh-askpass", "system passphrase prompt"),
+    ("x11-ssh-askpass", "system passphrase prompt"),
+    ("ksshaskpass", "system passphrase prompt"),
+    ("org.kde.ksshaskpass", "system passphrase prompt"),
+    ("lxqt-openssh-askpass", "system passphrase prompt"),
 ];
 
 const SENSITIVE_FIELD_PATTERNS: &[&str] = &[

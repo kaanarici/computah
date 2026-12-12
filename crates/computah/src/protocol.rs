@@ -708,7 +708,10 @@ pub enum TextSelectionMode {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NewlineMode {
+    /// A line break inside a multi-line text field (Shift+Enter, which chat apps and text areas treat as a new line),
+    /// Enter elsewhere. Platforms that cannot tell the field kind apart send Enter.
     #[default]
+    Auto,
     Enter,
     ShiftEnter,
 }

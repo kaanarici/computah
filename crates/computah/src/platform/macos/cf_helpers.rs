@@ -33,6 +33,7 @@ pub(super) struct OptionalSpis {
     pub cg_window_list_create_image: Option<unsafe extern "C" fn(CGRect, u32, u32, u32) -> CGImageRef>,
     pub cps_get_front_process: Option<unsafe extern "C" fn(*mut ProcessSerialNumber) -> i32>,
     pub get_process_pid: Option<unsafe extern "C" fn(*const ProcessSerialNumber, *mut i32) -> i32>,
+    pub get_next_process: Option<unsafe extern "C" fn(*mut ProcessSerialNumber) -> i32>,
     pub set_front_process_with_options: Option<unsafe extern "C" fn(*const ProcessSerialNumber, u32) -> i32>,
     pub cps_release_key_focus: Option<unsafe extern "C" fn(*const ProcessSerialNumber) -> i32>,
     pub is_secure_event_input_enabled: Option<unsafe extern "C" fn() -> u8>,
@@ -65,6 +66,7 @@ pub(super) fn optional_spis() -> &'static OptionalSpis {
                 cg_window_list_create_image: dlsym_fn(cg, "CGWindowListCreateImage"),
                 cps_get_front_process: dlsym_fn(app_svc, "CPSGetFrontProcess"),
                 get_process_pid: dlsym_fn(app_svc, "GetProcessPID"),
+                get_next_process: dlsym_fn(app_svc, "GetNextProcess"),
                 set_front_process_with_options: dlsym_fn(app_svc, "SetFrontProcessWithOptions"),
                 cps_release_key_focus: dlsym_fn(app_svc, "CPSReleaseKeyFocus"),
                 is_secure_event_input_enabled: dlsym_fn(carbon, "IsSecureEventInputEnabled"),
@@ -459,8 +461,7 @@ pub(super) fn ax_create_size(sz: CGSize) -> Option<CfRef> {
     CfRef::from_owned(unsafe { AXValueCreate(K_AX_VALUE_CGSIZE_TYPE, (&raw const sz).cast()) })
 }
 
-/// Query the frontmost application PID via public AppKit `NSWorkspace.sharedWorkspace.frontmostApplication`.
-fn frontmost_application_pid_via_workspace() -> Option<u32> {
+pub(super) fn workspace_pids(front_only: bool) -> Option<Vec<u32>> {
     let _pool = AutoreleasePool::new();
     if !ensure_appkit_loaded() {
         return None;
@@ -469,22 +470,33 @@ fn frontmost_application_pid_via_workspace() -> Option<u32> {
     unsafe {
         let cls = objc_class("NSWorkspace")?;
         let sel_shared = objc_sel("sharedWorkspace")?;
-        let sel_front = objc_sel("frontmostApplication")?;
         let sel_pid = objc_sel("processIdentifier")?;
         let send_id: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
             std::mem::transmute(objc_msgSend as *const c_void);
         let send_i32: extern "C" fn(*mut c_void, *mut c_void) -> i32 =
             std::mem::transmute(objc_msgSend as *const c_void);
         let ws = send_id(cls, sel_shared);
-        if ws.is_null() {
-            return None;
+        let pid = |app| u32::try_from(send_i32(app, sel_pid)).ok().filter(|&pid| pid != 0);
+        if front_only {
+            return Some(vec![pid(send_id(ws, objc_sel("frontmostApplication")?))?]);
         }
-        let app = send_id(ws, sel_front);
-        if app.is_null() {
-            return None;
+        let spis = optional_spis();
+        let (next, get_pid) = (spis.get_next_process?, spis.get_process_pid?);
+        let running = objc_class("NSRunningApplication")?;
+        let lookup = objc_sel("runningApplicationWithProcessIdentifier:")?;
+        let find: extern "C" fn(*mut c_void, *mut c_void, i32) -> *mut c_void = std::mem::transmute(objc_msgSend as *const c_void);
+        let policy = objc_sel("activationPolicy")?;
+        let send_policy: extern "C" fn(*mut c_void, *mut c_void) -> isize = std::mem::transmute(objc_msgSend as *const c_void);
+        let mut psn = ProcessSerialNumber::default();
+        let mut pids = Vec::new();
+        for _ in 0..2048 {
+            if next(&mut psn) != 0 { break; }
+            let mut raw = 0;
+            if get_pid(&psn, &mut raw) != 0 || raw <= 0 { continue; }
+            let app = find(running, lookup, raw);
+            if !app.is_null() && send_policy(app, policy) == 0 { pids.push(raw as u32); }
         }
-        let pid = send_i32(app, sel_pid);
-        (pid > 0).then(|| u32::try_from(pid).ok()).flatten()
+        Some(pids)
     }
 }
 
@@ -527,7 +539,7 @@ pub(super) fn frontmost_application_pid() -> Option<u32> {
             }
         }
     }
-    frontmost_application_pid_via_workspace()
+    workspace_pids(true)?.pop()
 }
 
 /// Read the kernel-recorded start timestamp `(sec, usec)` of `pid` to key caches safely against PID reuse.

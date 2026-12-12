@@ -28,6 +28,22 @@ fn policy_blocks_sensitive_apps_chords_and_strips_bidi_spoofing() {
     assert!(blocked_app_reason("lxpolkit").is_some());
     assert!(blocked_app_reason("com.apple.SecurityAgent").is_some());
     assert!(blocked_app_reason("com.apple.keychainaccess").is_some());
+    // Passphrase prompts (GnuPG pinentry, GNOME gcr, ssh-askpass) are blocked like password managers.
+    for prompt in [
+        "pinentry",
+        "pinentry-gnome3",
+        "pinentry-gtk-2",
+        "pinentry-qt",
+        "org.gpgtools.pinentry-mac",
+        "gcr-prompter",
+        "gcr4-ssh-askpass",
+        "ssh-askpass",
+        "gnome-ssh-askpass",
+        "ksshaskpass",
+        "lxqt-openssh-askpass",
+    ] {
+        assert!(blocked_app_reason(prompt).is_some(), "{prompt} must be blocked");
+    }
     // Normal apps (including System Settings, browsers, editors, terminals) are NOT hard-blocked.
     assert!(blocked_app_reason("com.apple.SystemSettings").is_none());
     assert!(blocked_app_reason("com.google.Chrome").is_none());
@@ -120,6 +136,7 @@ fn windows_planner_uses_uia_cache_background_invoke_and_never_steals_focus() {
         is_minimized: false,
         is_occluded: true,
         is_uwp_or_winui3: true,
+        local_drag_only: false,
         is_password: false,
         element_id: Some(11),
         supports_invoke: true,
@@ -133,8 +150,7 @@ fn windows_planner_uses_uia_cache_background_invoke_and_never_steals_focus() {
     );
 
     // Background WinUI3 WITHOUT InvokePattern -> structured BackgroundUnavailable (NEVER silent focus steal!).
-    let mut unsupported = winui_invoke.clone();
-    unsupported.supports_invoke = false;
+    let unsupported = WindowsTargetMeta { supports_invoke: false, ..winui_invoke.clone() };
     assert!(matches!(
         plan_windows_action(&unsupported, DeliveryMode::Background, &click, Some((200.0, 200.0))),
         WindowsDispatchPlan::Refuse { code: RefusalCode::BackgroundUnavailable, .. }
@@ -152,22 +168,31 @@ fn windows_planner_uses_uia_cache_background_invoke_and_never_steals_focus() {
     );
 
     // Password control -> PasswordField refusal even in foreground mode!
-    let mut pw = winui_invoke;
-    pw.is_password = true;
+    let pw = WindowsTargetMeta { is_password: true, ..winui_invoke };
     assert!(matches!(
         plan_windows_action(&pw, DeliveryMode::Foreground, &click, None),
         WindowsDispatchPlan::Refuse { code: RefusalCode::PasswordField, .. }
     ));
 
     // Background keys: plain navigation keys PostMessage; modifiers, UWP and password fields stay refused.
-    let plain = WindowsTargetMeta {
-        is_occluded: false,
-        is_uwp_or_winui3: false,
-        element_id: None,
-        supports_invoke: false,
-        ..unsupported.clone()
-    };
+    let plain = WindowsTargetMeta { is_occluded: false, is_uwp_or_winui3: false, element_id: None, ..unsupported };
     let enter = ActionKind::PressKey { chord: "Enter".to_string(), target: None };
+    let drag = ActionKind::Drag {
+        from: ActionTarget::Point { x: 32.0, y: 80.0 },
+        to: ActionTarget::Point { x: 32.0, y: 140.0 },
+    };
+    let plan_drag = |meta: &WindowsTargetMeta| plan_windows_action(meta, DeliveryMode::Background, &drag, Some((32.0, 80.0)));
+    let pad = WindowsTargetMeta { local_drag_only: true, ..plain.clone() };
+    assert_eq!(plan_drag(&pad), WindowsDispatchPlan::BackgroundWin32Drag { hwnd: plain.hwnd });
+    for blocked in [
+        plain.clone(),
+        WindowsTargetMeta { is_uwp_or_winui3: true, ..pad.clone() },
+        WindowsTargetMeta { is_password: true, ..pad.clone() },
+        WindowsTargetMeta { is_minimized: true, ..pad },
+        WindowsTargetMeta { is_occluded: true, ..plain.clone() },
+    ] {
+        assert!(matches!(plan_drag(&blocked), WindowsDispatchPlan::Refuse { .. }));
+    }
     assert_eq!(
         plan_windows_action(&plain, DeliveryMode::Background, &enter, None),
         WindowsDispatchPlan::BackgroundWin32PostKey { hwnd: 0x10042, chord: "Enter".to_string() }
