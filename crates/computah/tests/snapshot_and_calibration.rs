@@ -265,6 +265,7 @@ fn foreground_allows_traffic_light_clicks_while_background_blocks_only_traffic_l
         .foreground(&ForegroundRequest {
             lease_id: lease_id.clone(),
             reason: "window control".to_string(),
+            window_id: None,
             max_duration_ms: Some(15_000),
         })
         .map_err(|e| e.message)?;

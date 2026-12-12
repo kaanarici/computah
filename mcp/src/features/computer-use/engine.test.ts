@@ -169,6 +169,17 @@ test('repl scripts stop on a suspected no-op, read e.code, and never leave foreg
   assert.equal(ends, 1, 'a failed script releases the foreground it entered');
 });
 
+test('structured lookup keeps the observed tail, not inherited refs or nodes outside a query', () => {
+  const nodes = [button('1', 'Publish later'), button('2', 'Publish'), button('3', 'Inherited')];
+  const tree: Tree = { title: 'Form', nodes, shownNodes: 1, totalNodes: 2, truncated: true, outputMode: 'full' };
+  const render = (input: Tree) => recordRead(new Map(), () => '1', app, 'window', input, String);
+  const result = render(tree);
+  assert.doesNotMatch(result.text, /e2|Inherited/);
+  assert.deepEqual((result.details.nodes as { label: string }[]).map(node => node.label), ['Publish later', 'Publish']);
+  const filtered = render({ ...tree, outputMode: 'query_projection', treeMarkdown: '[1] Publish later' });
+  assert.equal((filtered.details.nodes as unknown[]).length, 1);
+});
+
 test('bare refs stay ambiguous after a query read, and calibration never inherits stale scale or drift (TEAR-11, TEAR-13)', () => {
   const reads = new Map<string, Read>();
   let seq = 0;
@@ -197,7 +208,7 @@ test('bare refs stay ambiguous after a query read, and calibration never inherit
 });
 
 test('select/selectText object-ref overloads, find() query fallback, and opened-window note after unverifiable click', async (t) => {
-  let lastStep: { verb: string; value?: string; text?: string } | undefined;
+  let lastStep: { verb: string; value?: string; text?: string; mode?: string } | undefined;
   let dialogOpen = false;
   const driver = Layer.succeed(Driver, {
     kind: 'memory',
@@ -211,28 +222,17 @@ test('select/selectText object-ref overloads, find() query fallback, and opened-
           ? [{ id: 2, title: 'Reconcile', bounds: { x: 100, y: 100, width: 400, height: 300 }, focused: true, minimized: false }]
           : []),
       ]),
-    read: (_app, _surface, meta) =>
-      Effect.succeed(
-        meta?.query === 'Offscreen'
-          ? {
-              windowId: 1,
-              title: 'Main',
-              leaseId: 'l1',
-              snapshotId: 's2',
-              nodes: [button('9', 'Offscreen Attachment')],
-            }
-          : {
-              windowId: 1,
-              title: 'Main',
-              leaseId: 'l1',
-              snapshotId: 's1',
-              nodes: [
-                { id: '1', role: 'AXPopUpButton', label: 'Team', value: 'Choose', depth: 1, verbs: ['select'] },
-                { id: '2', role: 'AXTextField', label: 'Note', value: 'hello world', depth: 1, verbs: ['type', 'select_text'] },
-                button('3', 'Open Dialog'),
-              ],
-            },
-      ),
+    read: (_app, _surface, meta) => {
+      const offscreen = meta?.query === 'Offscreen';
+      return Effect.succeed({
+        windowId: offscreen ? 1 : meta?.windowId ?? 1, title: 'Main', leaseId: 'l1', snapshotId: offscreen ? 's2' : 's1',
+        nodes: offscreen ? [button('9', 'Offscreen Attachment')] : [
+          { id: '1', role: 'AXPopUpButton', label: 'Team', value: 'Choose', depth: 1, verbs: ['select'] },
+          { id: '2', role: 'AXTextField', label: 'Note', value: 'hello world', depth: 1, verbs: ['type', 'select_text'] },
+          button('3', 'Open Dialog'),
+        ],
+      });
+    },
     screenshot: () => Effect.succeed({ mimeType: 'image/jpeg', data: 'AA==', width: 800, height: 600 }),
     act: (_app, step) => {
       lastStep = step as { verb: string; value?: string; text?: string };
@@ -254,7 +254,7 @@ test('select/selectText object-ref overloads, find() query fallback, and opened-
     const reply = (await Effect.runPromise(
       handle(server.target, 'ergonomics', 'tools/call', { name: 'repl', arguments: { code } }, ++reqId),
     )) as { content?: { text?: string }[]; isError?: boolean };
-    return { text: reply.content?.[0]?.text ?? '', isError: reply.isError ?? false };
+    return { text: reply.content?.[0]?.text ?? '', notice: reply.content?.[1]?.text, isError: reply.isError ?? false };
   };
 
   const res = await repl(`
@@ -275,6 +275,15 @@ test('select/selectText object-ref overloads, find() query fallback, and opened-
   assert.equal(st.isError, false, st.text);
   assert.equal(lastStep?.verb, 'select_text');
   assert.equal(lastStep?.text ?? lastStep?.value, 'hello');
+  const separate = await repl(`
+    const editor = computer.getApp("Editor");
+    const [field] = await editor.find('Note', { windowId: 9 });
+    await editor.selectText('@1:e2', 'hello');
+    await editor.type(field, 'Maple');
+  `);
+  assert.equal(separate.isError, false, separate.text);
+  assert.equal(lastStep?.verb, 'type');
+  assert.notEqual(lastStep?.mode, 'keys');
 
   const found = await repl(`
     const hits = await computer.getApp("Editor").find("Offscreen");
@@ -283,12 +292,49 @@ test('select/selectText object-ref overloads, find() query fallback, and opened-
   assert.equal(found.isError, false, found.text);
   assert.match(found.text, /Offscreen Attachment/);
 
-  const clicked = await repl(`return await computer.getApp("Editor").click({ ref: "@1:e3" });`);
+  const explicit = await repl(`return await computer.getApp("Editor").click({ ref: "@1:e3" });`);
+  assert.equal(explicit.isError, false, explicit.text);
+  assert.match(explicit.text, /Opened window in Editor: id=2 “Reconcile”/);
+  dialogOpen = false;
+  const clicked = await repl(`
+    const editor = computer.getApp("Editor");
+    const [button] = await editor.find("Open Dialog");
+    await editor.click(button);
+  `);
   assert.equal(clicked.isError, false, clicked.text);
   assert.match(clicked.text, /Opened window in Editor: id=2 “Reconcile”/);
+  assert.doesNotMatch(clicked.text, /Offscreen Attachment|hello world/);
+  assert.equal(clicked.notice, undefined);
+  assert.equal((await repl('return await computer.getApp("Editor").wait(50)')).text, 'Waited 50 ms.');
+  for (const input of ['press("Enter")', 'type("test")', 'paste("test")']) {
+    const stale = await repl(`await computer.getApp("Editor").${input};`);
+    assert.equal(stale.isError, true, stale.text);
+    assert.match(stale.text, /New window in Editor: id=2 .*No input sent/);
+    assert.equal(lastStep?.verb, 'click');
+  }
+  dialogOpen = false;
+  const batch = await repl(`
+    const editor = computer.getApp("Editor");
+    const [button] = await editor.find("Open Dialog");
+    return await editor.batch([{ action: "click", ref: button.ref }, { action: "press", key: "F6" }]);
+  `);
+  assert.equal(batch.isError, true, batch.text);
+  assert.match(batch.text, /Did 1 of 2 steps. No further input sent/);
+  assert.match((await repl('await computer.getApp("Editor").press("F6")')).text, /No input sent/);
+  assert.equal(lastStep?.verb, 'click');
+  dialogOpen = false;
+  assert.match((await repl('return await computer.getApp("Editor").wait(50, { readback: "full" })')).text, /Open Dialog/);
+  const normal = await repl('return await computer.getApp("Editor").batch([{action:"press",key:"F6"},{action:"press",key:"F7"}])');
+  assert.match(normal.text, /Did 2 of 2 steps/);
+  const compound = await repl(`
+    const editor = computer.getApp("Editor");
+    await editor.click((await editor.find("Open Dialog"))[0]);
+    return { title: (await editor.readNodes({ windowId: 1 })).title };
+  `);
+  assert.deepEqual(JSON.parse(compound.text), { title: 'Main' });
+  assert.match(compound.notice ?? '', /Opened window in Editor: id=2 “Reconcile”/);
+  assert.equal((await repl('return 1;')).notice, undefined);
 });
-
-
 
 test('opened-window note diffs window ids: renames never fire, late sheets from menu chords do, no "in X in X" (Revyl B5/B9)', async () => {
   const main = { id: 1, title: 'Untitled', bounds: { x: 0, y: 0, width: 800, height: 600 }, focused: true, minimized: false };

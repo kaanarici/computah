@@ -37,6 +37,7 @@ export type {
 export type ComputahEvalResult = {
   readonly ok: boolean;
   readonly text: string;
+  readonly notice?: string;
   readonly images: readonly { readonly data: string; readonly mimeType: string }[];
 };
 
@@ -65,6 +66,7 @@ export async function createComputah(options: ComputerMcpOptions = {}): Promise<
       return {
         ok: !res.isError,
         text: res.text ?? '',
+        ...(res.notice ? { notice: res.notice } : {}),
         images: (res.images ?? []).map((img) => ({ data: img.data, mimeType: img.mimeType })),
       };
     },

@@ -306,6 +306,9 @@ fn node_verbs(node: &AxNode, blocked_by_policy: bool, secondary_actions: &[Strin
 /// Build pinned element summaries from an `AxTree` carrying canonical depth, value, flags, verbs, and secondary actions.
 #[must_use]
 pub fn summarize_elements(tree: &AxTree) -> Vec<ElementSummary> {
+    let tables: HashMap<_, _> = tree.nodes.iter()
+        .filter(|node| matches!(node.role.as_str(), "AXTable" | "AXGrid") && !node.label.is_empty())
+        .map(|node| (node.id, &node.label)).collect();
     tree.nodes
         .iter()
         .map(|node| {
@@ -333,7 +336,10 @@ pub fn summarize_elements(tree: &AxTree) -> Vec<ElementSummary> {
             let verbs = node_verbs(node, hide_value || menu_blocked, &secondary_actions);
             ElementSummary {
                 element_id: node.id,
-                element_token: make_element_token(tree.window_id, node.id, &clean_role, &clean),
+                element_token: match node.parent_id.and_then(|parent| tables.get(&parent)) {
+                    Some(table) => make_element_token(tree.window_id, node.id, &clean_role, &format!("{table}\0{clean}")),
+                    None => make_element_token(tree.window_id, node.id, &clean_role, &clean),
+                },
                 role: clean_role,
                 label: clean,
                 depth: node.depth,

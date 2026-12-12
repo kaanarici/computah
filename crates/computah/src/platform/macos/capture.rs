@@ -18,7 +18,7 @@
 
 #![allow(unsafe_code, reason = "isolated macOS CoreGraphics/SkyLight/ScreenCaptureKit/ImageIO FFI")]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 
-use crate::driver::DriverError;
+use crate::driver::{DriverError, clamp_screenshot_region};
 use crate::lease::WINDOW_MOVED_TOLERANCE_PT;
 use crate::platform::planner::{WindowOverlayRecord, collect_composited_window_ids, compute_downscale_dimensions};
 use crate::policy::plain_label;
@@ -300,35 +300,30 @@ fn is_system_backdrop_pid(pid: u32) -> bool {
 /// (`1..=20`, e.g. `NSFloatingWindowLevel` / `NSModalPanelWindowLevel`, >= 48x48 pt, excluding
 /// system backdrops/Dock, menubar strips, and transparent overlays) via `CGWindowListCopyWindowInfo`.
 pub(super) fn list_windows(filter_pid: Option<u32>) -> Result<Vec<WindowInfo>, DriverError> {
-    let options = K_CG_WINDOW_LIST_OPTION_ALL | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS;
-    // SAFETY: CGWindowListCopyWindowInfo returns an owned (+1) CFArrayRef of dictionaries.
-    let arr = CfRef::from_owned(unsafe { CGWindowListCopyWindowInfo(options, 0) })
-        .ok_or_else(|| DriverError::new("CGWindowListCopyWindowInfo returned null"))?;
-
     let mut out = Vec::new();
-    let mut backdrop_pid_cache: HashMap<u32, bool> = HashMap::new();
-    // SAFETY: `arr` is an owned CFArrayRef of CFDictionaryRef window records.
-    unsafe {
-        if CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID() {
-            return Ok(out);
-        }
-        let count = CFArrayGetCount(arr.as_ptr());
-        for i in 0..count {
-            let dict = CFArrayGetValueAtIndex(arr.as_ptr(), i);
-            if let Some(win) = parse_window_dict(dict, filter_pid, is_standard_or_panel_layer)
-                && is_supported_cg_window(&win)
-            {
-                if win.layer > 0 {
-                    let is_backdrop =
-                        *backdrop_pid_cache.entry(win.pid).or_insert_with(|| is_system_backdrop_pid(win.pid));
-                    if is_backdrop {
-                        continue;
-                    }
+    let mut seen = HashSet::new();
+    let mut backdrops = HashMap::new();
+    for mode in [K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY, K_CG_WINDOW_LIST_OPTION_ALL] {
+        let options = mode | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS;
+        // SAFETY: CGWindowListCopyWindowInfo returns an owned (+1) CFArrayRef of dictionaries.
+        let arr = CfRef::from_owned(unsafe { CGWindowListCopyWindowInfo(options, 0) })
+            .ok_or_else(|| DriverError::new("CGWindowListCopyWindowInfo returned null"))?;
+        // SAFETY: `arr` is an owned CFArrayRef of CFDictionaryRef window records.
+        unsafe {
+            if CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID() {
+                return Err(DriverError::new("invalid CGWindowListCopyWindowInfo result"));
+            }
+            for index in 0..CFArrayGetCount(arr.as_ptr()) {
+                let dict = CFArrayGetValueAtIndex(arr.as_ptr(), index);
+                if let Some(win) = parse_window_dict(dict, filter_pid, is_standard_or_panel_layer)
+                    && win.on_screen == (mode == K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY)
+                    && is_supported_cg_window(&win)
+                    && (win.layer == 0 || !*backdrops.entry(win.pid).or_insert_with(|| is_system_backdrop_pid(win.pid)))
+                    && (win.on_screen || !window_is_ordered_out(win.window_id))
+                    && seen.insert(win.window_id)
+                {
+                    out.push(win);
                 }
-                if !win.on_screen && window_is_ordered_out(win.window_id) {
-                    continue;
-                }
-                out.push(win);
             }
         }
     }
@@ -342,10 +337,8 @@ pub(super) fn list_windows(filter_pid: Option<u32>) -> Result<Vec<WindowInfo>, D
 /// that a stray background click made key. Without an AX-focused window, the CG z-top wins.
 #[must_use]
 pub(super) fn preferred_focused_window(windows: &[WindowInfo], ax_focused: Option<u64>) -> Option<u64> {
-    let top = windows
-        .iter()
-        .find(|w| w.on_screen && w.layer == 0)
-        .or_else(|| windows.iter().find(|w| w.on_screen));
+    let mut visible = windows.iter().filter(|window| window.on_screen && window.selectable);
+    let top = visible.clone().find(|window| window.layer == 0).or_else(|| visible.next());
     let Some(focused) = ax_focused.and_then(|id| windows.iter().find(|w| w.window_id == id)) else {
         return top.map(|w| w.window_id);
     };
@@ -660,38 +653,6 @@ fn classify_display_sized_system_backdrop(
         return None;
     }
     process_path(pid).as_deref().and_then(classify_system_backdrop_path)
-}
-
-/// Clamp a requested screenshot crop region (in full-window calibrated screenshot pixels)
-/// to valid positive dimensions inside `[0..full_w, 0..full_h]`.
-fn clamp_screenshot_region(region: Rect, full_w: u32, full_h: u32) -> Result<Rect, DriverError> {
-    if !region.x.is_finite()
-        || !region.y.is_finite()
-        || !region.width.is_finite()
-        || !region.height.is_finite()
-        || region.width <= 0.0
-        || region.height <= 0.0
-    {
-        return Err(DriverError::refused(
-            RefusalCode::InvalidCoordinate,
-            "screenshot region requires finite positive width and height",
-        ));
-    }
-    let fw = f64::from(full_w);
-    let fh = f64::from(full_h);
-    let x0 = region.x.clamp(0.0, fw);
-    let y0 = region.y.clamp(0.0, fh);
-    let x1 = (region.x + region.width).clamp(0.0, fw);
-    let y1 = (region.y + region.height).clamp(0.0, fh);
-    let width = (x1 - x0).floor();
-    let height = (y1 - y0).floor();
-    if width < 8.0 || height < 8.0 {
-        return Err(DriverError::refused(
-            RefusalCode::InvalidCoordinate,
-            format!("screenshot region does not intersect the {full_w}x{full_h} window screenshot"),
-        ));
-    }
-    Ok(Rect { x: x0.floor(), y: y0.floor(), width, height })
 }
 
 /// Capture an occlusion-proof window screenshot using the primary SkyLight -> SCK -> CG order.
@@ -1557,6 +1518,9 @@ mod tests {
         assert_eq!(preferred_focused_window(&windows, None), Some(129));
         mark_focused_window(&mut windows, Some(111));
         assert!(windows[0].focused && !windows[1].focused);
+        windows[0].selectable = false;
+        assert_eq!(preferred_focused_window(&windows, Some(111)), Some(111));
+        assert_eq!(preferred_focused_window(&windows, None), Some(111));
     }
 
     #[test]

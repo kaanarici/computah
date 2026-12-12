@@ -1,0 +1,10 @@
+{
+  "id": "macos-background-field-advance",
+  "class": "An editor moves focus between fields while text is being typed",
+  "os": "darwin",
+  "fixture": "advance",
+  "user": "textedit-front",
+  "strictWitness": true,
+  "status": "pass",
+  "expected": "Stop with a partial result after the heading auto-advances. The subtitle stays empty."
+}

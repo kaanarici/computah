@@ -87,6 +87,7 @@ export function resolveReadRef(
   if (!/^e\d+$/.test(rawRef ?? '')) return undefined;
   const bareId = rawRef!;
   const all = [...reads.values()];
+  const resolved = (read?: Read) => read && { read, node: read.nodes.get(bareId)! };
   const resolveUnambiguousBare = (candidates: readonly Read[]) => {
     // Check the latest read per distinct window: if two different windows of the app were read
     // and both define the same bare `eN` ref, refuse instead of silently clicking the wrong window.
@@ -107,32 +108,18 @@ export function resolveReadRef(
       const full = latest.outputMode === 'query_projection' ? latestFullByWindow.get(winKey) : undefined;
       return full?.nodes.has(bareId) ? [full] : [];
     });
-    if (matchingWindows.length > 1) return undefined;
-    if (matchingWindows.length === 1) {
-      const read = matchingWindows[0]!;
-      const node = read.nodes.get(bareId);
-      if (node) return { read, node };
-    }
+    if (matchingWindows.length === 1) return resolved(matchingWindows[0]);
     // Fall back to older reads only when no ambiguity across windows exists.
-    const distinctWindows = new Set(latestByWindow.keys());
-    if (distinctWindows.size > 1) return undefined;
-    for (let i = candidates.length - 1; i >= 0; i--) {
-      const read = candidates[i]!;
-      const node = read.nodes.get(bareId);
-      if (node) return { read, node };
-    }
-    return undefined;
+    if (latestByWindow.size > 1) return undefined;
+    return resolved(candidates.findLast(read => read.nodes.has(bareId)));
   };
   if (preferredApp) {
+    const candidates = all.filter(read => matchesReadApp(read, preferredApp));
     if (preferredWindowId !== undefined) {
-      for (let i = all.length - 1; i >= 0; i--) {
-        const read = all[i]!;
-        if (!matchesReadApp(read, preferredApp) || !sameWindowId(read.windowId, preferredWindowId)) continue;
-        const node = read.nodes.get(bareId);
-        if (node) return { read, node };
-      }
+      const match = candidates.findLast(read => sameWindowId(read.windowId, preferredWindowId) && read.nodes.has(bareId));
+      if (match) return resolved(match);
     }
-    return resolveUnambiguousBare(all.filter((r) => matchesReadApp(r, preferredApp)));
+    return resolveUnambiguousBare(candidates);
   }
   const distinctApps = new Set(all.map((r) => normalizeAppId(r.app.id)));
   if (distinctApps.size !== 1) return undefined;
@@ -214,14 +201,7 @@ function formatCompactRefIndex(id: string, nodes: ReadonlyMap<string, Node>, scr
   let chars = 0;
   for (const [e, n] of nodes) {
     if (n.verbs.length === 0) continue;
-    const valPart =
-      n.secure || n.sensitive
-        ? ' (secret, hidden)'
-        : n.value !== undefined && n.value !== ''
-          ? ` = ${JSON.stringify(scrub(plain(n.value, 1200)))}`
-          : '';
-    const flagPart = n.flags && n.flags.length > 0 ? ` (${n.flags.join(', ')})` : '';
-    const line = `[@${id}:${e}] ${n.role} “${scrub(plain(n.label, 240))}”${valPart}${flagPart}`;
+    const line = formatReadNodeLine(id, e, n, scrub).trimStart();
     if (entries.length >= 300 || (entries.length > 0 && chars + line.length > 12_000)) break;
     entries.push(line);
     chars += line.length + 1;
@@ -395,6 +375,10 @@ export function recordRead(
   let body = reason ? scrub(reason) : lines.join('\n') || (partial ? '(no elements shown)' : '(nothing here)');
   if (partial && !reason && !body.includes('[Tree incomplete')) body += notice;
 
+  if (partial && t.totalNodes !== undefined && (t.outputMode === 'full' || t.outputMode === 'full_fallback')) {
+    const observed = Math.min(nodes.size, t.totalNodes, 2048);
+    for (let index = displayed.size + 1; index <= observed; index++) displayed.add(`e${index}`);
+  }
   const structuredNodes: Json[] = [...displayed].map((e) => {
     const n = nodes.get(e)!;
     return {

@@ -622,9 +622,15 @@ pub struct PreviewRequest {
     pub if_changed_hash: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForegroundRequest {
     pub lease_id: String,
+    #[serde(
+        default,
+        serialize_with = "window_id_wire::serialize_optional",
+        deserialize_with = "window_id_wire::optional"
+    )]
+    pub window_id: Option<u64>,
     #[serde(default)]
     pub reason: String,
     #[serde(default)]

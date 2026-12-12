@@ -822,7 +822,13 @@ impl SurfaceDriver for WindowsDriver {
     }
 
     fn capture_window(&self, pid: u32, window_id: u64, max_side: u32) -> Result<CapturedImage, DriverError> {
-        capture::capture(pid, window_id, max_side)
+        Ok(capture::capture(pid, window_id, max_side, None)?.0)
+    }
+
+    fn capture_window_with_options(
+        &self, pid: u32, window_id: u64, max_side: u32, _: f64, _: bool, region: Option<Rect>,
+    ) -> Result<crate::platform::png::WindowCapture, DriverError> {
+        capture::capture(pid, window_id, max_side, region)
     }
 
     fn preflight_action(&self, ctx: &ActionContext<'_>) -> Result<(), DriverError> {

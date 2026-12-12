@@ -74,7 +74,7 @@ fn escape_mid_foreground_action_trips_fence_and_releases_lock() -> Result<(), St
     let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
     let (lease, generation, snap, _) = start_and_observe(&e)?;
     let fg = e
-        .foreground(&ForegroundRequest { lease_id: lease.clone(), reason: "drag".to_string(), max_duration_ms: None })
+        .foreground(&ForegroundRequest { lease_id: lease.clone(), reason: "drag".to_string(), ..ForegroundRequest::default() })
         .map_err(|err| err.message)?;
     if let Ok(mut g) = d.escape_during_action.lock() {
         *g = Some(fg.foreground_id.clone());
@@ -97,7 +97,7 @@ fn sharing_stopped_during_foreground_engage_never_leaks_native_lock() -> Result<
         *g = Some(lease.clone());
     }
 
-    let res = e.foreground(&ForegroundRequest { lease_id: lease, reason: "race".to_string(), max_duration_ms: None });
+    let res = e.foreground(&ForegroundRequest { lease_id: lease, reason: "race".to_string(), ..ForegroundRequest::default() });
     assert_eq!(res.err().and_then(|err| err.refusal), Some(RefusalCode::LeaseRevoked), "must be refused, not active");
     let entered = HarnessDriver::list(&d.entered_ids);
     assert_eq!(entered.len(), 1);

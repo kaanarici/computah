@@ -309,8 +309,8 @@ fn split_text_segments(text: &str, newline_mode: NewlineMode) -> Vec<TextSegment
             }
             ascii_buf.push(ch);
         } else {
-            if !ascii_buf.is_empty() {
-                out.push(TextSegment::Ascii(std::mem::take(&mut ascii_buf)));
+            if !ascii_buf.is_empty() || uni_buf.len() + ch.len_utf16() > UNICODE_CHUNK_UNITS {
+                flush(&mut out, &mut ascii_buf, &mut uni_buf);
             }
             let mut tmp = [0u16; 2];
             uni_buf.extend_from_slice(ch.encode_utf16(&mut tmp));
@@ -318,16 +318,6 @@ fn split_text_segments(text: &str, newline_mode: NewlineMode) -> Vec<TextSegment
     }
     flush(&mut out, &mut ascii_buf, &mut uni_buf);
     out
-}
-
-/// Require strict `AXFocusedUIElement` identity match only before the very first keystroke.
-/// Once characters have been delivered (or navigation moved focus), apps such as spreadsheets,
-/// tables, and comboboxes routinely replace the outer cell/field with a freshly created inline
-/// editor inside the same window; subsequent chunk rechecks still enforce fence, PID, window,
-/// and live non-secure/non-sensitive verification on the active `AXFocusedUIElement`.
-#[must_use]
-fn should_pin_chunk_target(navigated: bool, delivered: u32) -> bool {
-    !navigated && delivered == 0
 }
 
 /// Deliver ASCII hardware-keycode text, Unicode text, and control keys onto an already-acquired
@@ -361,47 +351,69 @@ pub(super) fn post_unicode_text_acquired(
     let mut stopped: Option<ActionEffect> = None;
     let mut navigated = false;
     let background = mode == DeliveryMode::Background;
+    let table = target_el.filter(|element| super::verify::element_inside_virtual_table(element));
+    let cell = table.filter(|element| copy_ax_bool_or_int(element.as_ptr(), "AXSelected").is_some());
+    let focus = || super::verify::keyboard_focus(pid, mode);
+    let mut editor = None;
+    let direct = cell.is_some_and(|element| copy_ax_bool_or_int(element.as_ptr(), "AXFocused") == Some(true)
+        && focus().is_some_and(|current| super::verify::same_element(&current, element)));
+    if !direct && cell.is_some() && text.strip_suffix(['\r', '\n']).unwrap_or(text).contains(['\t', '\n', '\r']) {
+        return ActionEffect::refused(RefusalCode::CoveredTarget, "click the first cell before typing across a grid");
+    }
+    let pin_field = table.is_none() && readback_target.is_some_and(|(_, summary)| crate::policy::is_text_input_role(&summary.role));
+    let mut prior = before_val.as_ref().filter(|value| pin_field && value.len() <= 4096).cloned();
     'outer: for seg in &segments {
+        let mut check = |sent| {
+            let mut recipient = target_el.filter(|_| !navigated && (pin_field || sent == 0));
+            if !navigated && let Some(element) = cell {
+                let active = if direct {
+                    let current = focus();
+                    if sent > 0 && editor.is_none() {
+                        editor = current.clone().filter(|item| copy_ax_string(item.as_ptr(), "AXRole").as_deref() == Some("AXTextArea"));
+                    }
+                    recipient = editor.as_ref().or(recipient);
+                    current.is_some_and(|item| super::verify::same_element(&item, editor.as_ref().unwrap_or(element)))
+                } else { copy_ax_bool_or_int(element.as_ptr(), "AXSelected") == Some(true) };
+                if !active { return Err(ActionEffect::refused(RefusalCode::CoveredTarget, "the requested cell is not active")); }
+            }
+            if sent > 0 && let (Some(element), Some(last)) = (recipient, prior.as_ref()) {
+                super::ax_security::check_live_element(element.as_ptr(), mode)?;
+                let deadline = Instant::now() + Duration::from_millis(60);
+                loop {
+                    check_fence()?;
+                    let current = copy_ax_string(element.as_ptr(), "AXValue");
+                    if current.as_ref() != Some(last) || Instant::now() >= deadline {
+                        prior = current.filter(|value| value != last && value.len() <= 4096);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+            } else if sent > 0 {
+                thread::sleep(Duration::from_millis(3));
+            }
+            recheck_keyboard_recipient(pid, window_id, background, recipient)
+        };
         match seg {
             TextSegment::Ascii(ascii) => {
-                for chunk in ascii.as_bytes().chunks(UNICODE_CHUNK_UNITS) {
-                    let check_target = if should_pin_chunk_target(navigated, delivered) { target_el } else { None };
-                    if let Err(eff) = recheck_keyboard_recipient(pid, window_id, background, check_target) {
+                for byte in ascii.bytes() {
+                    let (keycode, flags) = macos_ascii_key(char::from(byte)).unwrap_or((0, 0));
+                    let unit = [u16::from(byte)];
+                    if let Err(eff) = check(delivered).and_then(|()| post_key_pair(pid, window_id, mode, keycode, flags, Some(&unit))) {
                         stopped = Some(eff);
                         break 'outer;
                     }
-                    for &byte in chunk {
-                        let ch = char::from(byte);
-                        let (keycode, flags) = macos_ascii_key(ch).unwrap_or((0, 0));
-                        let unit = [u16::from(byte)];
-                        if let Err(eff) = post_key_pair(pid, window_id, mode, keycode, flags, Some(&unit)) {
-                            stopped = Some(eff);
-                            break 'outer;
-                        }
-                        delivered = delivered.saturating_add(1);
-                        // Pace consecutive keystrokes slightly so async IPC renderers (WKWebView,
-                        // Electron, GTK3, VCL) process characters in order without dropping or
-                        // reordering key events.
-                        thread::sleep(Duration::from_millis(3));
-                    }
+                    delivered = delivered.saturating_add(1);
                 }
             }
             TextSegment::Unicode(units) => {
-                for chunk in units.chunks(UNICODE_CHUNK_UNITS) {
-                    let check_target = if should_pin_chunk_target(navigated, delivered) { target_el } else { None };
-                    let posted = recheck_keyboard_recipient(pid, window_id, background, check_target)
-                        .and_then(|()| post_key_pair(pid, window_id, mode, 0, 0, Some(chunk)));
-                    if let Err(eff) = posted {
-                        stopped = Some(eff);
-                        break 'outer;
-                    }
-                    delivered = delivered.saturating_add(u32::try_from(chunk.len()).unwrap_or(0));
+                if let Err(eff) = check(delivered).and_then(|()| post_key_pair(pid, window_id, mode, 0, 0, Some(units))) {
+                    stopped = Some(eff);
+                    break 'outer;
                 }
+                delivered = delivered.saturating_add(u32::try_from(units.len()).unwrap_or(0));
             }
             TextSegment::ControlKey(keycode, flags) => {
-                let check_target = if should_pin_chunk_target(navigated, delivered) { target_el } else { None };
-                let posted = recheck_keyboard_recipient(pid, window_id, background, check_target)
-                    .and_then(|()| post_key_pair(pid, window_id, mode, *keycode, *flags, None));
+                let posted = check(delivered).and_then(|()| post_key_pair(pid, window_id, mode, *keycode, *flags, None));
                 if let Err(eff) = posted {
                     stopped = Some(eff);
                     break 'outer;
@@ -427,7 +439,9 @@ pub(super) fn post_unicode_text_acquired(
     if let Some(eff) = stopped {
         return eff;
     }
-    // Text with no Enter, Tab or arrow keys in it is all content: the field must hold it exactly where it was typed.
+    if direct && !navigated && focus().is_some_and(|current| copy_ax_string(current.as_ptr(), "AXRole").as_deref() == Some("AXTextArea")) {
+        return ActionEffect::unverifiable("A cell editor has focus. Check the draft before pressing Enter to commit it.");
+    }
     if let (Some((el, summary)), Some(kept), false) = (readback_target, kept, navigated) {
         let want = TextWant::Inserted { kept, text };
         let deadline = Instant::now() + Duration::from_millis(400);
@@ -879,6 +893,11 @@ mod tests {
 
     #[test]
     fn text_segments_split_ascii_unicode_and_control_keys() {
+        let prefix = "東".repeat(super::UNICODE_CHUNK_UNITS - 1);
+        assert_eq!(
+            split_text_segments(&format!("{prefix}📦"), crate::protocol::NewlineMode::Enter),
+            [TextSegment::Unicode(prefix.encode_utf16().collect()), TextSegment::Unicode("📦".encode_utf16().collect())]
+        );
         let segs = split_text_segments("a\nb\r\nc\td—é", crate::protocol::NewlineMode::Enter);
         assert_eq!(
             segs,
