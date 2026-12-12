@@ -27,6 +27,7 @@ class RichEdit50 : Control {
 }
 
 static class Fixture {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool SetProp(IntPtr window, string property, IntPtr value);
     static Form Window(string title) {
         var f = new Form { Text = title, Width = 420, Height = 320, StartPosition = FormStartPosition.Manual, Location = new Point(200, 200) };
         return f;
@@ -96,6 +97,63 @@ static class Fixture {
             Application.Run(f);
             return 0;
         }
+        if (mode == "ole") {
+            var form = Window("Fixture OLE");
+            var list = new ListBox { Dock = DockStyle.Fill, AccessibleName = "Routes" };
+            for (int index = 0; index < 15; index++) list.Items.Add("Route " + index);
+            form.Controls.Add(list);
+            var sink = Window("Outside target");
+            sink.FormBorderStyle = FormBorderStyle.None;
+            sink.TopMost = true;
+            sink.AllowDrop = true;
+            int downs = 0, starts = 0, enters = 0, drops = 0;
+            Action report = () => sink.Text = String.Format("Outside target: down {0} start {1} enter {2} drop {3}", downs, starts, enters, drops);
+            report();
+            sink.DragEnter += (sender, evt) => { enters++; evt.Effect = DragDropEffects.Copy; report(); };
+            sink.DragDrop += (sender, evt) => { drops++; evt.Effect = DragDropEffects.Copy; report(); };
+            Point? origin = null;
+            list.MouseDown += (sender, mouse) => { downs++; origin = mouse.Location; report(); };
+            list.MouseUp += (sender, mouse) => origin = null;
+            list.MouseMove += (sender, mouse) => {
+                if (!origin.HasValue || Math.Abs(mouse.X - origin.Value.X) < SystemInformation.DragSize.Width) return;
+                origin = null;
+                starts++;
+                report();
+                list.DoDragDrop("test route", DragDropEffects.Copy);
+            };
+            form.Shown += (sender, evt) => {
+                sink.Bounds = new Rectangle(Cursor.Position.X - 140, Cursor.Position.Y - 90, 280, 180);
+                sink.Show();
+                sink.Activate();
+                Console.WriteLine("READY"); Console.Out.Flush();
+            };
+            Application.Run(form);
+            return 0;
+        }
+        if (mode == "drag") {
+            var form = Window("Fixture Drag");
+            var pad = new Label { Dock = DockStyle.Fill, Text = "Drops: 0" };
+            int drops = 0, activations = 0;
+            bool held = false, crossed = false;
+            pad.MouseDown += (sender, mouse) => { held = mouse.Button == MouseButtons.Left && mouse.X < 100; crossed = false; };
+            pad.MouseMove += (sender, mouse) => { if (held && mouse.X > 120 && mouse.X < 220) crossed = true; };
+            pad.MouseUp += (sender, mouse) => {
+                if (held && crossed && mouse.Button == MouseButtons.Left && mouse.X > 240) drops++;
+                held = false;
+                pad.Text = "Drops: " + drops + " Activations: " + activations;
+            };
+            form.Controls.Add(pad);
+            if (!SetProp(pad.Handle, "Computah.LocalDragOnly.v1", new IntPtr(1))) throw new InvalidOperationException();
+            var cover = Window("User window");
+            form.Shown += (sender, argsShown) => {
+                cover.Show();
+                cover.Activate();
+                form.Activated += (owner, activation) => { activations++; pad.Text = "Activated"; };
+                Console.WriteLine("READY"); Console.Out.Flush();
+            };
+            Application.Run(form);
+            return 0;
+        }
         if (mode == "combo") {
             // An editable combo box in a window the user is not in, and the user's window in front.
             // "Focus moves" counts every activation of the combo window and every focus on the combo
@@ -118,6 +176,16 @@ static class Fixture {
             p.Controls.Add(new Label { Text = "Team", AutoSize = true });
             p.Controls.Add(combo);
             p.Controls.Add(seen);
+            var route = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Route", Width = 200 };
+            route.Items.AddRange(new object[] { "Trail", "Canal", "Ridge" });
+            route.SelectedIndex = 0;
+            var picked = new Label { Text = "Route chosen: Trail", AutoSize = true };
+            route.SelectedIndexChanged += (sender, evt) => picked.Text = "Route chosen: " + route.SelectedItem;
+            route.GotFocus += (sender, evt) => moved();
+            route.DropDown += (sender, evt) => moved();
+            p.Controls.Add(new Label { Text = "Route", AutoSize = true });
+            p.Controls.Add(route);
+            p.Controls.Add(picked);
             p.Controls.Add(movesLabel);
             var user = Window("Fixture User");
             user.Location = new Point(700, 200);

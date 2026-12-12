@@ -9,6 +9,7 @@ import { normalizeAppId } from './policy.ts';
 
 /** An installed app that matches a name or bundle id, not running: `open` launches it once the person allowed it. */
 export type FindInstalledApp = (query: string) => Promise<AppInfo | undefined>;
+export type ListInstalledApps = () => Promise<readonly AppInfo[]>;
 
 const run = promisify(execFile);
 const READS_AT_ONCE = 32;
@@ -274,16 +275,7 @@ export function parseDesktopEntry(
   return { id, name, aliases, primaryAliases, execBase };
 }
 
-/**
- * Resolve an installed Linux desktop app from standard XDG `.desktop` directories (bounded wall-clock budget).
- */
-export async function findInstalledLinuxApp(
-  query: string,
-  dirsOverride?: readonly string[],
-): Promise<AppInfo | undefined> {
-  const wanted = normalizeAppId(query);
-  const wantedWords = normalizeAppWords(query);
-  if (!wanted) return undefined;
+async function linuxEntries(dirsOverride?: readonly string[]) {
   const deadline = Date.now() + TOTAL_SCAN_BUDGET_MS;
   const home = homedir();
   const dirs = dirsOverride ?? [
@@ -307,9 +299,7 @@ export async function findInstalledLinuxApp(
       }
     }
   }
-  const exactMatches: { readonly id: string; readonly name: string }[] = [];
-  const primaryMatches: { readonly id: string; readonly name: string }[] = [];
-  const execMatches: { readonly id: string; readonly name: string }[] = [];
+  const entries: NonNullable<ReturnType<typeof parseDesktopEntry>>[] = [];
   for (let i = 0; i < files.length && Date.now() < deadline; i += READS_AT_ONCE) {
     const batch = files.slice(i, i + READS_AT_ONCE);
     const parsed = await Promise.all(
@@ -321,20 +311,60 @@ export async function findInstalledLinuxApp(
         return text ? parseDesktopEntry(basename(filePath), text) : undefined;
       }),
     );
-    for (const entry of parsed) {
-      if (!entry) continue;
-      if (normalizeAppId(entry.id) === wanted || normalizeAppId(entry.name) === wanted) {
-        exactMatches.push({ id: entry.id, name: entry.name });
-      } else if (
-        entry.primaryAliases.some((alias) => normalizeAppId(alias) === wanted || normalizeAppWords(alias) === wantedWords)
-      ) {
-        primaryMatches.push({ id: entry.id, name: entry.name });
-      } else if (
-        entry.execBase &&
-        (normalizeAppId(entry.execBase) === wanted || normalizeAppWords(entry.execBase) === wantedWords)
-      ) {
-        execMatches.push({ id: entry.id, name: entry.name });
-      }
+    for (const entry of parsed) if (entry) entries.push(entry);
+  }
+  return entries;
+}
+
+const blockedIds = new Set([
+  'com.apple.keychainaccess', 'com.apple.passwords', 'com.apple.loginwindow', 'com.apple.screensaver.engine',
+  'securityagent', 'coreautha', 'authorizationhost', 'localauthenticationuiagent', 'authtrampoline',
+  'screensaverengine', 'loginwindow', 'keychainaccess', 'passwords', 'computah', 'computah-driver',
+  'org.keepassxc.keepassxc', 'keepassxc', 'keepass', '1password', '1password-cli', 'bitwarden', 'lastpass',
+  'dashlane', 'keeper', 'keeperpasswordmanager', 'keeper-desktop', 'roboform', 'macpass', 'enpass',
+  'in.sinew.enpass-desktop', 'consent', 'credentialuibroker', 'logonui', 'lockapp',
+  'polkit-gnome-authentication-agent-1', 'polkit-kde-authentication-agent-1',
+  'polkit-mate-authentication-agent-1', 'lxpolkit', 'xfce-polkit', 'hyprpolkitagent', 'gnome-keyring', 'seahorse',
+  'org.kde.kwalletmanager', 'kwalletmanager', 'kwalletmanager5', 'kwalletmanager6', 'org.gpgtools.pinentry-mac',
+  'gcr-prompter', 'gcr-ssh-askpass', 'gcr4-ssh-askpass', 'ssh-askpass', 'ssh-askpass-fullscreen',
+  'gnome-ssh-askpass', 'x11-ssh-askpass', 'ksshaskpass', 'org.kde.ksshaskpass', 'lxqt-openssh-askpass',
+]);
+const blockedPrefixes = [
+  'com.1password.', 'com.agilebits.', 'com.bitwarden.', 'com.lastpass.', 'com.dashlane.',
+  'com.apple.securityagent', 'com.apple.coreautha', 'com.apple.authorizationhost',
+  'com.apple.localauthenticationuiagent', 'com.apple.authenticationservices.', 'com.apple.passbookuiservice',
+  'com.apple.tcc.', 'com.apple.security.', 'me.proton.pass.', 'com.nordpass.', 'com.mcguill.strongbox.',
+  'com.keepersecurity.', 'com.siber.roboform', 'com.hicknhacksoftware.macpass', 'in.sinew.enpass.', 'pinentry',
+];
+
+function blockedLauncher(value: string): boolean {
+  const id = normalizeAppId(value).replace(/#\d+$/, '').replace(/\.exe$/, '');
+  return blockedIds.has(id) || blockedPrefixes.some((prefix) => id.startsWith(prefix));
+}
+
+export async function listInstalledLinuxApps(dirsOverride?: readonly string[]): Promise<AppInfo[]> {
+  return (await linuxEntries(dirsOverride))
+    .filter(({ id, execBase }) => execBase && !DISALLOWED_LINUX_BINARIES.has(execBase) &&
+      !blockedLauncher(id) && !blockedLauncher(execBase))
+    .map(({ id, name }) => ({ id, name, signer: 'unverified', running: false }));
+}
+
+export async function findInstalledLinuxApp(
+  query: string,
+  dirsOverride?: readonly string[],
+): Promise<AppInfo | undefined> {
+  const wanted = normalizeAppId(query);
+  const wantedWords = normalizeAppWords(query);
+  if (!wanted) return undefined;
+  const matches = (value: string) => normalizeAppId(value) === wanted || normalizeAppWords(value) === wantedWords;
+  const exactMatches = [], primaryMatches = [], execMatches = [];
+  for (const entry of await linuxEntries(dirsOverride)) {
+    if (normalizeAppId(entry.id) === wanted || normalizeAppId(entry.name) === wanted) {
+      exactMatches.push(entry);
+    } else if (entry.primaryAliases.some(matches)) {
+      primaryMatches.push(entry);
+    } else if (entry.execBase && matches(entry.execBase)) {
+      execMatches.push(entry);
     }
   }
   const tier = exactMatches.length > 0 ? exactMatches : primaryMatches.length > 0 ? primaryMatches : execMatches;

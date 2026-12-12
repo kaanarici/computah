@@ -9,6 +9,7 @@ import os from 'node:os';
 import { dirname } from 'node:path';
 import {
   gitInfo,
+  holdFront,
   load1,
   machineInfo,
   round2,
@@ -67,6 +68,7 @@ const checkedNative = async (method, params = {}) => {
 };
 
 let mcp;
+let stopDecoy = () => {};
 try {
   const selfTest = await witness.selfTest();
   const loadNow = async () => (process.platform === 'win32' ? [await load1()] : os.loadavg().map(round2));
@@ -86,12 +88,17 @@ try {
   app = target.find((await checkedNative('apps')).msg.result ?? []);
   if (!app) throw new Error(`target ${target.label} not found in native apps()`);
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const finderToFront = () => execFileSync('osascript', ['-e', 'tell application "Finder" to activate']);
-  // Launching can activate the target; hand focus to another app so a steal by the target is visible.
-  if (process.platform === 'darwin' && (await witness.snapshot())?.pid === app.pid) {
-    finderToFront();
+  // Windows: a window that takes the foreground, kept open, is the other app. holdFront waits until it holds it.
+  const toFront = async () => {
+    if (process.platform === 'darwin') execFileSync('osascript', ['-e', 'tell application "Finder" to activate']);
+    if (process.platform === 'win32') {
+      stopDecoy();
+      stopDecoy = await holdFront('perf focus decoy');
+    }
     await sleep(1000);
-  }
+  };
+  // Launching can activate the target; hand focus to another app so a steal by the target is visible.
+  if ((await witness.snapshot())?.pid === app.pid) await toFront();
   // Live probe (perf machines only; it moves focus): a real app switch inside watch() must register
   // as a focus steal, otherwise the witness is blind and the run cannot pass.
   let liveProbe = null;
@@ -110,8 +117,8 @@ try {
       }
     });
     liveProbe = w.focusStole === true;
-    if (process.platform === 'darwin') finderToFront();
-    await sleep(1000);
+    if (process.platform === 'darwin' || (await witness.snapshot())?.pid === app.pid) await toFront();
+    else await sleep(1000);
   }
   const frontBefore = await witness.snapshot();
   if (frontBefore?.pid === app.pid) throw new Error(`${target.label} is frontmost before measuring; focus steals would be invisible`);
@@ -215,6 +222,7 @@ try {
   if (!outPath) process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   if (!passed) process.exitCode = 1;
 } finally {
+  stopDecoy();
   native.close();
   mcp?.close();
   witness.close();

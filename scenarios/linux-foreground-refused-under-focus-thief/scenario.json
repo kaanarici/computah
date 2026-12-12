@@ -1,0 +1,9 @@
+{
+  "id": "linux-foreground-refused-under-focus-thief",
+  "class": "foreground() activation when another window keeps the focus",
+  "os": "linux",
+  "fixture": "list",
+  "status": "pass",
+  "expected": "with an X11 client that takes the focus straight back, foreground() refuses with foreground_busy instead of reporting active control, and a hover stays refused",
+  "user": "focus-thief"
+}

@@ -1,0 +1,43 @@
+{
+  "id": "macos-launch-self-activating-keeps-front",
+  "class": "cold launch of a self-activating app",
+  "os": "darwin",
+  "fixture": "list",
+  "status": "pass",
+  "expected": "opening a closed app that activates itself at launch leaves the user app (TextEdit) frontmost for the whole run",
+  "strictWitness": true,
+  "user": "grab-installed",
+  "recorded": {
+    "result": "pass",
+    "observed": {
+      "opened": "ok",
+      "running": true
+    },
+    "witness": {
+      "cursorMoved": false,
+      "samples": 138,
+      "foreignForeground": [],
+      "focusStole": false,
+      "frontPids": [
+        11501
+      ],
+      "frontBefore": {
+        "pid": 11501,
+        "bundleId": "com.apple.TextEdit",
+        "x": 10,
+        "y": 10
+      },
+      "frontAfter": {
+        "pid": 11501,
+        "bundleId": "com.apple.TextEdit",
+        "x": 10,
+        "y": 10
+      }
+    },
+    "ms": 4747,
+    "build": "4cab6d0916d0",
+    "dirty": false,
+    "os": "darwin 25.6.0",
+    "at": "2026-12-11T08:07:51.858Z"
+  }
+}

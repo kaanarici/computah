@@ -33,7 +33,7 @@ step() { say "== $*"; "$@" || { say "FAILED: $*"; echo "$*" >"$OUT/setup-failed"
 
 say "remote.sh os=$os model=$model tasks=$*"
 fact os "$os"; fact model "$model"; fact uname "$(uname -a)"
-fact bench "$BENCH_REPO@$BENCH_COMMIT"; fact agentenv "$AGENTENV_VERSION"
+fact bench "$BENCH_REPO@$BENCH_COMMIT"; fact agentenv "$AGENTENV_VERSION"; fact litellm "$LITELLM_VERSION"
 
 host_setup() {
   if [ "$os" = macos ]; then
@@ -61,8 +61,31 @@ host_setup() {
 
 bench_setup() {
   local py=python3; [ "$os" = macos ] && py=$(command -v python3.12 || command -v python3.13)
-  [ -x "$W/venv/bin/agent-env" ] || "$py" -m venv "$W/venv" || return 1
-  "$W/venv/bin/pip" install -q "agentenv-framework==$AGENTENV_VERSION" || return 1
+  # litellm's PyPI releases were hijacked twice in 2026: resolve once (dry run, nothing installed), lock every package
+  # by sha256, require litellm's hash to be one lock.env pins, install with --require-hashes, then scan site-packages.
+  rm -rf "$W/venv" && "$py" -m venv "$W/venv" && "$W/venv/bin/pip" install -q -U pip || return 1
+  "$W/venv/bin/pip" install -q --dry-run --ignore-installed --report "$OUT/pip-report.json" \
+    "agentenv-framework==$AGENTENV_VERSION" "litellm==$LITELLM_VERSION" || return 1
+  python3 - "$OUT/pip-report.json" "$OUT/requirements.lock" "$LITELLM_SHA256S" <<'EOF' || return 1
+import json, sys
+rep, lock, allowed = json.load(open(sys.argv[1])), [], set(sys.argv[3].split(","))
+for i in rep["install"]:
+    name, ver = i["metadata"]["name"], i["metadata"]["version"]
+    sha = (i["download_info"].get("archive_info") or {}).get("hashes", {}).get("sha256")
+    if not sha: sys.exit(f"no sha256 for {name}")
+    if name.lower() == "litellm" and sha not in allowed: sys.exit(f"litellm {ver} sha256 {sha} is not pinned in lock.env")
+    lock.append(f"{name}=={ver} --hash=sha256:{sha}")
+open(sys.argv[2], "w").write("\n".join(sorted(lock)) + "\n")
+EOF
+  "$W/venv/bin/pip" install -q --require-hashes --no-deps -r "$OUT/requirements.lock" || return 1
+  "$W/venv/bin/python" - "$OUT" <<'EOF' || return 1
+import pathlib, sys, sysconfig
+sp = pathlib.Path(sysconfig.get_paths()["purelib"])
+bad = [p.name for p in sp.iterdir() if p.name in ("cook.pth", "cook.py", "sitecustomize.py", "usercustomize.py")
+       or (p.suffix == ".pth" and p.name != "distutils-precedence.pth")]
+pathlib.Path(sys.argv[1], "site-packages-check.txt").write_text(f"{sp}\nunexpected: {bad}\n")
+sys.exit(f"unexpected files in site-packages: {bad}" if bad else 0)
+EOF
   if [ ! -d "$W/bench/.git" ]; then git clone -q "$BENCH_REPO" "$W/bench" || return 1; fi
   git -C "$W/bench" checkout -q --force "$BENCH_COMMIT" && git -C "$W/bench" clean -qfdx -e artifacts/taskpack || return 1
   (cd "$W/bench" && "$W/venv/bin/python" tools/taskpack.py) || return 1

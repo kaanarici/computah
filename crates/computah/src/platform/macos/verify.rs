@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use std::{ptr, thread};
 
+use crate::platform::foreground_lease::{ForegroundNow, foreground_held};
 use crate::platform::planner::is_same_pid_foreground_target;
 use crate::protocol::{DeliveryMode, Rect, WindowOperation};
 use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode};
@@ -25,7 +26,7 @@ use super::capture::{
 };
 use super::cf_helpers::{
     ax_create_point, ax_create_size, ax_window_id, bundle_identifier_for_path, bundle_root_from_exec, cf_string,
-    frontmost_application_pid, optional_spis, process_path, query_session_security, responsible_pid_for,
+    frontmost_application_pid, optional_spis, process_path, query_session_security,
 };
 use super::fence::check_fence;
 use super::ffi::{
@@ -174,32 +175,21 @@ fn activate_via_launch_services(pid: u32) {
 /// Activate the leased app/window immediately upon entering foreground mode and wait briefly for
 /// WindowServer to report it frontmost so subsequent foreground clicks/keys succeed without stall.
 /// Checks `is_live` before activating and before every retry so a concurrent Stop or `end_foreground`
-/// can never be overtaken by a late activation or window raise.
-pub(super) fn activate_foreground_app(pid: u32, window_id: Option<u64>, is_live: &dyn Fn() -> bool) {
+/// can never be overtaken by a late activation or window raise. False unless the app holds the front.
+pub(super) fn activate_foreground_app(pid: u32, window_id: Option<u64>, is_live: &dyn Fn() -> bool) -> bool {
     if !is_live() {
-        return;
+        return true;
     }
     drop(activate_app_and_raise_window_inner(pid, window_id, false));
     for attempt in 0..24 {
         if !is_live() || frontmost_application_pid() == Some(pid) {
             break;
         }
-        if attempt == 5
-            && let Ok(pid_i32) = i32::try_from(pid)
-        {
-            if !is_live() {
-                break;
+        if attempt == 5 || attempt == 10 {
+            match i32::try_from(pid) {
+                Ok(pid_i32) if attempt == 5 => activate_via_set_front_process(pid_i32),
+                _ => activate_via_launch_services(pid),
             }
-            activate_via_set_front_process(pid_i32);
-            if !is_live() {
-                break;
-            }
-            drop(activate_app_and_raise_window_inner(pid, window_id, false));
-        } else if attempt == 10 {
-            if !is_live() {
-                break;
-            }
-            activate_via_launch_services(pid);
             if !is_live() {
                 break;
             }
@@ -207,6 +197,12 @@ pub(super) fn activate_foreground_app(pid: u32, window_id: Option<u64>, is_live:
         }
         thread::sleep(Duration::from_millis(20));
     }
+    !is_live()
+        || foreground_held(14, Duration::from_millis(4), || match frontmost_application_pid() {
+            Some(front) if front == pid && is_live() => ForegroundNow::Target,
+            None if is_live() => ForegroundNow::Nobody,
+            _ => ForegroundNow::Other,
+        }) == Some(true)
 }
 
 /// Before EVERY foreground mouse/scroll/drag event: activate target app/window, verify frontmost
@@ -587,44 +583,11 @@ fn verify_window_level_keyboard_focus(pid: u32, window_id: u64) -> Result<(), Ac
     ))
 }
 
-/// Detect macOS sandboxed Open/Save dialog XPC view services (`com.apple.appkit.xpc.openAndSavePanelService`)
-/// presenting a sheet/panel on behalf of the leased application window.
-fn is_remote_view_service_for_window(
-    focused_pid: u32,
-    focused_wid: Option<u64>,
-    leased_pid: u32,
-    leased_window_id: u64,
-) -> bool {
-    let Some(exec_path) = process_path(focused_pid) else {
-        return false;
-    };
-    if !exec_path.to_ascii_lowercase().contains("openandsavepanelservice") {
-        return false;
-    }
-    if let Some(resp_pid) = responsible_pid_for(focused_pid) {
-        if resp_pid == leased_pid {
-            return true;
-        }
-        if resp_pid != focused_pid {
-            return false;
-        }
-    }
-    let Some(fwid) = focused_wid else {
-        return false;
-    };
-    let Ok(Some(remote_win)) = find_nonnegative_layer_window_by_id(focused_pid, fwid) else {
-        return false;
-    };
-    let Ok(Some(leased_win)) = find_nonnegative_layer_window_by_id(leased_pid, leased_window_id) else {
-        return false;
-    };
-    let inflated = Rect {
-        x: leased_win.bounds.x - 2.0,
-        y: leased_win.bounds.y - 2.0,
-        width: leased_win.bounds.width + 4.0,
-        height: leased_win.bounds.height + 4.0,
-    };
-    inflated.intersects(&remote_win.bounds)
+pub(super) fn is_panel_child(element: &CfRef, pid: u32, host_id: u64, proxy: u64, owner: Option<u32>) -> bool {
+    proxy != host_id && super::capture::panel_service_pid(pid, host_id, proxy)
+        .is_some_and(|service| owner == Some(pid) || (owner == Some(service)
+            && super::cf_helpers::responsible_pid_for(service) == Some(pid)))
+        && find_ax_window(pid, host_id).is_some_and(|host| element_matches_or_descends_from(element, &host))
 }
 
 fn verify_focused_element(
@@ -639,8 +602,8 @@ fn verify_focused_element(
     let rc = unsafe { AXUIElementGetPid(focused.as_ptr(), &mut focused_pid_raw) };
     let focused_pid = (rc == K_AX_ERROR_SUCCESS).then(|| u32::try_from(focused_pid_raw).ok()).flatten();
     let focused_window = element_window_id(focused.as_ptr());
-    let is_remote_panel = focused_pid
-        .is_some_and(|fpid| fpid != pid && is_remote_view_service_for_window(fpid, focused_window, pid, window_id));
+    let is_remote_panel = mode == DeliveryMode::Foreground
+        && focused_window.is_some_and(|proxy| is_panel_child(focused, pid, window_id, proxy, focused_pid));
 
     if focused_pid != Some(pid) && !is_remote_panel {
         return Err(ActionEffect::refused(
@@ -673,7 +636,7 @@ fn verify_focused_element(
         }
     }
     if let Some(expected) = target_el {
-        if !focused_matches_target(focused, expected) && !is_remote_panel {
+        if !focused_matches_target(focused, expected) {
             return Err(ActionEffect::refused(
                 RefusalCode::CoveredTarget,
                 "AXFocusedUIElement does not match the requested target element or its descendants",
@@ -777,7 +740,7 @@ fn element_inside_virtual_table(expected: &CfRef) -> bool {
     false
 }
 
-fn same_element(a: &CfRef, b: &CfRef) -> bool {
+pub(super) fn same_element(a: &CfRef, b: &CfRef) -> bool {
     // SAFETY: Both are live AXUIElementRefs.
     unsafe { CFEqual(a.as_ptr(), b.as_ptr()) != 0 }
 }

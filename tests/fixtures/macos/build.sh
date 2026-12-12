@@ -1,10 +1,11 @@
 #!/bin/sh
-# Builds ComputahFixture.app and ComputahCover.app (same binary, distinct bundle ids) into build/.
+# Builds ComputahFixture, ComputahCover, ComputahSteal, ComputahSecure and ComputahGrab .app bundles (same binary,
+# distinct bundle ids) into build/.
 set -eu
 cd "$(dirname "$0")"
 mkdir -p build
 swiftc -O -target "$(uname -m)-apple-macos13" -o build/fixture Fixture.swift
-for name in ComputahFixture ComputahCover; do
+for name in ComputahFixture ComputahCover ComputahSteal ComputahSecure ComputahGrab; do
   app="build/$name.app/Contents"
   mkdir -p "$app/MacOS"
   cp build/fixture "$app/MacOS/$name"

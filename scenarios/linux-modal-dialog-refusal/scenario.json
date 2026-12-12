@@ -1,0 +1,39 @@
+{
+  "id": "linux-modal-dialog-refusal",
+  "class": "modal dialog refusal names the dialog (Linux)",
+  "os": "linux",
+  "fixture": "modal",
+  "status": "pass",
+  "expected": "a background click on a parent blocked by an app-modal GTK dialog is refused, the refusal names \"Fixture Dialog\", and the parent counter stays 0",
+  "strictWitness": true,
+  "recorded": {
+    "result": "pass",
+    "observed": {
+      "click": "refused: The action failed: step 1 (click push button “Increment Parent”) failed: window 8388611 is blocked by app-modal window 8388615 (\"Fixture Dialog\"); call read({ windowId: 8388615 }) to inspect or dismiss it",
+      "counter": "0"
+    },
+    "witness": {
+      "focusStole": false,
+      "cursorMoved": false,
+      "samples": 44,
+      "foreignForeground": [],
+      "frontBefore": {
+        "pid": 26951,
+        "window": 8388615,
+        "x": 179,
+        "y": 133
+      },
+      "frontAfter": {
+        "pid": 26951,
+        "window": 8388615,
+        "x": 179,
+        "y": 133
+      }
+    },
+    "ms": 1886,
+    "build": "4cab6d0916d0",
+    "dirty": false,
+    "os": "linux 6.8.0-117-generic",
+    "at": "2026-12-11T08:05:07.785Z"
+  }
+}

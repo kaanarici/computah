@@ -1,0 +1,14 @@
+const app = computer.getApp(APP);
+const editor = async () => (await app.readNodes()).nodes.find((node) => ['document', 'text_area'].includes(node.role));
+const field = await editor();
+if (!field) return { setupError: 'RichEdit document missing' };
+const original = 'Review 📌 draft\nNext: draft today';
+const read = async () => String(await app.text(await editor())).replace(/\r\n?/g, '\n');
+await app.type(field, original);
+const before = await read();
+if (before !== `${original}\n`) return { setupError: `initial document: ${JSON.stringify(before)}` };
+const target = await editor();
+await app.selectText(target, 'draft', { prefix: 'Next: ', suffix: ' today' });
+await app.type(target, 'final', { mode: 'keys' });
+const after = await read();
+return { pass: after === 'Review 📌 draft\nNext: final today\n', observed: { after } };

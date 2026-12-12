@@ -124,6 +124,30 @@ impl Drop for CrossAgentForegroundLease {
     }
 }
 
+/// Who holds the foreground at one poll. `Nobody`: the gap between two holders, before the new one activates a window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ForegroundNow { Target, Nobody, Other }
+
+/// Another window can take the foreground straight back (an elevated app), so activation counts only when the target
+/// holds it `checks` polls in a row, `step` apart. `None`: it never moved; a retry may help. `Some(false)`: it moved (to
+/// the target or the gap before it), then another window took it; retrying only flashes the target until a grab lasts.
+pub fn foreground_held(checks: u32, step: Duration, now: impl Fn() -> ForegroundNow) -> Option<bool> {
+    let (mut moved, mut held) = (false, 0);
+    for _ in 0..checks * 2 {
+        match now() {
+            ForegroundNow::Target => held += 1,
+            ForegroundNow::Nobody => held = 0,
+            ForegroundNow::Other => return moved.then_some(false),
+        }
+        moved = true;
+        if held == checks {
+            return Some(true);
+        }
+        std::thread::sleep(step);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use std::thread;

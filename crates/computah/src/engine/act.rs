@@ -205,6 +205,10 @@ impl ComputerEngine {
                 );
             }
         };
+        let Ok(marker_id) = self.inner.leases.lock().map(|guard| guard.non_replayable_id(&lease)) else {
+            return refuse(req, lease.generation, mode, RefusalCode::LeaseRevoked, "lease lock poisoned", started, None);
+        };
+
         let ctx = ActionContext {
             lease: &lease,
             snapshot: &snapshot,
@@ -215,6 +219,7 @@ impl ComputerEngine {
             secondary_element: resolved.secondary_element,
             secondary_point: resolved.secondary_point,
             fence: &fence,
+            action_id: &marker_id,
         };
         if let Err(err) = self.inner.driver.preflight_action(&ctx) {
             return refuse(
@@ -227,10 +232,6 @@ impl ComputerEngine {
                 None,
             );
         }
-
-        let Ok(marker_id) = self.inner.leases.lock().map(|guard| guard.non_replayable_id(&lease)) else {
-            return refuse(req, lease.generation, mode, RefusalCode::LeaseRevoked, "lease lock poisoned", started, None);
-        };
 
         let mut effect = self.inner.driver.perform_action(&ctx);
         if fence.is_revoked() && effect.refusal_code().is_none() {
@@ -251,6 +252,17 @@ impl ComputerEngine {
             guard.rebind_window_after_set_frame(&lease.lease_id, snapshot.window_id, new_bounds);
         }
 
+        // Focus notices of this session: this action's, and later ones about earlier actions, each named.
+        let notices: Vec<String> = self
+            .inner
+            .driver
+            .take_focus_notices(&lease.session_id)
+            .into_iter()
+            .map(|(action, text)| if action == marker_id { text } else { format!("after action {action}, {text}") })
+            .collect();
+        let note = (!notices.is_empty()).then(|| format!("focus: {}", notices.join("; ")));
+        let summary = note.filter(|n| !effect.append_reason(n));
+
         ActionReceipt {
             snapshot_id: snapshot.snapshot_id.clone(),
             lease_id: lease.lease_id,
@@ -258,6 +270,7 @@ impl ComputerEngine {
             delivery_mode: mode,
             effect,
             non_replayable_id: Some(marker_id),
+            summary,
             elapsed_ms: elapsed_ms(started),
             fresh_observe: None,
         }

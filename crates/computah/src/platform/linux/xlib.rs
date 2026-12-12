@@ -40,9 +40,12 @@ pub(super) const POINTER_ROOT: Window = 1;
 pub(super) const REVERT_TO_PARENT: c_int = 2;
 pub(super) const EXPOSE: c_int = 12;
 pub(super) const VISIBILITY_NOTIFY: c_int = 15;
+pub(super) const CREATE_NOTIFY: c_int = 16;
 pub(super) const DESTROY_NOTIFY: c_int = 17;
 pub(super) const MAP_NOTIFY: c_int = 19;
+pub(super) const REPARENT_NOTIFY: c_int = 21;
 pub(super) const CONFIGURE_NOTIFY: c_int = 22;
+pub(super) const PROPERTY_NOTIFY: c_int = 28;
 pub(super) const SELECTION_CLEAR: c_int = 29;
 pub(super) const SELECTION_REQUEST: c_int = 30;
 pub(super) const SELECTION_NOTIFY: c_int = 31;
@@ -55,6 +58,8 @@ pub(super) const VISIBILITY_CHANGE_MASK: c_long = 1 << 16;
 pub(super) const VISIBILITY_UNOBSCURED: c_int = 0;
 pub(super) const STRUCTURE_NOTIFY_MASK: c_long = 1 << 17;
 pub(super) const SUBSTRUCTURE_MASKS: c_long = (1 << 19) | (1 << 20);
+pub(super) const SUBSTRUCTURE_NOTIFY_MASK: c_long = 1 << 19;
+pub(super) const PROPERTY_CHANGE_MASK: c_long = 1 << 22;
 pub(super) const COMPOSITE_REDIRECT_AUTOMATIC: c_int = 0;
 pub(super) const ICONIC_STATE: u64 = 3;
 pub(super) const MAX_PROPERTY_LONGS: c_long = 1 << 16;
@@ -63,6 +68,7 @@ pub(super) const XDAMAGE_REPORT_RAW_RECTANGLES: c_int = 0;
 pub(super) const XDAMAGE_REPORT_NON_EMPTY: c_int = 3;
 pub(super) const XI_ALL_MASTER_DEVICES: c_int = 1;
 pub(super) const XI_RAW_KEY_PRESS: c_int = 13;
+pub(super) const XI_RAW_BUTTON_PRESS: c_int = 15;
 pub(super) const XKB_USE_CORE_KBD: c_uint = 0x0100;
 
 #[repr(C)]
@@ -177,6 +183,34 @@ pub(super) struct XStructureEvent {
     pub(super) y: c_int,
     pub(super) width: c_int,
     pub(super) height: c_int,
+}
+
+#[repr(C)]
+pub(super) struct XCreateWindowEvent {
+    pub(super) kind: c_int,
+    pub(super) serial: c_ulong,
+    pub(super) send_event: c_int,
+    pub(super) display: *mut XDisplay,
+    pub(super) parent: Window,
+    pub(super) window: Window,
+    pub(super) x: c_int,
+    pub(super) y: c_int,
+    pub(super) width: c_int,
+    pub(super) height: c_int,
+    pub(super) border_width: c_int,
+    pub(super) override_redirect: c_int,
+}
+
+#[repr(C)]
+pub(super) struct XPropertyEvent {
+    pub(super) kind: c_int,
+    pub(super) serial: c_ulong,
+    pub(super) send_event: c_int,
+    pub(super) display: *mut XDisplay,
+    pub(super) window: Window,
+    pub(super) atom: Atom,
+    pub(super) time: c_ulong,
+    pub(super) state: c_int,
 }
 
 #[repr(C)]
@@ -386,6 +420,7 @@ x_api!(XApi from "libX11.so.6" {
     create_simple_window = "XCreateSimpleWindow": fn(*mut XDisplay, Window, c_int, c_int, c_uint, c_uint, c_uint, c_ulong, c_ulong) -> Window;
     destroy_window = "XDestroyWindow": fn(*mut XDisplay, Window) -> c_int;
     raise_window = "XRaiseWindow": fn(*mut XDisplay, Window) -> c_int;
+    lower_window = "XLowerWindow": fn(*mut XDisplay, Window) -> c_int;
     map_window = "XMapWindow": fn(*mut XDisplay, Window) -> c_int;
     unmap_window = "XUnmapWindow": fn(*mut XDisplay, Window) -> c_int;
     move_resize_window = "XMoveResizeWindow": fn(*mut XDisplay, Window, c_int, c_int, c_uint, c_uint) -> c_int;
@@ -409,6 +444,8 @@ x_api!(XApi from "libX11.so.6" {
     get_event_data = "XGetEventData": fn(*mut XDisplay, *mut XGenericEventCookie) -> c_int;
     free_event_data = "XFreeEventData": fn(*mut XDisplay, *mut XGenericEventCookie);
     query_keymap = "XQueryKeymap": fn(*mut XDisplay, *mut c_char) -> c_int;
+    grab_server = "XGrabServer": fn(*mut XDisplay) -> c_int;
+    ungrab_server = "XUngrabServer": fn(*mut XDisplay) -> c_int;
 });
 
 x_api!(XInput2Api from "libXi.so.6" {

@@ -1,0 +1,39 @@
+{
+  "id": "windows-foreground-refused-under-elevated-app",
+  "class": "foreground() activation under the Windows foreground lock",
+  "os": "win32",
+  "fixture": "list",
+  "status": "pass",
+  "expected": "with an elevated app in front and the fixture unelevated, foreground() refuses instead of reporting active control, and a hover stays refused",
+  "user": "elevated-app-front",
+  "recorded": {
+    "result": "pass",
+    "observed": {
+      "foreground": "refused: ComputahFixture is off limits: another window kept the foreground and the OS would not hand it over; foreground control is not active (foreground_busy).",
+      "hover": "refused: The action failed: step 1 (hover button “Item A”) failed: action requires Windows foreground delivery"
+    },
+    "witness": {
+      "focusStole": false,
+      "cursorMoved": false,
+      "samples": 38,
+      "foreignForeground": [],
+      "frontBefore": {
+        "pid": 6776,
+        "window": 6685622,
+        "x": 251,
+        "y": 296
+      },
+      "frontAfter": {
+        "pid": 6776,
+        "window": 6685622,
+        "x": 251,
+        "y": 296
+      }
+    },
+    "ms": 1933,
+    "build": "unknown",
+    "dirty": false,
+    "os": "win32 10.0.26200",
+    "at": "2026-12-11T16:16:05.788Z"
+  }
+}

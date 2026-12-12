@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::protocol::{DeliveryMode, ElementSummary, NewlineMode, Rect};
-use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode};
+use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode, TextWant, text_readback};
 
 use super::ax::{copy_ax_bool_or_int, copy_ax_string, set_ax_timeout_secs};
 use super::ax_security::{MenuShortcutLookup, find_background_menu_shortcut_item};
@@ -284,7 +284,7 @@ fn split_text_segments(text: &str, newline_mode: NewlineMode) -> Vec<TextSegment
         }
     };
     let newline_flags = match newline_mode {
-        NewlineMode::Enter => 0,
+        NewlineMode::Auto | NewlineMode::Enter => 0,
         NewlineMode::ShiftEnter => K_CG_EVENT_FLAG_MASK_SHIFT,
     };
     let mut chars = text.chars().peekable();
@@ -356,6 +356,7 @@ pub(super) fn post_unicode_text_acquired(
         .fold(0u32, u32::saturating_add);
     let target_el = readback_target.map(|(el, _)| el);
     let before_val = readback_target.and_then(|(el, _)| copy_ax_string(el.as_ptr(), "AXValue"));
+    let kept = readback_target.and_then(|(el, _)| kept_chars(el, before_val.as_deref()));
     let mut delivered: u32 = 0;
     let mut stopped: Option<ActionEffect> = None;
     let mut navigated = false;
@@ -426,6 +427,23 @@ pub(super) fn post_unicode_text_acquired(
     if let Some(eff) = stopped {
         return eff;
     }
+    // Text with no Enter, Tab or arrow keys in it is all content: the field must hold it exactly where it was typed.
+    if let (Some((el, summary)), Some(kept), false) = (readback_target, kept, navigated) {
+        let want = TextWant::Inserted { kept, text };
+        let deadline = Instant::now() + Duration::from_millis(400);
+        let after = loop {
+            // An inline autocomplete suggestion stays selected after the caret; it is offered, not typed.
+            let sample = copy_ax_string(el.as_ptr(), "AXValue").map(|v| {
+                let offered = copy_ax_string(el.as_ptr(), "AXSelectedText").unwrap_or_default();
+                v.strip_suffix(offered.as_str()).map_or(v.clone(), str::to_string)
+            });
+            if sample.as_deref().is_none_or(|s| want.holds(s)) || Instant::now() >= deadline || check_fence().is_err() {
+                break sample;
+            }
+            thread::sleep(Duration::from_millis(25));
+        };
+        return text_readback(summary.element_id, &want, before_val.as_deref(), after);
+    }
     if let Some((el, summary)) = readback_target {
         // Bounded settle poll (<= 250 ms) so asynchronous Chromium/Electron text inputs finish
         // applying all keystrokes before classifying or returning a partial read-back string.
@@ -474,12 +492,18 @@ pub(super) fn post_unicode_text_acquired(
                 expected_value: Some(text.to_string()),
             }),
             (_, Some(after)) => ActionEffect::unverifiable(format!(
-                "delivered {delivered} UTF-16 code units; read-back value was \"{after}\""
+                "sent {delivered} UTF-16 code units; read-back value was \"{after}\""
             )),
-            (_, None) => ActionEffect::unverifiable(format!("delivered {delivered} UTF-16 code units")),
+            (_, None) => ActionEffect::unverifiable("keys sent; verify the text in a screenshot"),
         };
     }
-    ActionEffect::unverifiable(format!("delivered {delivered} UTF-16 code units"))
+    ActionEffect::unverifiable("keys sent; verify the text in a screenshot")
+}
+
+/// How many characters of the field's `value` typing at the caret keeps: all but its selection.
+pub(super) fn kept_chars(el: &CfRef, value: Option<&str>) -> Option<usize> {
+    let selected = copy_ax_string(el.as_ptr(), "AXSelectedText").map_or(0, |s| s.chars().count());
+    Some(value?.chars().count().saturating_sub(selected))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -618,6 +642,9 @@ fn try_dispatch_background_menu_shortcut(
         MenuShortcutLookup::Blocked(reason) => return Some(ActionEffect::refused(RefusalCode::BlockedKeyChord, reason)),
         MenuShortcutLookup::None => return None,
     };
+    if let Some(refusal) = super::input::background_menu_refusal(pid, "AXMenuItem", &title) {
+        return Some(refusal);
+    }
     if let Err(eff) = check_fence() {
         return Some(eff);
     }

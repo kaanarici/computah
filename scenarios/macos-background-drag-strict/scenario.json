@@ -1,0 +1,42 @@
+{
+  "id": "macos-background-drag-strict",
+  "class": "background drag under the strict witness",
+  "os": "darwin",
+  "fixture": "drag",
+  "status": "pass",
+  "expected": "a background drag to an uncovered drop target lands once without moving the pointer or changing the frontmost app",
+  "strictWitness": true,
+  "recorded": {
+    "result": "pass",
+    "observed": {
+      "drag": "reported success",
+      "open": "Open drops: 1"
+    },
+    "witness": {
+      "cursorMoved": false,
+      "samples": 33,
+      "foreignForeground": [],
+      "focusStole": false,
+      "frontPids": [
+        420
+      ],
+      "frontBefore": {
+        "pid": 420,
+        "bundleId": "com.apple.finder",
+        "x": 10,
+        "y": 10
+      },
+      "frontAfter": {
+        "pid": 420,
+        "bundleId": "com.apple.finder",
+        "x": 10,
+        "y": 10
+      }
+    },
+    "ms": 1649,
+    "build": "4cab6d0916d0",
+    "dirty": false,
+    "os": "darwin 25.6.0",
+    "at": "2026-12-11T08:07:42.618Z"
+  }
+}

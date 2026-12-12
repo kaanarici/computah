@@ -9,7 +9,7 @@
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -38,6 +38,7 @@ use super::ffi::{
 use super::tap_list::{new_tap_keeps_keyboard_events, tap_ids_before};
 
 const ESCAPE_KEYCODE: i64 = 0x35;
+const KEYBOARD_QUIET_SECS: f64 = 0.5;
 /// Exact 24-type HID event mask covering mouse, keyboard, scroll, tablet, gesture, magnify, swipe, rotate, pressure.
 const FOREGROUND_HID_EVENTS_MASK: u64 = 0x0000_0005_efdc_1cfe;
 /// After Escape KEY_DOWN the tap stays up only to swallow the paired KEY_UP, for at most this long.
@@ -71,11 +72,6 @@ static LAST_SELF_INPUT_EPOCH_MS: AtomicU64 = AtomicU64::new(0);
 /// Record that this helper just posted a synthetic CGEvent.
 pub(super) fn record_self_input() {
     LAST_SELF_INPUT_EPOCH_MS.store(now_epoch_ms(), Ordering::Release);
-}
-
-fn global_last_self_input_epoch_ms() -> Option<u64> {
-    let ts = LAST_SELF_INPUT_EPOCH_MS.load(Ordering::Acquire);
-    (ts > 0).then_some(ts)
 }
 
 /// Active HID foreground lock passing ONLY self-tagged events. Escape from any non-self source
@@ -255,6 +251,17 @@ pub fn test_hid_tap_sequence(self_pid: i64, events: &[(u32, u16, i64)]) -> Optio
     Some(results)
 }
 
+fn keyboard_handover(down_secs: f64, up_secs: f64) -> Result<(), DriverError> {
+    if down_secs >= KEYBOARD_QUIET_SECS && up_secs >= KEYBOARD_QUIET_SECS {
+        return Ok(());
+    }
+    Err(DriverError::refused(RefusalCode::UserActive, "wait for typing to stop before taking foreground control"))
+}
+
+pub(super) fn require_quiet_keyboard() -> Result<(), DriverError> {
+    keyboard_handover(session_idle_secs(K_CG_EVENT_KEY_DOWN), session_idle_secs(K_CG_EVENT_KEY_UP))
+}
+
 impl ForegroundGuard {
     pub(super) fn engage(
         foreground_id: &str,
@@ -267,22 +274,17 @@ impl ForegroundGuard {
         let run_loop: Arc<Mutex<Option<CfRef>>> = Arc::new(Mutex::new(None));
         let fences: Arc<Mutex<EscapeFences>> = Arc::default();
         let last_non_self_hid_ms = Arc::new(AtomicU64::new(0));
-        let ready = Arc::new((Mutex::new(None::<Result<(), String>>), Condvar::new()));
+        let (sender, ready) = mpsc::channel();
+        let signal = move |result| drop(sender.send(result));
 
         let fences_clone = Arc::clone(&fences);
         let non_self_hid_clone = Arc::clone(&last_non_self_hid_ms);
         let foreground_id = foreground_id.to_string();
         let stop_clone = Arc::clone(&stop_flag);
         let rl_clone = Arc::clone(&run_loop);
-        let ready_clone = Arc::clone(&ready);
         let cursor_clone = Arc::clone(&saved_cursor);
         let self_pid = i64::from(std::process::id());
-        let signal = move |res: Result<(), String>| {
-            if let Ok(mut guard) = ready_clone.0.lock() {
-                *guard = Some(res);
-                ready_clone.1.notify_all();
-            }
-        };
+        let denied = |msg: &str| DriverError::refused(RefusalCode::PermissionDenied, msg);
 
         let handle = thread::Builder::new()
             .name("computah-hid-tap".to_string())
@@ -301,9 +303,11 @@ impl ForegroundGuard {
                 });
                 let ctx_ptr: *mut TapContext = (&raw const *tap_ctx).cast_mut();
                 let Some(taps_before) = tap_ids_before() else {
-                    signal(Err("CGGetEventTapList failed before creating HID event tap".to_string()));
-                    return;
+                    return signal(Err(denied("CGGetEventTapList failed before creating HID event tap")));
                 };
+                if let Err(err) = require_quiet_keyboard() {
+                    return signal(Err(err));
+                }
                 // SAFETY: `ctx_ptr` stays pinned until after `CFMachPortInvalidate` below.
                 let tap = unsafe {
                     CGEventTapCreate(
@@ -316,8 +320,7 @@ impl ForegroundGuard {
                     )
                 };
                 if tap.is_null() {
-                    signal(Err("failed to create HID event tap (grant Input Monitoring permission)".to_string()));
-                    return;
+                    return signal(Err(denied("failed to create HID event tap (grant Input Monitoring permission)")));
                 }
                 // Quartz strips keyboard bits it will not deliver: without them Escape cannot abort.
                 let keys_granted = new_tap_keeps_keyboard_events(&taps_before, K_CG_HID_EVENT_TAP);
@@ -333,14 +336,12 @@ impl ForegroundGuard {
                         CFMachPortInvalidate(tap);
                         CFRelease(tap.cast());
                     }
-                    signal(Err(if keys_granted {
-                        "failed to create HID event tap run-loop source".to_string()
+                    return signal(Err(denied(if keys_granted {
+                        "failed to create HID event tap run-loop source"
                     } else {
                         "HID event tap was granted without key down/up events; Escape could not abort (grant \
                          Input Monitoring)"
-                            .to_string()
-                    }));
-                    return;
+                    })));
                 }
                 tap_ctx.tap_port.store(tap as usize, Ordering::Release);
 
@@ -376,21 +377,13 @@ impl ForegroundGuard {
             })
             .map_err(|err| DriverError::new(format!("failed to spawn HID tap thread: {err}")))?;
 
-        let (lock, cvar) = &*ready;
-        let startup = lock
-            .lock()
-            .ok()
-            .and_then(|guard| {
-                cvar.wait_timeout_while(guard, Duration::from_secs(2), |res| res.is_none())
-                    .ok()
-                    .and_then(|(mut g, _)| g.take())
-            })
-            .unwrap_or_else(|| Err("HID tap startup timed out".to_string()));
+        let startup = ready.recv_timeout(Duration::from_secs(2))
+            .unwrap_or_else(|_| Err(denied("HID tap startup timed out")));
 
-        if let Err(msg) = startup {
+        if let Err(err) = startup {
             stop_flag.store(true, Ordering::Release);
             drop(handle.join());
-            return Err(DriverError::refused(RefusalCode::PermissionDenied, msg));
+            return Err(err);
         }
 
         Ok(Self {
@@ -507,23 +500,22 @@ fn classify_hid_activity(elapsed_secs: f64, idle_secs: f64, since_self_secs: Opt
     true
 }
 
+fn session_idle_secs(event_type: u32) -> f64 {
+    // SAFETY: Pure read of Quartz combined session idle time since the specified event type.
+    unsafe { CGEventSourceSecondsSinceLastEventType(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, event_type) }
+}
+
 pub(super) fn hid_interacted_since(since_epoch_ms: u64, last_self_input: Option<Instant>) -> bool {
     let now_ms = now_epoch_ms();
     let elapsed_secs = now_ms.saturating_sub(since_epoch_ms) as f64 / 1000.0;
     if elapsed_secs <= 0.02 {
         return false;
     }
-    // SAFETY: Pure read of Quartz combined session idle time since any HID input event.
-    let idle_secs = unsafe {
-        CGEventSourceSecondsSinceLastEventType(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, K_CG_ANY_INPUT_EVENT_TYPE)
-    };
-    let local_since_self = last_self_input.map(|t| t.elapsed().as_secs_f64());
-    let global_since_self =
-        global_last_self_input_epoch_ms().map(|ts| now_ms.saturating_sub(ts) as f64 / 1000.0);
-    let since_self = match (local_since_self, global_since_self) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
+    let idle_secs = session_idle_secs(K_CG_ANY_INPUT_EVENT_TYPE);
+    let local = last_self_input.map(|time| time.elapsed().as_secs_f64());
+    let posted = LAST_SELF_INPUT_EPOCH_MS.load(Ordering::Acquire);
+    let global = (posted > 0).then(|| now_ms.saturating_sub(posted) as f64 / 1000.0);
+    let since_self = local.into_iter().chain(global).reduce(f64::min);
     // SAFETY: Pure read of left mouse button state.
     let button_held =
         unsafe { CGEventSourceButtonState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, K_CG_MOUSE_BUTTON_LEFT) != 0 };
@@ -539,7 +531,15 @@ fn current_cursor_location_point() -> Option<CGPoint> {
 
 #[cfg(test)]
 mod tests {
-    use super::classify_hid_activity;
+    use super::{RefusalCode, classify_hid_activity, keyboard_handover};
+
+    #[test]
+    fn recent_press_or_release_blocks_foreground_until_quiet() {
+        for (down, up) in [(0.12, 1.0), (1.0, 0.12)] {
+            assert_eq!(keyboard_handover(down, up).err().and_then(|err| err.refusal), Some(RefusalCode::UserActive));
+        }
+        assert!(keyboard_handover(0.6, 0.5).is_ok());
+    }
 
     #[test]
     fn synthetic_event_jitter_does_not_trigger_false_user_active_but_real_human_input_does() {

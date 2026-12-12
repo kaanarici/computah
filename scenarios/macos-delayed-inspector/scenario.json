@@ -1,0 +1,10 @@
+{
+  "id": "macos-delayed-inspector",
+  "class": "Asynchronously opened inspector",
+  "os": "darwin",
+  "fixture": "editor",
+  "user": "textedit-front",
+  "strictWitness": true,
+  "status": "pass",
+  "expected": "A menu shortcut reports the delayed inspector id. A shortcut pinned to the closed inspector never reaches the draft."
+}

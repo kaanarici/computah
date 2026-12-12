@@ -322,18 +322,23 @@ fn live_macos_bogus_window_refuses_and_background_hover_scroll_never_steal_focus
     );
     assert_eq!(bogus.err().and_then(|e| e.refusal), Some(RefusalCode::WindowMoved));
 
+    // Our own background window (tests/fixtures/macos/build.sh): `list` orders it front without activating it.
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/macos/build/ComputahFixture.app/Contents/MacOS/ComputahFixture"
+    );
+    let child = KillOnDrop(Command::new(fixture).arg("list").stdout(Stdio::null()).spawn().map_err(|e| e.to_string())?);
     let engine = ComputerEngine::new(create_native_driver(&StartupEnv::capture()));
-    let wins = engine.list_windows(&WindowsRequest::default()).map_err(|e| e.message)?;
-    let front_initial = frontmost_pid();
-    let candidates = wins.iter().filter(|w| {
-        w.selectable
-            && w.on_screen
-            && w.bounds.width >= 200.0
-            && w.bounds.height >= 200.0
-            && Some(w.pid) != front_initial
-    });
-    for win in candidates {
-        let Ok(st) = engine.start(&StartRequest {
+    let win = (0..100)
+        .find_map(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            let wins = engine.list_windows(&WindowsRequest::default()).ok()?;
+            wins.into_iter().find(|w| w.pid == child.0.id() && w.selectable && w.on_screen)
+        })
+        .ok_or("the list fixture's window never became selectable")?;
+    assert_ne!(frontmost_pid(), Some(win.pid), "the fixture must stay in the background");
+    let st = engine
+        .start(&StartRequest {
             session_id: "live-bg-focus".to_string(),
             app_id: None,
             pid: Some(win.pid),
@@ -342,58 +347,59 @@ fn live_macos_bogus_window_refuses_and_background_hover_scroll_never_steal_focus
             delivery_mode: DeliveryMode::Background,
             reset_user_stop: false,
             launch_if_closed: false,
-        }) else {
-            continue;
-        };
-        let observed = engine.observe(&ObserveRequest {
+        })
+        .map_err(|e| e.message)?;
+    let fast = engine
+        .observe(&ObserveRequest {
             lease_id: st.lease_id.clone(),
             window_id: Some(win.window_id),
             disable_diffing: true,
             ..ObserveRequest::default()
-        });
-        let Some(fast) = observed.ok().filter(|o| o.total_nodes > 0) else {
-            drop(engine.stop(&StopRequest { lease_id: st.lease_id, reason: None, user_initiated: false }));
-            continue;
-        };
-        // `whole == false` omits element bounds, so hovering an element resolves its live AX position at dispatch.
-        let hover_target = fast
-            .elements
-            .iter()
-            .find(|e| e.element_id > 1 && !e.secure && e.bounds.is_none())
-            .map(|e| {
-                ActionTarget::Element(ElementTarget {
-                    element_id: e.element_id,
-                    element_token: e.element_token.clone(),
-                })
-            })
-            .unwrap_or(ActionTarget::Point { x: 40.0, y: 60.0 });
-        let act = |kind| {
-            engine.act(&ActRequest {
-                lease_id: st.lease_id.clone(),
-                snapshot_id: fast.snapshot_id.clone(),
-                generation: Some(st.generation),
-                permission_fingerprint: Some("bg-fp".to_string()),
-                delivery_mode: Some(DeliveryMode::Background),
-                tool_call_id: None,
-                kind,
-            })
-        };
-        let front_before = frontmost_pid();
-        let hover = act(ActionKind::Hover { target: hover_target });
-        let scroll = act(ActionKind::Scroll {
-            target: ActionTarget::Point { x: 40.0, y: 60.0 },
-            direction: ScrollDirection::Down,
-            amount: 1.0,
-        });
-        assert_eq!(front_before, frontmost_pid(), "background hover+scroll on {} stole focus", st.app.app_id);
-        assert!(
-            hover.effect.refusal_code().is_none() && scroll.effect.refusal_code().is_none(),
-            "background hover/scroll refused: hover={:?} scroll={:?}",
-            hover.effect,
-            scroll.effect
-        );
-        drop(engine.stop(&StopRequest { lease_id: st.lease_id, reason: None, user_initiated: false }));
-        return Ok(());
+        })
+        .map_err(|e| e.message)?;
+    // `whole == false` omits element bounds, so hovering an element resolves its live AX position at dispatch.
+    let hover_target = fast
+        .elements
+        .iter()
+        .find(|e| e.element_id > 1 && !e.secure && e.bounds.is_none())
+        .map(|e| {
+            ActionTarget::Element(ElementTarget { element_id: e.element_id, element_token: e.element_token.clone() })
+        })
+        .unwrap_or(ActionTarget::Point { x: 40.0, y: 60.0 });
+    let act = |kind| {
+        engine.act(&ActRequest {
+            lease_id: st.lease_id.clone(),
+            snapshot_id: fast.snapshot_id.clone(),
+            generation: Some(st.generation),
+            permission_fingerprint: Some("bg-fp".to_string()),
+            delivery_mode: Some(DeliveryMode::Background),
+            tool_call_id: None,
+            kind,
+        })
+    };
+    let front_before = frontmost_pid();
+    let hover = act(ActionKind::Hover { target: hover_target });
+    let scroll = act(ActionKind::Scroll {
+        target: ActionTarget::Point { x: 40.0, y: 60.0 },
+        direction: ScrollDirection::Down,
+        amount: 1.0,
+    });
+    assert_eq!(front_before, frontmost_pid(), "background hover+scroll on {} stole focus", st.app.app_id);
+    assert!(
+        hover.effect.refusal_code().is_none() && scroll.effect.refusal_code().is_none(),
+        "background hover/scroll refused: hover={:?} scroll={:?}",
+        hover.effect,
+        scroll.effect
+    );
+    drop(engine.stop(&StopRequest { lease_id: st.lease_id, reason: None, user_initiated: false }));
+    Ok(())
+}
+
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        drop(self.0.kill());
+        drop(self.0.wait());
     }
-    Err("no accessible background macOS window to prove zero focus steal".to_string())
 }

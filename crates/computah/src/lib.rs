@@ -33,12 +33,14 @@ pub use protocol::{
     StatusResponse, StopRequest, TextSelectionMode, TreeOutputMode, UpdatePermissionsRequest,
     UpdatePermissionsResponse, WindowInfo, WindowOperation, WindowsRequest,
 };
-pub use receipt::{ActionEffect, ActionReceipt, NonEmptyEvidence, ReadbackEvidence, ReceiptError, RefusalCode};
+pub use receipt::{
+    ActionEffect, ActionReceipt, NonEmptyEvidence, ReadbackEvidence, ReceiptError, RefusalCode, TextWant, text_readback,
+};
 pub use server::NdjsonServer;
 #[cfg(unix)]
 pub use server::proxy_stdio_to_unix_socket;
 pub use tree::{
     AxFlags, AxNode, AxTree, EMPTY_TREE_NOTICE, MAX_LABEL_CHARS, MAX_QUERY_DESCENDANTS, MAX_VALUE_CHARS,
-    QueryProjection, RenderedTree, TREE_INCOMPLETE_NOTICE, format_node_line, project_query, render_tree,
-    resolve_char_budget, summarize_elements,
+    NEEDS_RESTART_NOTICE, QueryProjection, RenderedTree, TREE_INCOMPLETE_NOTICE, format_node_line, project_query,
+    render_tree, resolve_char_budget, summarize_elements,
 };

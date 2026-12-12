@@ -35,6 +35,7 @@ const DRAG_HYSTERESIS_BREAKOUT_PT: f64 = 6.0;
 const DRAG_IMAGE_LAYER: i32 = 500;
 const DRAG_SESSION_BUDGET: Duration = Duration::from_millis(700);
 const DRAG_SESSION_TICK: Duration = Duration::from_millis(12);
+const DRAG_SESSION_SETTLE: Duration = Duration::from_millis(250);
 
 fn target_has_drag_image(target: &MouseTarget) -> bool {
     u32::try_from(target.window_id).ok().is_some_and(|wid| {
@@ -62,12 +63,18 @@ fn hold_native_drop(
     event_number: i64,
     last_self_input: &Mutex<Option<Instant>>,
 ) -> Result<bool, ActionEffect> {
+    // Each drag event lets AppKit's drag loop run, and the session drops on one of them. The drag image outlives
+    // the session by a few frames, and a drag event the source gets after its session ended starts a second
+    // session, dropping twice. So after each event, wait for the image to go before sending another.
     let deadline = Instant::now() + DRAG_SESSION_BUDGET;
     loop {
         move_drag(target, pressed, destination, event_number, last_self_input)?;
-        thread::sleep(DRAG_SESSION_TICK);
-        if !target_has_drag_image(target) {
-            return Ok(true);
+        let settle = (Instant::now() + DRAG_SESSION_SETTLE).min(deadline);
+        while Instant::now() < settle {
+            thread::sleep(DRAG_SESSION_TICK);
+            if !target_has_drag_image(target) {
+                return Ok(true);
+            }
         }
         if Instant::now() >= deadline {
             return Ok(false);

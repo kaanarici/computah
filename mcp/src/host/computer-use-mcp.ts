@@ -16,7 +16,7 @@ import {
 } from '../domain/agent-mcp.ts';
 import { Driver, DriverError, NoDriver, type AppInfo } from '../features/computer-use/driver.ts';
 import { createComputerEngine, type BlockedAppCheck, type ComputerEngine } from '../features/computer-use/engine.ts';
-import { findInstalledApp, type FindInstalledApp } from '../features/computer-use/installed.ts';
+import { findInstalledApp, listInstalledLinuxApps, type FindInstalledApp, type ListInstalledApps } from '../features/computer-use/installed.ts';
 import { normalizeAppId } from '../features/computer-use/policy.ts';
 import {
   HelperSupervisor,
@@ -48,8 +48,9 @@ const MCP_COMPUTER_TOOL_DESCRIPTION = [
 ].join('\n');
 
 const REPL_TOOL_DESCRIPTION = [
+  'On Linux, await computer.listApps({ installed: true }) includes permitted desktop launchers. Use the returned id with computer.getApp(id).open().',
   'Run JavaScript in a sandboxed QuickJS VM whose only API is `computer` (256 MB memory, 100k interrupt budget, 300 s timeout, 1 MB store). Top-level `await`, `console.log`, and `store(k, v)`/`load(k)` (persists across calls) are available. Each `repl` call runs in a fresh scope (re-bind `computer.getApp(...)`; persist data with `store`/`load`), and every method except `getApp` is async (`await`).',
-  'Discovery (structured arrays/objects): `computer.listDisplays()` -> array, `computer.listApps()` -> array of `{ id, name, running }`, `computer.getApp(app)` -> `open()` (tree string), `listWindows()` -> array of `{ id, title, focused, minimized, bounds? }`, `read(surface?, opts?)` (AX tree string; auto-attaches screenshot + calibrated OCR on bare/canvas windows), `readNodes(surface?, opts?)` -> `{ text, nodes, ocr?, title, windowId }`, `text(ref, { from?, length? }?)` (raw multiline text up to 32 KB with newlines preserved), `find(matcher, surface?, opts?)` -> array of matching AX nodes (or calibrated OCR boxes on bare windows), `ocr(opts?)` -> array of `{ text, x, y, width, height, cx, cy }`, `screenshot(opts?)` (attaches image + AX tree; supports `{ region, ocr }`), `zoom(region, opts?)` (high-res cropped screenshot + OCR in full-window coords).',
+  'Discovery (structured arrays/objects): `computer.listDisplays()` -> array, `computer.listApps()` -> array of `{ id, name, running }`, `computer.getApp(app)` -> `open()` (tree string), `listWindows()` -> array of `{ id, title, focused, minimized, bounds? }`, `read(surface?, opts?)` (AX tree string; auto-attaches screenshot + calibrated OCR on bare/canvas windows), `readNodes(surface?, opts?)` -> `{ text, nodes, ocr?, title, windowId }`, `text(ref, { from?, length? }?)` (raw text; use explicit length for a slice), `textPage(ref, { from?, length? }?)` -> `{ text, from, length, totalChars?, truncated }` (up to 32768 characters; advance from by length), `find(matcher, surface?, opts?)` -> array of matching AX nodes (or calibrated OCR boxes on bare windows), `ocr(opts?)` -> array of `{ text, x, y, width, height, cx, cy }`, `screenshot(opts?)` (attaches image + AX tree; supports `{ region, ocr }`), `zoom(region, opts?)` (high-res cropped screenshot + OCR in full-window coords).',
   'Actions on `app` (accept element ref, node/OCR hit from `find()`/`ocr()`, or `{ x, y }` screenshot coordinates for pointer verbs): `click`, `hover`, `drag`, `type` (replaces full value on settable fields; pass `{ mode: "keys" }` to insert at caret or after `selectText`), `paste`, `press`, `select`, `selectText`, `check`, `scroll`, `secondaryAction`, `expand`, `collapse`, `setFrame`, `batch`, `wait`, `foreground`, `endForeground`, `stop`.',
   'Options: `windowId`, `disableDiffing`, `readback` (`"none"` default on clean actions; `"full"` to return updated tree), `expect`, `mode`, `modifiers`, `button`, `clicks`, plus read-only `query` and `whole` (on `read`/`readNodes` only).',
 ].join(' ');
@@ -546,6 +547,7 @@ export type ComputerMcpOptions = {
   readonly allowHostApp?: boolean;
   readonly scrubCards?: boolean;
   readonly findInstalled?: FindInstalledApp;
+  readonly listInstalled?: ListInstalledApps;
   readonly now?: () => number;
 };
 
@@ -573,7 +575,11 @@ export type ComputerMcpServer = {
 export async function createComputerMcpServer(options: ComputerMcpOptions = {}): Promise<ComputerMcpServer> {
   const allowedApps =
     options.allowedApps !== undefined ? options.allowedApps.map((s) => s.trim()).filter(Boolean) : undefined;
-  const hostDeny = detectHostAppDenyList({ allowHostApp: options.allowHostApp === true });
+  const helperBinary = options.helperPath ?? resolveInstalledHelperPathSync();
+  const hostDeny = detectHostAppDenyList({
+    allowHostApp: options.allowHostApp === true,
+    ...(helperBinary ? { helperPath: helperBinary } : {}),
+  });
   const mergedDenied = [
     ...(options.deniedApps ?? []).map((s) => s.trim()).filter(Boolean),
     ...hostDeny.apps,
@@ -589,10 +595,9 @@ export async function createComputerMcpServer(options: ComputerMcpOptions = {}):
   } else if (ownedSupervisor) {
     baseDriver = makeHelperDriver(ownedSupervisor);
   } else {
-    const binary = options.helperPath ?? resolveInstalledHelperPathSync();
-    if (binary) {
+    if (helperBinary) {
       ownedSupervisor ??= new HelperSupervisor({
-        command: binary,
+        command: helperBinary,
         ...(options.helperArgs ? { args: options.helperArgs } : {}),
       });
       baseDriver = makeHelperDriver(ownedSupervisor);
@@ -604,6 +609,7 @@ export async function createComputerMcpServer(options: ComputerMcpOptions = {}):
   const knownApps = new Map<string, AppInfo>();
   const scopedDriver = scopeDriverLayer(baseDriver, allowedApps, deniedApps, knownApps);
   const rawFindInstalled = options.findInstalled ?? findInstalledApp;
+  const listInstalled = options.listInstalled ?? (process.platform === 'linux' ? listInstalledLinuxApps : undefined);
   const blockedApp = scopeBlockedApp(knownApps, rawFindInstalled, allowedApps, deniedApps);
   const engine = createComputerEngine(scopedDriver, {
     ...(blockedApp ? { blockedApp } : {}),
@@ -611,6 +617,9 @@ export async function createComputerMcpServer(options: ComputerMcpOptions = {}):
     ...(options.now ? { now: options.now } : {}),
     ...(options.scrubCards ? { scrubCards: true } : {}),
     findInstalled: scopeFindInstalled(rawFindInstalled, allowedApps, deniedApps),
+    ...(listInstalled ? {
+      listInstalled: async () => (await listInstalled()).filter((app) => isAppPermitted(app, allowedApps, deniedApps)),
+    } : {}),
   });
 
   const toolSpecs: readonly ToolSpec[] = [

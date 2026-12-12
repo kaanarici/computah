@@ -1,0 +1,40 @@
+{
+  "id": "linux-nonascii-type-german-layout",
+  "class": "non-ASCII key typing under a German layout",
+  "os": "linux",
+  "fixture": "form",
+  "status": "pass",
+  "expected": "with the German X keyboard layout, key typing \"Größe zY € ü 你好 😀\" into an empty GTK entry reads back exactly, or is refused and leaves it empty; never garbled",
+  "strictWitness": true,
+  "user": "xkb-de",
+  "recorded": {
+    "result": "pass",
+    "observed": {
+      "typed": "reported success",
+      "value": "Größe zY € ü 你好 😀"
+    },
+    "witness": {
+      "focusStole": false,
+      "cursorMoved": false,
+      "samples": 41,
+      "foreignForeground": [],
+      "frontBefore": {
+        "pid": 26994,
+        "window": 8388611,
+        "x": 179,
+        "y": 133
+      },
+      "frontAfter": {
+        "pid": 26994,
+        "window": 8388611,
+        "x": 179,
+        "y": 133
+      }
+    },
+    "ms": 1804,
+    "build": "4cab6d0916d0",
+    "dirty": false,
+    "os": "linux 6.8.0-117-generic",
+    "at": "2026-12-11T08:05:09.949Z"
+  }
+}

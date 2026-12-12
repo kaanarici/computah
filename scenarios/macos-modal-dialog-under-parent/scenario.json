@@ -1,0 +1,46 @@
+{
+  "id": "macos-modal-dialog-under-parent",
+  "class": "modal dialog stacked below its parent",
+  "os": "darwin",
+  "fixture": "modal-under",
+  "status": "pass",
+  "expected": "with the app-modal dialog stacked below its parent, a click on the parent is refused or takes effect, never a silent no-op; the dialog's button closes it in the background",
+  "strictWitness": true,
+  "recorded": {
+    "result": "pass",
+    "observed": {
+      "parentClick": "refused: The action failed: step 1 (click AXButton “Increment Parent”) failed: AXButton [3] is blocked by app-modal window 1285 (\"Fixture Dialog\"); call read({ windowId: 1285 }) to inspect or dismiss it",
+      "parentCounted": false,
+      "windowsAfterClose": [
+        "Fixture Parent"
+      ]
+    },
+    "witness": {
+      "focusStole": false,
+      "cursorMoved": false,
+      "samples": 28,
+      "foreignForeground": [],
+      "frontPids": [
+        384
+      ],
+      "frontBefore": {
+        "pid": 384,
+        "bundleId": "com.apple.finder",
+        "x": 10,
+        "y": 10
+      },
+      "frontAfter": {
+        "pid": 384,
+        "bundleId": "com.apple.finder",
+        "x": 10,
+        "y": 10
+      }
+    },
+    "ms": 1590,
+    "build": "unknown",
+    "dirty": false,
+    "os": "darwin 25.6.0",
+    "at": "2026-12-12T09:37:50.970Z"
+  }
+}
+

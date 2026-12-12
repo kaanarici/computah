@@ -1,0 +1,9 @@
+{
+  "id": "windows-chromium-drag-refused",
+  "class": "self-activating Chromium drag",
+  "os": "win32",
+  "fixture": "electron-drag",
+  "status": "pass",
+  "expected": "refuse before any drop or foreground change",
+  "strictWitness": true
+}

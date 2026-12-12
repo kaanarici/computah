@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, IsWindowEnabled, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, EnumWindows,
     FindWindowExW, GA_ROOT, GUITHREADINFO, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect,
@@ -20,6 +22,7 @@ use windows::core::{BOOL, HRESULT, w};
 
 use crate::driver::{ActionContext, DriverError};
 use crate::lease::WINDOW_MOVED_TOLERANCE_PT;
+use crate::platform::foreground_lease::{ForegroundNow, foreground_held};
 use crate::protocol::{DeliveryMode, Rect, WindowInfo, WindowOperation};
 use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode};
 
@@ -527,8 +530,8 @@ pub(super) fn owns_popup(hwnd: HWND, mut popup: HWND, pid: u32) -> bool {
     false
 }
 
-/// Bring a verified, foreground-authorized HWND to the foreground: restores if minimized, retries
-/// `SetForegroundWindow` with bounded verification and `BringWindowToTop` fallback.
+/// Bring a verified, foreground-authorized HWND to the foreground: restores if minimized, retries `SetForegroundWindow`
+/// (bounded, `BringWindowToTop` fallback) while the OS refuses it, and gives up once another window takes it back.
 pub(super) fn activate_hwnd(hwnd: HWND, pid: u32, is_live: impl Fn() -> bool) -> bool {
     if !is_live() || !owned_by(hwnd, pid) || super::desktop::screen_locked() {
         return false;
@@ -548,20 +551,27 @@ pub(super) fn activate_hwnd(hwnd: HWND, pid: u32, is_live: impl Fn() -> bool) ->
                 thread::sleep(Duration::from_millis(10));
             }
         }
+        let held = || foreground_held(14, Duration::from_millis(4), || match (is_live(), GetForegroundWindow()) {
+            (true, fg) if fg.0.is_null() => ForegroundNow::Nobody,
+            (true, _) if is_foreground_for(hwnd, pid) => ForegroundNow::Target,
+            _ => ForegroundNow::Other,
+        });
         let deadline = Instant::now() + Duration::from_millis(250);
         for attempt in 0..5 {
             if !is_live() || !owned_by(hwnd, pid) || super::desktop::screen_locked() {
                 return false;
             }
             let _fg = SetForegroundWindow(hwnd);
-            if is_foreground_for(hwnd, pid) {
-                return true;
+            if let Some(held) = held() {
+                return held;
             }
-            if attempt >= 1 {
+            if attempt == 0 {
+                release_unassigned_key();
+            } else {
                 drop(BringWindowToTop(hwnd));
                 let _fg = SetForegroundWindow(hwnd);
-                if is_foreground_for(hwnd, pid) {
-                    return true;
+                if let Some(held) = held() {
+                    return held;
                 }
             }
             if Instant::now() >= deadline {
@@ -569,8 +579,16 @@ pub(super) fn activate_hwnd(hwnd: HWND, pid: u32, is_live: impl Fn() -> bool) ->
             }
             thread::sleep(Duration::from_millis(25));
         }
-        is_foreground_for(hwnd, pid)
+        held() == Some(true)
     }
+}
+
+/// Windows lets a background process take the foreground only right after it sent input. The release of an
+/// unassigned virtual key (0xE8) is input that no app acts on.
+fn release_unassigned_key() {
+    let ki = KEYBDINPUT { wVk: VIRTUAL_KEY(0xE8), dwFlags: KEYEVENTF_KEYUP, ..Default::default() };
+    // SAFETY: One initialized keyboard INPUT that lives for the call.
+    unsafe { SendInput(&[INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } }], size_of::<INPUT>() as i32) };
 }
 
 fn poll(check: &impl Fn() -> Result<(), ActionEffect>, ready: impl Fn() -> bool) -> Result<bool, ActionEffect> {

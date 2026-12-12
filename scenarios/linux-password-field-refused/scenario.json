@@ -1,0 +1,47 @@
+{
+  "id": "linux-password-field-refused",
+  "class": "password field refused (GTK3 entry with hidden text)",
+  "os": "linux",
+  "fixture": "form",
+  "status": "pass",
+  "expected": "type, key typing, paste and text() on a hidden-text GTK entry, and a coordinate click into it then key typing, are all refused; it stays empty and the secret never shows; a plain entry next to it still takes text",
+  "strictWitness": true,
+  "recorded": {
+    "result": "pass",
+    "observed": {
+      "tries": {
+        "type": "refused: Invalid action arguments: password text “Password” cannot type",
+        "typeKeys": "refused: Invalid action arguments: password text “Password” cannot type",
+        "paste": "refused: Invalid action arguments: password text “Password” cannot paste",
+        "text": "refused: The action failed: Cannot read text from a password or sensitive field.",
+        "pointThenKeys": "refused: This field is off limits: target coordinate lies inside a password field."
+      },
+      "length": "0",
+      "leaked": false,
+      "control": "Alice"
+    },
+    "witness": {
+      "focusStole": false,
+      "cursorMoved": false,
+      "samples": 35,
+      "foreignForeground": [],
+      "frontBefore": {
+        "pid": 27037,
+        "window": 8388611,
+        "x": 179,
+        "y": 133
+      },
+      "frontAfter": {
+        "pid": 27037,
+        "window": 8388611,
+        "x": 179,
+        "y": 133
+      }
+    },
+    "ms": 1692,
+    "build": "4cab6d0916d0",
+    "dirty": false,
+    "os": "linux 6.8.0-117-generic",
+    "at": "2026-12-11T08:05:11.959Z"
+  }
+}

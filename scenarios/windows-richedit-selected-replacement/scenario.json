@@ -1,0 +1,10 @@
+{
+  "id": "windows-richedit-selected-replacement",
+  "class": "background text replacement after a non-BMP character and a paragraph break",
+  "os": "win32",
+  "fixture": "richedit",
+  "status": "pass",
+  "expected": "selecting a word by context and typing replaces just that occurrence in a covered RichEdit document without disturbing the user's app",
+  "user": "other-app-front",
+  "strictWitness": true
+}

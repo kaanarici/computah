@@ -252,6 +252,7 @@ pub struct WindowsTargetMeta {
     pub is_minimized: bool,
     pub is_occluded: bool,
     pub is_uwp_or_winui3: bool,
+    pub local_drag_only: bool,
     pub is_password: bool,
     pub element_id: Option<u32>,
     pub supports_invoke: bool,
@@ -285,6 +286,9 @@ pub enum WindowsDispatchPlan {
         button: MouseButton,
         click_count: u8,
         modifiers: Vec<String>,
+    },
+    BackgroundWin32Drag {
+        hwnd: u64,
     },
     BackgroundWin32PostKey {
         hwnd: u64,
@@ -465,12 +469,13 @@ pub fn plan_windows_action(
                 }
             }
         }
-        ActionKind::Drag { .. } | ActionKind::Hover { .. } => {
-            WindowsDispatchPlan::Refuse {
-                code: RefusalCode::BackgroundUnavailable,
-                reason: "action requires explicit Windows foreground SendInput mode".to_string(),
-            }
+        ActionKind::Drag { .. } if !meta.is_uwp_or_winui3 && meta.local_drag_only => {
+            WindowsDispatchPlan::BackgroundWin32Drag { hwnd: meta.hwnd }
         }
+        ActionKind::Drag { .. } | ActionKind::Hover { .. } => WindowsDispatchPlan::Refuse {
+            code: RefusalCode::BackgroundUnavailable,
+            reason: "Windows pointer action requires foreground() to avoid interacting with another window".into(),
+        },
         ActionKind::SecondaryAction { .. } => {
             if let Some(el_id) = meta.element_id
                 && meta.supports_invoke

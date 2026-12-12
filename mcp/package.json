@@ -1,6 +1,6 @@
 {
   "name": "computah-driver",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Alpha computer use driver for native desktop apps. Rust core, background-first, with a built-in safety floor.",
   "license": "MIT",
   "repository": {

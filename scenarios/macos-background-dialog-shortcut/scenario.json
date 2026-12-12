@@ -1,0 +1,10 @@
+{
+  "id": "macos-background-dialog-shortcut",
+  "class": "Background dialog via a menu shortcut",
+  "os": "darwin",
+  "fixture": "shortcut",
+  "status": "pass",
+  "user": "textedit-front",
+  "strictWitness": true,
+  "expected": "A normal shortcut works; the dialog shortcut refuses without dispatching or moving focus."
+}

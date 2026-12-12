@@ -39,6 +39,20 @@ pub(crate) fn signal_wake_pipe(write_fd: &OwnedFd) {
     let _ = unsafe { libc::write(write_fd.as_raw_fd(), (&raw const byte).cast(), 1) };
 }
 
+/// What the focus fence needs from one X event.
+pub(crate) enum FenceEvent {
+    /// A top-level window was created (not override-redirect).
+    Created(Window),
+    /// A property of the window changed, or it was reparented.
+    Touched(Window),
+    Mapped(Window),
+    Gone(Window),
+    ActiveChanged,
+    /// A physical or XTest key or button press (XInput2 raw event).
+    UserInput,
+    Other,
+}
+
 /// Outcome of waiting on the X11 socket and an optional shutdown wake pipe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WaitOutcome {
@@ -99,7 +113,11 @@ struct Atoms {
     net_state: Atom,
     net_hidden: Atom,
     net_modal: Atom,
+    skip_taskbar: Atom,
+    window_type: Atom,
+    dialog: Atom,
     active: Atom,
+    stacking: Atom,
     wm_check: Atom,
     frame_extents: Atom,
     cm_selection: Atom,
@@ -265,10 +283,14 @@ impl XConn {
             net_state: conn.intern("_NET_WM_STATE"),
             net_hidden: conn.intern("_NET_WM_STATE_HIDDEN"),
             net_modal: conn.intern("_NET_WM_STATE_MODAL"),
+            skip_taskbar: conn.intern("_NET_WM_STATE_SKIP_TASKBAR"),
+            window_type: conn.intern("_NET_WM_WINDOW_TYPE"),
+            dialog: conn.intern("_NET_WM_WINDOW_TYPE_DIALOG"),
             active: conn.intern("_NET_ACTIVE_WINDOW"),
             wm_check: conn.intern("_NET_SUPPORTING_WM_CHECK"),
             frame_extents: conn.intern("_NET_FRAME_EXTENTS"),
             cm_selection: conn.intern(&format!("_NET_WM_CM_S{}", conn.screen)),
+            stacking: conn.intern("_NET_CLIENT_LIST_STACKING"),
         };
         if conn.is_dead() {
             return Err(format!("X11 display {display} disconnected during startup"));
@@ -746,13 +768,25 @@ impl XConn {
         self.longs(w, self.atoms.net_state, XA_ATOM).contains(&self.atoms.net_modal)
     }
 
-    /// The topmost viewable `_NET_WM_STATE_MODAL` client of `pid`, as `(xid, title)`. GTK and Qt route
-    /// no input to the app's other windows while it is up, though AT-SPI actions there still run.
+    fn blocks_app(&self, window: u64, pid: u32) -> bool {
+        let states = self.longs(window, self.atoms.net_state, XA_ATOM);
+        states.contains(&self.atoms.net_modal)
+            || (states.contains(&self.atoms.skip_taskbar)
+                && self.longs(window, self.atoms.window_type, XA_ATOM).first() == Some(&self.atoms.dialog)
+                && self.transient_for(window).is_none()
+                && super::atspi::read_proc_exe(pid).is_some_and(|exe| {
+                    std::path::Path::new(&exe).parent().is_some_and(|dir| {
+                        let resources = dir.join("resources");
+                        ["app.asar", "app", "default_app.asar"].iter().any(|name| resources.join(name).exists())
+                    })
+                }))
+    }
+
     pub(crate) fn app_modal_window(&self, pid: u32) -> Option<(u64, String)> {
         let (_, stack) = self.tree(self.root)?;
         self.client_ids()
             .into_iter()
-            .filter(|&w| self.is_modal(w) && !self.minimized(w) && self.window_pid(w) == Some(pid))
+            .filter(|&w| self.blocks_app(w, pid) && !self.minimized(w) && self.window_pid(w) == Some(pid))
             .filter(|&w| self.geometry(w).is_some_and(|g| g.viewable))
             .filter_map(|w| {
                 let top = self.top_level(w)?;
@@ -847,7 +881,7 @@ impl XConn {
             .collect()
     }
 
-    fn focus_top_level(&self) -> Option<Window> {
+    pub(crate) fn focus_top_level(&self) -> Option<Window> {
         if self.is_dead() {
             return None;
         }
@@ -1115,6 +1149,19 @@ impl XConn {
         })
     }
 
+    /// Ask the window manager to lower `w` (a `ConfigureRequest` with stack mode `Below`).
+    pub(crate) fn lower(&self, w: u64) -> bool {
+        // SAFETY: live Display; BadWindow is trapped.
+        self.trapped(|| unsafe {
+            (self.x().lower_window)(self.d(), w);
+        })
+    }
+
+    /// The window manager's stacking order of its client windows, bottom to top (`_NET_CLIENT_LIST_STACKING`).
+    pub(crate) fn stacking(&self) -> Vec<u64> {
+        self.longs(self.root, self.atoms.stacking, XA_WINDOW)
+    }
+
     pub(crate) fn map(&self, w: u64) -> bool {
         // SAFETY: live Display; BadWindow is trapped.
         self.trapped(|| unsafe {
@@ -1169,6 +1216,104 @@ impl XConn {
         // SAFETY: live Display; BadMatch for unviewable windows is trapped.
         self.trapped(|| unsafe {
             (self.x().set_input_focus)(self.d(), w, REVERT_TO_PARENT, 0);
+        })
+    }
+
+    /// Whether the keyboard focus is outside `pid`'s windows (None when that can't be read). When it is and `restamp`,
+    /// also re-set it where it is, stamped with the server's current time, unless a pointer button or key is held: the
+    /// server then refuses any focus change stamped earlier, such as a window manager focusing a newly mapped window
+    /// with the time of the last event it read. The focus does not move and no focus event is sent. The server is
+    /// grabbed from the read to the set, so no other client can move the focus in between.
+    pub(crate) fn focus_outside(&self, pid: u32, restamp: bool) -> Option<bool> {
+        if self.is_dead() {
+            return None;
+        }
+        // SAFETY: live Display; the grab is released below on every path.
+        unsafe { (self.x().grab_server)(self.d()) };
+        let (mut focus, mut revert) = (0, 0);
+        // SAFETY: out-params are live locals; the Display is live.
+        unsafe { (self.x().get_input_focus)(self.d(), &mut focus, &mut revert) };
+        let outside = (!self.io_failed()).then(|| focus <= POINTER_ROOT || self.window_pid(focus) != Some(pid));
+        if outside == Some(true) && restamp && !self.user_input_held() {
+            // SAFETY: live Display; BadWindow/BadMatch from a focus window that just went away is trapped.
+            self.trapped(|| unsafe {
+                (self.x().set_input_focus)(self.d(), focus, revert, 0);
+            });
+        }
+        // SAFETY: live Display; releases the grab taken above.
+        unsafe { (self.x().ungrab_server)(self.d()) };
+        self.flush();
+        outside
+    }
+
+    /// True while any pointer button or key is down.
+    fn user_input_held(&self) -> bool {
+        let (mut root, mut child, mut rx, mut ry, mut wx, mut wy, mut mask) = (0, 0, 0, 0, 0, 0, 0);
+        let mut keys = [0 as c_char; 32];
+        // SAFETY: out-params are live locals and `keys` is the 32-byte buffer `XQueryKeymap` needs; Display is live.
+        unsafe {
+            (self.x().query_pointer)(self.d(), self.root, &mut root, &mut child, &mut rx, &mut ry, &mut wx, &mut wy, &mut mask);
+            (self.x().query_keymap)(self.d(), keys.as_mut_ptr());
+        }
+        mask & 0x1f00 != 0 || keys.iter().any(|&k| k != 0)
+    }
+
+    pub(crate) fn select_input(&self, w: u64, mask: c_long) -> bool {
+        // SAFETY: live Display; BadWindow is trapped.
+        self.trapped(|| unsafe {
+            (self.x().select_input)(self.d(), w, mask);
+        })
+    }
+
+    /// The next queued event, if any, as what the focus fence needs from it.
+    pub(crate) fn next_fence_event(&self) -> Option<FenceEvent> {
+        // SAFETY: live Display.
+        if self.is_dead() || unsafe { (self.x().pending)(self.d()) } <= 0 {
+            return None;
+        }
+        let mut event = XEvent { words: [0; 24] };
+        // SAFETY: `event` is a live 192-byte buffer; the Display is live.
+        unsafe { (self.x().next_event)(self.d(), &mut event) };
+        if self.io_failed() {
+            return None;
+        }
+        // SAFETY: the buffer is 8-aligned, 192 bytes, and starts with the `c_int` event type; each struct read below
+        // is the Xlib layout of that type and fits in the buffer.
+        Some(unsafe {
+            let words = event.words.as_ptr();
+            match *words.cast::<c_int>() {
+                CREATE_NOTIFY => {
+                    let ev = &*words.cast::<XCreateWindowEvent>();
+                    if ev.override_redirect == 0 && ev.parent == self.root {
+                        FenceEvent::Created(ev.window)
+                    } else {
+                        FenceEvent::Other
+                    }
+                }
+                PROPERTY_NOTIFY => {
+                    let ev = &*words.cast::<XPropertyEvent>();
+                    if ev.window == self.root && ev.atom == self.atoms.active {
+                        FenceEvent::ActiveChanged
+                    } else {
+                        FenceEvent::Touched(ev.window)
+                    }
+                }
+                REPARENT_NOTIFY => FenceEvent::Touched((*words.cast::<XStructureEvent>()).window),
+                MAP_NOTIFY => FenceEvent::Mapped((*words.cast::<XStructureEvent>()).window),
+                DESTROY_NOTIFY => FenceEvent::Gone((*words.cast::<XStructureEvent>()).window),
+                GENERIC_EVENT => {
+                    // Xlib frees the cookie data of a generic event nobody claimed at the next event read.
+                    let cookie = &*words.cast::<XGenericEventCookie>();
+                    if Some(cookie.extension) == self.xi_opcode
+                        && matches!(cookie.evtype, XI_RAW_KEY_PRESS | XI_RAW_BUTTON_PRESS)
+                    {
+                        FenceEvent::UserInput
+                    } else {
+                        FenceEvent::Other
+                    }
+                }
+                _ => FenceEvent::Other,
+            }
         })
     }
 
@@ -1352,6 +1497,15 @@ impl XConn {
     /// Non-grabbing XInput2 `XI_RawKeyPress` subscription on the root window (observes key presses
     /// without consuming or intercepting them from target applications).
     pub(crate) fn select_raw_key_press(&self) -> bool {
+        self.select_raw(&[XI_RAW_KEY_PRESS])
+    }
+
+    /// Non-grabbing XInput2 raw key and button press subscription on the root window.
+    pub(crate) fn select_raw_user_input(&self) -> bool {
+        self.select_raw(&[XI_RAW_KEY_PRESS, XI_RAW_BUTTON_PRESS])
+    }
+
+    fn select_raw(&self, events: &[c_int]) -> bool {
         if self.is_dead() || self.xi_opcode.is_none() {
             return false;
         }
@@ -1359,14 +1513,16 @@ impl XConn {
             return false;
         };
         let mut mask_bytes = [0u8; 4];
-        mask_bytes[(XI_RAW_KEY_PRESS >> 3) as usize] |= 1u8 << (XI_RAW_KEY_PRESS & 7);
+        for &e in events {
+            mask_bytes[(e >> 3) as usize] |= 1u8 << (e & 7);
+        }
         let mut mask = XIEventMask {
             deviceid: XI_ALL_MASTER_DEVICES,
             mask_len: c_int::try_from(mask_bytes.len()).unwrap_or(4),
             mask: mask_bytes.as_mut_ptr(),
         };
         self.trapped(|| {
-            // SAFETY: `mask` points to a live 4-byte bitmask for `XI_RawKeyPress`; Display is live.
+            // SAFETY: `mask` points to a live 4-byte bitmask of raw event types; Display is live.
             unsafe { (xi.select_events)(self.d(), self.root, &mut mask, 1) };
         })
     }
@@ -1460,6 +1616,11 @@ impl XConn {
         // SAFETY: `win` was created by `create_helper_window_raw` on this live connection.
         unsafe { (self.x().destroy_window)(self.d(), win) };
         self.flush();
+    }
+
+    pub(crate) fn primary_is_free(&self) -> bool {
+        const XA_PRIMARY: Atom = 1;
+        self.selection_owner(XA_PRIMARY) == 0 && !self.is_dead() && !self.io_failed()
     }
 
     pub(crate) fn selection_owner(&self, selection: Atom) -> Window {

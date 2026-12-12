@@ -1,0 +1,8 @@
+{
+  "id": "macos-panel-focus",
+  "class": "Open panel keyboard focus",
+  "os": "darwin",
+  "fixture": "file-panel",
+  "status": "pass",
+  "expected": "An Open panel never claims multiple rows own keyboard focus, and the path sheet identifies the focused input."
+}

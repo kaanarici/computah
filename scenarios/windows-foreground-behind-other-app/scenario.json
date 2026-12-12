@@ -1,0 +1,39 @@
+{
+  "id": "windows-foreground-behind-other-app",
+  "class": "foreground() activation under the Windows foreground lock",
+  "os": "win32",
+  "fixture": "list",
+  "status": "pass",
+  "expected": "with another app in front, foreground() gives the fixture the foreground, so a hover reaches it instead of being refused as covered",
+  "user": "other-app-front",
+  "recorded": {
+    "result": "pass",
+    "observed": {
+      "foreground": "Foreground screen control active on ComputahFixture.",
+      "hover": "ok"
+    },
+    "witness": {
+      "focusStole": true,
+      "cursorMoved": false,
+      "samples": 44,
+      "foreignForeground": [],
+      "frontBefore": {
+        "pid": 4504,
+        "window": 1115018,
+        "x": 251,
+        "y": 296
+      },
+      "frontAfter": {
+        "pid": 4504,
+        "window": 1115018,
+        "x": 251,
+        "y": 296
+      }
+    },
+    "ms": 2065,
+    "build": "unknown",
+    "dirty": false,
+    "os": "win32 10.0.26200",
+    "at": "2026-12-11T06:47:33.393Z"
+  }
+}

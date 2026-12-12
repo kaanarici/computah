@@ -184,6 +184,7 @@ export function tryRebindNodeToLatest(reads: ReadonlyMap<string, Read>, read: Re
       candidate?.pin?.elementToken !== pin.elementToken ||
       candidate.role !== node.role ||
       candidate.label !== node.label ||
+      (action === 'type' && candidate.value !== node.value) ||
       Boolean(candidate.secure) !== Boolean(node.secure) ||
       Boolean(candidate.sensitive) !== Boolean(node.sensitive) ||
       (node.label.trim() === '' &&
@@ -389,8 +390,10 @@ export function recordRead(
     const ref = /^\s*(?:[-+~]\s*)?\[@[a-f0-9]+:(e\d+)\]/.exec(line)?.[1];
     if (ref && nodes.has(ref)) displayed.add(ref);
   }
-  let body = lines.join('\n') || (partial ? '(no elements shown)' : '(nothing here)');
-  if (partial && !body.includes('[Tree incomplete')) body += notice;
+  // An empty partial tree carries the helper's reason (e.g. the app needs a restart to expose one).
+  const reason = !lines.length && !nodes.size && partial && t.outputMode?.startsWith('full') ? t.treeMarkdown : undefined;
+  let body = reason ? scrub(reason) : lines.join('\n') || (partial ? '(no elements shown)' : '(nothing here)');
+  if (partial && !reason && !body.includes('[Tree incomplete')) body += notice;
 
   const structuredNodes: Json[] = [...displayed].map((e) => {
     const n = nodes.get(e)!;

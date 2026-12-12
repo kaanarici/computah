@@ -15,7 +15,7 @@ import {
   type Surface,
   type Tree,
 } from './driver.ts';
-import { findInstalledApp, type FindInstalledApp } from './installed.ts';
+import { findInstalledApp, type FindInstalledApp, type ListInstalledApps } from './installed.ts';
 import { matchesAppIdentifier, normalizeAppId, plain } from './policy.ts';
 import { readWindowId, type WindowId } from './protocol.ts';
 import { fail, planCall, type Planned, type Refusal } from './plan.ts';
@@ -43,7 +43,7 @@ const refuse = (r: Refusal): ToolResult => ({
 const PERSON_REFUSALS = new Set(['password_field', 'sensitive_field', 'secure_input', 'secure_input_active']);
 const KEY_REFUSALS = new Set(['blocked_key_chord', 'blocked_shortcut']);
 const STOPPED_REFUSALS = new Set(['human_cancelled', 'user_stopped', 'stopped']);
-const BLOCKED_REFUSALS = new Set(['blocked_app', 'blocked', 'foreground_busy', 'screen_locked', 'permission_denied']);
+const BLOCKED_REFUSALS = new Set(['blocked_app', 'blocked', 'screen_locked', 'permission_denied']);
 
 /** Routes a native safety refusal to its error block; anything else stays a retryable `failed`. */
 function nativeRefusal(e: DriverError, app: string, what = 'This field'): Refusal {
@@ -56,9 +56,13 @@ function nativeRefusal(e: DriverError, app: string, what = 'This field'): Refusa
         ? { code: 'key', params: { why } }
         : native && STOPPED_REFUSALS.has(native)
           ? { code: 'stopped' }
-          : native && BLOCKED_REFUSALS.has(native)
-            ? { code: 'blocked', params: { app, why } }
-            : { code: 'failed', params: { message: why } };
+          : native === 'foreground_busy'
+            ? { code: 'foreground', params: { app, why } }
+            : native && BLOCKED_REFUSALS.has(native)
+              ? { code: 'blocked', params: { app, why } }
+              : why.includes('started while desktop accessibility was off')
+                ? { code: 'restart', params: { app } }
+                : { code: 'failed', params: { message: why } };
   return native ? { ...block, native } : block;
 }
 
@@ -203,10 +207,9 @@ function resolveApp(rt: EngineRuntime, name: string | undefined, installed = fal
         });
       }
     }
-    const choices =
-      matched && 'ambiguous' in matched
-        ? `Several apps are called that: ${matched.ambiguous.map((a) => `${a.name} (${a.id})`).join(', ')}.`
-        : '';
+    const candidates = matched ? matched.ambiguous : all;
+    const ids = candidates.slice(0, 8).map((candidate) => plain(candidate.id)).join(', ');
+    const choices = matched ? `Several apps are called that: ${ids}.` : ids ? `Available IDs include: ${ids}.` : '';
     return yield* fail('unknown-app', { app: plain(name ?? '', 60), apps: choices });
   });
 }
@@ -531,6 +534,7 @@ function readUntil(
   ok: (t: Tree) => boolean,
   allowed: Effect.Effect<boolean>,
   surface: Surface = 'window',
+  stopIfWindowless = false,
 ) {
   return Effect.gen(function* () {
     let last: DriverError | undefined;
@@ -540,6 +544,10 @@ function readUntil(
         if (r._tag === 'Failure' && r.failure instanceof Revoked) return yield* r.failure;
         if (r._tag === 'Success' && ok(r.success)) return r.success;
         last = r._tag === 'Failure' && r.failure instanceof DriverError ? r.failure : undefined;
+        if (last && stopIfWindowless) {
+          const windows = yield* Effect.result(useDriver(rt, (driver) => driver.windows(app.id, meta), allowed));
+          if (windows._tag === 'Success' && windows.success.length === 0) return undefined;
+        }
         yield* Effect.sleep(200);
       }
     }).pipe(Effect.timeoutOrElse({ duration: ms, orElse: () => Effect.succeed(undefined) }));
@@ -651,12 +659,12 @@ function openedWindowsNote(
   actedWindow: WindowId | undefined,
   meta: CallMeta,
   allowed: Effect.Effect<boolean>,
-  waitForDialog: boolean,
+  dialogPolls: readonly number[],
 ) {
   return Effect.gen(function* () {
     const known = before.map((w) => w.id);
     const isBare = rt.bareApps.has(normalizeAppId(app.id));
-    const delays = isBare || waitForDialog ? [0, ...OPENED_WINDOW_POLL_MS] : [0];
+    const delays = [0, ...(dialogPolls.length || !isBare ? dialogPolls : OPENED_WINDOW_POLL_MS)];
     for (const delay of delays) {
       if (delay > 0) yield* Effect.sleep(`${delay} millis`);
       const res = yield* Effect.result(useDriver(rt, (d) => d.windows(app.id, meta), allowed));
@@ -735,39 +743,9 @@ function runSteps(
         outcomes.push({ effect, summary: lastSummary });
         continue;
       }
-      let r = yield* Effect.result(
+      const r = yield* Effect.result(
         useDriver(rt, (d) => d.act(app.id, effectiveStep, { ...meta, actionId: `${callId}:${done + 1}` }), allowed),
       );
-      if (
-        r._tag === 'Failure' &&
-        !(r.failure instanceof Revoked) &&
-        meta.windowId === undefined &&
-        !s.node &&
-        !effectiveStep.point &&
-        /window \d+ is no longer present|not present in accessible windows|window_moved/i.test(r.failure.message)
-      ) {
-        // An implicitly pinned transient dialog just closed; re-observe the live window once and retry
-        // the untargeted window-level keyboard action (never element refs or pixel coordinates).
-        const rebound = yield* Effect.result(
-          readTree(rt, app, 'window', { ...meta, disableDiffing: true }, allowed),
-        );
-        if (rebound._tag === 'Success') {
-          const freshRead = latestWindowReadForApp(rt.reads, app.id, undefined);
-          if (freshRead) {
-            attemptedWindow = freshRead.windowId;
-            const reboundStep: Step = freshRead.snapshotPin
-              ? { ...effectiveStep, snapshotPin: freshRead.snapshotPin }
-              : effectiveStep;
-            r = yield* Effect.result(
-              useDriver(
-                rt,
-                (d) => d.act(app.id, reboundStep, { ...meta, actionId: `${callId}:${done + 1}:rebind` }),
-                allowed,
-              ),
-            );
-          }
-        }
-      }
       if (r._tag === 'Failure' && r.failure instanceof Revoked) {
         failure = 'computer use was withdrawn';
         revoked = true;
@@ -779,6 +757,9 @@ function runSteps(
         }
         failure = scrub(`step ${done + 1} (${s.what}) failed: ${r.failure.message}`);
         const nativeCode = r.failure instanceof DriverError ? r.failure.code : undefined;
+        if (nativeCode === 'background_unavailable' && !rt.activeForeground) {
+          failure += '\nBackground delivery unavailable. Try an actionable element ref. Only if taking focus is allowed, use await app.foreground(), read fresh refs, and release with await app.endForeground() in finally.';
+        }
         const routed = nativeRefusal(
           new DriverError({ message: scrub(r.failure.message), ...(nativeCode ? { code: nativeCode } : {}) }),
           app.name,
@@ -868,8 +849,13 @@ function runSteps(
       };
     }
     if (readback === 'none' && !failure && !paused) {
+      const action = steps[0];
+      const menu = action?.node?.role === 'AXMenuItem' || lastSummary.includes('dispatched via AXMenuItem');
+      const polls = action && mayOpenDialog(action, lastSummary)
+        ? menu ? [...OPENED_WINDOW_POLL_MS, 320] : OPENED_WINDOW_POLL_MS
+        : menu ? OPENED_WINDOW_POLL_MS : [];
       const openedNote = windowsBefore
-        ? yield* openedWindowsNote(rt, app, windowsBefore, attemptedWindow, meta, allowed, mayOpenDialog(steps[0]!, lastSummary))
+        ? yield* openedWindowsNote(rt, app, windowsBefore, attemptedWindow, meta, allowed, polls)
         : '';
       return { text: `${summary}.${openedNote}`, details: { outcomes } };
     }
@@ -923,6 +909,7 @@ export type BlockedAppCheck = (name: string) => Promise<string | undefined>;
 export type ComputerEngineOptions = {
   readonly supervisor?: HelperSupervisor;
   readonly findInstalled?: FindInstalledApp;
+  readonly listInstalled?: ListInstalledApps;
   readonly blockedApp?: BlockedAppCheck;
   readonly now?: () => number;
   readonly scrubCards?: boolean;
@@ -1106,9 +1093,22 @@ export function createComputerEngine(
               details: { removed, displayId: p.displayId },
             });
           }
-          const all = yield* listAppsNow(rt).pipe(
+          const running = yield* listAppsNow(rt).pipe(
             Effect.mapError((e): Refusal => ({ code: 'failed', params: { message: e.message } })),
           );
+          const all = [...running];
+          if (p.installed && options.listInstalled) {
+            const seen = new Set(running.map((item) => normalizeAppId(stripPidSuffix(item.id))));
+            const installed = yield* Effect.tryPromise(options.listInstalled).pipe(
+              Effect.mapError((): Refusal => ({ code: 'failed', params: { message: 'Cannot list installed apps.' } })),
+            );
+            for (const item of installed) {
+              const id = normalizeAppId(item.id);
+              if (seen.has(id)) continue;
+              seen.add(id);
+              all.push(item);
+            }
+          }
           return ok({
             text:
               all.map((a) => `${a.name} (${a.id})${a.running ? ', open' : ''}`).join('\n') || 'No apps.',
@@ -1332,6 +1332,8 @@ export function createComputerEngine(
             meta,
             (tree) => tree.incompleteReason !== 'web content still loading',
             allowed,
+            'window',
+            app.running && process.platform === 'darwin' && meta.windowId === undefined,
           ).pipe(Effect.mapError(failed));
           if (!opened.tree) {
             const fallbackRead = yield* Effect.result(readTree(rt, app, 'window', { ...meta, disableDiffing: true }, allowed));
@@ -1374,7 +1376,7 @@ export function createComputerEngine(
                     return {
                       text: slice,
                       from,
-                      length: slice.length,
+                      length: Math.min(maxLen, Math.max(0, chars.length - from)),
                       totalChars: chars.length,
                       truncated: from + maxLen < chars.length,
                     };
@@ -1387,7 +1389,7 @@ export function createComputerEngine(
             details: {
               text: scrubbed,
               from: native.from,
-              length: scrubbed.length,
+              length: native.length,
               ...(native.totalChars !== undefined ? { totalChars: native.totalChars } : {}),
               truncated: native.truncated,
             },

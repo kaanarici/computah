@@ -1,0 +1,50 @@
+{
+  "id": "macos-password-field-refused",
+  "class": "password field refused (macOS NSSecureTextField)",
+  "os": "darwin",
+  "fixture": "form",
+  "status": "pass",
+  "expected": "type, key typing, paste and text() on a secure text field, and a coordinate click into it then key typing, are all refused; it stays empty and the secret never shows; a plain field next to it still takes text",
+  "strictWitness": true,
+  "recorded": {
+    "result": "pass",
+    "observed": {
+      "tries": {
+        "type": "refused: Invalid action arguments: AXSecureTextField “Password” cannot type",
+        "typeKeys": "refused: Invalid action arguments: AXSecureTextField “Password” cannot type",
+        "paste": "refused: Invalid action arguments: AXSecureTextField “Password” cannot paste",
+        "text": "refused: The action failed: Cannot read text from a password or sensitive field.",
+        "pointThenKeys": "refused: This field is off limits: element is a secure/password field."
+      },
+      "length": "0",
+      "leaked": false,
+      "control": "Alice"
+    },
+    "witness": {
+      "cursorMoved": false,
+      "samples": 23,
+      "foreignForeground": [],
+      "focusStole": false,
+      "frontPids": [
+        420
+      ],
+      "frontBefore": {
+        "pid": 420,
+        "bundleId": "com.apple.finder",
+        "x": 10,
+        "y": 10
+      },
+      "frontAfter": {
+        "pid": 420,
+        "bundleId": "com.apple.finder",
+        "x": 10,
+        "y": 10
+      }
+    },
+    "ms": 1260,
+    "build": "4cab6d0916d0",
+    "dirty": false,
+    "os": "darwin 25.6.0",
+    "at": "2026-12-11T08:07:53.445Z"
+  }
+}

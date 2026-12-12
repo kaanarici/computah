@@ -99,6 +99,43 @@ export function summarize(samples) {
 
 export const round2 = (n) => Number(n.toFixed(2));
 
+/** Windows: Python that opens a plain window, takes the foreground, prints STOLE (or NOSTEAL), then holds it for
+ *  `holdSeconds`. The foreground lock lets a process take the foreground only right after it sent input, so it first
+ *  sends the release of an unassigned key (0xE8), input no app acts on. `keep` takes the foreground back whenever it
+ *  loses it (within ~10 ms), so a system window that briefly takes it can't leave it with another app. */
+export const frontWindow = (title, holdSeconds, { keep = false } = {}) => [
+  'import ctypes, time',
+  'from ctypes import wintypes',
+  'u = ctypes.WinDLL("user32")',
+  'u.CreateWindowExW.restype = wintypes.HWND',
+  'u.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD] + [ctypes.c_int] * 4 + [wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID]',
+  'u.GetForegroundWindow.restype = wintypes.HWND',
+  `h = u.CreateWindowExW(0, "STATIC", ${JSON.stringify(title)}, 0x10CF0000, 200, 200, 400, 200, None, None, None, None)`,
+  'msg = wintypes.MSG()',
+  'def pump(s, keep=False):',
+  '    end = time.time() + s',
+  '    while time.time() < end:',
+  '        while u.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1): u.TranslateMessage(ctypes.byref(msg)); u.DispatchMessageW(ctypes.byref(msg))',
+  '        if keep and u.GetForegroundWindow() != h: u.keybd_event(0xE8, 0, 2, 0); u.SetForegroundWindow(h)',
+  '        time.sleep(0.01)',
+  'for _ in range(40):',
+  '    if u.GetForegroundWindow() == h: break',
+  '    u.keybd_event(0xE8, 0, 2, 0); u.SetForegroundWindow(h); pump(0.05)',
+  'print("STOLE" if u.GetForegroundWindow() == h else "NOSTEAL", flush=True)',
+  `pump(${holdSeconds}, ${keep ? 'True' : 'False'})`,
+  'u.DestroyWindow(h)',
+].join('\n');
+
+/** Windows: put a `frontWindow` in front and keep it there. Resolves with a function that closes it, once it holds
+ *  the foreground; rejects if it never takes it. */
+export const holdFront = (title, holdSeconds = 3600, opts) =>
+  new Promise((resolve, reject) => {
+    const p = spawn('python', ['-c', frontWindow(title, holdSeconds, opts)], { stdio: ['ignore', 'pipe', 'ignore'] });
+    const stop = () => p.kill();
+    p.stdout.once('data', (c) => (String(c).includes('STOLE') ? resolve(stop) : (stop(), reject(new Error(`${title} never took the foreground`)))));
+    p.on('error', reject);
+  });
+
 /** Persistent low-overhead focus + pointer witness: macOS (AppKit/CoreGraphics), Windows (user32) or Linux X11
  *  (_NET_ACTIVE_WINDOW's _NET_WM_PID + XQueryPointer). Samples at 50 Hz during `watch(fn)` so
  *  transient focus flickers are caught, not just before/after. `kind` is null where no witness exists. */

@@ -277,6 +277,7 @@ fn background_click_plan_prefers_semantics_and_only_routes_legacy_uncovered_poin
         is_minimized: false,
         is_occluded: false,
         is_uwp_or_winui3: false,
+        local_drag_only: false,
         is_password: false,
         element_id: Some(7),
         supports_invoke: true,

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""GTK3 fixture for scenarios/. Usage: fixture.py <insert|list|modal|coords|recreate>. Prints READY once shown."""
+"""GTK3 fixture for scenarios/. Usage: fixture.py <insert|list|modal|dialog-later|coords|recreate|form|screensaver|screensaver-hang>.
+Prints READY once shown."""
 
 import os
 import sys
@@ -93,6 +94,28 @@ elif MODE == "modal":
     dialog.add_button("Close Dialog", Gtk.ResponseType.CLOSE)
     dialog.connect("response", lambda d, _r: d.destroy())
     dialog.show_all()
+elif MODE == "dialog-later":
+    # A button that opens a modal dialog 200 ms after it is clicked, as an app does once a save or a permission
+    # check returns.
+    w, box = window("Fixture Opener")
+
+    def open_dialog():
+        dialog = Gtk.Dialog(title="Fixture Later Dialog", transient_for=w, modal=True)
+        dialog.set_default_size(320, 200)  # room for a click away from its button
+        dialog.get_content_area().pack_start(Gtk.Label(label="Opened later"), False, False, 0)
+        dialog.add_button("Close Dialog", Gtk.ResponseType.CLOSE)
+        dialog.connect("response", lambda d, _r: d.destroy())
+        dialog.show_all()
+        return False
+
+    opener = Gtk.Button(label="Open Dialog")
+    opener.connect("clicked", lambda _b: GLib.timeout_add(200, open_dialog))
+    box.pack_start(opener, False, False, 0)
+    # Ctrl+O, pressed by the user in this window, opens the same dialog.
+    keys = Gtk.AccelGroup()
+    keys.connect(*Gtk.accelerator_parse("<Control>o"), 0, lambda *_a: GLib.timeout_add(200, open_dialog) and True)
+    w.add_accel_group(keys)
+    w.show_all()
 elif MODE == "coords":
     # Top half: a button (has an AT-SPI action). Bottom half: a canvas with no accessible action.
     w, box = window("Fixture Coords")
@@ -142,6 +165,64 @@ elif MODE == "recreate":
         w.show_all()
 
     build()
+elif MODE == "form":
+    # An empty "Name" entry and a hidden-text "Password" entry (ROLE_PASSWORD_TEXT); the label counts its characters.
+    w, box = window("Fixture Form")
+    name = Gtk.Entry()
+    name.get_accessible().set_name("Name")
+    password = Gtk.Entry(visibility=False)
+    password.get_accessible().set_name("Password")
+    length = Gtk.Label(label="Password length: 0")
+    password.connect("changed", lambda e: length.set_text(f"Password length: {len(e.get_text())}"))
+    for wid in (name, password, length):
+        box.pack_start(wid, False, False, 0)
+    w.show_all()
+elif MODE in ("screensaver", "screensaver-hang"):
+    # Owns the GNOME and freedesktop ScreenSaver names on the session bus; GetActive answers false. "Lock Screen"
+    # makes it answer true for 4 s, or in screensaver-hang, stop answering at all, like a wedged locker.
+    from gi.repository import Gio  # noqa: E402
+
+    XML = (
+        "<node><interface name='{0}'><method name='GetActive'><arg type='b' direction='out'/></method>"
+        "</interface></node>"
+    )
+    active = [False]
+
+    def on_call(_conn, _sender, _path, _iface, method, _params, invocation):
+        if method != "GetActive":
+            invocation.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", method)
+        elif not (active[0] and MODE == "screensaver-hang"):
+            invocation.return_value(GLib.Variant("(b)", (active[0],)))
+
+    def own(bus, path):
+        info = Gio.DBusNodeInfo.new_for_xml(XML.format(bus)).interfaces[0]
+
+        def acquired(conn, _name):
+            conn.register_object(path, info, on_call, None, None)
+
+        Gio.bus_own_name(Gio.BusType.SESSION, bus, Gio.BusNameOwnerFlags.NONE, acquired, None, None)
+
+    own("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver")
+    own("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver")
+    w, box = window("Fixture Screensaver")
+    count = Gtk.Button(label="Count: 0")
+    clicks = [0]
+
+    def on_count(b):
+        clicks[0] += 1
+        b.set_label(f"Count: {clicks[0]}")
+
+    def on_lock(_b):
+        active[0] = True
+        if MODE == "screensaver":
+            GLib.timeout_add(4000, lambda: active.__setitem__(0, False) or False)
+
+    count.connect("clicked", on_count)
+    lock = Gtk.Button(label="Lock Screen")
+    lock.connect("clicked", on_lock)
+    box.pack_start(count, False, False, 0)
+    box.pack_start(lock, False, False, 0)
+    w.show_all()
 else:
     sys.exit(f"unknown mode {MODE}")
 

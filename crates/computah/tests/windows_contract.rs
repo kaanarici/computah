@@ -1,3 +1,4 @@
+use computah::platform::foreground_lease::{ForegroundNow, foreground_held};
 use computah::policy;
 use computah::{ActionEffect, AxFlags, AxNode, ObserveSurface, ReadbackEvidence, Rect, WindowInfo};
 
@@ -6,7 +7,7 @@ mod protocol {
 }
 
 mod receipt {
-    pub use computah::{ActionEffect, ReadbackEvidence};
+    pub use computah::{ActionEffect, ReadbackEvidence, TextWant, text_readback};
 }
 
 mod tree {
@@ -18,12 +19,13 @@ mod logic;
 
 use logic::{
     CHROMIUM_WARMUP_BACKOFF_MS, CHROMIUM_WARMUP_BUDGET_MS, REBIND_MAX_CENTER_DISTANCE_PX, RebindCandidate,
-    RebindTarget, UNPAINTED_BGRA, WIN_WS_CAPTION, WIN_WS_DLGFRAME, WIN_WS_EX_NOACTIVATE, WIN_WS_EX_TOOLWINDOW,
-    WIN_WS_POPUP, WindowCandidate, WindowRootParentKind, WindowStyleInfo, background_type_text_next_value,
+    ProcessLink, RebindTarget, UNPAINTED_BGRA, WIN_WS_CAPTION, WIN_WS_DLGFRAME, WIN_WS_EX_NOACTIVATE, WIN_WS_EX_TOOLWINDOW,
+    WIN_WS_POPUP, WindowCandidate, WindowRootParentKind, WindowStyleInfo, ancestor_chain, background_type_text_next_value,
     build_windows_apps, can_accept_container_ancestor_hit, can_dispatch_semantic_click,
     can_fallback_semantic_click_for_chrome_obstruction, chromium_needs_warmup, classify_window_style,
-    clickable_window_bounds, composite_bgra_overlay, evaluate_value_pattern_readback, has_populated_document,
-    hwnd_matches_target, is_generic_windows_runtime, is_overlay_popup_candidate, is_tiny_ghost_window,
+    clickable_window_bounds, composite_bgra_overlay, evaluate_value_pattern_readback,
+    has_populated_document, hwnd_matches_target, is_generic_windows_runtime, is_overlay_popup_candidate,
+    is_tiny_ghost_window,
     is_uia_container_control_type, normalize_uia_name, option_label_matches, point_in_rect_with_tolerance,
     point_to_screen_pixel, rect_intersection, select_default_window, select_fallback_observe_window,
     select_observe_window, select_rebind_candidate, splice_char_range, splice_text_pattern_selection, strip_pid_suffix,
@@ -637,7 +639,7 @@ fn combobox_option_matching_and_value_pattern_readback_enforce_fail_closed_contr
     assert!(!option_label_matches("Anything", "   "));
 
     // Read-back confirmation on exact match and Win32 CRLF normalization.
-    let exact = evaluate_value_pattern_readback(7, "hello", Some("hello"), None);
+    let exact = evaluate_value_pattern_readback(7, "hello", None, Some("hello"), None);
     assert_eq!(
         exact,
         ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
@@ -646,31 +648,30 @@ fn combobox_option_matching_and_value_pattern_readback_enforce_fail_closed_contr
             expected_value: Some("hello".to_string()),
         })
     );
-    assert!(evaluate_value_pattern_readback(7, "line1\nline2", Some("line1\r\nline2"), None).is_confirmed());
+    assert!(evaluate_value_pattern_readback(7, "line1\nline2", None, Some("line1\r\nline2"), None).is_confirmed());
     // RichEdit (Windows Notepad) ends each paragraph with a bare \r.
-    assert!(evaluate_value_pattern_readback(7, "line1\nline2", Some("line1\rline2"), None).is_confirmed());
-    assert!(evaluate_value_pattern_readback(7, "line1\nline2", Some("line1\rline2\r"), None).is_confirmed());
-    assert!(!evaluate_value_pattern_readback(7, "line1\nline2", Some("line1\rline2\r\r"), None).is_confirmed());
-    assert!(!evaluate_value_pattern_readback(7, "line1\nline2", Some("line1 line2"), None).is_confirmed());
+    assert!(evaluate_value_pattern_readback(7, "line1\nline2", None, Some("line1\rline2"), None).is_confirmed());
+    assert!(evaluate_value_pattern_readback(7, "line1\nline2", None, Some("line1\rline2\r"), None).is_confirmed());
+    assert!(!evaluate_value_pattern_readback(7, "line1\nline2", None, Some("line1\rline2\r\r"), None).is_confirmed());
+    assert!(!evaluate_value_pattern_readback(7, "line1\nline2", None, Some("line1 line2"), None).is_confirmed());
 
     // Provider error HRESULT that still applied the value confirms instead of risking duplicate retries.
     let quirk_err = ActionEffect::unverifiable("UIA SetValue returned E_FAIL");
-    assert!(evaluate_value_pattern_readback(7, "applied", Some("applied"), Some(quirk_err)).is_confirmed());
+    assert!(evaluate_value_pattern_readback(7, "applied", None, Some("applied"), Some(quirk_err)).is_confirmed());
 
-    // Unchanged or mismatched read-back returns suspected_noop (never false confirmed).
-    assert!(matches!(
-        evaluate_value_pattern_readback(7, "new text", Some("old text"), None),
-        ActionEffect::SuspectedNoop { .. }
-    ));
-    assert!(matches!(
-        evaluate_value_pattern_readback(7, "new text", Some(""), None),
-        ActionEffect::SuspectedNoop { .. }
-    ));
+    // Never a false confirm: unchanged or other text is suspected_noop and cut short is partial (both pause a plan); a
+    // reformat (auto-capitalisation, an input mask) is unverifiable.
+    let judge = |before, observed| evaluate_value_pattern_readback(7, "new text", before, Some(observed), None);
+    assert!(matches!(judge(Some("old text"), "old text"), ActionEffect::SuspectedNoop { .. }));
+    assert!(matches!(judge(Some(""), ""), ActionEffect::SuspectedNoop { .. }));
+    assert!(matches!(judge(None, "old text"), ActionEffect::SuspectedNoop { .. }));
+    assert!(matches!(judge(Some(""), "new t"), ActionEffect::Partial { .. }));
+    assert!(matches!(judge(Some("old text"), "New text"), ActionEffect::Unverifiable { .. }));
 
     // Unavailable read-back returns unverifiable; write error with mismatched read-back propagates error.
-    assert!(matches!(evaluate_value_pattern_readback(7, "hello", None, None), ActionEffect::Unverifiable { .. }));
+    assert!(matches!(evaluate_value_pattern_readback(7, "hello", None, None, None), ActionEffect::Unverifiable { .. }));
     let err_effect = ActionEffect::unverifiable("COM error");
-    assert_eq!(evaluate_value_pattern_readback(7, "hello", Some("old"), Some(err_effect.clone())), err_effect);
+    assert_eq!(evaluate_value_pattern_readback(7, "hello", None, Some("old"), Some(err_effect.clone())), err_effect);
 }
 
 #[test]
@@ -1018,4 +1019,45 @@ fn chromium_button_chrome_obstruction_virtual_desktop_clip_and_offscreen_rebind_
     // Fold button with onscreen observed bounds whose candidate has is_offscreen=true within 120px -> rebinds cleanly.
     let fold_target = RebindTarget { bounds: Some(rect(100.0, 900.0, 140.0, 36.0)), ..offscreen_observed };
     assert_eq!(select_rebind_candidate(&fold_target, &[offscreen_cand]), Some(0));
+}
+
+#[test]
+fn ancestor_chain_walks_parents_and_stops_at_loops_and_unknown_pids() {
+    let table = |pid: u32| match pid {
+        30 => Some((20, "node.exe".to_string())),
+        20 => Some((10, "Code.exe".to_string())),
+        10 => Some((5, "explorer.exe".to_string())),
+        5 => Some((30, "loop.exe".to_string())),
+        _ => None,
+    };
+    let path = |pid: u32| (pid != 10).then(|| format!("C:\\{pid}.exe"));
+    let chain = ancestor_chain(30, table, path);
+    assert_eq!(chain.iter().map(|l| l.pid).collect::<Vec<_>>(), vec![30, 20, 10, 5], "stops before revisiting 30");
+    assert_eq!(chain[1], ProcessLink { pid: 20, ppid: 10, name: "Code.exe".into(), exe: Some("C:\\20.exe".into()) });
+    assert_eq!(chain[2].exe, None, "a process that cannot be opened keeps its snapshot name");
+    assert_eq!(ancestor_chain(20, |pid| (pid == 20).then(|| (99, "a.exe".into())), path).len(), 1, "dead parent ends the chain");
+    assert!(ancestor_chain(99, table, path).is_empty());
+}
+
+#[test]
+fn foreground_counts_as_taken_only_when_it_holds() {
+    use std::cell::Cell;
+    use std::time::Duration;
+    use ForegroundNow::{Nobody, Other, Target};
+    // Who holds the foreground at each poll after one SetForegroundWindow; the last entry repeats.
+    let run = |polls: &[ForegroundNow]| {
+        let i = Cell::new(0);
+        foreground_held(4, Duration::ZERO, || {
+            let now = polls[i.get().min(polls.len() - 1)];
+            i.set(i.get() + 1);
+            now
+        })
+    };
+    assert_eq!(run(&[Target]), Some(true));
+    assert_eq!(run(&[Nobody, Nobody, Target]), Some(true), "the target activates after a gap");
+    assert_eq!(run(&[Other]), None, "the foreground never moved: a retry may help");
+    assert_eq!(run(&[Target, Other]), Some(false), "another window took it straight back: stop, no retry");
+    assert_eq!(run(&[Nobody, Other]), Some(false), "taken back before the target activated");
+    assert_eq!(run(&[Target, Target, Target, Other]), Some(false), "lost before the last poll");
+    assert_eq!(run(&[Nobody]), None, "never activated");
 }

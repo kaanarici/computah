@@ -1,0 +1,9 @@
+{
+  "id": "windows-covered-drag",
+  "class": "background drag in a covered Win32 window",
+  "os": "win32",
+  "fixture": "drag",
+  "status": "pass",
+  "expected": "one held pointer path between two handles produces exactly one drop without moving the cursor or activating the window",
+  "strictWitness": true
+}

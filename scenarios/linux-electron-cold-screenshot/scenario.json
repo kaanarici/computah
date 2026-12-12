@@ -1,0 +1,10 @@
+{
+  "id": "linux-electron-cold-screenshot",
+  "class": "Chromium/Electron app started before desktop accessibility was on",
+  "os": "linux",
+  "fixture": "electron",
+  "status": "pass",
+  "expected": "a screenshot of the window comes back at the window's size and says the app needs a restart to be read, and a plain read errors with that restart hint, without taking focus",
+  "strictWitness": true,
+  "user": "a11y-off"
+}
