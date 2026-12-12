@@ -1,0 +1,54 @@
+{
+  "id": "linux-dbus-screensaver-hang",
+  "class": "D-Bus screensaver stops answering",
+  "os": "linux",
+  "fixture": "screensaver-hang",
+  "status": "pass",
+  "expected": "on a desktop that is not headless Xvfb, a ScreenSaver whose GetActive never answers counts as locked: clicks, screenshots and reads are refused as a locked screen within 2 s each",
+  "strictWitness": true,
+  "user": "x11-no-locker",
+  "recorded": {
+    "result": "pass",
+    "observed": {
+      "lockClick": {
+        "r": "ok",
+        "ms": 24
+      },
+      "click": {
+        "r": "refused: ComputahFixture is off limits: screen is locked.",
+        "ms": 321
+      },
+      "screenshot": {
+        "r": "refused: ComputahFixture is off limits: screen is locked; cannot observe desktop window (screen_locked).",
+        "ms": 153
+      },
+      "read": {
+        "r": "refused: ComputahFixture is off limits: screen is locked; cannot observe desktop window (screen_locked).",
+        "ms": 156
+      }
+    },
+    "witness": {
+      "focusStole": false,
+      "cursorMoved": false,
+      "samples": 65,
+      "foreignForeground": [],
+      "frontBefore": {
+        "pid": 26641,
+        "window": 6291459,
+        "x": 720,
+        "y": 450
+      },
+      "frontAfter": {
+        "pid": 26641,
+        "window": 6291459,
+        "x": 720,
+        "y": 450
+      }
+    },
+    "ms": 2343,
+    "build": "4cab6d0916d0",
+    "dirty": false,
+    "os": "linux 6.8.0-117-generic",
+    "at": "2026-12-11T08:04:54.494Z"
+  }
+}

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crate::driver::ActionContext;
 use crate::policy::normalize_key_chord;
 use crate::protocol::{ActionKind, DeliveryMode, ElementSummary, MouseButton, Rect, ScrollDirection};
-use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode};
+use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode, TextWant, text_readback};
 
 use super::ax::{
     check_live_element, check_live_point_target, check_live_point_target_hit, copy_ax_bool_or_int, copy_ax_string,
@@ -231,10 +231,29 @@ fn try_mid_dispatch_rebind(
     Ok(None)
 }
 
+pub(super) fn background_menu_refusal(pid: u32, role: &str, label: &str) -> Option<ActionEffect> {
+    if !matches!(role, "AXMenuBarItem" | "AXMenuItem") || frontmost_application_pid() == Some(pid) {
+        return None;
+    }
+    menu_refusal(role, label, super::foreground::require_quiet_keyboard().is_err())
+}
+
+fn menu_refusal(role: &str, label: &str, typing: bool) -> Option<ActionEffect> {
+    let title = label.trim_end();
+    if role == "AXMenuBarItem" || title.ends_with('…') || title.ends_with("...") {
+        return Some(ActionEffect::refused(RefusalCode::BackgroundUnavailable,
+            "Opening a background menu or dialog can steal keyboard focus. Use foreground() when taking focus is allowed."));
+    }
+    typing.then(|| ActionEffect::refused(
+        RefusalCode::UserActive, "Wait for typing to stop. A background menu command can open a window and divert keystrokes.",
+    ))
+}
+
 /// Dispatch an action using background semantic AX / `CGEventPostToPid` or explicit foreground HID.
 pub(super) fn dispatch_action(
     ctx: &ActionContext<'_>,
     ax_element: Option<&CfRef>,
+    text_stamp: Option<u64>,
     secondary_ax_element: Option<&CfRef>,
     last_self_input: &Mutex<Option<Instant>>,
     make_key: &MakeKeyState,
@@ -290,9 +309,13 @@ pub(super) fn dispatch_action(
     ) && let (Some(el), Some(summary)) = (ax_element, ctx.resolved_element)
     {
         let role_str = live_primary_role.as_deref().unwrap_or(summary.role.as_str());
-        if let Err(eff) =
-            check_element_not_occluded_by_modal(el.as_ptr(), summary.element_id, role_str, pid, window_id, win_bounds)
+        if mode == DeliveryMode::Background
+            && matches!(ctx.kind, ActionKind::Click { .. } | ActionKind::SecondaryAction { .. })
+            && let Some(refusal) = background_menu_refusal(pid, role_str, &summary.label)
         {
+            return refusal;
+        }
+        if let Err(eff) = check_element_not_occluded_by_modal(el, summary.element_id, role_str, ctx) {
             return eff;
         }
     }
@@ -302,22 +325,19 @@ pub(super) fn dispatch_action(
     };
 
     let point = |p, el| resolve_point_or_live_bounds(p, el, win_bounds);
+    let stale = |id: u32| ActionEffect::refused(RefusalCode::StaleElement, format!("element [{id}] handle is no longer retained"));
 
     match ctx.kind {
         ActionKind::SetValue { target, value } => {
-            let Some(el) = ax_element else {
-                return ActionEffect::refused(
-                    RefusalCode::StaleElement,
-                    format!("element [{}] handle is no longer retained", target.element_id),
-                );
-            };
+            let Some(el) = ax_element else { return stale(target.element_id); };
             let mut active_el = el.clone();
-            let mut ax_effect = perform_ax_set_value(active_el.as_ptr(), target.element_id, value, mode);
+            let set = |element: &CfRef| perform_ax_set_value(element.as_ptr(), target.element_id, value, mode, text_stamp);
+            let mut ax_effect = set(&active_el);
             if ax_effect.refusal_code() == Some(RefusalCode::StaleElement) {
                 match rebind_primary_once() {
                     Ok(Some((fresh, _))) => {
                         active_el = fresh;
-                        ax_effect = perform_ax_set_value(active_el.as_ptr(), target.element_id, value, mode);
+                        ax_effect = set(&active_el);
                     }
                     Ok(None) => {}
                     Err(sec_eff) => return sec_eff,
@@ -343,31 +363,18 @@ pub(super) fn dispatch_action(
             ax_effect
         }
         ActionKind::SelectOption { target, value } => {
-            let Some(el) = ax_element else {
-                return ActionEffect::refused(
-                    RefusalCode::StaleElement,
-                    format!("element [{}] handle is no longer retained", target.element_id),
-                );
-            };
-            let eff = perform_select_option(el.as_ptr(), target.element_id, value, mode, pid, window_id);
-            if eff.refusal_code() == Some(RefusalCode::StaleElement) {
-                match rebind_primary_once() {
-                    Ok(Some((fresh, _))) => {
-                        return perform_select_option(fresh.as_ptr(), target.element_id, value, mode, pid, window_id);
-                    }
-                    Ok(None) => {}
-                    Err(sec_eff) => return sec_eff,
-                }
+            let Some(el) = ax_element else { return stale(target.element_id); };
+            let select = |item: &CfRef| perform_select_option(item.as_ptr(), target.element_id, value, mode, pid, window_id, text_stamp);
+            let eff = select(el);
+            if eff.refusal_code() != Some(RefusalCode::StaleElement) { return eff; }
+            match rebind_primary_once() {
+                Ok(Some((fresh, _))) => select(&fresh),
+                Ok(None) => eff,
+                Err(refusal) => refusal,
             }
-            eff
         }
         ActionKind::SecondaryAction { target, action_name } => {
-            let Some(el) = ax_element else {
-                return ActionEffect::refused(
-                    RefusalCode::StaleElement,
-                    format!("element [{}] handle is no longer retained", target.element_id),
-                );
-            };
+            let Some(el) = ax_element else { return stale(target.element_id); };
             if mode == DeliveryMode::Background && action_name == "AXShowMenu" {
                 return ActionEffect::refused(
                     RefusalCode::BackgroundUnavailable,
@@ -392,12 +399,7 @@ pub(super) fn dispatch_action(
             eff
         }
         ActionKind::SetChecked { target, checked } => {
-            let Some(el) = ax_element else {
-                return ActionEffect::refused(
-                    RefusalCode::StaleElement,
-                    format!("element [{}] handle is no longer retained", target.element_id),
-                );
-            };
+            let Some(el) = ax_element else { return stale(target.element_id); };
             let mut active_el = el.clone();
             let mut eff = perform_set_checked(active_el.as_ptr(), target.element_id, *checked);
             if eff.refusal_code() == Some(RefusalCode::StaleElement) {
@@ -429,12 +431,7 @@ pub(super) fn dispatch_action(
             eff
         }
         ActionKind::SetExpanded { target, expanded } => {
-            let Some(el) = ax_element else {
-                return ActionEffect::refused(
-                    RefusalCode::StaleElement,
-                    format!("element [{}] handle is no longer retained", target.element_id),
-                );
-            };
+            let Some(el) = ax_element else { return stale(target.element_id); };
             let eff = perform_set_expanded(el.as_ptr(), target.element_id, *expanded);
             if eff.refusal_code() == Some(RefusalCode::StaleElement) {
                 match rebind_primary_once() {
@@ -448,12 +445,7 @@ pub(super) fn dispatch_action(
             eff
         }
         ActionKind::SelectText { target, text, prefix, suffix, mode: selection_mode } => {
-            let Some(el) = ax_element else {
-                return ActionEffect::refused(
-                    RefusalCode::StaleElement,
-                    format!("element [{}] handle is no longer retained", target.element_id),
-                );
-            };
+            let Some(el) = ax_element else { return stale(target.element_id); };
             let eff = perform_select_text(
                 el.as_ptr(),
                 target.element_id,
@@ -1244,17 +1236,22 @@ fn perform_pointer_click(
                 );
             }
         }
-    } else if let (Some(false), Some((hit_el, hit_role))) = (hit_text_before_focused, verified_hit) {
+    } else if let (Some(false), Some((hit_el, hit_role))) = (hit_text_before_focused, verified_hit.as_ref()) {
         let after_focused = copy_ax_bool_or_int(hit_el.as_ptr(), "AXFocused").unwrap_or(false);
         if after_focused || super::ax_actions::try_focus_element_background(hit_el.as_ptr()) {
             return ActionEffect::confirmed_one(ReadbackEvidence::FocusChanged {
                 element_id: None,
-                observed_role: Some(hit_role),
+                observed_role: Some(hit_role.clone()),
                 observed_label: copy_ax_string(hit_el.as_ptr(), "AXTitle"),
             });
         }
     }
-    ActionEffect::unverifiable("pointer click delivered; observe again to inspect updated UI state")
+    if target.mode == DeliveryMode::Background && readback_target.is_none()
+        && verified_hit.is_none_or(|(_, role)| matches!(role.as_str(), "AXWindow" | "AXApplication"))
+    {
+        return ActionEffect::unverifiable("Click sent, no control verified. Some apps use the real pointer. Check the screenshot before typing; use foreground() only if allowed.");
+    }
+    ActionEffect::unverifiable("pointer click sent; observe again to verify the result")
 }
 
 /// Compute a 3-point in-window foreground hover approach into `pt` so `NSTrackingArea.mouseEntered`
@@ -1370,44 +1367,23 @@ fn fallback_set_value_via_keys(
             Some((el, summary)),
         );
         drop(scope);
-        if typed.is_confirmed() || typed.refusal_code().is_some() {
+        // Typing confirms only that the text landed; whether it replaced the old value is judged below.
+        if typed.refusal_code().is_some() || matches!(typed, ActionEffect::Partial { .. }) {
             return typed;
         }
     }
 
-    let deadline = Instant::now() + Duration::from_millis(150);
-    let mut last_observed;
+    let want = TextWant::Exact(value);
+    let deadline = Instant::now() + Duration::from_millis(400);
     loop {
         if check_fence().is_err() {
             return ActionEffect::unverifiable("set_value keyboard fallback dispatched before lease revocation");
         }
         let obs = copy_ax_string(el.as_ptr(), "AXValue");
-        if obs.as_deref() == Some(value) {
-            return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
-                element_id: summary.element_id,
-                observed_value: value.to_string(),
-                expected_value: Some(value.to_string()),
-            });
+        if obs.as_deref().is_none_or(|o| want.holds(o)) || Instant::now() >= deadline {
+            return text_readback(summary.element_id, &want, before_val.as_deref(), obs);
         }
-        last_observed = obs;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        thread::sleep(remaining.min(Duration::from_millis(15)));
-    }
-    match last_observed {
-        Some(obs) if before_val.as_deref() != Some(obs.as_str()) => {
-            ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
-                element_id: summary.element_id,
-                observed_value: obs,
-                expected_value: Some(value.to_string()),
-            })
-        }
-        Some(obs) => ActionEffect::suspected_noop(format!(
-            "AXSetValue and keyboard fallback both left element value as \"{obs}\""
-        )),
-        None => ActionEffect::unverifiable("set_value keyboard fallback dispatched; AXValue read-back unavailable"),
+        thread::sleep(Duration::from_millis(15));
     }
 }
 
@@ -1695,6 +1671,14 @@ mod tests {
     use crate::driver::RevocationFence;
     use crate::protocol::{DeliveryMode, Rect};
     use crate::receipt::{ActionEffect, RefusalCode};
+
+    #[test]
+    fn plain_menu_commands_can_also_open_windows() {
+        let command = |label, typing| super::menu_refusal("AXMenuItem", label, typing);
+        assert!(matches!(command("Details", true), Some(ActionEffect::Refused { code: RefusalCode::UserActive, .. })));
+        assert!(command("Details", false).is_none());
+        assert!(command("Details…", false).is_some());
+    }
 
     #[test]
     fn ax_scroll_only_allows_a_fallback_if_no_page_could_have_run() {

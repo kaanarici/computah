@@ -1,8 +1,11 @@
-// Small AppKit fixture for scenarios/. Usage: ComputahFixture <modal|popup|list|drag|cover>
-// Prints READY once its windows are on screen. Each mode reproduces one bug class.
+// Small AppKit fixture for scenarios/. Usage: ComputahFixture <modal|popup|list|drag|cover|steal|form|secure|grab>
+// Prints READY once its windows are on screen. Each mode reproduces one bug class. ComputahGrab, launched by bundle
+// id with no arguments, runs mode grab.
 import AppKit
+import Carbon // Enable/DisableSecureEventInput
 
-let mode = CommandLine.arguments.dropFirst().first ?? "list"
+let mode = CommandLine.arguments.dropFirst().first(where: { !$0.hasPrefix("-") })
+    ?? (Bundle.main.bundleIdentifier == "dev.computah.ComputahGrab" ? "grab" : "list")
 
 func window(_ title: String, _ frame: NSRect) -> NSWindow {
     let w = NSWindow(contentRect: frame, styleMask: [.titled, .closable], backing: .buffered, defer: false)
@@ -25,6 +28,19 @@ final class Handler: NSObject {
     @objc func fire() { fn() }
 }
 var handlers: [Handler] = []
+
+// Prints `ready` once the window numbers in `top` head the on-screen app windows front to back, calling `raise` until
+// they do. An app activating while a window comes up (ours at launch, or the cover) can leave it under another app's
+// window, which would then cover what the scenario treats as uncovered.
+func readyOnTop(_ top: [Int], _ ready: String, raise: @escaping () -> Void, tries: Int = 0) {
+    let order = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? [])
+        .filter { ($0[kCGWindowLayer as String] as? Int) == 0 }
+        .compactMap { $0[kCGWindowNumber as String] as? Int }
+    if order.prefix(top.count).elementsEqual(top) { print(ready); fflush(stdout); return }
+    if tries == 40 { FileHandle.standardError.write("windows \(top) not on top: \(order)\n".data(using: .utf8)!); exit(3) }
+    raise()
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { readyOnTop(top, ready, raise: raise, tries: tries + 1) }
+}
 
 func button(_ title: String, _ fn: @escaping () -> Void) -> NSButton {
     let h = Handler(fn)
@@ -69,6 +85,58 @@ Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in if getppid() 
 var keep: [NSWindow] = []
 
 switch mode {
+case "editor":
+    let document = window("Fixture Draft", NSRect(x: 180, y: 180, width: 440, height: 260))
+    let inspector = window("Draft Details", NSRect(x: 200, y: 400, width: 320, height: 160))
+    let field = NSTextField(string: "Blue")
+    field.setAccessibilityLabel("Draft")
+    field.widthAnchor.constraint(equalToConstant: 280).isActive = true
+    stack([field, button("Local Edit") { field.stringValue = "Gold" }], in: document)
+    stack([button("Done") { inspector.close() }], in: inspector)
+    let bar = NSMenu()
+    bar.addItem(withTitle: "Fixture", action: nil, keyEquivalent: "").submenu = NSMenu(title: "Fixture")
+    let menu = NSMenu(title: "View")
+    bar.addItem(withTitle: "View", action: nil, keyEquivalent: "").submenu = menu
+    let details = Handler { DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { inspector.orderFrontRegardless() } }
+    let mark = Handler { document.title = "Marked Draft" }
+    handlers += [details, mark]
+    menu.addItem(withTitle: "Show Details", action: #selector(Handler.fire), keyEquivalent: "i").target = details
+    menu.addItem(withTitle: "Mark", action: #selector(Handler.fire), keyEquivalent: "b").target = mark
+    app.mainMenu = bar
+    keep = [document, inspector]
+    document.makeKeyAndOrderFront(nil)
+    DispatchQueue.main.async { readyOnTop([document.windowNumber], "READY") { document.orderFrontRegardless() } }
+case "shortcut":
+    let document = window("Fixture Notes", NSRect(x: 160, y: 180, width: 450, height: 200))
+    let bar = NSMenu()
+    bar.addItem(withTitle: "Fixture", action: nil, keyEquivalent: "").submenu = NSMenu(title: "Fixture")
+    let menu = NSMenu(title: "Notes")
+    bar.addItem(withTitle: "Notes", action: nil, keyEquivalent: "").submenu = menu
+    for (title, key) in [("Mark", "b"), ("Insert Tag…", "t")] {
+        let handler = Handler { document.title = title }
+        handlers.append(handler)
+        menu.addItem(withTitle: title, action: #selector(Handler.fire), keyEquivalent: key).target = handler
+    }
+    app.mainMenu = bar
+    keep = [document]
+    document.makeKeyAndOrderFront(nil)
+    DispatchQueue.main.async { readyOnTop([document.windowNumber], "READY") { document.orderFrontRegardless() } }
+case "file-panel":
+    let parent = window("Fixture Document", NSRect(x: 160, y: 180, width: 450, height: 200))
+    parent.makeKeyAndOrderFront(nil)
+    let panel = NSOpenPanel()
+    panel.title = "Fixture Open"
+    panel.canChooseFiles = false
+    panel.canChooseDirectories = true
+    panel.directoryURL = URL(fileURLWithPath: "/tmp", isDirectory: true)
+    keep = [parent, panel]
+    DispatchQueue.main.async {
+        app.activate(ignoringOtherApps: true)
+        panel.begin { response in
+            parent.title = response == .OK ? "Picked: \(panel.url?.path ?? "none")" : "Cancelled"
+        }
+        readyOnTop([panel.windowNumber], "READY") { panel.makeKeyAndOrderFront(nil) }
+    }
 case "modal":
     // A parent window with a counter, then an app-modal dialog over it.
     let label = NSTextField(labelWithString: "Parent clicks: 0")
@@ -139,8 +207,12 @@ case "drag":
     let pipe = Pipe()
     p.standardOutput = pipe
     try! p.run()
-    _ = pipe.fileHandleForReading.availableData // wait for the cover's READY
-    print("READY"); fflush(stdout)
+    // The cover prints "READY <window number>" once its window is on top; ours goes right under it.
+    let coverWindow = Int(String(decoding: pipe.fileHandleForReading.availableData, as: UTF8.self)
+        .split(separator: " ").last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? 0
+    DispatchQueue.main.async {
+        readyOnTop([coverWindow, w.windowNumber], "READY") { w.order(.below, relativeTo: coverWindow) }
+    }
 case "cover":
     // Sits over the Fixture Drag drop target; its rect comes from the drag fixture's arguments.
     let a = CommandLine.arguments.dropFirst(2).compactMap { Double($0) }
@@ -154,7 +226,65 @@ case "cover":
     stack([target], in: w)
     w.orderFrontRegardless()
     keep = [w]
+    DispatchQueue.main.async { readyOnTop([w.windowNumber], "READY \(w.windowNumber)") { w.orderFrontRegardless() } }
+case "form":
+    // An empty "Name" field and an NSSecureTextField "Password"; the label polls the password's length, so it
+    // counts text however it arrived (keys, AX value, paste).
+    let w = window("Fixture Form", NSRect(x: 200, y: 300, width: 380, height: 200))
+    let name = NSTextField(string: "")
+    name.setAccessibilityLabel("Name")
+    let password = NSSecureTextField(string: "")
+    password.setAccessibilityLabel("Password")
+    password.placeholderString = "Secret here" // OCR finds the field for a coordinate click
+    let length = NSTextField(labelWithString: "Password length: 0")
+    for f in [name, password] { f.widthAnchor.constraint(equalToConstant: 300).isActive = true }
+    stack([name, password, length], in: w)
+    Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
+        length.stringValue = "Password length: \(password.stringValue.count)"
+    }
+    w.orderFrontRegardless()
+    keep = [w]
     print("READY"); fflush(stdout)
+case "steal":
+    // repro --plant-steal: a foreign app that takes the foreground mid-run (launched with `open`, so it may).
+    let w = window("Repro Planted Steal", NSRect(x: 300, y: 300, width: 400, height: 200))
+    w.makeKeyAndOrderFront(nil)
+    app.activate(ignoringOtherApps: true)
+    keep = [w]
+    var tries = 0
+    Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { t in
+        tries += 1
+        guard app.isActive || tries > 40 else { return }
+        t.invalidate()
+        print(app.isActive ? "STOLE" : "NOSTEAL"); fflush(stdout)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { exit(0) }
+    }
+case "secure":
+    // Another app holds Secure Event Input while frontmost, as a terminal or password prompt does.
+    let w = window("Secure Input", NSRect(x: 640, y: 300, width: 300, height: 120))
+    let label = NSTextField(labelWithString: "Secure input: on")
+    stack([label], in: w)
+    w.makeKeyAndOrderFront(nil)
+    app.activate(ignoringOtherApps: true)
+    EnableSecureEventInput()
+    // Every input is refused while it is on, so it turns itself off 5 s after launch.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 5) { DisableSecureEventInput(); label.stringValue = "Secure input: off" }
+    keep = [w]
+    print("READY"); fflush(stdout)
+case "grab":
+    // A self-activating app: for 1 s after launch it asks to be the active app, then it quits after 8 s. Launched
+    // with a plain `open` it takes the foreground (39 of 40 samples on a macOS 26 Revyl Mac); background launch must not.
+    let w = window("Fixture Grab", NSRect(x: 300, y: 300, width: 300, height: 120))
+    stack([NSTextField(labelWithString: "Grabs focus at launch")], in: w)
+    w.makeKeyAndOrderFront(nil)
+    keep = [w]
+    var grabs = 0
+    Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { t in
+        grabs += 1
+        if grabs > 20 { t.invalidate() }
+        app.activate(ignoringOtherApps: true)
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 8) { exit(0) }
 default:
     FileHandle.standardError.write("unknown mode \(mode)\n".data(using: .utf8)!)
     exit(2)

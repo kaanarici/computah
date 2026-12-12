@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, HRESULT, PCWSTR, PWSTR};
 
-use crate::driver::{ActionContext, DriverError, RevocationFence, SurfaceDriver};
+use crate::driver::{ActionContext, DriverError, FOREGROUND_KEPT, RevocationFence, SurfaceDriver};
 use crate::lease::WINDOW_MOVED_TOLERANCE_PT;
 use crate::platform::StartupEnv;
 use crate::platform::foreground_lease::{CrossAgentForegroundLease, ForegroundLeaseConfig};
@@ -375,6 +375,43 @@ struct OsVersion {
     build: u32,
     platform: u32,
     service_pack: [u16; 128],
+}
+
+/// `computah --process-ancestors <pid>`: `pid` and its parents, nearest first, as JSON `[{pid, ppid, name, exe?}]`.
+/// One process snapshot, so the MCP host-app check needs no PowerShell or WMI.
+pub fn process_ancestors_json(pid: u32) -> String {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    let mut table = HashMap::new();
+    // SAFETY: The snapshot handle is owned and closed here; `entry.dwSize` is set before the first call.
+    unsafe {
+        if let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+            let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
+            while more {
+                let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                table.insert(entry.th32ProcessID, (entry.th32ParentProcessID, name));
+                more = Process32NextW(snapshot, &mut entry).is_ok();
+            }
+            drop(CloseHandle(snapshot));
+        }
+    }
+    let chain = logic::ancestor_chain(pid, |p| table.get(&p).cloned(), |p| query_process_identity(p).map(|(path, _)| path));
+    serde_json::Value::Array(
+        chain
+            .into_iter()
+            .map(|link| {
+                let mut entry = serde_json::json!({ "pid": link.pid, "ppid": link.ppid, "name": link.name });
+                if let Some(exe) = link.exe {
+                    entry["exe"] = exe.into();
+                }
+                entry
+            })
+            .collect(),
+    )
+    .to_string()
 }
 
 #[link(name = "ntdll")]
@@ -815,8 +852,7 @@ impl SurfaceDriver for WindowsDriver {
                         "action requires Windows foreground delivery",
                     ));
                 }
-                ActionKind::Drag { .. }
-                | ActionKind::Hover { .. }
+                ActionKind::Hover { .. }
                 | ActionKind::WindowOp { operation: WindowOperation::Raise | WindowOperation::Restore } => {
                     return Err(DriverError::refused(
                         RefusalCode::BackgroundUnavailable,
@@ -956,12 +992,12 @@ impl SurfaceDriver for WindowsDriver {
         }
     }
 
-    fn activate_foreground_app(&self, foreground_id: &str, pid: u32, window_id: Option<u64>) {
+    fn activate_foreground_app(&self, foreground_id: &str, pid: u32, window_id: Option<u64>) -> Result<(), &'static str> {
         let is_live = || {
             self.foreground.lock().ok().is_some_and(|slot| slot.active.as_ref().is_some_and(|r| r.id == foreground_id))
         };
         if !is_live() {
-            return;
+            return Err(FOREGROUND_KEPT);
         }
         let target_hwnd = match window_id {
             Some(wid) => window::verified_hwnd(wid, pid).ok(),
@@ -973,15 +1009,16 @@ impl SurfaceDriver for WindowsDriver {
                 window::verified_hwnd(best_wid, pid).ok()
             }),
         };
-        let Some(hwnd) = target_hwnd else {
-            return;
-        };
-        if window::activate_hwnd(hwnd, pid, is_live)
-            && let Ok(mut slot) = self.foreground.lock()
+        let hwnd = target_hwnd.ok_or("the app has no window the driver could verify and bring to the front")?;
+        if !window::activate_hwnd(hwnd, pid, is_live) {
+            return Err(FOREGROUND_KEPT);
+        }
+        if let Ok(mut slot) = self.foreground.lock()
             && let Some(reservation) = slot.active.as_mut().filter(|r| r.id == foreground_id)
         {
             reservation.activated = Some((hwnd.0 as usize as u64, pid));
         }
+        Ok(())
     }
 
     fn leave_foreground(&self, foreground_id: &str) {
@@ -1186,6 +1223,9 @@ impl WindowsDriver {
                     target.element_id,
                 );
             }
+            ActionKind::Drag { .. } if ctx.delivery_mode == DeliveryMode::Background && window::is_chromium_or_webview_window(hwnd, pid) => {
+                return Err(ActionEffect::refused(RefusalCode::BackgroundUnavailable, "Chromium drags can steal focus; use foreground()"));
+            }
             ActionKind::SetValue { target, value } => return dispatch(UiaOp::SetValue(value), target.element_id),
             ActionKind::TypeText { target: Some(target), text, .. }
                 if ctx.delivery_mode == DeliveryMode::Background =>
@@ -1282,12 +1322,16 @@ impl WindowsDriver {
             is_minimized: false,
             is_occluded: true,
             is_uwp_or_winui3: true,
+            local_drag_only: false,
             is_password: primary.as_ref().is_some_and(|c| c.is_password),
             element_id: ctx.resolved_element.map(|e| e.element_id),
             supports_invoke: primary.as_ref().is_some_and(|c| c.supports_invoke),
             supports_value: primary.as_ref().is_some_and(|c| c.supports_value),
             supports_toggle: primary.as_ref().is_some_and(|c| c.supports_toggle),
             supports_scroll: primary.as_ref().is_some_and(|c| c.supports_scroll),
+        };
+        let resolve = |cached: Option<&CachedWinElement>| {
+            cached.map(|el| uia::resolve_target(uia, hwnd, pid, Some(el), ctx.delivery_mode)).transpose()
         };
         let plan =
             |meta: &WindowsTargetMeta| plan_windows_action(meta, ctx.delivery_mode, ctx.kind, ctx.resolved_point);
@@ -1296,48 +1340,24 @@ impl WindowsDriver {
             && ctx.delivery_mode == DeliveryMode::Background
         {
             match ctx.kind {
-                ActionKind::Click { button: MouseButton::Left, click_count: click_count @ (1 | 2), modifiers, .. }
+                ActionKind::Click { button: MouseButton::Left, click_count: 1 | 2, modifiers, .. }
                     if modifiers.is_empty() =>
                 {
-                    let resolved_el = primary
-                        .as_ref()
-                        .and_then(|cached| uia::resolve_target(uia, hwnd, pid, Some(cached), ctx.delivery_mode).ok());
-                    let click_point = match resolved_el.as_ref() {
-                        Some(el) => uia::WindowRoot::new(uia, hwnd, pid)
-                            .ok()
-                            .and_then(|root| {
-                                uia::resolve_live_element_point(
-                                    &root,
-                                    el,
-                                    ctx.snapshot.window_bounds,
-                                    ctx.delivery_mode,
-                                    ctx.fence,
-                                )
-                                .ok()
-                                .flatten()
-                            })
-                            .or_else(|| input::screen_point(ctx.resolved_point, ctx.snapshot.window_bounds).ok()),
-                        None => input::screen_point(ctx.resolved_point, ctx.snapshot.window_bounds).ok(),
-                    };
-                    if let Some(point) = click_point
-                        && input::background_click_eligible(
-                            hwnd,
-                            ctx,
-                            uia,
-                            point,
-                            resolved_el.as_ref(),
-                            *click_count,
-                        )
-                    {
-                        meta.is_occluded = false;
-                        meta.is_uwp_or_winui3 = false;
-                        planned = plan_windows_action(
-                            &meta,
-                            ctx.delivery_mode,
-                            ctx.kind,
-                            Some((f64::from(point.x), f64::from(point.y))),
-                        );
-                    }
+                    let expected = resolve(primary.as_ref())?;
+                    let (_, _, point) =
+                        input::background_endpoint(hwnd, ctx, uia, expected.as_ref(), ctx.resolved_point)?;
+                    meta.is_occluded = false;
+                    meta.is_uwp_or_winui3 = false;
+                    planned = plan_windows_action(
+                        &meta, ctx.delivery_mode, ctx.kind, Some((f64::from(point.x), f64::from(point.y))),
+                    );
+                }
+                ActionKind::Drag { .. } => {
+                    let source = resolve(primary.as_ref())?;
+                    let (child, _, _) = input::background_endpoint(hwnd, ctx, uia, source.as_ref(), ctx.resolved_point)?;
+                    meta.local_drag_only = input::local_drag_only(child);
+                    meta.is_uwp_or_winui3 = false;
+                    planned = plan(&meta);
                 }
                 ActionKind::PressKey { chord, .. }
                     if input::background_key_eligible(hwnd, ctx, uia, chord) =>
@@ -1349,9 +1369,6 @@ impl WindowsDriver {
                 _ => {}
             }
         }
-        let resolve = |cached: Option<&CachedWinElement>| {
-            cached.map(|el| uia::resolve_target(uia, hwnd, pid, Some(el), ctx.delivery_mode)).transpose()
-        };
         match planned {
             WindowsDispatchPlan::Refuse { code, reason } => Err(ActionEffect::refused(code, reason)),
             WindowsDispatchPlan::BackgroundUiaInvoke { element_id, .. } => dispatch(UiaOp::Invoke, element_id),
@@ -1370,6 +1387,9 @@ impl WindowsDriver {
                 resolve(secondary.as_ref())?.as_ref(),
                 activated,
             )),
+            WindowsDispatchPlan::BackgroundWin32Drag { .. } => Ok(input::background_pointer(
+                hwnd, ctx, uia, resolve(primary.as_ref())?.as_ref(), resolve(secondary.as_ref())?.as_ref(), 1,
+            )),
             WindowsDispatchPlan::BackgroundWin32PostMessage {
                 button: MouseButton::Left,
                 click_count: click_count @ (1 | 2),
@@ -1377,12 +1397,12 @@ impl WindowsDriver {
                 ..
             } if modifiers.is_empty() => {
                 let target_el = resolve(primary.as_ref())?;
-                let first = input::background_click(hwnd, ctx, uia, target_el.as_ref(), click_count);
+                let first = input::background_pointer(hwnd, ctx, uia, target_el.as_ref(), None, click_count);
                 if primary.is_some()
                     && logic::should_retry_rebind_after_check(uia::classify_check_error(&first), false)
                     && let Ok(rebound) = uia::rebind_target(uia, hwnd, pid, primary.as_ref(), ctx.delivery_mode)
                 {
-                    return Ok(input::background_click(hwnd, ctx, uia, Some(&rebound), click_count));
+                    return Ok(input::background_pointer(hwnd, ctx, uia, Some(&rebound), None, click_count));
                 }
                 Ok(first)
             }

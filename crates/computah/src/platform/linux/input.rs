@@ -18,7 +18,7 @@ use crate::driver::RevocationFence;
 use crate::platform::planner::{drag_duration_secs, smootherstep};
 use crate::policy::{is_password_node, is_sensitive_field_label, normalize_key_chord, plain_label};
 use crate::protocol::{ActionKind, MouseButton, Rect, ScrollDirection, TextSelectionMode};
-use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode};
+use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode, TextWant, text_readback};
 
 const XK_SHIFT_L: u64 = 0xffe1;
 const XK_SHIFT_R: u64 = 0xffe2;
@@ -1223,42 +1223,47 @@ pub(super) fn set_text(
     set_placed_caret(o, None);
     match call::<bool>(conn, o, "org.a11y.atspi.EditableText", "SetTextContents", &(text,)) {
         Some(true) => {
-            let deadline = Instant::now() + TEXT_READBACK_DEADLINE;
-            let mut last_observed = None;
-            loop {
-                let observed = read_text(conn, o);
-                if let Some(obs) = observed {
-                    if obs == text {
-                        return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
-                            element_id,
-                            observed_value: obs,
-                            expected_value: Some(text.to_string()),
-                        });
-                    }
-                    last_observed = Some(obs);
-                }
-                if Instant::now() >= deadline {
-                    break;
-                }
-                thread::sleep(TEXT_READBACK_POLL);
-            }
-            match last_observed {
-                Some(observed) if before.as_deref() == Some(observed.as_str()) => ActionEffect::suspected_noop(format!(
-                    "AT-SPI2 SetTextContents returned true but text remained unchanged ({:?})",
-                    plain_label(&observed, 80)
-                )),
-                Some(observed) => ActionEffect::suspected_noop(format!(
-                    "AT-SPI2 SetTextContents read-back returned {:?}",
-                    plain_label(&observed, 80)
-                )),
-                None => ActionEffect::suspected_noop(
+            match settle_text_readback(conn, o, element_id, &TextWant::Exact(text), before.as_deref(), TEXT_READBACK_DEADLINE) {
+                ActionEffect::Unverifiable { .. } if read_text_if_supported(conn, o).is_none() => ActionEffect::suspected_noop(
                     "AT-SPI2 SetTextContents returned true but Text.GetText read-back was unavailable",
                 ),
+                eff => eff,
             }
         }
         Some(false) => ActionEffect::suspected_noop("AT-SPI2 SetTextContents returned false"),
         None => refused(RefusalCode::BackgroundUnavailable, "AT-SPI2 SetTextContents failed"),
     }
+}
+
+/// Poll a field's text until it holds `want` or `settle` passes, then judge it: a set or type that left the field
+/// holding anything else is never reported as success.
+pub(super) fn settle_text_readback(
+    conn: &Connection,
+    o: &Obj,
+    element_id: u32,
+    want: &TextWant<'_>,
+    before: Option<&str>,
+    settle: Duration,
+) -> ActionEffect {
+    let deadline = Instant::now() + settle;
+    loop {
+        let observed = read_text_if_supported(conn, o);
+        if observed.as_deref().is_none_or(|t| want.holds(t)) || Instant::now() >= deadline {
+            return text_readback(element_id, want, before, observed);
+        }
+        thread::sleep(TEXT_READBACK_POLL);
+    }
+}
+
+/// The field's text and how many of its characters typing at the caret keeps (all but the selection).
+pub(super) fn text_and_kept(conn: &Connection, o: &Obj) -> Option<(String, usize)> {
+    let text = read_text_if_supported(conn, o)?;
+    let selected = call::<i32>(conn, o, "org.a11y.atspi.Text", "GetNSelections", &())
+        .filter(|n| *n > 0)
+        .and_then(|_| call::<(i32, i32)>(conn, o, "org.a11y.atspi.Text", "GetSelection", &(0i32,)))
+        .map_or(0, |(a, b)| usize::try_from(b.saturating_sub(a)).unwrap_or(0));
+    let kept = text.chars().count().saturating_sub(selected);
+    Some((text, kept))
 }
 
 pub(super) fn read_text(conn: &Connection, o: &Obj) -> Option<String> {
@@ -1267,11 +1272,15 @@ pub(super) fn read_text(conn: &Connection, o: &Obj) -> Option<String> {
         return None;
     }
     let char_count = atspi::prop::<i32>(conn, o, "org.a11y.atspi.Text", "CharacterCount");
-    match char_count {
-        Some(c) if c <= 0 => Some(String::new()),
-        Some(c) => call(conn, o, "org.a11y.atspi.Text", "GetText", &(0i32, c.min(65_536))),
-        None => call(conn, o, "org.a11y.atspi.Text", "GetText", &(0i32, -1i32)),
+    let mut text: String = match char_count {
+        Some(c) if c <= 0 => return Some(String::new()),
+        Some(c) => call(conn, o, "org.a11y.atspi.Text", "GetText", &(0i32, c.min(65_536)))?,
+        None => call(conn, o, "org.a11y.atspi.Text", "GetText", &(0i32, -1i32))?,
+    };
+    if char_count.is_none_or(|c| c <= 65_536) {
+        atspi::drop_chromium_phantom_newline(conn, o, &mut text);
     }
+    Some(text)
 }
 
 /// Read live `org.a11y.atspi.Text` ONLY when `o` actually advertises `.Text` in `GetInterfaces`,
@@ -1331,25 +1340,16 @@ pub(super) fn try_set_numeric_value(
     }
     let deadline = Instant::now() + Duration::from_millis(120);
     loop {
-        if let Some(after) = atspi::prop::<f64>(conn, o, "org.a11y.atspi.Value", "CurrentValue")
-            && (after - target_val).abs() < 1e-3
-        {
-            return Some(ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
-                element_id,
-                observed_value: if after.fract().abs() < 1e-6 {
-                    format!("{}", after.round() as i64)
-                } else {
-                    format!("{after}")
-                },
-                expected_value: Some(value.to_string()),
-            }));
-        }
-        if Instant::now() >= deadline {
-            break;
+        let after = atspi::prop::<f64>(conn, o, "org.a11y.atspi.Value", "CurrentValue");
+        let landed = after.is_some_and(|a| (a - parsed).abs() < 1e-3);
+        if landed || Instant::now() >= deadline {
+            // A clamped or step-snapped value is not the value asked for.
+            let shown = after.map(|a| if a.fract().abs() < 1e-6 { format!("{}", a.round() as i64) } else { format!("{a}") });
+            let want = if landed { shown.clone().unwrap_or_default() } else { value.trim().to_string() };
+            return Some(text_readback(element_id, &TextWant::Exact(&want), None, shown));
         }
         thread::sleep(Duration::from_millis(15));
     }
-    Some(ActionEffect::unverifiable("AT-SPI2 Value.CurrentValue updated in background"))
 }
 
 /// Prefer semantic AT-SPI2 `EditableText.InsertText` for targeted text entry (zero keymap mutation,
@@ -1415,19 +1415,9 @@ pub(super) fn try_insert_text(
     }
     // InsertText already mutated the target; never fall back to XTest (which would double-type).
     let expected = base.as_deref().and_then(|b| splice_at_offset(b, caret, utf16, text));
-    match read_text(conn, o) {
-        Some(observed) if expected.as_deref().map_or(observed.contains(text), |e| e == observed) => {
-            Some(ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
-                element_id,
-                observed_value: observed,
-                expected_value: expected,
-            }))
-        }
-        Some(observed) if before.as_deref() == Some(observed.as_str()) => {
-            Some(ActionEffect::suspected_noop("AT-SPI2 InsertText returned true but GetText did not change"))
-        }
-        _ => Some(ActionEffect::unverifiable("AT-SPI2 InsertText succeeded; read-back inconclusive")),
-    }
+    let kept = base.as_deref().map_or(0, |b| b.chars().count());
+    let want = expected.as_deref().map_or(TextWant::Inserted { kept, text }, TextWant::Exact);
+    Some(settle_text_readback(conn, o, element_id, &want, before.as_deref(), TEXT_READBACK_DEADLINE))
 }
 
 /// Detect whether an AT-SPI2 `Text` provider indexes offsets in UTF-16 code units (e.g. Qt
@@ -1456,6 +1446,7 @@ pub(super) fn select_text(
     suffix: Option<&str>,
     mode: TextSelectionMode,
     fence: &RevocationFence,
+    selection_allowed: impl FnOnce() -> bool,
 ) -> ActionEffect {
     if text.is_empty() {
         return refused(RefusalCode::InvalidAction, "select_text requires non-empty text");
@@ -1507,6 +1498,13 @@ pub(super) fn select_text(
     if let Err(eff) = fence.check() {
         return eff;
     }
+    if !selection_allowed() {
+        return refused(
+            RefusalCode::BackgroundUnavailable,
+            "background selection could clear X11 PRIMARY; use foreground mode",
+        );
+    }
+    set_placed_caret(o, None);
     if let Some(n_sel) = call::<i32>(conn, o, "org.a11y.atspi.Text", "GetNSelections", &()) {
         for _ in 0..n_sel.clamp(0, 8) {
             let _ = call::<bool>(conn, o, "org.a11y.atspi.Text", "RemoveSelection", &(0i32,));
@@ -1515,7 +1513,6 @@ pub(super) fn select_text(
 
     match mode {
         TextSelectionMode::Select => {
-            set_placed_caret(o, None);
             let applied = call::<bool>(conn, o, "org.a11y.atspi.Text", "AddSelection", &(start_chars, end_chars))
                 .unwrap_or(false)
                 || call::<bool>(conn, o, "org.a11y.atspi.Text", "SetSelection", &(0i32, start_chars, end_chars))
@@ -1526,38 +1523,46 @@ pub(super) fn select_text(
                     "AT-SPI2 Text.AddSelection/SetSelection failed on target element",
                 );
             }
-            if let Some((s, e)) = call::<(i32, i32)>(conn, o, "org.a11y.atspi.Text", "GetSelection", &(0i32,)) {
-                if s == start_chars && e == end_chars {
+            let deadline = Instant::now() + TEXT_READBACK_DEADLINE;
+            loop {
+                let range = call::<(i32, i32)>(conn, o, "org.a11y.atspi.Text", "GetSelection", &(0i32,));
+                if range == Some((start_chars, end_chars)) {
+                    if read_text(conn, o).as_deref() != Some(full.as_str()) {
+                        return ActionEffect::unverifiable("field changed or became unreadable during selection");
+                    }
                     return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
                         element_id,
                         observed_value: text.to_string(),
                         expected_value: Some(text.to_string()),
                     });
                 }
-                return ActionEffect::suspected_noop(format!(
-                    "AT-SPI2 selection landed at ({s}, {e}) instead of ({start_chars}, {end_chars}) for {:?}",
-                    plain_label(text, 80)
-                ));
+                if Instant::now() >= deadline {
+                    return match range {
+                        Some(actual) => ActionEffect::suspected_noop(format!(
+                            "AT-SPI2 selection landed at {actual:?} instead of ({start_chars}, {end_chars})"
+                        )),
+                        None => ActionEffect::unverifiable("AT-SPI2 GetSelection read-back unavailable"),
+                    };
+                }
+                thread::sleep(TEXT_READBACK_POLL);
             }
-            ActionEffect::unverifiable("AT-SPI2 selection applied; GetSelection read-back unavailable")
         }
         TextSelectionMode::Before | TextSelectionMode::After => {
             let offset = if mode == TextSelectionMode::Before { start_chars } else { end_chars };
             if call::<bool>(conn, o, "org.a11y.atspi.Text", "SetCaretOffset", &(offset,)) != Some(true) {
                 return refused(RefusalCode::BackgroundUnavailable, "AT-SPI2 Text.SetCaretOffset failed");
             }
-            set_placed_caret(o, Some(offset));
-            let expected = if mode == TextSelectionMode::Before {
-                format!("caret before {text}")
-            } else {
-                format!("caret after {text}")
-            };
+            let side = if mode == TextSelectionMode::Before { "before" } else { "after" };
+            let expected = format!("caret {side} {text}");
             match atspi::prop::<i32>(conn, o, "org.a11y.atspi.Text", "CaretOffset") {
-                Some(cur) if cur == offset => ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
-                    element_id,
-                    observed_value: expected.clone(),
-                    expected_value: Some(expected),
-                }),
+                Some(cur) if cur == offset => {
+                    set_placed_caret(o, Some(offset));
+                    ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                        element_id,
+                        observed_value: expected.clone(),
+                        expected_value: Some(expected),
+                    })
+                }
                 Some(cur) => ActionEffect::suspected_noop(format!("AT-SPI2 caret landed at {cur} instead of {offset}")),
                 None => ActionEffect::unverifiable("AT-SPI2 SetCaretOffset succeeded; CaretOffset read-back unavailable"),
             }
@@ -2619,7 +2624,8 @@ pub(super) fn dispatch_xtest(
             if value.is_empty() {
                 press_chord(t, "backspace")
             } else {
-                type_text(t, value, crate::protocol::NewlineMode::Enter)
+                // A newline in a value is content: Shift+Enter breaks the line where Enter would submit a form.
+                type_text(t, value, crate::protocol::NewlineMode::ShiftEnter)
             }
         })(),
         _ => Err(refused(RefusalCode::InvalidAction, "action has no XTest route")),

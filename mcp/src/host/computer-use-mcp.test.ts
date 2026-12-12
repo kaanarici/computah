@@ -13,7 +13,7 @@ import { Effect, Layer } from 'effect';
 import { MAX_PREVIEW_STREAMS, PreviewHttpError, handle } from '../domain/agent-mcp.ts';
 import { Driver, DriverError, NoDriver, type AppInfo, type Shot, type Step, type Tree } from '../features/computer-use/driver.ts';
 import { HelperSupervisor, resolveHelperBinaryCandidates, resolveInstalledHelperPathSync } from '../features/computer-use/supervisor.ts';
-import { findInstalledLinuxApp, findInstalledWindowsApp } from '../features/computer-use/installed.ts';
+import { findInstalledLinuxApp, findInstalledWindowsApp, listInstalledLinuxApps } from '../features/computer-use/installed.ts';
 import { createComputah } from '../index.ts';
 import {
   installOptionsWithLaunch,
@@ -175,6 +175,10 @@ test('parseCliArgs parses transports, apps, eval, install, remote helpers, and e
 });
 
 const MCP_INPUT_LIMIT = 16 * 1024 * 1024;
+// These clients never send EOF, so any reply proves the server did not wait for it; the guard only turns a hang into a
+// failure. Windows completes the client's 16 MiB of writes at once, so the guard spans the server's whole read, and
+// a freshly restored CI VM can run 30x slower than a warm one.
+const NO_EOF_HANG_MS = 15_000;
 
 test('MCP HTTP rejects oversized declared and streamed bodies before EOF', async (t) => {
   const server = await createComputerMcpServer({ allowedApps: [] });
@@ -197,7 +201,7 @@ test('MCP HTTP rejects oversized declared and streamed bodies before EOF', async
               },
             );
             req.on('error', reject);
-            req.setTimeout(1_500, () => req.destroy(new Error('No response before request EOF')));
+            req.setTimeout(NO_EOF_HANG_MS, () => req.destroy(new Error('No response before request EOF')));
             send(req);
           });
         const declared = yield* Effect.promise(() =>
@@ -228,7 +232,7 @@ for (const code of ['EPIPE', 'ERR_STREAM_DESTROYED']) {
       },
     });
     const abort = new AbortController();
-    const deadline = setTimeout(() => abort.abort(), 1_500);
+    const deadline = setTimeout(() => abort.abort(), NO_EOF_HANG_MS);
     t.after(() => clearTimeout(deadline));
     const serving = server.serveStdio({ input, output, signal: abort.signal });
     input.write('{"jsonrpc":"2.0","id":1,"method":"initialize"}\n');
@@ -247,7 +251,7 @@ test('MCP stdio refuses an over-limit unterminated line without waiting for stdi
     response += chunk.toString('utf8');
   });
   const abort = new AbortController();
-  const deadline = setTimeout(() => abort.abort(), 1_500);
+  const deadline = setTimeout(() => abort.abort(), NO_EOF_HANG_MS);
   t.after(() => clearTimeout(deadline));
   const serving = server.serveStdio({ input, output, signal: abort.signal });
   const chunk = Buffer.alloc(1024 * 1024, 0x20);
@@ -256,6 +260,18 @@ test('MCP stdio refuses an over-limit unterminated line without waiting for stdi
   await serving;
   assert.equal(abort.signal.aborted, false);
   assert.match(response, /"id":null,"error":\{.*"message":"[^"]*(?:limit|too large)/i);
+});
+
+test('Linux doctor reports an unavailable accessibility bus as a setup failure', async (t) => {
+  const helper = fileURLToPath(new URL('../../../target/release/computah', import.meta.url));
+  if (process.platform !== 'linux' || !existsSync(helper)) return t.skip('requires the Linux driver');
+  const cli = fileURLToPath(new URL('./computer-use-mcp-cli.ts', import.meta.url));
+  await assert.rejects(execFileAsync(process.execPath, [cli, 'doctor', '--json', '--helper', helper], {
+    env: { ...process.env, DBUS_SESSION_BUS_ADDRESS: 'unix:path=/dev/null' },
+  }), (error: { code: number; stdout: string }) => {
+    const report = JSON.parse(error.stdout);
+    return error.code === 1 && report.ok === false && report.nextSteps.some((step: string) => step.includes('AT-SPI'));
+  });
 });
 
 test('standalone MCP exits quietly when the client closes stdout before a reply', async (t) => {
@@ -604,7 +620,9 @@ test('a dependent batch stops on uncertain delivery and reads the attempted wind
 
 test('an allowed app exposes its windows and can capture the explicitly selected one', async (t) => {
   const server = await createComputerMcpServer({
-    allowedApps: ['Fixture'],
+    allowedApps: ['Fixture', 'workbook', 'private'],
+    deniedApps: ['private'],
+    listInstalled: async () => ['fixture', 'workbook', 'private', 'other'].map((id) => ({ id, name: id, running: false, signer: '' })),
     findInstalled: async () => undefined,
     driver: Layer.succeed(Driver, {
       kind: 'memory',
@@ -640,6 +658,11 @@ test('an allowed app exposes its windows and can capture the explicitly selected
   const run = (method: string, args = {}) =>
     Effect.runPromise(handle(server.target, 'windows-test', method, args, ++id));
   await run('initialize');
+  const list = async (args: string) => JSON.stringify(await run('tools/call', {
+    name: 'repl', arguments: { code: `return (await computer.listApps(${args})).map(app => app.id + ':' + app.running).join(',');` },
+  }));
+  assert.match(await list(''), /"fixture:true"/);
+  assert.match(await list('{ installed: true }'), /"fixture:true,workbook:false"/);
   const windows = await run('tools/call', {
     name: 'repl',
     arguments: {
@@ -666,6 +689,9 @@ test('an allowed app exposes its windows and can capture the explicitly selected
     arguments: { code: 'return await computer.getApp("Exclded").listWindows();' },
   });
   assert.match(JSON.stringify(typo), /No app matches/);
+  assert.match(JSON.stringify(typo), /fixture/);
+  assert.doesNotMatch(JSON.stringify(typo), /Excluded|excluded/);
+  assert.match(JSON.stringify(typo), /\.open\(\)/);
   const shot = await run('tools/call', {
     name: 'repl',
     arguments: { code: 'return await computer.getApp("Fixture").screenshot({ windowId: 42 });' },
@@ -1435,6 +1461,27 @@ test('HTTP GET /preview/stream requires Bearer auth, streams multipart JPEG, for
   }
 });
 
+test('Linux discovery hides native blocked identities in both desktop IDs and executables', (context) => {
+  const dir = mkdtempSync(join(tmpdir(), 'computah-blocked-'));
+  context.after(() => rmSync(dir, { recursive: true, force: true }));
+  const policy = readFileSync(new URL('../../../crates/computah/src/policy.rs', import.meta.url), 'utf8');
+  const write = (id: string, bin: string) => writeFileSync(join(dir, `${id}.desktop`),
+    `[Desktop Entry]\nType=Application\nName=Route Planner\nExec=/usr/bin/${bin}\n`);
+  write('keepassxc-notes', 'notes');
+  for (const table of ['BLOCKED_EXACT', 'BLOCKED_PREFIXES']) {
+    const body = policy.split(`const ${table}:`)[1]?.split('];')[0];
+    assert.ok(body);
+    const entries = [...body.matchAll(/\("([^"]+)",/g)];
+    assert.ok(entries.length > 0);
+    for (const [index, entry] of entries.entries()) {
+      const value = entry[1]!.toUpperCase() + (table === 'BLOCKED_PREFIXES' ? 'sample' : '');
+      write(value, 'ordinary');
+      write(`alias-${table}-${index}`, value);
+    }
+  }
+  return listInstalledLinuxApps([dir]).then((apps) => assert.deepEqual(apps.map(app => app.id), ['keepassxc-notes']));
+});
+
 test('findInstalledLinuxApp (.desktop scan) and findInstalledWindowsApp (.exe/AUMID/name) resolve closed apps cleanly', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'computah-desktop-'));
   try {
@@ -1461,6 +1508,11 @@ test('findInstalledLinuxApp (.desktop scan) and findInstalledWindowsApp (.exe/AU
       '[Desktop Entry]\nType=Application\nName=Hidden Tool\nExec=/usr/bin/hidden\nNoDisplay=true\n',
     );
     const ff = await findInstalledLinuxApp('Firefox Web Browser', [dir]);
+    const launchers = await listInstalledLinuxApps([dir]);
+    assert.deepEqual(launchers.map((entry) => entry.id).sort(), [
+      'chromium-browser', 'libreoffice-calc', 'libreoffice-startcenter', 'org.mozilla.firefox',
+    ]);
+    assert.ok(launchers.every((entry) => !entry.running && !('execBase' in entry)));
     assert.deepEqual(ff, { id: 'org.mozilla.firefox', name: 'Firefox Web Browser', signer: 'unverified', running: false });
     const ffByExec = await findInstalledLinuxApp('firefox', [dir]);
     assert.equal(ffByExec?.id, 'org.mozilla.firefox');
@@ -1688,7 +1740,7 @@ test('MCP HTTP enforces Origin validation, returns 403 for denied preview, and c
 });
 
 test('app.text preserves newlines, supports from/length paging, refuses password fields, and scrubs cards', async () => {
-  const longDoc = Array.from({ length: 40 }, (_, i) => `Paragraph ${i + 1}: value=${1000 + i}`).join('\n');
+  const longDoc = Array.from({ length: 1600 }, (_, i) => `Paragraph ${i + 1}: value=${1000 + i}`).join('\n');
   const cardDoc = 'Line 1\nCard: 4532 0151 1283 0366\nLine 3';
   let sawReadTextCall = false;
   const driver = Layer.succeed(Driver, {
@@ -1771,7 +1823,11 @@ test('app.text preserves newlines, supports from/length paging, refuses password
       const byName = await app.find({ name: "Document" });
       const { nodes } = await app.readNodes();
       const docNode = nodes.find((n) => n.label === "Document");
-      const full = await app.text(docNode);
+      let overflow = '';
+      try { await app.text(docNode); } catch (error) { overflow = error.message; }
+      const first = await app.textPage(docNode);
+      const last = await computer.textPage(docNode.ref, { from: first.from + first.length });
+      const full = first.text + last.text;
       const page = await app.text(docNode.ref, { from: 0, length: 24 });
       let pwErr = "";
       try {
@@ -1790,6 +1846,7 @@ test('app.text preserves newlines, supports from/length paging, refuses password
         byTitleLabels: byTitle.map((n) => n.label),
         byNameLabels: byName.map((n) => n.label),
         hasP33: full.includes("Paragraph 33: value=1032"),
+        overflow, boundaries: [first.truncated, last.truncated, first.length, last.from, full.length],
         lineCount: full.split("\\n").length,
         page,
         pwErr,
@@ -1803,6 +1860,8 @@ test('app.text preserves newlines, supports from/length paging, refuses password
       byTitleLabels: string[];
       byNameLabels: string[];
       hasP33: boolean;
+      overflow: string;
+      boundaries: unknown[];
       lineCount: number;
       page: string;
       pwErr: string;
@@ -1812,7 +1871,9 @@ test('app.text preserves newlines, supports from/length paging, refuses password
     assert.deepEqual(parsed.byTitleLabels, ['Receipt']);
     assert.deepEqual(parsed.byNameLabels, ['Document']);
     assert.equal(parsed.hasP33, true);
-    assert.equal(parsed.lineCount, 40);
+    assert.match(parsed.overflow, /textPage/);
+    assert.deepEqual(parsed.boundaries, [true, false, 32768, 32768, longDoc.length]);
+    assert.equal(parsed.lineCount, 1600);
     assert.equal(parsed.page, longDoc.slice(0, 24));
     assert.match(parsed.pwErr, /password or sensitive/i);
     assert.ok(!parsed.receipt.includes('4532'));
@@ -2004,7 +2065,7 @@ test('sibling visible windows are surfaced on read/screenshot and type({ref}, te
   }
 });
 
-test('untargeted keyboard actions rebind cleanly after a transient modal window closes', async () => {
+test('a vanished dialog refreshes the view but never redirects keyboard input to its parent', async () => {
   let activeWindow = 108;
   const actSnapshots: Array<string | undefined> = [];
   const driver = Layer.succeed(Driver, {
@@ -2053,7 +2114,11 @@ test('untargeted keyboard actions rebind cleanly after a transient modal window 
       await c.read();
       return await c.press("Control+Home");
     `);
-    assert.equal(res.ok, true, res.text);
+    assert.equal(res.ok, false, res.text);
+    assert.match(res.text, /no longer present/);
+    assert.deepEqual(actSnapshots, ['snap-108']);
+    const retry = await cu.eval(`const app = computer.getApp('Calc'); await app.read(); return await app.press('Control+Home');`);
+    assert.equal(retry.ok, true, retry.text);
     assert.deepEqual(actSnapshots, ['snap-108', 'snap-61']);
   } finally {
     await cu.close();

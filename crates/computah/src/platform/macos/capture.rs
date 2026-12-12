@@ -371,10 +371,8 @@ pub(super) fn mark_focused_window(windows: &mut [WindowInfo], ax_focused: Option
     }
 }
 
-/// Look up one window directly via `kCGWindowListOptionIncludingWindow` (O(1) single-window
-/// WindowServer query rather than copying the entire desktop window list).
 fn lookup_window_by_id(
-    pid: u32,
+    pid: Option<u32>,
     window_id: u64,
     layer_ok: impl Fn(i32) -> bool,
 ) -> Result<Option<WindowInfo>, DriverError> {
@@ -384,12 +382,13 @@ fn lookup_window_by_id(
     if wid_u32 == 0 {
         return Ok(None);
     }
-    // SAFETY: `CGWindowListCopyWindowInfo` returns an owned (+1) CFArrayRef with at most one entry
-    // for `wid_u32`.
-    let arr = CfRef::from_owned(unsafe {
-        CGWindowListCopyWindowInfo(K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW, wid_u32)
-    })
-    .ok_or_else(|| DriverError::new("CGWindowListCopyWindowInfo returned null"))?;
+    let (options, relative) = match pid {
+        Some(_) => (K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW, wid_u32),
+        None => (K_CG_WINDOW_LIST_OPTION_ALL, 0),
+    };
+    // SAFETY: CGWindowListCopyWindowInfo returns an owned (+1) CFArrayRef of dictionaries.
+    let arr = CfRef::from_owned(unsafe { CGWindowListCopyWindowInfo(options, relative) })
+        .ok_or_else(|| DriverError::new("CGWindowListCopyWindowInfo returned null"))?;
 
     // SAFETY: `arr` is an owned CFArrayRef of CFDictionaryRef window records.
     unsafe {
@@ -410,7 +409,7 @@ fn lookup_window_by_id(
             if wid != window_id {
                 continue;
             }
-            return Ok(parse_window_dict(dict, Some(pid), &layer_ok));
+            return Ok(parse_window_dict(dict, pid, &layer_ok));
         }
     }
     Ok(None)
@@ -419,19 +418,32 @@ fn lookup_window_by_id(
 /// Find a same-PID standard (`layer == 0`) or onscreen floating/modal panel (`layer 1..=20`,
 /// `>= 48x48 pt`, excluding system backdrops/Dock) window by `CGWindowID`.
 pub(super) fn find_window_by_id(pid: u32, window_id: u64) -> Result<Option<WindowInfo>, DriverError> {
-    Ok(lookup_window_by_id(pid, window_id, is_standard_or_panel_layer)?
+    Ok(lookup_window_by_id(Some(pid), window_id, is_standard_or_panel_layer)?
         .filter(|win| is_supported_cg_window(win) && (win.layer == 0 || !is_system_backdrop_pid(win.pid))))
 }
 
 /// Find a same-PID window including nonzero-layer popup/menu windows (`NSCarbonMenuWindow`).
 pub(super) fn find_any_layer_window_by_id(pid: u32, window_id: u64) -> Result<Option<WindowInfo>, DriverError> {
-    lookup_window_by_id(pid, window_id, |_| true)
+    lookup_window_by_id(Some(pid), window_id, |_| true)
 }
 
 /// Find a same-PID window at `layer >= 0` (standard windows, sheets, floating panels, popovers,
 /// and menus, excluding negative desktop/wallpaper layers).
 pub(super) fn find_nonnegative_layer_window_by_id(pid: u32, window_id: u64) -> Result<Option<WindowInfo>, DriverError> {
-    lookup_window_by_id(pid, window_id, |layer| layer >= 0)
+    lookup_window_by_id(Some(pid), window_id, |layer| layer >= 0)
+}
+
+pub(super) fn panel_service_pid(pid: u32, host_id: u64, proxy_id: u64) -> Option<u32> {
+    const SERVICE: &str = "/System/Library/Frameworks/AppKit.framework/Versions/C/XPCServices/com.apple.appkit.xpc.openAndSavePanelService.xpc/Contents/MacOS/com.apple.appkit.xpc.openAndSavePanelService";
+    let proxy = lookup_window_by_id(None, proxy_id, |layer| layer == 0).ok()??;
+    if proxy.on_screen || proxy.pid == pid || process_path(proxy.pid).as_deref() != Some(SERVICE)
+        || super::cf_helpers::responsible_pid_for(proxy.pid)? != super::cf_helpers::responsible_pid_for(pid)?
+    {
+        return None;
+    }
+    let host = find_window_by_id(pid, host_id).ok()??;
+    (host.on_screen && host.bounds == proxy.bounds && super::ax::ax_focused_window_id(pid) == Some(host_id))
+        .then_some(proxy.pid)
 }
 
 /// Query on-screen windows floating above `window_id` (`kCGWindowListOptionOnScreenAboveWindow`)

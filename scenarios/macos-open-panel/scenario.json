@@ -1,0 +1,8 @@
+{
+  "id": "macos-open-panel",
+  "class": "Open panel content hosted by the AppKit service",
+  "os": "darwin",
+  "fixture": "file-panel",
+  "status": "pass",
+  "expected": "In foreground, Go to Folder reaches the panel's sheet and the application receives the selected directory."
+}

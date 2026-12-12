@@ -38,7 +38,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::driver::{ActionContext, DriverError, SurfaceDriver};
+use crate::driver::{ActionContext, DriverError, FOREGROUND_KEPT, SurfaceDriver};
 use crate::platform::StartupEnv;
 use crate::platform::foreground_lease::{CrossAgentForegroundLease, ForegroundLeaseConfig};
 use crate::protocol::{
@@ -54,7 +54,7 @@ use self::cf_helpers::{
     verify_pid_code_identity,
 };
 use self::fence::{FenceScope, check_fence};
-use self::ffi::{AXIsProcessTrusted, CGPreflightListenEventAccess, CGPreflightScreenCaptureAccess, CfRef};
+use self::ffi::{AXIsProcessTrusted, CGPreflightListenEventAccess, CGPreflightScreenCaptureAccess};
 use self::focus::MakeKeyState;
 use self::foreground::{EscapeCallback, EscapeLatch, ForegroundGuard};
 use self::indicator::SharingIndicatorManager;
@@ -147,10 +147,15 @@ impl ForegroundSlot {
     }
 }
 
+fn missing_keyboard_target(id: u32) -> String {
+    format!("element [{id}] handle is no longer retained; keyboard target cannot be pinned")
+}
+
+#[derive(Clone)]
 struct RetainedSnapshot {
     pid: u32,
     window_id: u64,
-    elements: HashMap<u32, CfRef>,
+    elements: HashMap<u32, ax::RetainedElement>,
 }
 
 /// Atomic per-PID cleanup and lifecycle state shared between `observe_surface_tree`,
@@ -445,24 +450,18 @@ impl SurfaceDriver for MacOsDriver {
         let mut by_pid: HashMap<u32, (bool, bool)> = HashMap::new();
         for win in &windows {
             let entry = by_pid.entry(win.pid).or_insert((false, true));
-            if win.focused {
-                entry.0 = true;
-            }
-            if win.on_screen {
-                entry.1 = false;
-            }
+            entry.0 |= win.focused;
+            entry.1 &= !win.on_screen;
         }
-
-        let mut title_by_pid: HashMap<u32, String> = HashMap::with_capacity(by_pid.len());
-        for &pid in by_pid.keys() {
-            if let Some(title) = representative_window_title(&windows, pid) {
-                title_by_pid.insert(pid, title);
-            }
+        let front = cf_helpers::frontmost_application_pid();
+        for pid in cf_helpers::workspace_pids(false).unwrap_or_default() {
+            by_pid.entry(pid).or_insert((front == Some(pid), front != Some(pid)));
         }
-
+        let title_by_pid = by_pid.keys().filter_map(|&pid| representative_window_title(&windows, pid).map(|title| (pid, title))).collect();
         let mut apps = Vec::with_capacity(by_pid.len());
         for (pid, (active, hidden)) in by_pid {
             let exec_path = process_path(pid);
+            if exec_path.is_none() && !windows.iter().any(|win| win.pid == pid) { continue; }
             let bundle_path = exec_path.as_deref().and_then(bundle_root_from_exec);
             let bundle_id = bundle_path.as_deref().and_then(bundle_identifier_for_path);
             let code_info = pid_code_identity(pid);
@@ -752,16 +751,10 @@ impl SurfaceDriver for MacOsDriver {
             && let Some(summary) = ctx.resolved_element
         {
             let retained = self.retained_snapshots.lock().ok().is_some_and(|slots| {
-                slots.get(&ctx.snapshot.snapshot_id).is_some_and(|m| m.elements.contains_key(&summary.element_id))
+                slots.get(&ctx.snapshot.snapshot_id).is_some_and(|snap| snap.elements.contains_key(&summary.element_id))
             });
             if !retained {
-                return Err(DriverError::refused(
-                    RefusalCode::StaleElement,
-                    format!(
-                        "element [{}] handle is no longer retained; keyboard target cannot be pinned",
-                        summary.element_id
-                    ),
-                ));
+                return Err(DriverError::refused(RefusalCode::StaleElement, missing_keyboard_target(summary.element_id)));
             }
         }
         Ok(())
@@ -790,7 +783,7 @@ impl SurfaceDriver for MacOsDriver {
                     format!("element [{element_id}] handle is no longer retained; read the window again"),
                 )
             })?;
-        ax::read_element_text(el.as_ptr(), pid, window_id, from, max_chars).map(Some)
+        ax::read_element_text(el.handle.as_ptr(), pid, window_id, from, max_chars).map(Some)
     }
 
     fn capture_window(&self, pid: u32, window_id: u64, max_side: u32) -> Result<CapturedImage, DriverError> {
@@ -848,31 +841,19 @@ impl SurfaceDriver for MacOsDriver {
                 "background paste is refused so the user's clipboard is never touched; use type_text or call foreground() first",
             );
         }
-        let (retained_el, secondary_el) = self
-            .retained_snapshots
-            .lock()
-            .ok()
-            .map(|slots| {
-                let snap = slots.get(&ctx.snapshot.snapshot_id);
-                let primary =
-                    ctx.resolved_element.and_then(|s| snap.and_then(|m| m.elements.get(&s.element_id)).cloned());
-                let secondary =
-                    ctx.secondary_element.and_then(|s| snap.and_then(|m| m.elements.get(&s.element_id)).cloned());
-                (primary, secondary)
-            })
-            .unwrap_or((None, None));
+        let (retained_el, secondary_el) = {
+            let slots = self.retained_snapshots.lock().ok();
+            let snap = slots.as_ref().and_then(|items| items.get(&ctx.snapshot.snapshot_id));
+            let get = |id| snap?.elements.get(&id).cloned();
+            (ctx.resolved_element.and_then(|item| get(item.element_id)),
+             ctx.secondary_element.and_then(|item| get(item.element_id)))
+        };
         // A targeted keystroke or paste whose retained AX handle is gone can no longer be pinned: refuse.
         if matches!(ctx.kind, ActionKind::TypeText { .. } | ActionKind::PressKey { .. } | ActionKind::Paste { .. })
             && let Some(summary) = ctx.resolved_element
             && retained_el.is_none()
         {
-            return ActionEffect::refused(
-                RefusalCode::StaleElement,
-                format!(
-                    "element [{}] handle is no longer retained; keyboard target cannot be pinned",
-                    summary.element_id
-                ),
-            );
+            return ActionEffect::refused(RefusalCode::StaleElement, missing_keyboard_target(summary.element_id));
         }
         let _fence = FenceScope::install(ctx.fence);
         if self.cursor_overlay.is_enabled() {
@@ -882,7 +863,7 @@ impl SurfaceDriver for MacOsDriver {
                 .or_else(|| {
                     retained_el
                         .as_ref()
-                        .and_then(|el| ax_filters::read_element_bounds(el.as_ptr()))
+                        .and_then(|el| ax_filters::read_element_bounds(el.handle.as_ptr()))
                         .map(|b| (b.x + b.width * 0.5, b.y + b.height * 0.5))
                 })
                 .or_else(|| {
@@ -905,8 +886,9 @@ impl SurfaceDriver for MacOsDriver {
         }
         let effect = input::dispatch_action(
             ctx,
-            retained_el.as_ref(),
-            secondary_el.as_ref(),
+            retained_el.as_ref().map(|item| &item.handle),
+            retained_el.as_ref().and_then(|item| item.text_stamp),
+            secondary_el.as_ref().map(|item| &item.handle),
             &self.last_self_input,
             &self.make_key,
         );
@@ -957,7 +939,7 @@ impl SurfaceDriver for MacOsDriver {
         }
     }
 
-    fn activate_foreground_app(&self, foreground_id: &str, pid: u32, window_id: Option<u64>) {
+    fn activate_foreground_app(&self, foreground_id: &str, pid: u32, window_id: Option<u64>) -> Result<(), &'static str> {
         // Real foreground activation sends OS deactivation events to background apps, so any prior
         // background key-window priming must be re-run before the next background mutation.
         focus::clear_all_primed_key_windows();
@@ -972,7 +954,7 @@ impl SurfaceDriver for MacOsDriver {
                 .ok()
                 .is_some_and(|slot| slot.active.as_ref().is_some_and(|(id, _)| id == foreground_id))
         };
-        verify::activate_foreground_app(pid, window_id, &is_live);
+        verify::activate_foreground_app(pid, window_id, &is_live).then_some(()).ok_or(FOREGROUND_KEPT)
     }
 
     /// Tear down only the native lock owned by `foreground_id`; any other id is a no-op, so a late
@@ -1046,22 +1028,15 @@ impl SurfaceDriver for MacOsDriver {
     }
 
     fn inherit_snapshot_handles(&self, from_slot: &str, to_slot: &str) {
-        if let Ok(mut guard) = self.retained_snapshots.lock() {
-            let copied = guard.get(from_slot).map(|src| {
-                let items: Vec<(u32, CfRef)> = src.elements.iter().map(|(&id, el)| (id, el.clone())).collect();
-                (src.pid, src.window_id, items)
-            });
-            if let Some((pid, window_id, items)) = copied
-                && !items.is_empty()
-            {
-                let dst = guard.entry(to_slot.to_string()).or_insert_with(|| RetainedSnapshot {
-                    pid,
-                    window_id,
-                    elements: HashMap::new(),
-                });
-                for (id, el) in items {
+        if let Ok(mut guard) = self.retained_snapshots.lock()
+            && let Some(src) = guard.get(from_slot).filter(|snap| !snap.elements.is_empty()).cloned()
+        {
+            if let Some(dst) = guard.get_mut(to_slot) {
+                for (id, el) in src.elements {
                     dst.elements.entry(id).or_insert(el);
                 }
+            } else {
+                guard.insert(to_slot.to_string(), src);
             }
         }
     }

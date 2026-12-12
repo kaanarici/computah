@@ -54,7 +54,7 @@ Both stdio (`run_stdio_daemon`) and shared Unix socket (`--serve-socket`) daemon
 - **Control lane:** `health`, `status`, `keepalive`, `stop`, `end_foreground`, `read_text`, `shutdown`, `displays`, `create_display`, `remove_display`, `update_permissions`.
 - **FIFO data-plane worker:** `apps`, `windows`, `start`, `observe`, `act`, `preview`, `foreground`.
 
-Whenever an agent requests `foreground()`, the driver acquires a non-thread-affine OS file lock (`COMPUTAH_FOREGROUND_LOCK`, wait via `COMPUTAH_FOREGROUND_WAIT_MS`, default 500 ms). Contending agents receive `foreground_busy`, and if a holder crashes, the OS kernel immediately frees the lock. <!-- not-a-measurement -->
+Whenever an agent requests `foreground()`, the driver acquires a non-thread-affine OS file lock (`COMPUTAH_FOREGROUND_LOCK`, wait via `COMPUTAH_FOREGROUND_WAIT_MS`, default 500 ms). Contending agents receive `foreground_busy`, and if a holder crashes, the OS kernel immediately frees the lock. <!-- not-a-measurement --> On every OS the target must hold the foreground across a short run of checks before `foreground` reports active control. When it never gets the foreground (Windows: an elevated app in front; macOS: it never becomes the frontmost app; Linux X11: the keyboard focus never reaches one of its windows), or another window takes it straight back, `foreground` refuses with `foreground_busy`, ends the reservation, and focus-only actions stay refused. It does not grab the foreground again from a window that took it back. On Linux, an app with no window the driver can verify is not activated and not refused; its foreground actions are checked one by one.
 
 ## macOS Shared Daemon
 

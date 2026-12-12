@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 
 use computah::{
     ActRequest, ActionEffect, ActionKind, ActionTarget, ComputerEngine, DeliveryMode, ElementTarget, MouseButton,
-    ReadbackEvidence, ReceiptError, RefusalCode, StartRequest, StopRequest, SurfaceDriver,
+    ReadbackEvidence, ReceiptError, RefusalCode, StartRequest, StopRequest, SurfaceDriver, TextWant, text_readback,
 };
 
 use common::{HarnessDriver, start_and_observe};
@@ -43,6 +43,67 @@ fn receipt_contract_forbids_empty_confirmed_and_zero_partial() {
     assert_eq!(decoded.ok(), Some(good_confirmed));
 
     assert!(ActionEffect::partial(3, "interrupted after 3 chars").is_ok());
+}
+
+#[test]
+fn text_readback_confirms_only_the_wanted_text() {
+    let judge = |want: &TextWant<'_>, observed: Option<&str>| text_readback(1, want, Some("old draft"), observed.map(String::from));
+    let noop = |e: ActionEffect| matches!(e, ActionEffect::SuspectedNoop { .. });
+    let partial = |e: ActionEffect, n: u32| matches!(e, ActionEffect::Partial { delivered_count, .. } if delivered_count.get() == n);
+    let reformat = |e: ActionEffect| matches!(e, ActionEffect::Unverifiable { .. });
+    let set = TextWant::Exact("new text");
+    assert!(judge(&set, Some("new text")).is_confirmed());
+    // Untouched, appended instead of replaced, or garbled keys: suspected_noop, which pauses a plan.
+    for held in ["old draft", "old draftnew text", "new txet", ""] {
+        assert!(noop(judge(&set, Some(held))), "{held}");
+    }
+    // Cut short by maxlength: partial, which pauses a plan too.
+    assert!(partial(judge(&set, Some("new te")), 6));
+    // The app reformatted it (auto-capitalised, smart quotes, an input mask): unverifiable, never success, no pause.
+    assert!(reformat(judge(&set, Some("New text"))));
+    assert!(reformat(text_readback(1, &TextWant::Exact("it's"), Some(""), Some("it\u{2019}s".into()))));
+    assert!(reformat(text_readback(1, &TextWant::Exact("5551234567"), Some(""), Some("(555) 123-4567".into()))));
+    assert!(noop(text_readback(1, &TextWant::Exact("Größe"), Some(""), Some("Görße".into()))), "garbled keys");
+    assert!(reformat(judge(&set, None)));
+    // Typing keeps the old text (minus any selection it replaced) and adds exactly the typed text.
+    let typed = TextWant::Inserted { kept: 9, text: " more" };
+    assert!(judge(&typed, Some("old draft more")).is_confirmed());
+    assert!(noop(judge(&typed, Some("old draft"))));
+    assert!(partial(judge(&typed, Some("old draft mo")), 3));
+    assert!(reformat(judge(&typed, Some("old draft More"))));
+    assert!(noop(judge(&typed, Some(" more"))), "the old text is gone");
+    assert!(judge(&TextWant::Inserted { kept: 0, text: "x" }, Some("x")).is_confirmed());
+}
+
+#[test]
+fn text_readback_never_calls_a_changed_number_a_reformat() {
+    let judge = |want: &str, observed: &str| text_readback(1, &TextWant::Exact(want), Some(""), Some(observed.into()));
+    let reformat = |e: ActionEffect| matches!(e, ActionEffect::Unverifiable { .. });
+    // Case, whitespace, quote and dash style, and phone or card masks keep the value.
+    for (want, held) in [
+        ("hello world", "Hello world"),
+        ("\"quoted\" it's", "\u{201c}quoted\u{201d} it\u{2019}s"),
+        ("well-known -- fact", "well\u{2013}known \u{2014} fact"),
+        ("5551234567", "(555) 123-4567"),
+        ("555-123-4567", "5551234567"),
+        ("4111111111111111", "4111 1111 1111 1111"),
+        ("-500", "\u{2212}500"),
+        ("5'10\"", "5\u{2032}10\u{2033}"),
+        ("12012026", "12/01/2026"),
+    ] {
+        assert!(reformat(judge(want, held)), "{want:?} -> {held:?}");
+    }
+    // A lost decimal point, sign or grouping, or accounting parentheses, changes the value: pause, never reformat.
+    // "1,000" -> "1000" is a grouping change in en-US but 1.0 -> 1000 where the comma is the decimal mark.
+    for (want, held) in [("1.5", "15"), ("-500", "500"), ("1,000", "1000"), ("1000", "1,000"), ("$1.50", "$150"), ("+5", "5")] {
+        assert!(matches!(judge(want, held), ActionEffect::SuspectedNoop { .. }), "{want:?} -> {held:?}");
+    }
+    for (want, held) in [("-5551234567", "5551234567"), ("(5551234)", "5551234"), ("555.123.4567", "5551234567"), ("5'10\"", "510"), ("1/12/2026", "11/22/026"), ("555 123 4567", "5551 234 567")] {
+        assert!(!reformat(judge(want, held)), "{want:?} -> {held:?}");
+    }
+    let typed = |text, held: &str| text_readback(1, &TextWant::Inserted { kept: 2, text }, Some("x "), Some(held.into()));
+    assert!(reformat(typed("it's", "x It\u{2019}s")));
+    assert!(matches!(typed("1.5", "x 15"), ActionEffect::SuspectedNoop { .. }));
 }
 
 #[test]

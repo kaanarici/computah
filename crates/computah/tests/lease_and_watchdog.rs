@@ -415,6 +415,7 @@ fn regression_scoped_yield_planner_click_metadata_sanitization_and_preflight() -
         is_minimized: false,
         is_occluded: false,
         is_uwp_or_winui3: false,
+        local_drag_only: false,
         is_password: false,
         element_id: Some(7),
         supports_invoke: true,

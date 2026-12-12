@@ -108,6 +108,7 @@ fn paste_planners_refuse_background_paste_and_keep_set_value_routing() {
         is_minimized: false,
         is_occluded: true,
         is_uwp_or_winui3: true,
+        local_drag_only: false,
         is_password: false,
         element_id: Some(9),
         supports_invoke: false,

@@ -38,13 +38,22 @@ fn main() -> ExitCode {
     if matches!(filtered.first().copied(), Some("--help" | "-h")) {
         drop(writeln!(
             io::stdout(),
-            "computah {} — The native computer use driver.\n\nUsage:\n  computah                             Run NDJSON stdio driver daemon\n  computah --serve-socket <path>       Run shared multi-client Unix socket daemon\n  computah --no-shared-daemon          Disable macOS shared-daemon auto-bridge\n  computah --self-test                 Print OS capabilities and permissions JSON\n  computah <method> [--json <obj>]     Run one RPC method and exit\n  computah --disclaim [args...]        macOS TCC self-disclaim re-exec\n\nMethods: health, status, displays, create_display, remove_display, apps, windows, start, observe, act, preview, foreground, end_foreground, keepalive, stop, update_permissions, shutdown",
+            "computah {} — The native computer use driver.\n\nUsage:\n  computah                             Run NDJSON stdio driver daemon\n  computah --serve-socket <path>       Run shared multi-client Unix socket daemon\n  computah --no-shared-daemon          Disable macOS shared-daemon auto-bridge\n  computah --self-test                 Print OS capabilities and permissions JSON\n  computah <method> [--json <obj>]     Run one RPC method and exit\n  computah --disclaim [args...]        macOS TCC self-disclaim re-exec\n  computah --process-ancestors <pid>   Windows: print the process and its parents as JSON\n\nMethods: health, status, displays, create_display, remove_display, apps, windows, start, observe, act, preview, foreground, end_foreground, keepalive, stop, update_permissions, shutdown",
             env!("CARGO_PKG_VERSION")
         ));
         return ExitCode::SUCCESS;
     }
     if matches!(filtered.first().copied(), Some("--version" | "-V")) {
         drop(writeln!(io::stdout(), "computah {}", env!("CARGO_PKG_VERSION")));
+        return ExitCode::SUCCESS;
+    }
+    #[cfg(target_os = "windows")]
+    if filtered.first().copied() == Some("--process-ancestors") {
+        let Some(pid) = filtered.get(1).and_then(|p| p.parse().ok()) else {
+            drop(writeln!(io::stderr(), "usage: computah --process-ancestors <pid>"));
+            return ExitCode::FAILURE;
+        };
+        drop(writeln!(io::stdout(), "{}", computah::platform::windows::process_ancestors_json(pid)));
         return ExitCode::SUCCESS;
     }
 

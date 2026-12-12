@@ -1,0 +1,51 @@
+{
+  "id": "linux-electron-textarea-newline",
+  "class": "embedded newline submits a chat textarea",
+  "os": "linux",
+  "fixture": "electron-form",
+  "status": "pass",
+  "expected": "typing \"a\\nb\" into an Electron textarea that submits on Enter, plainly and as keys, leaves the newline in the textarea and submits nothing; pressing Enter still submits",
+  "recorded": {
+    "result": "fail",
+    "observed": {
+      "typed": {
+        "r": "reported success",
+        "text": "ab",
+        "submits": "1"
+      },
+      "keys": {
+        "r": "reported success",
+        "text": "abcd",
+        "submits": "2"
+      },
+      "enter": {
+        "r": "reported success",
+        "text": "abcd",
+        "submits": "3"
+      }
+    },
+    "witness": {
+      "focusStole": false,
+      "cursorMoved": false,
+      "samples": 93,
+      "foreignForeground": [],
+      "frontBefore": {
+        "pid": 26797,
+        "window": 8388610,
+        "x": 179,
+        "y": 133
+      },
+      "frontAfter": {
+        "pid": 26797,
+        "window": 8388610,
+        "x": 179,
+        "y": 133
+      }
+    },
+    "ms": 4156,
+    "build": "4cab6d0916d0",
+    "dirty": false,
+    "os": "linux 6.8.0-117-generic",
+    "at": "2026-12-11T08:05:05.582Z"
+  }
+}

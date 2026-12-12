@@ -1,0 +1,51 @@
+{
+  "id": "linux-bg-dialog-raised-over-user",
+  "class": "background action makes the app open a dialog that the window manager stacks above the user's window",
+  "os": "linux",
+  "fixture": "dialog-later",
+  "status": "pass",
+  "expected": "a background click opens the app's dialog and a background click closes it, while the user's window in another app keeps the keyboard focus, and no window of the app stays stacked above it for more than 20 ms (a raise computah undoes at once is tolerated, and recorded with its duration)",
+  "user": "xfwm4-other-app-front",
+  "strictWitness": true,
+  "stackWitness": true,
+  "recorded": {
+    "result": "pass",
+    "observed": {
+      "windowsAfterClose": [
+        "Fixture Opener"
+      ]
+    },
+    "witness": {
+      "focusStole": false,
+      "cursorMoved": false,
+      "samples": 95,
+      "foreignForeground": [],
+      "raises": [
+        {
+          "windows": [
+            8388611,
+            8389043
+          ],
+          "ms": 3.9
+        }
+      ],
+      "frontBefore": {
+        "pid": 37733,
+        "window": 10485763,
+        "x": 720,
+        "y": 450
+      },
+      "frontAfter": {
+        "pid": 37733,
+        "window": 10485763,
+        "x": 720,
+        "y": 450
+      }
+    },
+    "ms": 2942,
+    "build": "3f2126645a0e",
+    "dirty": false,
+    "os": "linux 7.0.0-44-generic",
+    "at": "2026-12-12T07:32:14.579Z"
+  }
+}

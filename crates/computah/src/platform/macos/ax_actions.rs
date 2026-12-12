@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::policy::plain_label;
-use crate::protocol::{DeliveryMode, Rect, ScrollDirection, TextSelectionMode};
+use crate::protocol::{ActionKind, DeliveryMode, ScrollDirection, TextSelectionMode};
 use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode};
 
 use super::ax::{
@@ -242,13 +242,15 @@ fn app_modal_window(pid: u32) -> Option<(u64, String)> {
 /// the last read). Scrolled off-screen controls and controls inside the modal/sheet itself remain
 /// actionable.
 pub(super) fn check_element_not_occluded_by_modal(
-    el: AXUIElementRef,
+    element: &CfRef,
     element_id: u32,
     role: &str,
-    pid: u32,
-    window_id: u64,
-    win_bounds: Rect,
+    ctx: &crate::driver::ActionContext<'_>,
 ) -> Result<(), ActionEffect> {
+    let el = element.as_ptr();
+    let pid = ctx.lease.app.pid;
+    let window_id = ctx.snapshot.window_id;
+    let win_bounds = ctx.snapshot.window_bounds;
     if matches!(role, "AXMenuItem" | "AXMenuBarItem" | "AXMenu" | "AXMenuBar") {
         return Ok(());
     }
@@ -343,12 +345,23 @@ pub(super) fn check_element_not_occluded_by_modal(
     // refuse with its exact windowId and title so callers can immediately `read({ windowId })`.
     if let (Some(el_wid), Some(hit_wid)) = (element_window_id(el), element_window_id(hit.as_ptr()))
         && hit_wid != el_wid
+        && !(hit_wid == window_id && ctx.delivery_mode == DeliveryMode::Foreground
+            && super::verify::is_panel_child(element, pid, window_id, el_wid, ax_element_pid(el)))
         && u32::try_from(el_wid)
             .ok()
             .is_some_and(|w| query_above_window_records(w).iter().any(|rec| u64::from(rec.window_id) == hit_wid))
         && let Ok(Some(cover)) = find_nonnegative_layer_window_by_id(pid, hit_wid)
         && super::capture::is_supported_cg_window(&cover)
     {
+        if matches!(ctx.kind, ActionKind::SelectText { .. })
+            && el_wid == window_id && !is_element_in_modal(hit.as_ptr())
+            && let Some(panel) = super::ax::find_ax_window(pid, hit_wid)
+            && element_window_id(panel.as_ptr()) == Some(hit_wid)
+            && copy_ax_bool_or_int(panel.as_ptr(), "AXModal") == Some(false)
+            && matches!(copy_ax_string(panel.as_ptr(), "AXSubrole").as_deref(), Some("AXFloatingWindow" | "AXStandardWindow"))
+        {
+            return Ok(());
+        }
         let cover_title = cover.title;
         return Err(ActionEffect::refused(
             RefusalCode::CoveredTarget,
@@ -725,6 +738,7 @@ pub(super) fn perform_ax_set_value(
     element_id: u32,
     value: &str,
     mode: DeliveryMode,
+    expected: Option<u64>,
 ) -> ActionEffect {
     if let Err(eff) = check_live_element(el, mode) {
         return eff;
@@ -734,6 +748,13 @@ pub(super) fn perform_ax_set_value(
             RefusalCode::BackgroundUnavailable,
             format!("element [{element_id}] AXValue attribute is not settable"),
         );
+    }
+    if let Some(stamp) = expected
+        && (super::ax::copy_ax_i64(el, "AXNumberOfCharacters").is_some_and(|total| total > super::ax::LONG_TEXT_THRESHOLD)
+            || copy_ax_string(el, "AXValue").as_deref().map(super::ax::text_stamp) != Some(stamp))
+    {
+        return ActionEffect::refused(RefusalCode::StaleSnapshot,
+            "Field changed since the read or cannot be verified. Inspect the current text before replacing it.");
     }
     let (Some(attr), Some(cf_val)) = (cf_string("AXValue"), cf_string(value)) else {
         return ActionEffect::refused(RefusalCode::InvalidAction, "failed to allocate CFString");
@@ -807,9 +828,6 @@ pub(super) fn perform_ax_set_value(
                 observed_value: observed,
                 expected_value: Some(value.to_string()),
             })
-        }
-        Some(_) if rc == K_AX_ERROR_CANNOT_COMPLETE => {
-            ActionEffect::unverifiable("AXSetValue returned CannotComplete; value may still have been applied")
         }
         Some(observed) => {
             ActionEffect::suspected_noop(format!("AXSetValue returned success, but read-back returned \"{observed}\""))
@@ -1118,6 +1136,7 @@ pub(super) fn perform_select_option(
     mode: DeliveryMode,
     pid: u32,
     window_id: u64,
+    expected: Option<u64>,
 ) -> ActionEffect {
     if let Err(eff) = check_live_element(el, mode) {
         return eff;
@@ -1135,7 +1154,7 @@ pub(super) fn perform_select_option(
             });
         }
         if is_attr_settable(el, "AXValue") {
-            return perform_ax_set_value(el, element_id, value, mode);
+            return perform_ax_set_value(el, element_id, value, mode, expected);
         }
     }
 

@@ -1,0 +1,41 @@
+{
+  "id": "linux-bg-dialog-steals-focus",
+  "class": "background action makes the app open a dialog that takes the keyboard focus from the user's window",
+  "os": "linux",
+  "fixture": "dialog-later",
+  "status": "pass",
+  "expected": "a background click opens the app's dialog and a background click closes it, while the user's window in another app keeps the keyboard focus and stays the active window throughout",
+  "user": "xfwm4-other-app-front",
+  "strictWitness": true,
+  "recorded": {
+    "result": "pass",
+    "observed": {
+      "windowsAfterClose": [
+        "Fixture Opener"
+      ]
+    },
+    "witness": {
+      "focusStole": false,
+      "cursorMoved": false,
+      "samples": 110,
+      "foreignForeground": [],
+      "frontBefore": {
+        "pid": 42921,
+        "window": 10485763,
+        "x": 720,
+        "y": 450
+      },
+      "frontAfter": {
+        "pid": 42921,
+        "window": 10485763,
+        "x": 720,
+        "y": 450
+      }
+    },
+    "ms": 3348,
+    "build": "3ff1ac3ca9ed",
+    "dirty": false,
+    "os": "linux 6.8.0-117-generic",
+    "at": "2026-12-12T05:26:21.085Z"
+  }
+}

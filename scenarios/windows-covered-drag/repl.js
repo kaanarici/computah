@@ -1,0 +1,10 @@
+const app = computer.getApp(APP);
+const win = (await app.listWindows()).find((item) => item.title === 'Fixture Drag');
+if (!win || win.focused) return { setupError: 'expected a background Fixture Drag window' };
+const options = { windowId: win.id, disableDiffing: true };
+if (!(await app.read(options)).includes('Drops: 0')) return { setupError: 'missing drag pad' };
+await app.screenshot({ windowId: win.id });
+await app.drag({ x: 50, y: 100 }, { x: 310, y: 100 }, { windowId: win.id });
+await app.wait(350);
+const after = await app.read(options);
+return { pass: after.includes('Drops: 1 Activations: 0'), observed: after.slice(0, 500) };

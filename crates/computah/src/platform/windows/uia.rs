@@ -1415,7 +1415,7 @@ fn native_combo_edit_hwnd(root: &WindowRoot<'_>, combo: HWND, cls: &str) -> Resu
     };
     let inner = if cls.eq_ignore_ascii_case("ComboBoxEx32") { child(combo, w!("ComboBox")).unwrap_or(combo) } else { combo };
     if window_styles(inner).0 & CBS_TYPE_MASK == CBS_DROPDOWNLIST {
-        return Err(refuse(format!("combo box is a drop-down list with no editable text; {COMBO_BACKGROUND_HINT}")));
+        return Err(refuse("drop-down list has no editable text; use select(comboBox, option) with a listed option"));
     }
     child(inner, w!("Edit")).ok_or_else(|| {
         refuse(format!("editable combo box has no native Edit child to write in the background; {COMBO_BACKGROUND_HINT}"))
@@ -1468,6 +1468,7 @@ fn try_native_win32_edit_set_value(
     root.check(el, None, mode)?;
     super::desktop::require_unlocked().map_err(super::as_effect)?;
     fence.check()?;
+    let before = current_editable_value(el);
     let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
     if send_msg_timeout(edit_hwnd, WM_SETTEXT, WPARAM(0), LPARAM(wide.as_ptr() as isize)).is_none() {
         return if combo {
@@ -1486,7 +1487,7 @@ fn try_native_win32_edit_set_value(
         return Ok(Some(ActionEffect::unverifiable("live UIA security state changed after WM_SETTEXT")));
     }
     let observed = current_editable_value(el);
-    let effect = evaluate_value_pattern_readback(element_id, value, observed.as_deref(), None);
+    let effect = evaluate_value_pattern_readback(element_id, value, before.as_deref(), observed.as_deref(), None);
     if combo || effect.is_confirmed() { Ok(Some(effect)) } else { Ok(None) }
 }
 
@@ -1507,13 +1508,14 @@ fn set_value_with_readback(
             if !pattern.CurrentIsReadOnly().is_ok_and(|v| !v.as_bool()) {
                 return Err(refuse("UIA value is read-only or writability could not be verified"));
             }
+            let before = pattern.CurrentValue().ok().map(|v| v.to_string());
             let text = BSTR::from(value);
             let write_err = fenced_mutate(root, el, mode, fence, "SetValue", || pattern.SetValue(&text)).err();
             if root.check(el, None, mode).is_err() {
                 return Ok(ActionEffect::unverifiable("live UIA security state changed after SetValue"));
             }
             let observed = pattern.CurrentValue().ok().map(|actual| actual.to_string());
-            return Ok(evaluate_value_pattern_readback(element_id, value, observed.as_deref(), write_err));
+            return Ok(evaluate_value_pattern_readback(element_id, value, before.as_deref(), observed.as_deref(), write_err));
         }
         let legacy: IUIAutomationLegacyIAccessiblePattern = el
             .GetCurrentPatternAs(UIA_LegacyIAccessiblePatternId)
@@ -1525,6 +1527,7 @@ fn set_value_with_readback(
         if !legacy.CurrentState().is_ok_and(|st| (st & STATE_SYSTEM_READONLY) == 0) {
             return Err(refuse("LegacyIAccessible value is read-only or writability could not be verified"));
         }
+        let before = legacy.CurrentValue().ok().map(|v| v.to_string());
         let text = BSTR::from(value);
         let write_err =
             fenced_mutate(root, el, mode, fence, "LegacyIAccessible.SetValue", || legacy.SetValue(&text)).err();
@@ -1532,7 +1535,7 @@ fn set_value_with_readback(
             return Ok(ActionEffect::unverifiable("live UIA security state changed after LegacyIAccessible SetValue"));
         }
         let observed = legacy.CurrentValue().ok().map(|actual| actual.to_string());
-        Ok(evaluate_value_pattern_readback(element_id, value, observed.as_deref(), write_err))
+        Ok(evaluate_value_pattern_readback(element_id, value, before.as_deref(), observed.as_deref(), write_err))
     }
 }
 
@@ -1891,10 +1894,6 @@ impl Drop for CollapseOnDrop<'_> {
 /// Select an option directly on a native Win32/WinForms `ComboBox` or `ComboBoxEx32` HWND via
 /// `CB_FINDSTRINGEXACT` + `CB_SETCURSEL` + `WM_COMMAND(CBN_SELCHANGE)` with ZERO dropdown popup
 /// and ZERO foreground focus steal.
-///
-/// Returns `Ok((Some(effect), true))` when selection was executed and verified,
-/// `Ok((None, true))` when the native combo exposed items none of which matched `wanted`, or
-/// `Ok((None, false))` when the element is not a native Win32 ComboBox (so UIA fallback proceeds).
 fn try_native_win32_combobox_select(
     root: &WindowRoot<'_>,
     el: &IUIAutomationElement,
@@ -1902,13 +1901,13 @@ fn try_native_win32_combobox_select(
     wanted: &str,
     mode: DeliveryMode,
     fence: &RevocationFence,
-) -> Result<(Option<ActionEffect>, bool), ActionEffect> {
+) -> Result<Option<ActionEffect>, ActionEffect> {
     let Some(cb_hwnd) = verified_native_control_hwnd(root, el) else {
-        return Ok((None, false));
+        return Ok(None);
     };
     let cls = class_name(cb_hwnd);
     if !is_native_win32_combobox_class(&cls) {
-        return Ok((None, false));
+        return Ok(None);
     }
     // For ComboBoxEx32, operate on the inner standard ComboBox child HWND when available.
     let inner_cb = if cls.eq_ignore_ascii_case("ComboBoxEx32") {
@@ -1923,8 +1922,8 @@ fn try_native_win32_combobox_select(
     let count = send_msg_timeout(inner_cb, CB_GETCOUNT, WPARAM(0), LPARAM(0))
         .map(|raw| raw as isize)
         .unwrap_or(-1);
-    if count <= 0 {
-        return Ok((None, false));
+    if count < 0 {
+        return Err(refuse("could not read the combo box options; inspect the current window before retrying"));
     }
 
     let trimmed = wanted.trim();
@@ -1967,18 +1966,18 @@ fn try_native_win32_combobox_select(
     }
 
     let Some(idx) = found_idx else {
-        return Ok((None, true));
+        return Err(ActionEffect::refused(
+            RefusalCode::InvalidAction,
+            format!("option {:?} was not found in combo box; check the listed labels", plain_label(wanted, 80)),
+        ));
     };
 
     root.check(el, None, mode)?;
     super::desktop::require_unlocked().map_err(super::as_effect)?;
     fence.check()?;
 
-    let Some(set_res) = send_msg_timeout(inner_cb, CB_SETCURSEL, WPARAM(idx as usize), LPARAM(0)) else {
-        return Ok((None, false));
-    };
-    if (set_res as isize) < 0 {
-        return Ok((None, false));
+    if send_msg_timeout(inner_cb, CB_SETCURSEL, WPARAM(idx as usize), LPARAM(0)) != Some(idx as usize) {
+        return Ok(Some(ActionEffect::unverifiable("combo box did not confirm selection; read it before retrying")));
     }
 
     notify_parent(root, inner_cb, CBN_SELCHANGE);
@@ -1995,7 +1994,7 @@ fn try_native_win32_combobox_select(
     } else {
         ActionEffect::unverifiable("Win32 combo box CB_SETCURSEL dispatched without read-back confirmation")
     };
-    Ok((Some(effect), true))
+    Ok(Some(effect))
 }
 
 fn select_option_dispatch(
@@ -2014,26 +2013,8 @@ fn select_option_dispatch(
     }
 
     // Fast path: native Win32/WinForms ComboBox selection without expanding a focus-stealing ComboLBox.
-    let (native_effect, saw_native_options) =
-        try_native_win32_combobox_select(root, el, element_id, wanted, mode, fence)?;
-    if let Some(effect) = native_effect {
+    if let Some(effect) = try_native_win32_combobox_select(root, el, element_id, wanted, mode, fence)? {
         return Ok(effect);
-    }
-    if saw_native_options {
-        // Native ComboBox already enumerated every list item and `wanted` wasn't among them.
-        // Only fall back to writable ValuePattern (editable combobox); never expand a popup!
-        // SAFETY: Read-only writability check on ValuePattern.
-        let writable_value = unsafe { el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
-            .ok()
-            .and_then(|p| unsafe { p.CurrentIsReadOnly().ok() })
-            .is_some_and(|ro| !ro.as_bool());
-        if writable_value {
-            return set_value_with_readback(root, el, element_id, wanted, mode, fence);
-        }
-        return Err(ActionEffect::refused(
-            RefusalCode::InvalidAction,
-            format!("option {:?} was not found in combo box", plain_label(wanted, 80)),
-        ));
     }
 
     // SAFETY: Queries live ExpandCollapsePattern and same-PID list items on the verified combo.
@@ -2399,45 +2380,40 @@ pub(super) fn dispatch(
                         .GetText(-1)
                         .map_err(|_| refuse("could not read UIA text content"))?
                         .to_string();
-                    let matches: Vec<usize> = full
-                        .match_indices(text)
-                        .filter(|&(idx, _)| {
-                            prefix.is_none_or(|p| full[..idx].ends_with(p))
-                                && suffix.is_none_or(|s| full[idx + text.len()..].starts_with(s))
-                        })
-                        .map(|(idx, _)| idx)
-                        .collect();
-                    let byte_idx = match matches.as_slice() {
-                        [] => {
-                            return Err(ActionEffect::refused(
-                                RefusalCode::InvalidAction,
-                                "select_text needle was not found in the target text",
-                            ));
-                        }
-                        [only] => *only,
-                        _ => {
-                            return Err(ActionEffect::refused(
-                                RefusalCode::InvalidAction,
-                                "select_text needle matched multiple occurrences; pass prefix or suffix to disambiguate",
-                            ));
-                        }
+                    let mut matches = full.match_indices(text).filter(|&(idx, _)| {
+                        prefix.is_none_or(|p| full[..idx].ends_with(p))
+                            && suffix.is_none_or(|s| full[idx + text.len()..].starts_with(s))
+                    });
+                    let invalid = |reason| ActionEffect::refused(RefusalCode::InvalidAction, reason);
+                    let (byte_idx, _) = matches.next().ok_or_else(|| {
+                        invalid("select_text needle was not found in the target text")
+                    })?;
+                    if matches.next().is_some() {
+                        return Err(invalid("select_text needle matched multiple occurrences; pass prefix or suffix to disambiguate"));
+                    }
+                    let rich_edit = verified_native_control_hwnd(root, el).is_some_and(|hwnd| is_native_richedit_class(&class_name(hwnd)));
+                    let offset = |part: &str| {
+                        let units = if rich_edit { part.encode_utf16().count() } else { part.chars().count() };
+                        i32::try_from(units).map_err(|_| invalid("select_text offset exceeds range"))
                     };
-                    let start_chars = i32::try_from(full[..byte_idx].chars().count()).map_err(|_| {
-                        ActionEffect::refused(RefusalCode::InvalidAction, "select_text offset exceeds range")
-                    })?;
-                    let len_chars = i32::try_from(text.chars().count()).map_err(|_| {
-                        ActionEffect::refused(RefusalCode::InvalidAction, "select_text length exceeds range")
-                    })?;
+                    let start_chars = offset(&full[..byte_idx])?;
+                    let end_chars = offset(&full[..byte_idx + text.len()])?;
                     let range = doc.Clone().map_err(|_| refuse("could not clone UIA text range"))?;
                     range
                         .MoveEndpointByRange(TextPatternRangeEndpoint_End, &doc, TextPatternRangeEndpoint_Start)
                         .map_err(|_| refuse("could not position UIA text range start"))?;
                     range
-                        .MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, start_chars + len_chars)
+                        .MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, end_chars)
                         .map_err(|_| refuse("could not advance UIA text range end"))?;
                     range
                         .MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, start_chars)
                         .map_err(|_| refuse("could not advance UIA text range start"))?;
+                    let preceding = doc.Clone().map_err(|_| refuse("could not clone UIA text range"))?;
+                    preceding.MoveEndpointByRange(TextPatternRangeEndpoint_End, &range, TextPatternRangeEndpoint_Start)
+                        .map_err(|_| refuse("could not locate UIA text range"))?;
+                    if preceding.GetText(-1).map_err(|_| refuse("could not verify UIA text offset"))? != full[..byte_idx] {
+                        return Err(refuse("UIA text range did not start at the requested occurrence"));
+                    }
                     let landed = range.GetText(-1).map_err(|_| refuse("could not verify UIA text range"))?.to_string();
                     if landed != text {
                         return Ok(ActionEffect::suspected_noop(format!(

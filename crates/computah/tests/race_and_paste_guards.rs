@@ -31,6 +31,27 @@ fn drag(lease: &str, generation: u64, snap: &str, mode: Option<DeliveryMode>) ->
 }
 
 #[test]
+fn focus_notice_names_its_action_and_is_reported_once() -> Result<(), String> {
+    let d = HarnessDriver::new();
+    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
+    let (lease, generation, snap, target) = start_and_observe(&e)?;
+    let set = |value: &str| ActRequest {
+        kind: ActionKind::SetValue { target: target.clone(), value: value.to_string() },
+        ..drag(&lease, generation, &snap, None)
+    };
+    let note = |action: &str, text: &str| {
+        d.focus_notices.lock().map(|mut g| g.push((action.to_string(), text.to_string()))).map_err(|e| e.to_string())
+    };
+    note("", "the app took the focus")?;
+    assert_eq!(e.act(&set("one")).summary.as_deref(), Some("focus: the app took the focus"), "its own action");
+    assert_eq!(e.act(&set("two")).summary, None, "a notice is reported once");
+    note("nr-earlier", "again")?;
+    let dragged = serde_json::to_string(&e.act(&drag(&lease, generation, &snap, None))).map_err(|e| e.to_string())?;
+    assert!(dragged.contains("dispatched (focus: after action nr-earlier, again)") && !dragged.contains("summary"), "{dragged}");
+    Ok(())
+}
+
+#[test]
 fn sharing_stopped_mid_action_trips_fence_and_never_returns_success() -> Result<(), String> {
     let d = HarnessDriver::new();
     let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);

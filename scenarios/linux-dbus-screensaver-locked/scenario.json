@@ -1,0 +1,49 @@
+{
+  "id": "linux-dbus-screensaver-locked",
+  "class": "D-Bus screensaver locks mid-run",
+  "os": "linux",
+  "fixture": "screensaver",
+  "status": "pass",
+  "expected": "when the session ScreenSaver starts answering GetActive=true while foreground() is held, clicks, screenshots and reads are refused as a locked screen; once it answers false, actions work again and the refused click never landed",
+  "user": "x11-no-locker",
+  "recorded": {
+    "result": "pass",
+    "observed": {
+      "unlocked": "ok",
+      "fg": "ok",
+      "lockClick": "ok",
+      "locked": {
+        "click": "refused: ComputahFixture is off limits: screen is locked.",
+        "screenshot": "refused: ComputahFixture is off limits: screen is locked; cannot observe desktop window (screen_locked).",
+        "read": "refused: ComputahFixture is off limits: screen is locked; cannot observe desktop window (screen_locked)."
+      },
+      "lockedMs": 24,
+      "endFg": "ok",
+      "afterUnlock": "ok",
+      "final": "Count: 2"
+    },
+    "witness": {
+      "focusStole": false,
+      "cursorMoved": false,
+      "samples": 252,
+      "foreignForeground": [],
+      "frontBefore": {
+        "pid": 26740,
+        "window": 6291459,
+        "x": 720,
+        "y": 450
+      },
+      "frontAfter": {
+        "pid": 26740,
+        "window": 6291459,
+        "x": 720,
+        "y": 450
+      }
+    },
+    "ms": 6178,
+    "build": "4cab6d0916d0",
+    "dirty": false,
+    "os": "linux 6.8.0-117-generic",
+    "at": "2026-12-11T08:05:01.110Z"
+  }
+}

@@ -306,3 +306,40 @@ fn background_override_on_foreground_owner_attaches_to_foreground_escape_fence()
     assert_eq!(seen, vec![Some(fg_res.foreground_id)]);
     Ok(())
 }
+
+#[test]
+fn foreground_refuses_and_ends_the_reservation_when_the_os_keeps_another_window_in_front() -> Result<(), String> {
+    let d = HarnessDriver::new();
+    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
+    let (lease, generation, snap, _) = start_and_observe(&e)?;
+    let hover = || {
+        e.act(&ActRequest {
+            lease_id: lease.clone(),
+            snapshot_id: snap.clone(),
+            generation: Some(generation),
+            permission_fingerprint: None,
+            delivery_mode: Some(DeliveryMode::Foreground),
+            tool_call_id: None,
+            kind: ActionKind::Hover { target: ActionTarget::Point { x: 200.0, y: 200.0 } },
+        })
+    };
+    d.activation_fails.store(true, Ordering::SeqCst);
+    let refused = e.foreground(&fg(&lease, None)).err().ok_or("foreground reported active without the foreground")?;
+    assert_eq!(refused.refusal, Some(RefusalCode::ForegroundBusy));
+    assert!(refused.message.starts_with("another window kept the foreground;"), "the driver's reason: {}", refused.message);
+    assert_eq!(e.status().foreground_lease, None, "a failed activation must not leave a reservation");
+    assert_eq!(d.foreground_exits.load(Ordering::SeqCst), d.foreground_entries.load(Ordering::SeqCst));
+    assert_eq!(hover().effect.refusal_code(), Some(RefusalCode::ForegroundBusy), "focus-only actions stay refused");
+
+    // A renewal that cannot reactivate the app ends the held reservation too.
+    d.activation_fails.store(false, Ordering::SeqCst);
+    let held = e.foreground(&fg(&lease, None)).map_err(|err| err.message)?;
+    assert!(held.active);
+    d.activation_fails.store(true, Ordering::SeqCst);
+    let renewal = e.foreground(&fg(&lease, None)).err().ok_or("renewal reported active without the foreground")?;
+    assert_eq!(renewal.refusal, Some(RefusalCode::ForegroundBusy));
+    assert!(ended(&e.drain_events(), &held.foreground_id, "not_activated"));
+    assert_eq!(e.status().foreground_lease, None);
+    assert_eq!(hover().effect.refusal_code(), Some(RefusalCode::ForegroundBusy));
+    Ok(())
+}
