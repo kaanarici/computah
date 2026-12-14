@@ -11,7 +11,7 @@
 [![Node](https://img.shields.io/badge/Node.js-22.19%2B-green.svg)](mcp/package.json)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux%20(X11)-lightgrey.svg)](#cross-platform-support)
 
-[Quickstart](#quickstart) · [How It Works](#how-it-works) · [Latency](#measured-latency) · [Platforms](#cross-platform-support) · [Safety](#safety-floor) · [Docs](#documentation)
+[Quickstart](#quickstart) · [How It Works](#how-it-works) · [Benchmarks](#benchmarks) · [Latency](#measured-latency) · [Platforms](#cross-platform-support) · [Safety](#safety-floor) · [Docs](#documentation)
 
 </div>
 
@@ -197,6 +197,26 @@ When an app genuinely needs focus (hovers, custom drags, clipboard shortcuts), a
 
 ---
 
+## Benchmarks
+
+Self-run [CUA Driver Bench v2](https://github.com/earakely-scale/agentenv-cua-driver-bench) (`f6bf21798c76`, 90 slots per OS) on `claude-sonnet-5-5` alongside published baselines from [`earakely-scale/CuaDriverBench-AgentEnv`](https://huggingface.co/datasets/earakely-scale/CuaDriverBench-AgentEnv). Full per-family tables, exact pins, and failure notes live in [docs/benchmarks.md](docs/benchmarks.md); raw trajectories, grader outputs, and screen recordings are published at [`kaanaricioglu/computah-cua-driver-bench`](https://huggingface.co/datasets/kaanaricioglu/computah-cua-driver-bench).
+
+| OS | Driver | Passed / 90 (`FG / BG`) | Graded / Infra | User undisturbed (BG) | Wall time (med / mean) | Med turns | Cost (total / med) | Source |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| macOS | **Computah** (`fe5b959`, zero quirks) | **74 / 90** (`43 / 31`) | 90 / 0 | 37 / 40 | 11.9 s / 47.9 s | 7.5 | $11.37 / $0.034 | Self-run ([receipt](bench/receipts/cua-driver-bench/macos-fe5b959.json)) |
+| macOS | Aside (`1.26.1111.1046`) | 87 / 90 (`50 / 37`) | 90 / 0 | 37 / 40 | 15.1 s / 43.8 s | 9.0 | $16.49 / $0.080 | [Published](https://huggingface.co/datasets/earakely-scale/CuaDriverBench-AgentEnv) |
+| macOS | Cua Driver (`0.47.10`) | 66 / 90 (`43 / 23`) | 90 / 0 | 36 / 40 | 21.3 s / 69.4 s | 14.0 | $42.70 / $0.190 | [Published](https://huggingface.co/datasets/earakely-scale/CuaDriverBench-AgentEnv) |
+| Windows | **Computah** (`fe5b959`, zero quirks) | **62 / 90** (`43 / 19`) | 88 / 2 | 24 / 40 | 19.0 s / 52.1 s | 9.0 | $10.38 / $0.041 | Self-run ([receipt](bench/receipts/cua-driver-bench/windows-fe5b959.json)) |
+| Windows | Cua Driver (`0.38.0`) | 46 / 90 (`35 / 11`) | 90 / 0 | 11 / 40 | 22.9 s / 70.8 s | 12.0 | $59.16 / $0.345 | [Published](https://huggingface.co/datasets/earakely-scale/CuaDriverBench-AgentEnv) |
+| Linux | **Computah** (`fe5b959`, zero quirks) | **55 / 90** (`37 / 18`) | 90 / 0 | 38 / 40 | 12.9 s / 34.2 s | 8.0 | $7.51 / $0.033 | Self-run ([receipt](bench/receipts/cua-driver-bench/linux-fe5b959.json)) |
+| Linux | Cua Driver (`0.38.0`) | 47 / 90 (`42 / 5`) | 90 / 0 | 17 / 40 | 31.4 s / 66.5 s | 19.0 | $50.17 / $0.305 | [Published](https://huggingface.co/datasets/earakely-scale/CuaDriverBench-AgentEnv) |
+
+- **Scope:** `claude-sonnet-5-5` only (Opus 5.5 not run yet); unmodified upstream 90-slot schedule (`evals/bench-v2-trials.txt`, `max_turns=45`, `timeout_seconds=360`); `computah` `repl` only (`tools=driver`), scoped per trial to stock `allowed_apps`, with zero custom benchmark skills and zero app-specific UI quirks. Aside's published macOS score includes Aside's built-in per-app guidance table.
+- **Tested commit:** Measured on commit `fe5b9592f12b` (preceding `v0.1.3` packaging and CI hardening); follow-up commit `f5a7ac40ffcc` (macOS 73 / 90 with G04 BG 4 / 5, Linux 54 / 90 with G04 FG 5 / 5) is also included in [docs/benchmarks.md](docs/benchmarks.md).
+- **Current weak spots:** GnuCash (`cdb-g03`) is 0 / 10 across all OSes without app-specific UI guidance (canvas exposes only chrome/menus, and the agent spends turns editing the register `R` column instead of running `Actions → Reconcile`). Background real-app tasks on Windows and Linux remain 0 / 15 because system drags, Chromium coordinate clicks, and untargeted Calc input require `foreground()`.
+
+---
+
 ## Measured Latency
 
 Every number below is generated from a committed receipt in [`bench/receipts/`](bench/receipts/) by `node bench/claims.mjs --write`, and CI (`.github/workflows/perf.yml`) fails if the table, the receipts, or any other latency number in the docs disagree. Receipts come only from idle dedicated machines (a Revyl M5 Pro Mac, a Boat Linux VM), never from a laptop or a shared CI runner. Each carries the machine, commit, raw samples, and the verdict of a 50 Hz focus-and-pointer witness that watched every sample. MCP numbers are full JSON-RPC round trips. The background click is timed until a fresh accessibility read shows the click's effect, not until the action returns.
@@ -302,6 +322,7 @@ The fixed block lists (password managers, OS auth prompts, secret fields, blocke
 | Document | Contents |
 |---|---|
 | [SKILL.md](SKILL.md) | Agent-facing operating guide & `computer` QuickJS API reference |
+| [docs/benchmarks.md](docs/benchmarks.md) | CUA Driver Bench v2 (`claude-sonnet-5-5`) per-family tables, receipts, pins, and failure modes |
 | [docs/driver.md](docs/driver.md) | Cross-OS architecture, FFI rationale, NDJSON method list (full schemas live in [protocol.rs](crates/computah/src/protocol.rs)), macOS `--disclaim` TCC model, shared daemon, journal, and uninstall |
 | [docs/remote-and-spaces.md](docs/remote-and-spaces.md) | Multi-monitor `displayId` placement, virtual displays, and SSH / Tailscale remote driving |
 | [sdk/python/README.md](sdk/python/README.md) | Zero-dependency Python SDK usage & API |
