@@ -238,7 +238,7 @@ function formatShotResult(
     : '';
   const title = shot.tree?.title ? ` · window “${plain(rt.scrubber.scrub(shot.tree.title), 80)}”` : '';
   const winNote = windowId !== undefined ? ` (window ${windowId})` : '';
-  const heading = `Screenshot of ${app.name}${title}${winNote}, ${shot.width}×${shot.height}${regionNote}.`;
+  const heading = `Screenshot of ${app.name}${title}${winNote}, ${shot.width}×${shot.height}${regionNote} (window-local coords).`;
   const rawNote =
     shot.tree?.incompleteReason ??
     (shot.tree && !shot.tree.nodes.length && shot.tree.traversalComplete === false ? shot.tree.treeMarkdown : undefined);
@@ -534,13 +534,20 @@ function runSteps(
       }
       const prevSel = rt.lastSelectedText;
       rt.lastSelectedText = undefined;
-      const effectiveStep: Step =
+      const tabNavField =
         s.step.verb === 'type' &&
         s.step.mode === undefined &&
-        prevSel &&
-        prevSel.appId === app.id &&
-        sameWindowId(prevSel.windowId, attemptedWindow) &&
-        s.node?.id === prevSel.nodeId
+        s.node?.role === 'AXTextField' &&
+        typeof s.step.value === 'string' &&
+        s.step.value.includes('\t');
+      const effectiveStep: Step =
+        (s.step.verb === 'type' &&
+          s.step.mode === undefined &&
+          prevSel &&
+          prevSel.appId === app.id &&
+          sameWindowId(prevSel.windowId, attemptedWindow) &&
+          s.node?.id === prevSel.nodeId) ||
+        tabNavField
           ? { ...s.step, mode: 'keys' }
           : s.step;
       const isEmptyKeystrokeNoop =

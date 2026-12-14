@@ -363,8 +363,10 @@ pub(super) fn post_unicode_text_acquired(
     let before_val = readback_target.and_then(|(el, _)| copy_ax_string(el.as_ptr(), "AXValue"));
     let kept = readback_target.and_then(|(el, _)| kept_chars(el, before_val.as_deref()));
     let background = mode == DeliveryMode::Background;
-    let pin_field =
-        background && readback_target.is_some_and(|(_, summary)| crate::policy::is_text_input_role(&summary.role));
+    let in_virtual_table = target_el.is_some_and(super::verify::element_inside_virtual_table);
+    let pin_field = background
+        && !in_virtual_table
+        && readback_target.is_some_and(|(_, summary)| crate::policy::is_text_input_role(&summary.role));
     let mut prior = before_val.as_ref().filter(|v| pin_field && v.len() <= 4096).cloned();
     if let Err(eff) = recheck_keyboard_recipient(pid, window_id, background, target_el) {
         return eff;
@@ -420,7 +422,12 @@ pub(super) fn post_unicode_text_acquired(
                         thread::sleep(char_delay);
                     }
                     if background && target_el.is_some() {
-                        recheck_keyboard_recipient(pid, window_id, true, target_el.filter(|_| !navigated))?;
+                        recheck_keyboard_recipient(
+                            pid,
+                            window_id,
+                            true,
+                            target_el.filter(|_| !navigated && !in_virtual_table),
+                        )?;
                     }
                 }
                 let (keycode, flags) = macos_ascii_key(char::from(byte)).unwrap_or((0, 0));
