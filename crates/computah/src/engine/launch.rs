@@ -1,6 +1,8 @@
-//! `start { launch_if_closed: true }`: launch a closed, non-blocked app by bundle ID strictly in
-//! the background, then wait (bounded, shutdown-aware) for it to appear before leasing it.
+//! `start { launch_if_closed: true, open_paths: [...] }`: launch a closed, non-blocked app by
+//! bundle ID strictly in the background (optionally opening validated document paths), then wait
+//! (bounded, shutdown-aware) for it to appear before leasing it.
 
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,7 +23,7 @@ const LAUNCH_POLL: Duration = Duration::from_millis(150);
 /// Windows executable name (`notepad.exe`), or Windows AUMID (`Microsoft.WindowsNotepad_8wekyb3d8bbwe!App`).
 /// Rejects leading flags (`-`), whitespace, path traversal, and shell metacharacters.
 fn is_launchable_bundle_id(id: &str) -> bool {
-    let dot_ok = cfg!(target_os = "linux") || id.contains('.');
+    let dot_ok = !cfg!(target_os = "macos") || id.contains('.');
     !id.is_empty()
         && id.len() <= 255
         && dot_ok
@@ -30,18 +32,54 @@ fn is_launchable_bundle_id(id: &str) -> bool {
         && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '!'))
 }
 
-impl ComputerEngine {
-    /// Resolve a not-running `req.app_id` by launching it in the background. Shutdown, screen lock,
-    /// user-stop, blocked-app, and ID checks all run BEFORE spawning; one 4 s deadline bounds both
-    /// the spawn itself and app discovery.
-    pub(super) fn launch_closed_app(
-        &self,
-        req: &StartRequest,
-        not_running: DriverError,
-    ) -> Result<AppInfo, DriverError> {
-        let Some(bundle_id) = req.app_id.as_deref().filter(|_| req.launch_if_closed) else {
-            return Err(not_running);
+const BLOCKED_OPEN_EXTS: &[&str] = &[
+    "app", "command", "terminal", "workflow", "pkg", "mpkg", "dmg", "scpt", "applescript", "action", "sh", "bat",
+    "cmd", "exe", "msi", "ps1", "vbs", "desktop",
+];
+
+/// Strip Windows `\\?\` verbatim prefixes from `Path::canonicalize` when standard Win32 paths fit.
+fn strip_windows_verbatim_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    match path.strip_prefix(r"\\?\") {
+        Some(rest) if rest.len() < 260 && matches!(rest.as_bytes(), [b'A'..=b'Z' | b'a'..=b'z', b':', ..]) => rest.into(),
+        _ => path.into(),
+    }
+}
+
+/// Validate every document path is absolute, non-executable, exists, and canonicalizes to UTF-8.
+fn canonicalize_open_paths(paths: &[String]) -> Result<Vec<String>, DriverError> {
+    let mut out = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let p = Path::new(raw);
+        if raw.trim().is_empty() || !p.is_absolute() {
+            return Err(DriverError::refused(RefusalCode::InvalidAction, "open_paths entries must be absolute paths"));
+        }
+        let check_ext = |path: &Path| {
+            path.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| BLOCKED_OPEN_EXTS.iter().any(|b| b.eq_ignore_ascii_case(e)))
         };
+        let canonical = p.canonicalize().map_err(|err| {
+            DriverError::refused(RefusalCode::InvalidAction, format!("open_paths \"{raw}\" unavailable: {err}"))
+        })?;
+        if check_ext(p) || check_ext(&canonical) {
+            return Err(DriverError::refused(
+                RefusalCode::BlockedApp,
+                format!("open_paths refuses executable or bundle path \"{raw}\""),
+            ));
+        }
+        let utf8 = canonical.into_os_string().into_string().map_err(|_| {
+            DriverError::refused(RefusalCode::InvalidAction, format!("open_paths \"{raw}\" is not valid UTF-8"))
+        })?;
+        out.push(strip_windows_verbatim_prefix(&utf8));
+    }
+    Ok(out)
+}
+
+impl ComputerEngine {
+    fn preflight_launch(&self, bundle_id: &str, open_paths: &[String]) -> Result<Vec<String>, DriverError> {
         if self.inner.shutting_down.load(Ordering::Acquire) {
             return Err(DriverError::refused(RefusalCode::LeaseRevoked, "helper is shutting down"));
         }
@@ -57,14 +95,38 @@ impl ComputerEngine {
         if self.inner.driver.session_security().0 {
             return Err(DriverError::refused(RefusalCode::ScreenLocked, "screen is locked"));
         }
+        canonicalize_open_paths(open_paths)
+    }
+
+    /// Launch a closed, non-blocked app in the background (with optional `req.open_paths`) and wait
+    /// up to 12 s for it to appear.
+    pub(super) fn launch_closed_app(
+        &self,
+        req: &StartRequest,
+        not_running: DriverError,
+    ) -> Result<AppInfo, DriverError> {
+        let Some(bundle_id) = req.app_id.as_deref().filter(|_| req.launch_if_closed || !req.open_paths.is_empty())
+        else {
+            return Err(not_running);
+        };
         if !req.reset_user_stop && self.lock_leases()?.is_user_stopped(&req.session_id, bundle_id) {
             return Err(DriverError::refused(
                 RefusalCode::LeaseRevoked,
                 format!("user stopped automated control of {bundle_id}; wait for the next user turn"),
             ));
         }
+        let canonical_paths = self.preflight_launch(bundle_id, &req.open_paths)?;
         let deadline = Instant::now() + LAUNCH_WAIT;
-        self.inner.driver.launch_app_background(bundle_id, deadline, &self.inner.shutting_down)?;
+        if canonical_paths.is_empty() {
+            self.inner.driver.launch_app_background(bundle_id, deadline, &self.inner.shutting_down)?;
+        } else {
+            self.inner.driver.open_documents_background(
+                bundle_id,
+                &canonical_paths,
+                deadline,
+                &self.inner.shutting_down,
+            )?;
+        }
         let ids: Vec<String> =
             std::iter::once(bundle_id.to_string()).chain(self.inner.driver.launched_app_aliases(bundle_id)).collect();
         loop {
@@ -85,8 +147,59 @@ impl ComputerEngine {
                     LAUNCH_WAIT.as_secs()
                 )));
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            thread::sleep(LAUNCH_POLL.min(remaining));
+            thread::sleep(LAUNCH_POLL.min(deadline.saturating_duration_since(Instant::now())));
         }
+    }
+
+    /// Open `req.open_paths` in an already-running, leased app without activating it.
+    pub(super) fn open_paths_in_running_app(&self, req: &StartRequest, app: &AppInfo) -> Result<(), DriverError> {
+        if req.open_paths.is_empty() {
+            return Ok(());
+        }
+        let bundle_id = super::validate::strip_pid_suffix(&app.app_id);
+        let canonical_paths = self.preflight_launch(bundle_id, &req.open_paths)?;
+        let deadline = Instant::now() + LAUNCH_WAIT;
+        self.inner.driver.open_documents_background(bundle_id, &canonical_paths, deadline, &self.inner.shutting_down)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{canonicalize_open_paths, is_launchable_bundle_id, strip_windows_verbatim_prefix};
+    use crate::receipt::RefusalCode;
+
+    #[test]
+    fn canonicalize_open_paths_validates_and_rejects_relative_missing_or_executable() {
+        assert_eq!(canonicalize_open_paths(&[]), Ok(Vec::new()));
+        assert_eq!(
+            canonicalize_open_paths(&["relative.txt".to_string()]).err().and_then(|e| e.refusal),
+            Some(RefusalCode::InvalidAction)
+        );
+        assert_eq!(
+            canonicalize_open_paths(&["/tmp/computah-definitely-missing-doc-987654.txt".to_string()])
+                .err()
+                .and_then(|e| e.refusal),
+            Some(RefusalCode::InvalidAction)
+        );
+        let manifest = env!("CARGO_MANIFEST_DIR").to_string();
+        assert!(
+            canonicalize_open_paths(&[manifest])
+                .is_ok_and(|paths| paths.len() == 1 && Path::new(&paths[0]).is_absolute())
+        );
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_normalizes_drive_and_unc_paths() {
+        assert_eq!(strip_windows_verbatim_prefix(r"\\?\C:\Users\doc.ods"), r"C:\Users\doc.ods");
+        assert_eq!(strip_windows_verbatim_prefix(r"\\?\UNC\srv\share\doc.ods"), r"\\srv\share\doc.ods");
+        assert_eq!(strip_windows_verbatim_prefix("/tmp/doc.ods"), "/tmp/doc.ods");
+        let long = format!(r"\\?\C:\{}", "a".repeat(260));
+        assert_eq!(strip_windows_verbatim_prefix(&long), long);
+        assert!(is_launchable_bundle_id("com.example.App"));
+        assert!(is_launchable_bundle_id("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"));
+        assert!(!is_launchable_bundle_id("-flag"));
+        assert!(!is_launchable_bundle_id("bad;cmd"));
     }
 }

@@ -176,6 +176,7 @@ fn os_sharing_stopped_callback_revokes_lease_and_emits_sharing_stopped_event() -
         delivery_mode: DeliveryMode::Background,
         reset_user_stop: false,
         launch_if_closed: false,
+        open_paths: Vec::new(),
     });
     assert_eq!(restart.err().and_then(|e| e.refusal), Some(RefusalCode::LeaseRevoked));
     Ok(())

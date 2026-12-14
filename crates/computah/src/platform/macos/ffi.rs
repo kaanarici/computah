@@ -20,6 +20,7 @@ pub type CFMachPortRef = *mut c_void;
 pub type CFRunLoopRef = *mut c_void;
 pub type CFRunLoopSourceRef = *mut c_void;
 pub type AXUIElementRef = *const c_void;
+pub type AXObserverRef = *mut c_void;
 pub type AXValueRef = *const c_void;
 pub type CGEventRef = *mut c_void;
 pub type CGEventSourceRef = *mut c_void;
@@ -122,9 +123,11 @@ pub const K_CG_MOUSE_EVENT_WINDOW_UNDER_POINTER_CAN_HANDLE: u32 = 92;
 
 pub const SUBTYPE_APP_ACTIVATED: i16 = 1;
 pub const SUBTYPE_APP_DEACTIVATED: i16 = 2;
+pub const SUBTYPE_FOCUS_WINDOW_LOST: u16 = 0x1000;
 pub const SUBTYPE_FOCUS_LOST: u16 = 0x4000;
 pub const SUBTYPE_FOCUS_GAINED: u16 = 0x8000;
 pub const SUBTYPE_KEY_FOCUS_CLAIM: u16 = 0xf102;
+pub const K_VK_TAB: i64 = 0x30;
 
 pub const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
 pub const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
@@ -214,6 +217,8 @@ pub struct OpaqueCallbacks {
 
 pub type CGEventTapCallBack =
     extern "C" fn(proxy: *mut c_void, event_type: u32, event: CGEventRef, user_info: *mut c_void) -> CGEventRef;
+pub type AXObserverCallback =
+    extern "C" fn(observer: AXObserverRef, element: AXUIElementRef, notification: CFStringRef, refcon: *mut c_void);
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
@@ -345,6 +350,19 @@ unsafe extern "C" {
     pub fn AXValueGetType(value: AXValueRef) -> u32;
     pub fn AXValueGetValue(value: AXValueRef, kind: u32, out_ptr: *mut c_void) -> u8;
     pub fn AXValueCreate(kind: u32, value_ptr: *const c_void) -> AXValueRef;
+    pub fn AXObserverCreate(application: i32, callback: AXObserverCallback, out_observer: *mut AXObserverRef) -> i32;
+    pub fn AXObserverAddNotification(
+        observer: AXObserverRef,
+        element: AXUIElementRef,
+        notification: CFStringRef,
+        refcon: *mut c_void,
+    ) -> i32;
+    pub fn AXObserverRemoveNotification(
+        observer: AXObserverRef,
+        element: AXUIElementRef,
+        notification: CFStringRef,
+    ) -> i32;
+    pub fn AXObserverGetRunLoopSource(observer: AXObserverRef) -> CFRunLoopSourceRef;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -384,6 +402,7 @@ unsafe extern "C" {
         wheel3: i32,
     ) -> CGEventRef;
     pub fn CGEventKeyboardSetUnicodeString(event: CGEventRef, string_length: usize, unicode_string: *const u16);
+    pub fn CGEventGetFlags(event: CGEventRef) -> u64;
     pub fn CGEventSetFlags(event: CGEventRef, flags: u64);
     pub fn CGEventSetLocation(event: CGEventRef, location: CGPoint);
     pub fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
@@ -393,6 +412,14 @@ unsafe extern "C" {
 
     pub fn CGEventTapCreate(
         tap: u32,
+        place: u32,
+        options: u32,
+        events_of_interest: u64,
+        callback: CGEventTapCallBack,
+        user_info: *mut c_void,
+    ) -> CFMachPortRef;
+    pub fn CGEventTapCreateForPid(
+        pid: i32,
         place: u32,
         options: u32,
         events_of_interest: u64,

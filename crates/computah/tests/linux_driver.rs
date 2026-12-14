@@ -860,6 +860,7 @@ Gtk.main()
                 delivery_mode: DeliveryMode::Background,
                 reset_user_stop: false,
                 launch_if_closed: false,
+                open_paths: Vec::new(),
             })
             .map_err(|e| format!("start: {e:?}"))?;
         let s = Session { engine, lease_id: start.lease_id };
@@ -1581,6 +1582,7 @@ Gtk.main()
                 delivery_mode: DeliveryMode::Foreground,
                 reset_user_stop: false,
                 launch_if_closed: false,
+                open_paths: Vec::new(),
             })
             .map_err(|e| format!("start: {e:?}"))?;
         let s = Session { engine, lease_id: start.lease_id };
@@ -1981,6 +1983,7 @@ Gtk.main()
                 delivery_mode: DeliveryMode::Background,
                 reset_user_stop: false,
                 launch_if_closed: false,
+                open_paths: Vec::new(),
             })
             .map_err(|e| format!("start: {e:?}"))?;
         let s = Session { engine, lease_id: start.lease_id };
@@ -2134,6 +2137,7 @@ Gtk.main()
                 delivery_mode: DeliveryMode::Foreground,
                 reset_user_stop: false,
                 launch_if_closed: false,
+                open_paths: Vec::new(),
             })
             .map_err(|e| format!("start: {e:?}"))?;
         let s = Session { engine, lease_id: start.lease_id };
@@ -2251,6 +2255,7 @@ Gtk.main()
                 delivery_mode: DeliveryMode::Background,
                 reset_user_stop: false,
                 launch_if_closed: false,
+                open_paths: Vec::new(),
             })
             .map_err(|e| format!("start: {e:?}"))?;
         let s = Session { engine, lease_id: start.lease_id };

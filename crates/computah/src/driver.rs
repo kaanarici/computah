@@ -146,6 +146,17 @@ pub trait SurfaceDriver: Send + Sync {
     ) -> Result<(), DriverError> {
         Err(DriverError::refused(RefusalCode::UnsupportedPlatform, "background app launch is unsupported here"))
     }
+    /// Open `paths` in the app with `bundle_id` strictly in the background (never activated, no
+    /// focus steal), bounded by `deadline` and cancelled promptly when `shutting_down` flips.
+    fn open_documents_background(
+        &self,
+        _bundle_id: &str,
+        _paths: &[String],
+        _deadline: Instant,
+        _shutting_down: &AtomicBool,
+    ) -> Result<(), DriverError> {
+        Err(DriverError::refused(RefusalCode::UnsupportedPlatform, "background document open is unsupported here"))
+    }
     /// Other ids the app launched for `bundle_id` may run under (Linux: `org.gnome.gedit` runs as `gedit`).
     fn launched_app_aliases(&self, _bundle_id: &str) -> Vec<String> {
         Vec::new()

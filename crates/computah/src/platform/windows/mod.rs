@@ -58,6 +58,25 @@ type EscapeLatch = Arc<Mutex<Option<String>>>;
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetModuleHandleW(name: PCWSTR) -> HINSTANCE;
+    fn ReadProcessMemory(
+        process: HANDLE,
+        base: *const std::ffi::c_void,
+        buf: *mut std::ffi::c_void,
+        size: usize,
+        read: *mut usize,
+    ) -> BOOL;
+}
+
+#[link(name = "version")]
+unsafe extern "system" {
+    fn GetFileVersionInfoSizeW(filename: PCWSTR, handle: *mut u32) -> u32;
+    fn GetFileVersionInfoW(filename: PCWSTR, handle: u32, len: u32, data: *mut std::ffi::c_void) -> BOOL;
+    fn VerQueryValueW(
+        block: *const std::ffi::c_void,
+        sub_block: PCWSTR,
+        buffer: *mut *mut std::ffi::c_void,
+        len: *mut u32,
+    ) -> BOOL;
 }
 
 struct EscapeHookState {
@@ -501,6 +520,215 @@ fn query_process_command_line(pid: u32) -> Option<String> {
     }
 }
 
+/// Read a 64-bit Windows process's current working directory (`PEB.ProcessParameters.CurrentDirectory.DosPath`)
+/// so unpacked Electron apps launched with relative arguments (`electron.exe .`) resolve their `package.json`.
+#[cfg(target_pointer_width = "64")]
+fn query_process_cwd(pid: u32) -> Option<std::path::PathBuf> {
+    const PROCESS_BASIC_INFORMATION_CLASS: u32 = 0;
+    const PROCESS_VM_READ_FLAG: u32 = 0x0010;
+    const PEB_PROCESS_PARAMETERS_OFFSET: usize = 0x20;
+    const PARAMS_CWD_DOS_PATH_OFFSET: usize = 0x38;
+    const MAX_CWD_BYTES: usize = 4096;
+
+    #[repr(C)]
+    struct ProcessBasicInformation {
+        reserved1: usize,
+        peb_base_address: usize,
+        reserved2: [usize; 2],
+        unique_process_id: usize,
+        reserved3: usize,
+    }
+    #[repr(C)]
+    struct RemoteUnicodeString {
+        length: u16,
+        maximum_length: u16,
+        _pad: u32,
+        buffer: usize,
+    }
+
+    // SAFETY: Owns the opened process handle and reads only bounded fixed-size structs/strings from PEB.
+    unsafe {
+        let access = windows::Win32::System::Threading::PROCESS_ACCESS_RIGHTS(
+            PROCESS_QUERY_LIMITED_INFORMATION.0 | PROCESS_VM_READ_FLAG,
+        );
+        let handle = OpenProcess(access, false, pid).ok()?;
+        let read_mem = |addr: usize, dst: *mut u8, len: usize| -> bool {
+            let mut got = 0usize;
+            addr != 0
+                && ReadProcessMemory(handle, addr as *const std::ffi::c_void, dst.cast(), len, &mut got).as_bool()
+                && got == len
+        };
+        let mut pbi = std::mem::zeroed::<ProcessBasicInformation>();
+        let mut ret = 0u32;
+        let status = NtQueryInformationProcess(
+            handle,
+            PROCESS_BASIC_INFORMATION_CLASS,
+            (&raw mut pbi).cast(),
+            u32::try_from(std::mem::size_of::<ProcessBasicInformation>()).ok()?,
+            &mut ret,
+        );
+        if status < 0 || pbi.peb_base_address == 0 {
+            drop(CloseHandle(handle));
+            return None;
+        }
+        let mut params_addr = 0usize;
+        if !read_mem(
+            pbi.peb_base_address.checked_add(PEB_PROCESS_PARAMETERS_OFFSET)?,
+            (&raw mut params_addr).cast(),
+            std::mem::size_of::<usize>(),
+        ) {
+            drop(CloseHandle(handle));
+            return None;
+        }
+        let mut cwd_us = std::mem::zeroed::<RemoteUnicodeString>();
+        if !read_mem(
+            params_addr.checked_add(PARAMS_CWD_DOS_PATH_OFFSET)?,
+            (&raw mut cwd_us).cast(),
+            std::mem::size_of::<RemoteUnicodeString>(),
+        ) || cwd_us.length == 0
+            || usize::from(cwd_us.length) > MAX_CWD_BYTES
+            || cwd_us.buffer == 0
+        {
+            drop(CloseHandle(handle));
+            return None;
+        }
+        let u16_len = usize::from(cwd_us.length) / 2;
+        let mut wide = vec![0u16; u16_len];
+        let ok = read_mem(cwd_us.buffer, wide.as_mut_ptr().cast(), u16_len * 2);
+        drop(CloseHandle(handle));
+        if !ok {
+            return None;
+        }
+        String::from_utf16(&wide).ok().map(|s| std::path::PathBuf::from(s.trim_end_matches('\0')))
+    }
+}
+
+#[cfg(not(target_pointer_width = "64"))]
+fn query_process_cwd(_pid: u32) -> Option<std::path::PathBuf> {
+    None
+}
+
+/// Cached immutable Win32 PE `FileDescription` / `ProductName` for a binary on disk (e.g.
+/// `"Google Chrome for Testing"` for Chrome for Testing's `chrome.exe`).
+fn query_pe_product_name(exe_path: &str) -> Option<String> {
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<String, Option<String>>>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(exe_path)
+    {
+        return cached.clone();
+    }
+    let wide_path: Vec<u16> = exe_path.encode_utf16().chain(std::iter::once(0)).collect();
+    let resolved = (|| -> Option<String> {
+        let mut handle = 0u32;
+        // SAFETY: `wide_path` is NUL-terminated UTF-16; version buffer is owned and sized by Win32.
+        let size = unsafe { GetFileVersionInfoSizeW(PCWSTR(wide_path.as_ptr()), &mut handle) };
+        if size == 0 || size > 2 * 1024 * 1024 {
+            return None;
+        }
+        let mut block = vec![0u8; size as usize];
+        // SAFETY: `block` has length `size` as returned by `GetFileVersionInfoSizeW`.
+        if unsafe { !GetFileVersionInfoW(PCWSTR(wide_path.as_ptr()), 0, size, block.as_mut_ptr().cast()).as_bool() } {
+            return None;
+        }
+        let query_str = |sub: &str| -> Option<String> {
+            let wsub: Vec<u16> = sub.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut ptr = std::ptr::null_mut();
+            let mut len = 0u32;
+            // SAFETY: `block` is a valid version info resource; `ptr` points within `block` for `len` UTF-16 units.
+            if unsafe { !VerQueryValueW(block.as_ptr().cast(), PCWSTR(wsub.as_ptr()), &mut ptr, &mut len).as_bool() }
+                || ptr.is_null()
+                || len == 0
+            {
+                return None;
+            }
+            // SAFETY: `ptr` points to `len` readable u16 values inside `block`.
+            let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), len as usize) };
+            let trimmed = slice.split(|&c| c == 0).next().unwrap_or(slice);
+            String::from_utf16(trimmed).ok()
+        };
+        let mut langs: Vec<(u16, u16)> = Vec::new();
+        {
+            let wsub: Vec<u16> = "\\VarFileInfo\\Translation".encode_utf16().chain(std::iter::once(0)).collect();
+            let mut ptr = std::ptr::null_mut();
+            let mut len = 0u32;
+            // SAFETY: Reads `(u16, u16)` translation table entries bounded by `len` bytes inside `block`.
+            if unsafe { VerQueryValueW(block.as_ptr().cast(), PCWSTR(wsub.as_ptr()), &mut ptr, &mut len).as_bool() }
+                && !ptr.is_null()
+                && len >= 4
+            {
+                let pairs = (len as usize / 4).min(8);
+                // SAFETY: `ptr` points to `pairs * 2` readable `u16` values inside `block` (`len >= 4`).
+                let entries = unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), pairs * 2) };
+                for idx in 0..pairs {
+                    langs.push((entries[idx * 2], entries[idx * 2 + 1]));
+                }
+            }
+        }
+        if !langs.contains(&(0x0409, 0x04B0)) {
+            langs.push((0x0409, 0x04B0));
+        }
+        for key in ["FileDescription", "ProductName"] {
+            for &(lang, cp) in &langs {
+                if let Some(raw) = query_str(&format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\{key}"))
+                    && let Some(clean) = logic::sanitize_pe_product_name(&raw)
+                {
+                    return Some(clean);
+                }
+            }
+        }
+        None
+    })();
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 256 {
+            guard.clear();
+        }
+        guard.insert(exe_path.to_string(), resolved.clone());
+    }
+    resolved
+}
+
+fn spawn_background_process(cmdline: &str) -> Result<u32, DriverError> {
+    let mut wide: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+    let si = STARTUPINFOW {
+        cb: u32::try_from(std::mem::size_of::<STARTUPINFOW>()).unwrap_or(0),
+        dwFlags: STARTF_USESHOWWINDOW,
+        wShowWindow: u16::try_from(SW_SHOWNOACTIVATE.0).unwrap_or(4),
+        ..Default::default()
+    };
+    let mut pi = PROCESS_INFORMATION::default();
+    // SAFETY: `wide` is a mutable NUL-terminated UTF-16 command line buffer owned for the
+    // duration of `CreateProcessW`, and handles in `pi` are closed immediately on success.
+    let res = unsafe {
+        CreateProcessW(
+            PCWSTR::null(),
+            Some(PWSTR(wide.as_mut_ptr())),
+            None,
+            None,
+            false,
+            PROCESS_CREATION_FLAGS(0),
+            None,
+            PCWSTR::null(),
+            &si,
+            &mut pi,
+        )
+    };
+    if let Err(err) = res {
+        return Err(DriverError::new(format!("CreateProcessW({cmdline}) failed: {err}")));
+    }
+    let pid = pi.dwProcessId;
+    // SAFETY: Both handles were freshly created by `CreateProcessW`.
+    unsafe {
+        if !pi.hThread.is_invalid() {
+            drop(CloseHandle(pi.hThread));
+        }
+        if !pi.hProcess.is_invalid() {
+            drop(CloseHandle(pi.hProcess));
+        }
+    }
+    Ok(pid)
+}
+
 impl SurfaceDriver for WindowsDriver {
     fn platform_name(&self) -> &'static str {
         "windows"
@@ -545,7 +773,18 @@ impl SurfaceDriver for WindowsDriver {
     fn list_apps(&self) -> Result<Vec<AppInfo>, DriverError> {
         let windows = self.list_windows(None)?;
         Ok(logic::build_windows_apps(&windows, query_process_identity, |pid| {
-            query_process_command_line(pid).as_deref().and_then(logic::electron_product_name)
+            let exe = query_process_identity(pid).map(|(p, _)| p);
+            let is_electron = exe
+                .as_deref()
+                .and_then(|p| logic::windows_exe_file_and_stem(p).0)
+                .is_some_and(|f| f.eq_ignore_ascii_case("electron.exe"));
+            if is_electron {
+                let cmd = query_process_command_line(pid);
+                let cwd = query_process_cwd(pid);
+                logic::electron_product_name_with_context(cmd.as_deref(), exe.as_deref(), cwd.as_deref())
+            } else {
+                exe.as_deref().and_then(query_pe_product_name)
+            }
         }))
     }
 
@@ -694,40 +933,68 @@ impl SurfaceDriver for WindowsDriver {
             return Err(DriverError::new(format!("launch deadline already elapsed before starting {bundle_id}")));
         }
         let cmdline = logic::windows_launch_command(bundle_id);
-        let mut wide: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
-        let si = STARTUPINFOW {
-            cb: u32::try_from(std::mem::size_of::<STARTUPINFOW>()).unwrap_or(0),
-            dwFlags: STARTF_USESHOWWINDOW,
-            wShowWindow: u16::try_from(SW_SHOWNOACTIVATE.0).unwrap_or(4),
-            ..Default::default()
-        };
-        let mut pi = PROCESS_INFORMATION::default();
-        // SAFETY: `wide` is a mutable NUL-terminated UTF-16 command line buffer owned for the
-        // duration of `CreateProcessW`, and handles in `pi` are closed immediately on success.
-        let res = unsafe {
-            CreateProcessW(
-                PCWSTR::null(),
-                Some(PWSTR(wide.as_mut_ptr())),
-                None,
-                None,
-                false,
-                PROCESS_CREATION_FLAGS(0),
-                None,
-                PCWSTR::null(),
-                &si,
-                &mut pi,
-            )
-        };
-        if let Err(err) = res {
-            return Err(DriverError::new(format!("CreateProcessW({cmdline}) failed: {err}")));
+        spawn_background_process(&cmdline).map(|_| ())
+    }
+
+    fn open_documents_background(
+        &self,
+        bundle_id: &str,
+        paths: &[String],
+        deadline: std::time::Instant,
+        shutting_down: &AtomicBool,
+    ) -> Result<(), DriverError> {
+        desktop::require_unlocked()?;
+        if shutting_down.load(Ordering::Acquire) {
+            return Err(DriverError::refused(RefusalCode::LeaseRevoked, "helper is shutting down; cancelled background document open"));
         }
-        // SAFETY: Both handles were freshly created by `CreateProcessW`.
-        unsafe {
-            if !pi.hThread.is_invalid() {
-                drop(CloseHandle(pi.hThread));
-            }
-            if !pi.hProcess.is_invalid() {
-                drop(CloseHandle(pi.hProcess));
+        if std::time::Instant::now() >= deadline {
+            return Err(DriverError::new(format!("launch deadline already elapsed before opening documents in {bundle_id}")));
+        }
+        let apps = self.list_apps().unwrap_or_default();
+        let (base_cmd, running_pids) = logic::resolve_windows_open_target(&apps, bundle_id);
+        let target_exe_file = (!base_cmd.contains('!') && !base_cmd.to_ascii_lowercase().starts_with("explorer.exe "))
+            .then(|| logic::windows_exe_file_and_stem(&base_cmd).0)
+            .flatten()
+            .filter(|f| !f.eq_ignore_ascii_case("explorer.exe") && !logic::is_generic_windows_runtime(f))
+            .map(str::to_string);
+        let is_target_pid = |pid: u32, spawned_pid: u32| -> bool {
+            pid != 0 && ((spawned_pid != 0 && pid == spawned_pid) || running_pids.contains(&pid) || target_exe_file.as_deref().is_some_and(|want| {
+                query_process_identity(pid)
+                    .and_then(|(path, _)| logic::windows_exe_file_and_stem(&path).0.map(|f| f.eq_ignore_ascii_case(want)))
+                    .unwrap_or(false)
+            }))
+        };
+        // SAFETY: Read-only Win32 query of current foreground HWND and its owning PID.
+        let prev_fg: Option<(u64, u32)> = unsafe {
+            let fg = GetForegroundWindow();
+            let mut fg_pid = 0u32;
+            (!fg.0.is_null() && GetWindowThreadProcessId(fg, Some(&mut fg_pid)) != 0 && fg_pid != 0 && !is_target_pid(fg_pid, 0))
+                .then_some((fg.0 as usize as u64, fg_pid))
+        };
+        let spawned_pid = spawn_background_process(&logic::windows_open_documents_command(&base_cmd, paths))?;
+        if let Some((prev_id, prev_pid)) = prev_fg {
+            let wait_until = (std::time::Instant::now() + std::time::Duration::from_millis(350)).min(deadline);
+            while std::time::Instant::now() < wait_until && !shutting_down.load(Ordering::Acquire) && !desktop::screen_locked() {
+                let step = std::time::Duration::from_millis(25).min(wait_until.saturating_duration_since(std::time::Instant::now()));
+                if !step.is_zero() { thread::sleep(step); }
+                // SAFETY: Queries live foreground window and restores `prev_hwnd` only if the target app stole focus.
+                let done = unsafe {
+                    let now_fg = GetForegroundWindow();
+                    let mut now_pid = 0u32;
+                    if now_fg.0.is_null() || now_fg.0 as usize as u64 == prev_id || GetWindowThreadProcessId(now_fg, Some(&mut now_pid)) == 0 {
+                        false
+                    } else {
+                        if is_target_pid(now_pid, spawned_pid)
+                            && let Ok(prev_hwnd) = window::verified_hwnd(prev_id, prev_pid)
+                            && IsWindowVisible(prev_hwnd).as_bool()
+                            && !IsIconic(prev_hwnd).as_bool()
+                        {
+                            window::restore_background_foreground(now_fg, prev_hwnd);
+                        }
+                        true
+                    }
+                };
+                if done { break; }
             }
         }
         Ok(())

@@ -97,7 +97,7 @@ async function readBundle(path: string, deadline: number): Promise<BundleRead> {
   if (!(await isRealDirectory(contentsDir))) return { kind: 'skip' };
   const plist = join(contentsDir, 'Info.plist');
   const plistStat = await lstat(plist).catch(() => undefined);
-  if (!plistStat || plistStat.isSymbolicLink() || !plistStat.isFile()) return { kind: 'skip' };
+  if (!plistStat || plistStat.isSymbolicLink() || !plistStat.isFile() || plistStat.size > 4 * 1024 * 1024) return { kind: 'skip' };
   const remaining = deadline - Date.now();
   if (remaining <= 0) return { kind: 'truncated' };
   try {
@@ -117,16 +117,7 @@ async function readBundle(path: string, deadline: number): Promise<BundleRead> {
   }
 }
 
-/**
- * The installed macOS app `query` names, by bundle id, display name, bundle name or file name, from the system, the
- * shared and the person's Applications folders; undefined when none or several match. Bounded by a total wall-clock
- * scan budget and never follows symlinks.
- */
-export async function findInstalledMacApp(query: string): Promise<AppInfo | undefined> {
-  const wanted = normalizeAppId(query);
-  if (!wanted) return undefined;
-  const deadline = Date.now() + TOTAL_SCAN_BUDGET_MS;
-  const dirs = [
+async function macBundles(dirs: readonly string[] = [
     '/System/Applications',
     '/System/Applications/Utilities',
     '/System/Cryptexes/App/System/Applications',
@@ -134,7 +125,8 @@ export async function findInstalledMacApp(query: string): Promise<AppInfo | unde
     '/Applications',
     '/Applications/Utilities',
     join(homedir(), 'Applications'),
-  ];
+  ]) {
+  const deadline = Date.now() + TOTAL_SCAN_BUDGET_MS;
   let dirReadError = false;
   const dirScan = await withBudget<string[][]>(
     Promise.all(
@@ -158,8 +150,7 @@ export async function findInstalledMacApp(query: string): Promise<AppInfo | unde
     deadline,
     [],
   );
-  const paths = dirScan.value.flat();
-  const candidates = paths;
+  const candidates = dirScan.value.flat();
   const bundles: Bundle[] = [];
   let scanned = 0;
   let truncated = dirScan.timedOut || dirReadError;
@@ -181,12 +172,28 @@ export async function findInstalledMacApp(query: string): Promise<AppInfo | unde
     }
   }
   if (scanned < candidates.length) truncated = true;
+  return { bundles, truncated };
+}
+
+function macApp(bundle: Bundle): AppInfo {
+  return { id: bundle.id, name: bundle.names[0]!, signer: 'unverified', running: false };
+}
+
+export async function listInstalledMacApps(dirs?: readonly string[]): Promise<AppInfo[]> {
+  const { bundles } = await macBundles(dirs);
+  return bundles.filter(b => !blockedLauncher(b.id) && !b.names.some(blockedLauncher)).map(macApp);
+}
+
+export async function findInstalledMacApp(query: string, dirs?: readonly string[]): Promise<AppInfo | undefined> {
+  const wanted = normalizeAppId(query);
+  if (!wanted) return undefined;
+  const { bundles, truncated } = await macBundles(dirs);
   const exactId = bundles.find((b) => normalizeAppId(b.id) === wanted);
-  if (exactId) return { id: exactId.id, name: exactId.names[0]!, signer: 'unverified', running: false };
+  if (exactId) return macApp(exactId);
   if (truncated) return undefined;
   const byName = bundles.filter((b) => b.names.some((name) => normalizeAppId(name) === wanted));
   const hit = new Set(byName.map((b) => b.id)).size === 1 ? byName[0] : undefined;
-  return hit && { id: hit.id, name: hit.names[0]!, signer: 'unverified', running: false };
+  return hit && macApp(hit);
 }
 
 function normalizeAppWords(raw: string): string {
@@ -453,12 +460,36 @@ const WELL_KNOWN_WINDOWS_APPS: Readonly<Record<string, { readonly id: string; re
   'visual studio code': { id: 'Code.exe', name: 'Visual Studio Code' },
 };
 
+export async function listInstalledWindowsApps(dirs?: readonly string[]): Promise<AppInfo[]> {
+  const root = process.env.SystemRoot;
+  const paths = dirs ?? [
+    ...(root ? [join(root, 'System32'), root] : []),
+    ...(process.env.PATH ?? '').split(';').filter(p => /^[a-z]:[\\/]/i.test(p)),
+  ];
+  const apps = new Map(Object.values(WELL_KNOWN_WINDOWS_APPS).map(app => [app.id, app]));
+  const found = await Promise.all([...apps.values()].map(async app => {
+    for (const path of paths) {
+      if ((await lstat(join(path, app.id)).catch(() => undefined))?.isFile()) {
+        return { ...app, signer: 'unverified', running: false };
+      }
+    }
+  }));
+  return found.filter(app => app !== undefined);
+}
+
+export const listInstalledApps: ListInstalledApps =
+  process.platform === 'darwin'
+    ? () => listInstalledMacApps()
+    : process.platform === 'win32'
+      ? () => listInstalledWindowsApps()
+      : () => listInstalledLinuxApps();
+
 /** Resolve a Windows app by explicit `.exe` / AUMID or well-known system/browser display name. */
 export async function findInstalledWindowsApp(query: string): Promise<AppInfo | undefined> {
   const trimmed = query.trim();
   const wanted = normalizeAppId(trimmed);
   if (!wanted) return undefined;
-  const known = WELL_KNOWN_WINDOWS_APPS[wanted];
+  const known = Object.hasOwn(WELL_KNOWN_WINDOWS_APPS, wanted) ? WELL_KNOWN_WINDOWS_APPS[wanted] : undefined;
   if (known) return { id: known.id, name: known.name, signer: 'unverified', running: false };
   if (/^[a-z0-9._-]+\.exe$/i.test(trimmed)) {
     return { id: trimmed, name: trimmed.replace(/\.exe$/i, ''), signer: 'unverified', running: false };

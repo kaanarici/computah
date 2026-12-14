@@ -18,7 +18,7 @@ use crate::protocol::{ActionKind, DeliveryMode, ElementSummary, MouseButton, Rec
 use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode, TextWant, text_readback};
 
 use super::ax::{
-    check_live_element, check_live_point_target, check_live_point_target_hit, copy_ax_bool_or_int, copy_ax_string,
+    check_live_element, check_live_point_target_hit, copy_ax_bool_or_int, copy_ax_string,
     read_checked_state, read_element_bounds, rebind_stale_ax_element, set_ax_timeout_secs,
 };
 use super::ax_actions::{
@@ -26,7 +26,7 @@ use super::ax_actions::{
     is_background_popup_trigger_role, is_element_in_modal, perform_ax_action_with_readback, perform_ax_set_value,
     perform_foreground_menu_press, perform_select_option, perform_select_text, perform_set_checked,
     perform_set_expanded, poll_toggle_or_selected_change, read_scroll_metric, try_select_via_parent_selected_children,
-    try_semantic_click,
+    try_selection_click, try_semantic_click,
 };
 use super::ax_filters::CheckedState;
 use super::cf_helpers::{cf_string, frontmost_application_pid, optional_spis};
@@ -190,7 +190,7 @@ fn resolve_live_or_rebind(
     match check_live_element(el.as_ptr(), mode) {
         Ok(role) => Ok((el.clone(), role)),
         Err(eff) if eff.refusal_code() == Some(RefusalCode::StaleElement) => {
-            match try_mid_dispatch_rebind(pid, window_id, win_bounds, explicit_pt, summary, mode)? {
+            match try_mid_dispatch_rebind(pid, window_id, win_bounds, explicit_pt, None, summary, mode)? {
                 Some((fresh, role)) => Ok((fresh, role)),
                 None => Err(eff),
             }
@@ -207,13 +207,14 @@ fn try_mid_dispatch_rebind(
     window_id: u64,
     win_bounds: Rect,
     explicit_pt: Option<(f64, f64)>,
+    live_bounds: Option<Rect>,
     summary: Option<&ElementSummary>,
     mode: DeliveryMode,
 ) -> Result<Option<(CfRef, String)>, ActionEffect> {
     let Some(summary) = summary else {
         return Ok(None);
     };
-    let expected_bounds = summary.bounds;
+    let expected_bounds = summary.bounds.or(live_bounds);
     let pt = explicit_pt.or_else(|| expected_bounds.and_then(|r| win_bounds.contained_point(r.center())));
     for attempt in 0..2 {
         if attempt > 0 {
@@ -229,24 +230,6 @@ fn try_mid_dispatch_rebind(
         }
     }
     Ok(None)
-}
-
-pub(super) fn background_menu_refusal(pid: u32, role: &str, label: &str) -> Option<ActionEffect> {
-    if !matches!(role, "AXMenuBarItem" | "AXMenuItem") || frontmost_application_pid() == Some(pid) {
-        return None;
-    }
-    menu_refusal(role, label, super::foreground::require_quiet_keyboard().is_err())
-}
-
-fn menu_refusal(role: &str, label: &str, typing: bool) -> Option<ActionEffect> {
-    let title = label.trim_end();
-    if role == "AXMenuBarItem" || title.ends_with('…') || title.ends_with("...") {
-        return Some(ActionEffect::refused(RefusalCode::BackgroundUnavailable,
-            "Opening a background menu or dialog can steal keyboard focus. Use foreground() when taking focus is allowed."));
-    }
-    typing.then(|| ActionEffect::refused(
-        RefusalCode::UserActive, "Wait for typing to stop. A background menu command can open a window and divert keystrokes.",
-    ))
 }
 
 /// Dispatch an action using background semantic AX / `CGEventPostToPid` or explicit foreground HID.
@@ -300,6 +283,7 @@ pub(super) fn dispatch_action(
 
     // Protect ALL element-targeted mutations (not only AXButton) from silently acting behind an
     // attached modal sheet, covering same-app panel, or in-window modal dialog/overlay.
+    let mut live_primary_bounds = None;
     if matches!(
         ctx.kind,
         ActionKind::SetValue { .. }
@@ -315,20 +299,17 @@ pub(super) fn dispatch_action(
     ) && let (Some(el), Some(summary)) = (ax_element, ctx.resolved_element)
     {
         let role_str = live_primary_role.unwrap_or(summary.role.as_str());
-        if mode == DeliveryMode::Background
-            && matches!(ctx.kind, ActionKind::Click { .. } | ActionKind::SecondaryAction { .. })
-            && let Some(refusal) = background_menu_refusal(pid, role_str, &summary.label)
-        {
-            return refusal;
-        }
-        if let Err(eff) = check_element_not_occluded_by_modal(el, summary.element_id, role_str, ctx) {
-            return eff;
+        match check_element_not_occluded_by_modal(el, summary.element_id, role_str, ctx) {
+            Ok(bounds) => live_primary_bounds = bounds,
+            Err(eff) => return eff,
         }
     }
 
     let rebind_primary_once = || {
         if primary.is_some_and(|item| item.table_stamp.is_some()) { return Ok(None); }
-        try_mid_dispatch_rebind(pid, window_id, win_bounds, ctx.resolved_point, ctx.resolved_element, mode)
+        try_mid_dispatch_rebind(
+            pid, window_id, win_bounds, ctx.resolved_point, live_primary_bounds, ctx.resolved_element, mode,
+        )
     };
 
     let point = |p, el| resolve_point_or_live_bounds(p, el, win_bounds);
@@ -442,13 +423,12 @@ pub(super) fn dispatch_action(
             eff
         }
         ActionKind::SetExpanded { target, expanded } => {
-            let Some(el) = ax_element else { return stale(target.element_id); };
-            let eff = perform_set_expanded(el.as_ptr(), target.element_id, *expanded);
+            let Some((el, role)) = &primary_owned else { return stale(target.element_id); };
+            let expand = |item: &CfRef, role: &str| perform_set_expanded(item.as_ptr(), target.element_id, *expanded, mode, role);
+            let eff = expand(el, role);
             if eff.refusal_code() == Some(RefusalCode::StaleElement) {
                 match rebind_primary_once() {
-                    Ok(Some((fresh, _))) => {
-                        return perform_set_expanded(fresh.as_ptr(), target.element_id, *expanded);
-                    }
+                    Ok(Some((fresh, role))) => return expand(&fresh, &role),
                     Ok(None) => {}
                     Err(sec_eff) => return sec_eff,
                 }
@@ -506,21 +486,30 @@ pub(super) fn dispatch_action(
                 && let (Some(el), Some(summary)) = (active_el.as_ref(), ctx.resolved_element)
             {
                 if mode == DeliveryMode::Background {
+                    let role_str = live_primary_role.unwrap_or(summary.role.as_str());
                     let user_pid = frontmost_application_pid().filter(|&u| u != pid && u != std::process::id());
-                    let clicked_in_modal = summary.role == "AXButton"
+                    let clicked_in_modal = role_str == "AXButton"
                         && (is_element_in_modal(el.as_ptr())
                             || super::capture::find_nonnegative_layer_window_by_id(pid, window_id)
                                 .ok()
                                 .flatten()
                                 .is_some_and(|w| w.layer > 0));
-                    let mut semantic_res = try_semantic_click(el.as_ptr(), summary.element_id, &summary.role);
+                    let _menu_scope = if role_str == "AXMenuBarItem" {
+                        match background_scope(mode, pid, window_id, false) {
+                            Ok(scope) => scope,
+                            Err(eff) => return eff,
+                        }
+                    } else {
+                        None
+                    };
+                    let mut semantic_res = try_semantic_click(el.as_ptr(), summary.element_id, role_str);
                     if semantic_res.as_ref().and_then(ActionEffect::refusal_code) == Some(RefusalCode::StaleElement) {
                         match rebind_primary_once() {
-                            Ok(Some((fresh, _))) => {
+                            Ok(Some((fresh, fresh_role))) => {
                                 active_el = Some(fresh);
                                 if let Some(ref fresh_el) = active_el {
                                     semantic_res =
-                                        try_semantic_click(fresh_el.as_ptr(), summary.element_id, &summary.role);
+                                        try_semantic_click(fresh_el.as_ptr(), summary.element_id, &fresh_role);
                                 }
                             }
                             Ok(None) => {}
@@ -554,20 +543,10 @@ pub(super) fn dispatch_action(
                         // an AXTable), prefer standard `AXSelectedChildren = [el]` on the direct
                         // container when settable so background selection works even in toolkits
                         // whose pointer handlers read global cursor position.
-                        match try_select_via_parent_selected_children(
-                            cur_el.as_ptr(),
-                            Some(&["AXTable", "AXOutline", "AXList"]),
-                            1,
+                        if let Some(effect) = try_selection_click(
+                            cur_el.as_ptr(), summary.element_id, &["AXTable", "AXOutline", "AXList"], 1,
                         ) {
-                            Ok(true) => {
-                                return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
-                                    element_id: summary.element_id,
-                                    observed_value: "selected".to_string(),
-                                    expected_value: Some("selected".to_string()),
-                                });
-                            }
-                            Ok(false) => {}
-                            Err(eff) => return eff,
+                            return effect;
                         }
                     }
                 }
@@ -590,11 +569,20 @@ pub(super) fn dispatch_action(
                             ),
                         );
                     }
-                    if frontmost_application_pid() == Some(pid)
-                        && let Some(effect) =
-                            perform_foreground_menu_press(cur_el.as_ptr(), summary.element_id, live_role)
-                    {
-                        return effect;
+                    if frontmost_application_pid() == Some(pid) {
+                        let mut effect = perform_foreground_menu_press(cur_el.as_ptr(), summary.element_id, live_role);
+                        if effect.as_ref().and_then(ActionEffect::refusal_code) == Some(RefusalCode::StaleElement) {
+                            match rebind_primary_once() {
+                                Ok(Some((fresh, fresh_role))) if crate::policy::is_menu_role(&fresh_role) => {
+                                    effect = perform_foreground_menu_press(fresh.as_ptr(), summary.element_id, &fresh_role);
+                                }
+                                Ok(_) => {}
+                                Err(sec_eff) => return sec_eff,
+                            }
+                        }
+                        if let Some(effect) = effect {
+                            return effect;
+                        }
                     }
                 }
             }
@@ -819,6 +807,16 @@ pub(super) fn dispatch_action(
                     "drag requires valid in-window start and end coordinates",
                 );
             };
+            let _scope = if mode == DeliveryMode::Background && optional_spis().cg_event_set_window_location.is_some()
+            {
+                match background_scope(mode, pid, window_id, true) {
+                    Ok(scope) => scope,
+                    Err(eff) => return eff,
+                }
+            } else {
+                None
+            };
+            let _z_guard = _scope.as_ref().and_then(BackgroundFocusScope::start_popup_z_order_guard);
             perform_drag(&MouseTarget { pid, window_id, win_bounds, mode }, from, to, last_self_input)
         }
         ActionKind::WindowOp { operation } => perform_window_op(pid, window_id, operation),
@@ -1015,8 +1013,15 @@ pub(super) fn post_single_focus_click(
     pt: (f64, f64),
     mode: DeliveryMode,
     last_self_input: &Mutex<Option<Instant>>,
+    selected: Option<&CfRef>,
 ) -> Result<(), ActionEffect> {
-    check_live_point_target(pid, window_id, pt, mode)?;
+    let hit = check_live_point_target_hit(pid, window_id, pt, mode)?;
+    if let Some(expected) = selected
+        && (super::ax::ax_focused_window_id(pid) != Some(window_id)
+            || !hit.is_some_and(|(el, _)| super::verify::element_matches_or_descends_from(&el, expected)))
+    {
+        return Err(ActionEffect::refused(RefusalCode::CoveredTarget, "Selected element is no longer the focus-click target"));
+    }
     let target = MouseTarget { pid, window_id, win_bounds, mode };
     target.post(K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT, pt, 0, 0, None, last_self_input)?;
     thread::sleep(Duration::from_millis(12));
@@ -1115,6 +1120,7 @@ fn perform_pointer_click(
         Ok(scope) => scope,
         Err(eff) => return eff,
     };
+    let _z_guard = _scope.as_ref().and_then(BackgroundFocusScope::start_popup_z_order_guard);
     if target.mode == DeliveryMode::Background
         && let Err(eff) = make_key.make_key_window(
             target.pid,
@@ -1383,13 +1389,31 @@ fn fallback_set_value_via_keys(
     }
 
     let want = TextWant::Exact(value);
+    let equiv = |o: &str| before_val.as_deref() != Some(o) && super::verify::values_format_equivalent(value, o);
     let deadline = Instant::now() + Duration::from_millis(400);
     loop {
         if check_fence().is_err() {
             return ActionEffect::unverifiable("set_value keyboard fallback dispatched before lease revocation");
         }
         let obs = copy_ax_string(el.as_ptr(), "AXValue");
-        if obs.as_deref().is_none_or(|o| want.holds(o)) || Instant::now() >= deadline {
+        if obs.as_deref().is_none_or(|o| want.holds(o) || equiv(o)) || Instant::now() >= deadline {
+            if let Some(id) = super::ax::ax_focused_window_id(pid)
+                && id != window_id
+            {
+                return ActionEffect::Unverifiable {
+                    reason: format!("Focus moved to window {id} after editing window {window_id}; inspect both before retrying"),
+                    delivery_uncertain: true,
+                };
+            }
+            if let Some(ref observed) = obs
+                && equiv(observed)
+            {
+                return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                    element_id: summary.element_id,
+                    observed_value: observed.clone(),
+                    expected_value: Some(value.to_string()),
+                });
+            }
             return text_readback(summary.element_id, &want, before_val.as_deref(), obs);
         }
         thread::sleep(Duration::from_millis(15));
@@ -1680,14 +1704,6 @@ mod tests {
     use crate::driver::RevocationFence;
     use crate::protocol::{DeliveryMode, Rect};
     use crate::receipt::{ActionEffect, RefusalCode};
-
-    #[test]
-    fn plain_menu_commands_can_also_open_windows() {
-        let command = |label, typing| super::menu_refusal("AXMenuItem", label, typing);
-        assert!(matches!(command("Details", true), Some(ActionEffect::Refused { code: RefusalCode::UserActive, .. })));
-        assert!(command("Details", false).is_none());
-        assert!(command("Details…", false).is_some());
-    }
 
     #[test]
     fn ax_scroll_only_allows_a_fallback_if_no_page_could_have_run() {

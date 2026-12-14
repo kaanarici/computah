@@ -34,7 +34,7 @@ pub struct LeaseRecord {
     pub last_keepalive_ms: u64,
 }
 
-/// Active machine-wide foreground screen lock.
+/// Machine-wide foreground reservation, including the interval before native activation.
 #[derive(Debug, Clone)]
 pub struct ForegroundLock {
     pub foreground_id: String,
@@ -54,6 +54,19 @@ pub enum ForegroundAcquisition {
     AlreadyHeld(ForegroundLock),
     /// Another lease in the same session held the live reservation; it was cleanly released and replaced.
     HandedOff { previous: ForegroundLock, current: ForegroundLock },
+}
+
+/// Result of committing a reserved foreground lock after native engage and activation succeed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForegroundCommit {
+    Activated,
+    Expired,
+    Revoked,
+}
+
+struct ForegroundSlot {
+    lock: ForegroundLock,
+    active: bool,
 }
 
 /// Summary returned when stopping a lease so the engine can clean up driver handles/state.
@@ -149,7 +162,7 @@ pub struct LeaseManager {
     diff_baselines: HashMap<(String, u64, String), RenderedTree>,
     /// `(session_id, canonical_app_id)` pairs stopped by user action until next user turn.
     user_stopped: HashSet<(String, String)>,
-    foreground: Option<ForegroundLock>,
+    foreground: Option<ForegroundSlot>,
     /// Recently ended reservations `(foreground_id, lease_id)`, so a late Escape still stops its owner.
     ended_foregrounds: VecDeque<(String, String)>,
     /// In-flight `act` fences: `(lease_id, armed foreground_id, flag)`.
@@ -192,12 +205,19 @@ impl LeaseManager {
 
     #[must_use]
     pub fn foreground_lock(&self) -> Option<&ForegroundLock> {
-        self.foreground.as_ref()
+        self.foreground.as_ref().map(|slot| &slot.lock)
     }
 
     #[must_use]
     pub fn foreground_lease_id(&self) -> Option<&str> {
-        self.foreground.as_ref().map(|f| f.lease_id.as_str())
+        self.foreground.as_ref()
+            .filter(|slot| slot.active && Instant::now() < slot.lock.expires_at)
+            .map(|slot| slot.lock.lease_id.as_str())
+    }
+
+    #[must_use]
+    pub fn is_foreground_engaging(&self, lease_id: &str) -> bool {
+        self.foreground.as_ref().is_some_and(|slot| slot.lock.lease_id == lease_id && (!slot.active || Instant::now() >= slot.lock.expires_at))
     }
 
     #[must_use]
@@ -418,10 +438,7 @@ impl LeaseManager {
         self.user_stopped.clear();
     }
 
-    /// Acquire exclusive machine-wide foreground control for `lease_id`.
-    /// - Idempotent when `lease_id` already holds the live foreground lock: renews its expiry in place.
-    /// - Cleanly hands off when another lease in the same session holds the live foreground lock.
-    /// - Refuses with `ForegroundBusy` when a different session holds the foreground lock.
+    /// Reserve or renew exclusive control. Call activate_foreground only after native activation succeeds.
     pub fn acquire_foreground(
         &mut self,
         lease_id: &str,
@@ -430,19 +447,25 @@ impl LeaseManager {
     ) -> Result<ForegroundAcquisition, LeaseViolation> {
         let requester_session = self.validate_lease(lease_id, None, None)?.session_id.clone();
         let mut handed_off_from: Option<ForegroundLock> = None;
-        if let Some(existing) = &mut self.foreground {
-            if existing.lease_id == lease_id {
-                existing.reason = reason;
-                existing.max_duration_ms = max_duration_ms;
-                existing.expires_at = Instant::now() + Duration::from_millis(max_duration_ms);
-                let renewed = existing.clone();
-                if let Some(lease) = self.leases.get_mut(lease_id) {
-                    lease.delivery_mode = DeliveryMode::Foreground;
-                }
-                return Ok(ForegroundAcquisition::AlreadyHeld(renewed));
+        if let Some(slot) = &mut self.foreground {
+            if !slot.active || Instant::now() >= slot.lock.expires_at {
+                return Err(LeaseViolation::new(
+                    RefusalCode::ForegroundBusy,
+                    format!(
+                        "foreground control is pending or expired for lease {} as {}",
+                        slot.lock.lease_id, slot.lock.foreground_id
+                    ),
+                ));
+            }
+            if slot.lock.lease_id == lease_id {
+                slot.lock.reason = reason;
+                slot.lock.max_duration_ms = max_duration_ms;
+                slot.lock.expires_at = Instant::now() + Duration::from_millis(max_duration_ms);
+                slot.active = false;
+                return Ok(ForegroundAcquisition::AlreadyHeld(slot.lock.clone()));
             }
             let same_session =
-                self.leases.get(&existing.lease_id).is_some_and(|holder| holder.session_id == requester_session);
+                self.leases.get(&slot.lock.lease_id).is_some_and(|holder| holder.session_id == requester_session);
             if same_session {
                 handed_off_from = self.release_foreground_any();
             } else {
@@ -450,7 +473,7 @@ impl LeaseManager {
                     RefusalCode::ForegroundBusy,
                     format!(
                         "foreground control is already held by lease {} as {} ({})",
-                        existing.lease_id, existing.foreground_id, existing.reason
+                        slot.lock.lease_id, slot.lock.foreground_id, slot.lock.reason
                     ),
                 ));
             }
@@ -464,14 +487,24 @@ impl LeaseManager {
             max_duration_ms,
             expires_at: Instant::now() + Duration::from_millis(max_duration_ms),
         };
-        if let Some(lease) = self.leases.get_mut(lease_id) {
-            lease.delivery_mode = DeliveryMode::Foreground;
-        }
-        self.foreground = Some(lock.clone());
+        self.foreground = Some(ForegroundSlot { lock: lock.clone(), active: false });
         match handed_off_from {
             Some(previous) => Ok(ForegroundAcquisition::HandedOff { previous, current: lock }),
             None => Ok(ForegroundAcquisition::Acquired(lock)),
         }
+    }
+
+    /// Publish an active reservation without changing the lease's requested delivery mode.
+    pub fn activate_foreground(&mut self, foreground_id: &str) -> ForegroundCommit {
+        let Some(slot) = self.foreground.as_mut().filter(|s| s.lock.foreground_id == foreground_id) else {
+            return ForegroundCommit::Revoked;
+        };
+        if Instant::now() >= slot.lock.expires_at {
+            self.release_foreground_any();
+            return ForegroundCommit::Expired;
+        }
+        slot.active = true;
+        ForegroundCommit::Activated
     }
 
     /// Renew an active foreground lock's inactivity deadline when its owning lease performs an
@@ -479,7 +512,7 @@ impl LeaseManager {
     /// while the agent is actively driving the app. Explicit short TTLs (`< 5 s`, used by timeout
     /// tests and bounded reservations) are left untouched.
     pub fn renew_foreground_on_activity(&mut self, lease_id: &str) -> Option<(String, Instant)> {
-        let existing = self.foreground.as_mut()?;
+        let existing = self.foreground.as_mut().filter(|slot| slot.active).map(|slot| &mut slot.lock)?;
         if existing.lease_id != lease_id || existing.max_duration_ms < 5_000 {
             return None;
         }
@@ -493,7 +526,7 @@ impl LeaseManager {
 
     /// Release foreground control if held by `lease_id` (or whichever lease holds it when `lease_id` is empty).
     pub fn release_foreground(&mut self, lease_id: &str) -> Option<ForegroundLock> {
-        let matches = self.foreground.as_ref().is_some_and(|lock| lease_id.is_empty() || lock.lease_id == lease_id);
+        let matches = self.foreground_lock().is_some_and(|lock| lease_id.is_empty() || lock.lease_id == lease_id);
         if !matches {
             return None;
         }
@@ -502,16 +535,12 @@ impl LeaseManager {
 
     /// Release whichever lease currently holds foreground control.
     pub fn release_foreground_any(&mut self) -> Option<ForegroundLock> {
-        let lock = self.take_foreground()?;
-        if let Some(lease) = self.leases.get_mut(&lock.lease_id) {
-            lease.delivery_mode = DeliveryMode::Background;
-        }
-        Some(lock)
+        self.take_foreground()
     }
 
     /// End the reservation: remember its owner, then trip every fence armed under it.
     fn take_foreground(&mut self) -> Option<ForegroundLock> {
-        let lock = self.foreground.take()?;
+        let lock = self.foreground.take()?.lock;
         if self.ended_foregrounds.len() >= ENDED_FOREGROUND_MEMORY {
             self.ended_foregrounds.pop_front();
         }
@@ -523,7 +552,7 @@ impl LeaseManager {
     /// Lease that owns (or recently owned) reservation `foreground_id`.
     #[must_use]
     pub fn foreground_owner(&self, foreground_id: &str) -> Option<&str> {
-        let live = self.foreground.as_ref().filter(|lock| lock.foreground_id == foreground_id);
+        let live = self.foreground_lock().filter(|lock| lock.foreground_id == foreground_id);
         live.map(|lock| lock.lease_id.as_str()).or_else(|| {
             self.ended_foregrounds.iter().find(|(id, _)| id == foreground_id).map(|(_, lease)| lease.as_str())
         })
@@ -532,26 +561,28 @@ impl LeaseManager {
     /// True while `foreground_id` is still the live foreground reservation.
     #[must_use]
     pub fn foreground_is_live(&self, foreground_id: &str) -> bool {
-        self.foreground.as_ref().is_some_and(|lock| lock.foreground_id == foreground_id)
+        self.foreground_lock().is_some_and(|lock| lock.foreground_id == foreground_id)
     }
 
     /// Arm an in-flight revocation fence for one `act` on `lease_id`. Foreground fences also trip
     /// when the foreground reservation held by `lease_id` right now is released.
     pub fn arm_fence(&mut self, lease_id: &str, foreground: bool) -> Result<RevocationFence, LeaseViolation> {
         self.validate_lease(lease_id, None, None)?;
+        if self.is_foreground_engaging(lease_id) {
+            return Err(LeaseViolation::new(RefusalCode::ForegroundBusy, "foreground lock is still engaging"));
+        }
+        let active_fg = self
+            .foreground
+            .as_ref()
+            .filter(|slot| slot.active && slot.lock.lease_id == lease_id)
+            .map(|slot| slot.lock.foreground_id.clone());
         let fg_id = if foreground {
-            match &self.foreground {
-                Some(lock) if lock.lease_id == lease_id => Some(lock.foreground_id.clone()),
-                _ => {
-                    return Err(LeaseViolation::new(
-                        RefusalCode::ForegroundBusy,
-                        "foreground lock was released before dispatch",
-                    ));
-                }
-            }
+            Some(active_fg.ok_or_else(|| {
+                LeaseViolation::new(RefusalCode::ForegroundBusy, "foreground lock was released before dispatch")
+            })?)
         } else {
             // Even a background override by the foreground owner attaches to its Escape latch.
-            self.foreground.as_ref().filter(|lock| lock.lease_id == lease_id).map(|lock| lock.foreground_id.clone())
+            active_fg
         };
         self.fences.retain(|(_, _, flag)| flag.strong_count() > 0);
         let fence = fg_id.as_deref().map_or_else(RevocationFence::new, RevocationFence::for_foreground);
@@ -574,7 +605,7 @@ impl LeaseManager {
 
     /// Release foreground control only if its `foreground_id` still matches (watchdog safety).
     pub fn release_foreground_matching(&mut self, foreground_id: &str) -> Option<ForegroundLock> {
-        let matches = self.foreground.as_ref().is_some_and(|lock| lock.foreground_id == foreground_id);
+        let matches = self.foreground_lock().is_some_and(|lock| lock.foreground_id == foreground_id);
         if !matches {
             return None;
         }
@@ -899,7 +930,7 @@ impl LeaseManager {
             .map(|ring| ring.into_iter().map(|s| s.snapshot_id.clone()).collect())
             .unwrap_or_default();
         self.diff_baselines.retain(|(id, _, _), _| id != lease_id);
-        let released_fg = if self.foreground.as_ref().is_some_and(|lock| lock.lease_id == lease_id) {
+        let released_fg = if self.foreground_lock().is_some_and(|lock| lock.lease_id == lease_id) {
             self.take_foreground()
         } else {
             None
@@ -932,18 +963,14 @@ pub fn now_epoch_ms() -> u64 {
 mod tests {
     use super::*;
 
+    fn test_app(app_id: &str, name: &str, pid: u32) -> AppInfo {
+        AppInfo { app_id: app_id.into(), name: name.into(), pid, bundle_path: None, code_identity: None, active: false, hidden: false }
+    }
+
     #[test]
     fn rebind_window_after_set_frame_handles_translation_and_resize_safely() -> Result<(), String> {
         let mut mgr = LeaseManager::new();
-        let app = crate::protocol::AppInfo {
-            app_id: "com.example.app".to_string(),
-            name: "Example".to_string(),
-            pid: 4242,
-            bundle_path: None,
-            code_identity: None,
-            active: false,
-            hidden: false,
-        };
+        let app = test_app("com.example.app", "Example", 4242);
         let started = mgr
             .start_lease("s1".to_string(), app, None, "fp".to_string(), DeliveryMode::Background, false)
             .map_err(|v| v.reason)?;
@@ -1029,37 +1056,53 @@ mod tests {
     #[test]
     fn renew_foreground_on_activity_extends_normal_lock_and_preserves_short_ttl() -> Result<(), String> {
         let mut mgr = LeaseManager::new();
-        let app = AppInfo {
-            app_id: "com.example.fg".to_string(),
-            name: "FG".to_string(),
-            pid: 5151,
-            bundle_path: None,
-            code_identity: None,
-            active: false,
-            hidden: false,
-        };
+        let app = test_app("com.example.fg", "FG", 5151);
         let lease_id = mgr
             .start_lease("sess-fg".into(), app, None, "fp".into(), DeliveryMode::Background, false)
             .map_err(|v| v.reason)?
             .lease
             .lease_id;
-        // Normal (>= 5 s) foreground lock renews on activity.
-        let acq = mgr.acquire_foreground(&lease_id, "work".into(), 60_000).map_err(|v| v.reason)?;
-        let initial_exp = match acq {
-            ForegroundAcquisition::Acquired(lock) => lock.expires_at,
-            _ => return Err("expected Acquired".to_string()),
+        let acquire = |mgr: &mut LeaseManager, reason: &str, ms| match mgr.acquire_foreground(&lease_id, reason.into(), ms) {
+            Ok(ForegroundAcquisition::Acquired(lock)) => Ok(lock),
+            Ok(_) => Err("expected Acquired".to_string()),
+            Err(v) => Err(v.reason),
         };
+        // Normal (>= 5 s) foreground lock stays unpublished while engaging, then renews once active.
+        let lock = acquire(&mut mgr, "work", 60_000)?;
+        let peer_id = mgr
+            .start_lease("sess-fg".into(), test_app("com.example.peer", "Peer", 5152), None, "fp".into(), DeliveryMode::Background, false)
+            .map_err(|v| v.reason)?
+            .lease
+            .lease_id;
+        assert_eq!(mgr.foreground_lease_id(), None);
+        assert!(mgr.is_foreground_engaging(&lease_id));
+        assert!(mgr.renew_foreground_on_activity(&lease_id).is_none());
+        assert_eq!(mgr.arm_fence(&lease_id, false).err().map(|v| v.code), Some(RefusalCode::ForegroundBusy));
+        assert_eq!(mgr.arm_fence(&lease_id, true).err().map(|v| v.code), Some(RefusalCode::ForegroundBusy));
+        for target in [&lease_id, &peer_id] {
+            assert_eq!(mgr.acquire_foreground(target, "dup".into(), 60_000).err().map(|v| v.code), Some(RefusalCode::ForegroundBusy));
+        }
+        assert_eq!(mgr.activate_foreground(&lock.foreground_id), ForegroundCommit::Activated);
+        assert_eq!(mgr.foreground_lease_id(), Some(lease_id.as_str()));
         std::thread::sleep(Duration::from_millis(10));
         let Some((_id, renewed_exp)) = mgr.renew_foreground_on_activity(&lease_id) else {
             return Err("expected foreground renewal for 60s lock".to_string());
         };
-        assert!(renewed_exp > initial_exp);
+        assert!(renewed_exp > lock.expires_at);
         // Other lease IDs cannot renew someone else's foreground lock.
         assert!(mgr.renew_foreground_on_activity("other-lease").is_none());
-        // Short (< 5 s) explicit TTL locks are never extended by activity.
+        // Short (< 5 s) explicit TTL locks are never extended by activity; expired locks never activate.
         mgr.release_foreground(&lease_id);
-        let _ = mgr.acquire_foreground(&lease_id, "short".into(), 2_000).map_err(|v| v.reason)?;
+        let short = acquire(&mut mgr, "short", 2_000)?;
+        assert_eq!(mgr.activate_foreground(&short.foreground_id), ForegroundCommit::Activated);
         assert!(mgr.renew_foreground_on_activity(&lease_id).is_none());
+        mgr.release_foreground(&lease_id);
+        let exp = acquire(&mut mgr, "exp", 0)?;
+        assert_eq!(mgr.activate_foreground(&exp.foreground_id), ForegroundCommit::Expired);
+        assert!(mgr.foreground_lock().is_none());
+        assert_eq!(mgr.activate_foreground(&exp.foreground_id), ForegroundCommit::Revoked);
+        let fresh = acquire(&mut mgr, "again", 2_000)?;
+        assert_ne!(fresh.foreground_id, exp.foreground_id);
         Ok(())
     }
 }

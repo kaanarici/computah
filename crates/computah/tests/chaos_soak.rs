@@ -934,7 +934,6 @@ impl Standalone {
     fn spawn(home: &Path, args: &[&str]) -> Self {
         #[allow(clippy::disallowed_methods, reason = "optional cross-compiled test binary override")]
         let bin = std::env::var("COMPUTAH_TEST_BIN")
-            .or_else(|_| std::env::var("COMPUTAH_TEST_BIN"))
             .unwrap_or_else(|_| env!("CARGO_BIN_EXE_computah").to_string());
         let mut child = check(
             Command::new(bin)

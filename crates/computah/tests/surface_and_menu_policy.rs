@@ -35,6 +35,7 @@ fn start(session: &str) -> StartRequest {
         delivery_mode: DeliveryMode::Background,
         reset_user_stop: false,
         launch_if_closed: false,
+        open_paths: Vec::new(),
     }
 }
 

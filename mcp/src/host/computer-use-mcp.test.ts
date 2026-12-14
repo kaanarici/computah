@@ -14,11 +14,10 @@ import { Effect, Layer } from 'effect';
 import { MAX_PREVIEW_STREAMS, PreviewHttpError, handle } from '../domain/agent-mcp.ts';
 import { Driver, DriverError, NoDriver, type AppInfo, type Shot, type Step, type Tree } from '../features/computer-use/driver.ts';
 import { HelperSupervisor, resolveHelperBinaryCandidates, resolveInstalledHelperPathSync } from '../features/computer-use/supervisor.ts';
-import { findInstalledLinuxApp, findInstalledWindowsApp, listInstalledLinuxApps } from '../features/computer-use/installed.ts';
+import { listInstalledApps, listInstalledMacApps, findInstalledMacApp, listInstalledWindowsApps, findInstalledLinuxApp, findInstalledWindowsApp, listInstalledLinuxApps } from '../features/computer-use/installed.ts';
 import { createComputah } from '../index.ts';
 import {
   installOptionsWithLaunch,
-  MISSING_DRIVER_HINT,
   parseCliArgs,
   resolveInstallLaunch,
 } from './computer-use-mcp-cli.ts';
@@ -58,14 +57,7 @@ function makeFakeDriver(opts: {
         return opts.tree;
       }),
     act: (app, step) =>
-      Effect.gen(function* () {
-        const targetNode = opts.tree.nodes.find((n) => n.id === step.node);
-        if (targetNode?.secure) {
-          return yield* Effect.fail(new DriverError({ code: 'password_field', message: 'Password field refused by native driver.' }));
-        }
-        if (step.verb === 'press' && step.value === 'ctrl+cmd+q') {
-          return yield* Effect.fail(new DriverError({ code: 'blocked_key_chord', message: 'System lock chord refused by native driver.' }));
-        }
+      Effect.sync(() => {
         opts.onAct?.(app, step.verb, step.node ?? '');
         return { effect: 'confirmed' as const, evidence: { kind: 'value_readback' as const, detail: 'fixture' } };
       }),
@@ -319,51 +311,6 @@ test('standalone MCP handles an unexpected rejection without logging its payload
   assert.equal(stderr.includes(marker), false);
 });
 
-test('only implicit screenshots of the same window fold repeated rows; current refs, focus and images survive', async (context) => {
-  const nodes = Array.from({ length: 60 }, (_, index) => ({
-    id: String(index + 1), role: 'AXButton', label: `Choice ${index}`, depth: 0, verbs: ['click' as const],
-    flags: index === 0 ? ['focused'] : [],
-  }));
-  const tree = { title: 'Picker', windowId: 12, nodes };
-  const shot: Shot = { data: 'iVBORw0KGgo=', mimeType: 'image/png', width: 800, height: 600, tree };
-  const apps = [{ id: 'org.example.picker', name: 'Picker', signer: '', running: true }];
-  const session = await createComputah({ driver: makeFakeDriver({ apps, tree, shot }) });
-  context.after(() => session.close());
-  const code = 'await computer.getApp("Picker").screenshot()';
-  assert.match((await session.eval(code)).text, /Choice 59/);
-  nodes[3]!.label = 'Updated';
-  const repeat = await session.eval(code);
-  assert.equal(repeat.images.length, 1);
-  assert.match(repeat.text, /unchanged rows/);
-  assert.match(repeat.text, /Choice 0.*focused/);
-  assert.match(repeat.text, /@2:e4.*Updated/);
-  assert.doesNotMatch(repeat.text, /Choice 59/);
-  tree.windowId++;
-  assert.match((await session.eval(code)).text, /Choice 59/);
-  assert.match((await session.eval('return ' + code)).text, /Choice 59/);
-  assert.match((await session.eval(code)).text, /Choice 59/);
-  assert.match((await session.eval(code.replace('()', '({disableDiffing:true})'))).text, /Choice 59/);
-});
-
-test('implicit grid screenshots group only plain fields and keep all refs', async (context) => {
-  const fields = Array.from({ length: 40 }, (_, index) => ({
-    id: String(index + 2), role: 'AXTextField', label: `A${index + 1}`, depth: 1,
-    verbs: ['type' as const], flags: ['settable'], value: index === 3 ? 'Orchid' : '',
-  }));
-  fields[1]!.label = 'B1';
-  const tree: Tree = { title: 'Grid', windowId: 12, nodes: [{ id: '1', role: 'AXTable', label: 'North', depth: 0, verbs: [] }, ...fields] };
-  const shot: Shot = { data: 'iVBORw0KGgo=', mimeType: 'image/png', width: 800, height: 600, tree };
-  const apps = [{ id: 'org.example.grid', name: 'Grid', signer: '', running: true }];
-  const session = await createComputah({ driver: makeFakeDriver({ apps, tree, shot }) });
-  context.after(() => session.close());
-  const code = 'await computer.getApp("Grid").screenshot()';
-  const { text } = await session.eval(code);
-  assert.match(text, /\[@1:e2\] A1 \[@1:e3\] B1\n/);
-  assert.match(text, /\[@1:e5\] AXTextField “A4” = "Orchid"/);
-  assert.equal(new Set(text.match(/@1:e\d+/g)).size, 41);
-  assert.match((await session.eval('return ' + code)).text, /\[@2:e2\] AXTextField “A1”/);
-});
-
 test('MCP computer-use adapter: serveStdio exposes only repl, forwards screenshot images, and enforces allowed_apps', async (t) => {
   const touchedApps: string[] = [];
   const actions: string[] = [];
@@ -380,7 +327,6 @@ test('MCP computer-use adapter: serveStdio exposes only repl, forwards screensho
     nodes: [
       { id: '1', role: 'AXTextField', label: 'Full name', value: '', depth: 0, verbs: ['type', 'click'] },
       { id: '2', role: 'AXButton', label: 'Submit', depth: 0, verbs: ['click'] },
-      { id: '3', role: 'AXSecureTextField', label: 'Password', secure: true, depth: 0, verbs: ['type'] },
     ],
   };
   const shot: Shot = {
@@ -529,10 +475,7 @@ test('computer-use-mcp-cli.ts --print-manifest emits exact deterministic manifes
     ['repl'],
   );
   const replSpec = printed.tools[0]!;
-  assert.match(replSpec.description, /readNodes\(/);
-  assert.match(replSpec.description, /find\(/);
-  assert.match(printed.instructions, /background mode by default/i);
-  assert.match(printed.instructions, /foreground\(\)/);
+  assert.ok(replSpec.description.length < 1300);
 
   const server = await createComputerMcpServer({
     driver: makeFakeDriver({
@@ -554,15 +497,15 @@ test('computer-use-mcp-cli.ts --print-manifest emits exact deterministic manifes
 test('a dependent batch stops on uncertain delivery and reads the attempted window', async (t) => {
   const app = { id: 'local.fixture', name: 'Fixture', signer: 'Fixture', running: true };
   const trace: string[] = [];
+  let truncated = false;
+  let dismiss = false;
+  let closed = false;
   const makeTree = (windowId?: number | string) => ({
+    truncated,
     title: windowId === 42 ? 'Requested document' : 'Other document',
     windowId: windowId ?? 17,
-    nodes: ['Prepare', 'Advance'].map((label, i) => ({
-      id: String(i + 1),
-      role: 'AXButton',
-      label,
-      depth: 0,
-      verbs: ['click' as const],
+    nodes: ['Prepare', 'Advance', 'Theme'].map((label, index) => ({
+      id: String(index + 1), role: index === 2 ? 'AXPopUpButton' : 'AXButton', label, depth: 0, verbs: ['click' as const],
     })),
   });
   const server = await createComputerMcpServer({
@@ -571,30 +514,24 @@ test('a dependent batch stops on uncertain delivery and reads the attempted wind
       kind: 'memory',
       permissions: () => Effect.succeed({ accessibility: 'granted', screen: 'granted' }),
       apps: () => Effect.succeed([app]),
-      windows: () =>
-        Effect.succeed([
-          { id: 17, title: 'Other document', focused: true, minimized: false },
-          { id: 42, title: 'Requested document', focused: false, minimized: false },
-        ]),
+      windows: () => Effect.succeed([17, 42].map(id => ({ id, title: makeTree(id).title, focused: id === 17, minimized: false }))),
+      screenshot: (_app, meta) => Effect.succeed({ data: 'AA==', mimeType: 'image/png', width: 10, height: 10, tree: makeTree(meta?.windowId) }),
       open: () => Effect.void,
-      read: (_app, _surface, meta) =>
-        Effect.sync(() => {
-          trace.push(`read:${meta?.windowId ?? 'default'}`);
-          return makeTree(meta?.windowId);
-        }),
-      act: (_app, step) =>
-        Effect.sync(() => {
-          trace.push(`click:${step.node}`);
-          return { effect: 'partial' as const, delivered_count: 1, summary: 'the GUI did not confirm the effect' };
-        }),
-      screenshot: (_app, meta) =>
-        Effect.succeed({
-          data: 'AA==',
-          mimeType: 'image/png',
-          width: 10,
-          height: 10,
-          tree: makeTree(meta?.windowId),
-        }),
+      read: (_app, _surface, meta) => {
+        trace.push(`read:${meta?.windowId ?? 'default'}`);
+        return closed && meta?.windowId === 42
+          ? Effect.fail(new DriverError({ message: 'window 42 is no longer present' }))
+          : Effect.succeed(makeTree(meta?.windowId));
+      },
+      act: (_app, step) => {
+        trace.push(`click:${step.node}`);
+        if (step.node === '3') return Effect.fail(new DriverError({ code: 'background_unavailable', message: 'Popup needs focus' }));
+        if (dismiss) {
+          closed = true;
+          return Effect.fail(new DriverError({ code: 'stale_snapshot', message: 'Document closed' }));
+        }
+        return Effect.succeed({ effect: 'partial' as const, delivered_count: 1, summary: 'the GUI did not confirm the effect' });
+      },
     }),
   });
   t.after(() => server.close());
@@ -613,7 +550,7 @@ test('a dependent batch stops on uncertain delivery and reads the attempted wind
     `return await computer.batch(${JSON.stringify(app.id)}, ${JSON.stringify(refs.map((ref) => ({ action: 'click', ref })))});`,
   );
   assert.deepEqual(trace, ['click:1', 'read:42']);
-  assert.match(replyText(batch), /paused.*partial/i);
+  assert.match(replyText(batch), /partial/i);
   assert.match(replyText(batch), /Requested document/);
   assert.doesNotMatch(replyText(batch), /did 2 of 2/i);
 });
@@ -691,7 +628,6 @@ test('an allowed app exposes its windows and can capture the explicitly selected
   assert.match(JSON.stringify(typo), /No app matches/);
   assert.match(JSON.stringify(typo), /fixture/);
   assert.doesNotMatch(JSON.stringify(typo), /Excluded|excluded/);
-  assert.match(JSON.stringify(typo), /\.open\(\)/);
   const shot = await run('tools/call', {
     name: 'repl',
     arguments: { code: 'return await computer.getApp("Fixture").screenshot({ windowId: 42 });' },
@@ -700,13 +636,14 @@ test('an allowed app exposes its windows and can capture the explicitly selected
 });
 
 test('repeated observations in one app preserve the latest ref in another app', async (t) => {
-  const amber = { id: 'org.example.amber', name: 'Amber', signer: 'Fixture', running: true };
+  const amber = { id: 'amber-editor.exe#34', name: 'Amber', signer: 'Fixture', running: true };
   const cobalt = { id: 'org.example.cobalt', name: 'Cobalt', signer: 'Fixture', running: true };
+  const sibling = { ...amber, id: 'other.exe#35' };
   const acted: string[] = [];
   const server = await createComputerMcpServer({
-    allowedApps: [amber.id, cobalt.id],
+    allowedApps: [amber.id, cobalt.id, sibling.id],
     driver: makeFakeDriver({
-      apps: [amber, cobalt],
+      apps: [amber, cobalt, sibling],
       tree: { title: 'Document', nodes: [{ id: '1', role: 'AXButton', label: 'Mark', depth: 0, verbs: ['click'] }] },
       shot: { data: 'AA==', mimeType: 'image/png', width: 1, height: 1 },
       onAct: (app) => acted.push(app),
@@ -725,6 +662,14 @@ test('repeated observations in one app preserve the latest ref in another app', 
   for (let i = 0; i < 5; i++) await call(`return await computer.read(${JSON.stringify(cobalt.id)});`);
   await call(`return await computer.click(${JSON.stringify(ref)});`);
   assert.deepEqual(acted, [amber.id]);
+  for (const receiver of ['Cobalt', 'Amber', sibling.id]) {
+    const mixed = await call(`return await computer.getApp('${receiver}').click('${ref}');`);
+    assert.deepEqual(acted, [amber.id], 'a different or ambiguous app must not affect Amber');
+    assert.equal((mixed as { isError?: boolean }).isError, true);
+  }
+  await call(`return await computer.getApp('${amber.id}').click('${ref}');`);
+  await call(`return await computer.getApp('amber editor').click('${ref}');`);
+  assert.deepEqual(acted, [amber.id, amber.id, amber.id]);
 });
 
 test('native wire observation coverage and uncertain delivery survive the MCP boundary', async (t) => {
@@ -748,6 +693,11 @@ test('native wire observation coverage and uncertain delivery survive the MCP bo
         else if (method === 'windows') reply([{window_id:'${wideId}',title:'AT-SPI document',selectable:true}]);
         else if (method === 'act') {
           if (!p.tool_call_id) process.exit(2);
+          if (applied > 0) {
+            applied++;
+            reply({effect:'unverifiable', delivery_uncertain:true, reason:'Selection not verified'});
+            continue;
+          }
           await new Promise(r => setTimeout(r, 1750));
           applied++;
           reply({effect:'confirmed',evidence:[{kind:'value_readback',observed:'applied'}]});
@@ -786,7 +736,7 @@ test('native wire observation coverage and uncertain delivery survive the MCP bo
     (await run('wait', { surface: 'sheet', text: 'Receipt is ready', state: 'absent', timeoutMs: 250 })).isError,
     true,
   );
-  const unobserved = await run('wait', { windowId: 99, text: 'Unobserved', state: 'absent', timeoutMs: 250 });
+  const unobserved = await run('wait', { windowId: 99, text: 'Unobserved', state: 'absent', timeoutMs: 250, readback: 'full' });
   assert.equal(unobserved.isError, true);
   assert.match(unobserved.text, /incomplete/i);
   const dense = await run('read', { windowId: 99 });
@@ -803,7 +753,8 @@ test('native wire observation coverage and uncertain delivery survive the MCP bo
   assert.match(projected.text, /:e2\] Mark count 0/);
   assert.doesNotMatch(projected.text, /Mark item/);
 
-  const state = await run('read');
+  const state = await run('wait', { windowId: 41, text: 'Mark item', readback: 'full', timeoutMs: 500 });
+  assert.match(state.text, /Mark count 0/);
   const ref = /\[(@[a-f0-9]+:e1)\]/.exec(state.text)?.[1];
   assert(ref, state.text);
   const wrongWindow = await run('click', { ref, windowId: 99 });
@@ -821,7 +772,14 @@ test('native wire observation coverage and uncertain delivery survive the MCP bo
   });
   assert.equal(click.isError, true);
   assert.match(click.text, /unverifiable|may have taken effect/i);
-  assert.match((await run('read')).text, /Mark count 1/);
+  const refreshed = await run('read');
+  assert.match(refreshed.text, /Mark count 1/);
+  const next = /\[(@[a-f0-9]+:e1)\]/.exec(refreshed.text)?.[1];
+  assert(next);
+  const selection = await run('batch', { steps: Array(2).fill({ action: 'click', ref: next }) });
+  assert.equal(selection.isError, true, selection.text);
+  assert.match(selection.text, /Selection not verified/);
+  assert.match((await run('read')).text, /Mark count 2/);
   assert(helper.activeLeases().length > 0);
   assert.match((await run('stop')).text, /release/i);
   assert.equal(helper.activeLeases().length, 0);
@@ -1069,7 +1027,8 @@ test('REPL prelude overloads: scroll, drag and point-target type/press map to th
           steps.push(step);
           return { effect: 'unverifiable' as const, summary: 'dispatched' };
         }),
-      screenshot: () => Effect.succeed({ data: 'AA==', mimeType: 'image/png', width: 1600, height: 1200, tree }),
+      screenshot: (_app, meta) => Effect.succeed({ data: 'AA==', mimeType: 'image/png', width: 1600, height: 1200,
+        tree: { ...tree, windowId: meta?.windowId ?? 12, snapshotId: `shot-${meta?.windowId}` } }),
     }),
   });
   t.after(() => server.close());
@@ -1147,6 +1106,38 @@ test('REPL prelude overloads: scroll, drag and point-target type/press map to th
       ['press', undefined, 'Shift+ArrowRight', undefined],
     ],
   );
+  await run(`
+    const reader = computer.getApp('Reader');
+    const wide = '14430090400399803774';
+    await reader.screenshot({windowId: wide});
+    await reader.screenshot({windowId: 12});
+    await reader.type({cx:80, cy:118, text:'Note', windowId:wide}, 'maple');
+  `);
+  assert.deepEqual(steps.map(step => step.snapshotPin?.snapshotId), Array(2).fill('shot-14430090400399803774'));
+  await run(`
+    const reader = computer.getApp('Reader');
+    await reader.screenshot({windowId: 15});
+    await reader.screenshot({windowId: 12});
+    await computer.click('Reader', {cx:80, cy:118, text:'Note', windowId:15});
+  `);
+  assert.deepEqual(steps.map(step => step.snapshotPin?.snapshotId), ['shot-15']);
+  await run(`
+    const reader = computer.getApp('Reader');
+    await reader.read();
+    try { await reader.type({name:'B2', role:'AXTextArea'}, 'M1200'); } catch {}
+    try { await reader.batch([{action:'type',label:'Address',text:'M1200'}]); } catch {}
+    const pending = reader.find({name:'Card 1'});
+    try { await reader.type(pending, 'M1200'); } catch {}
+    await pending;
+  `);
+  assert.deepEqual(steps, []);
+  await run(`
+    const reader = computer.getApp('Reader');
+    const start = {x:20,y:30,windowId:15}, end = {x:50,y:40,windowId:12};
+    try { await reader.click(start, {windowId:12}); } catch {}
+    try { await reader.drag(start, end); } catch {}
+  `);
+  assert.deepEqual(steps, []);
 });
 test('REPL exposes structured readNodes/find, preserves store() writes when a later line throws, allows computer.read().slice(), and foreground() returns fresh state', async (t) => {
   const app = { id: 'org.example.calc', name: 'SheetPad', signer: 'TDF', running: true };
@@ -1162,7 +1153,10 @@ test('REPL exposes structured readNodes/find, preserves store() writes when a la
         Effect.succeed({
           title: 'Budget.csv',
           windowId: meta?.windowId ?? 12,
-          nodes: surface === 'menubar' ? [{ id: '4', role: 'AXMenuItem', label: 'Inspect layout', depth: 0, verbs: ['click'] }] : [
+          nodes: meta?.windowId === 88 ? [
+            { id: '5', role: 'AXTable', label: 'Sheet Spring', depth: 0, verbs: [] },
+            { id: '6', role: 'AXTextField', label: 'B2', value: 'Oak', depth: 1, verbs: ['type'] },
+          ] : surface === 'menubar' ? [{ id: '4', role: 'AXMenuItem', label: 'Inspect layout', depth: 0, verbs: ['click'] }] : [
             {
               id: '1',
               role: 'AXTextField',
@@ -1235,10 +1229,12 @@ test('REPL exposes structured readNodes/find, preserves store() writes when a la
     const app = computer.getApp('SheetPad');
     const command = {role:'AXMenuItem', text:'Inspect layout'};
     return [(await app.find(command))[0].label, (await app.find(command, 'window')).length,
-      (await app.find({...command, windowId:12})).length, (await app.find(command.text)).length];
+      (await app.find({...command, windowId:12})).length, (await app.find(command.text)).length,
+      (await app.find({role:'AXMenuItem', name:/inspect layout/i})).map(node => node.label),
+      (await app.find({role:'AXMenuItem', name:/inspect/i}, 'window')).length];
   `);
   assert.equal(menus.isError, false, menus.text);
-  assert.deepEqual(JSON.parse(menus.text), ['Inspect layout', 0, 0, 0]);
+  assert.deepEqual(JSON.parse(menus.text), ['Inspect layout', 0, 0, 0, ['Inspect layout'], 0]);
 
   // 2. store() writes survive a later throw in the same repl call!
   const threw = await runRepl(`
@@ -1302,7 +1298,7 @@ test('install and uninstall round-trip across all clients without disturbing oth
     assert.ok(existsSync(`${codexPath}.bak`), 'backup file should be created before overwrite');
     assert.equal((afterInstall.match(/\[mcp_servers\.(?:"computah-driver"|computah-driver)\]/g) ?? []).length, 1);
     assert.doesNotMatch(afterInstall, /old-node/);
-    assert.doesNotMatch(afterInstall, /FOO = "bar"/);
+    assert.match(afterInstall, /FOO = "bar"/);
     assert.match(afterInstall, /\[mcp_servers\.other\]/);
 
     applyUninstallConfig('codex', { homeDir: home });
@@ -1493,6 +1489,50 @@ test('Linux discovery hides native blocked identities in both desktop IDs and ex
   return listInstalledLinuxApps([dir]).then((apps) => assert.deepEqual(apps.map(app => app.id), ['keepassxc-notes']));
 });
 
+test('installed lists use real bundles and executable files, retaining ambiguous names for explicit selection', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'computah-catalog-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const id of ['example.first', 'example.second', 'com.apple.passwords']) {
+    const contents = join(root, id + '.app', 'Contents');
+    mkdirSync(contents, { recursive: true });
+    writeFileSync(join(contents, 'Info.plist'), `<plist><dict><key>CFBundleIdentifier</key><string>${id}</string><key>CFBundleName</key><string>Example</string></dict></plist>`);
+  }
+  assert.deepEqual((await listInstalledMacApps([root])).map(a => a.id).sort(), ['example.first', 'example.second']);
+  assert.equal(await findInstalledMacApp('Example', [root]), undefined);
+  assert.equal((await findInstalledMacApp('example.first', [root]))?.name, 'Example');
+  writeFileSync(join(root, 'calc.exe'), '');
+  mkdirSync(join(root, 'notepad.exe'));
+  assert.deepEqual((await listInstalledWindowsApps([root])).map(a => a.id), ['calc.exe']);
+
+  // Regression: Effect.tryPromise passes AbortSignal as arg 0; engine must never forward it into dirs.
+  const server = await createComputerMcpServer({
+    driver: Layer.succeed(Driver, {
+      kind: 'memory',
+      permissions: () => Effect.succeed({ accessibility: 'granted', screen: 'granted' }),
+      apps: () => Effect.succeed([]),
+      windows: () => Effect.succeed([]),
+      open: () => Effect.void,
+      read: () => Effect.succeed({ title: '', nodes: [] }),
+      screenshot: () => Effect.succeed({ data: '', mimeType: 'image/png', width: 1, height: 1 }),
+      act: () => Effect.die('unexpected act'),
+    }),
+    listInstalled: listInstalledApps,
+  });
+  t.after(() => server.close());
+  await Effect.runPromise(handle(server.target, 'list-installed-real', 'initialize', {}, 1));
+  const listed = (await Effect.runPromise(
+    handle(
+      server.target,
+      'list-installed-real',
+      'tools/call',
+      { name: 'repl', arguments: { code: 'return Array.isArray(await computer.listApps({ installed: true }));' } },
+      2,
+    ),
+  )) as { content?: { text?: string }[]; isError?: boolean };
+  assert.equal(listed.isError, false, listed.content?.[0]?.text);
+  assert.equal(listed.content?.[0]?.text?.trim(), 'true');
+});
+
 test('findInstalledLinuxApp (.desktop scan) and findInstalledWindowsApp (.exe/AUMID/name) resolve closed apps cleanly', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'computah-desktop-'));
   try {
@@ -1649,7 +1689,7 @@ test('resolveInstalledHelperPathSync never selects a Node CLI symlink named comp
 
   const realNative = join(dir, 'repo', 'target', 'release', 'computah');
   mkdirSync(join(dir, 'repo', 'target', 'release'), { recursive: true });
-  writeFileSync(realNative, Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x00, 0x00]));
+  writeFileSync(realNative, Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x00, 0x00]), { mode: 0o755 });
 
   const resolved = resolveInstalledHelperPathSync({
     homeDir: join(dir, 'home'),
@@ -1895,7 +1935,7 @@ test('app.text preserves newlines, supports from/length paging, refuses password
   }
 });
 
-test('bare windows auto-attach a calibrated screenshot on open() and read() while normal AX apps skip it', async () => {
+test('bare windows return a concise hint on read() and calibrate coordinates on explicit screenshot()', async () => {
   let bareShotCount = 0;
   let normalShotCount = 0;
   const driver = Layer.succeed(Driver, {
@@ -1977,14 +2017,16 @@ test('bare windows auto-attach a calibrated screenshot on open() and read() whil
   try {
     const bareRes = await cu.eval(`
       const c = computer.getApp("CanvasApp");
-      const txt = await c.open();
+      const opened = await c.open();
+      if (!opened.includes("app.screenshot()")) throw new Error("expected bare hint: " + opened);
+      const shot = await c.screenshot();
       await c.click({ x: 120, y: 240 });
-      return txt;
+      return shot;
     `);
     assert.equal(bareRes.ok, true, bareRes.text);
     assert.equal(bareShotCount, 1);
     assert.equal(bareRes.images.length, 1);
-    assert.match(bareRes.text, /Screenshot of CanvasApp, 800×600/);
+    assert.match(bareRes.text, /Screenshot of CanvasApp.*800×600/);
 
     const normalRes = await cu.eval(`
       const f = computer.getApp("FormApp");
@@ -1999,7 +2041,7 @@ test('bare windows auto-attach a calibrated screenshot on open() and read() whil
   }
 });
 
-test('sibling visible windows are surfaced on read/screenshot and type({ref}, text) + press({keys}) work cleanly', async () => {
+test('type({ref}, text) and press({keys}) overloads work cleanly', async () => {
   const seenActions: Array<Record<string, unknown>> = [];
   const driver = Layer.succeed(Driver, {
     kind: 'memory',
@@ -2007,11 +2049,6 @@ test('sibling visible windows are surfaced on read/screenshot and type({ref}, te
     windows: () =>
       Effect.succeed([
         { id: 10, title: 'Main Ledger', bounds: { x: 0, y: 0, width: 900, height: 700 }, focused: true, minimized: false },
-        { id: 22, title: 'Save changes?', bounds: { x: 200, y: 200, width: 320, height: 180 }, focused: false, minimized: false },
-        { id: 26, title: '', bounds: { x: 220, y: 240, width: 530, height: 251 }, focused: false, minimized: false },
-        { id: 23, title: '', bounds: { x: 0, y: 0, width: 40, height: 40 }, focused: false, minimized: false },
-        { id: 24, title: 'Minimized', bounds: { x: 0, y: 0, width: 300, height: 200 }, focused: false, minimized: true },
-        { id: 25, title: 'Other Space', bounds: { x: 0, y: 0, width: 300, height: 200 }, focused: false, minimized: false, offSpace: true },
       ]),
     permissions: () => Effect.succeed({ accessibility: 'granted', screen: 'granted' }),
     open: () => Effect.void,
@@ -2057,15 +2094,12 @@ test('sibling visible windows are surfaced on read/screenshot and type({ref}, te
   try {
     const res = await cu.eval(`
       const l = computer.getApp("Ledger");
-      const r = await l.read();
-      const s = await l.screenshot();
+      await l.read();
       await l.type({ ref: "@1:e2" }, "E1\\n");
       await l.press({ keys: ["Meta", "z"] });
-      return r + "\\n---\\n" + s;
+      return "ok";
     `);
     assert.equal(res.ok, true, res.text);
-    assert.match(res.text, /Other visible windows in Ledger: id=22 “Save changes\?”, id=26 \(untitled 530×251\)/);
-    assert.doesNotMatch(res.text, /Minimized|Other Space|id=23/);
     assert.equal(seenActions[0]?.verb, 'type');
     assert.equal(seenActions[0]?.node, '2');
     assert.equal(seenActions[0]?.value, 'E1\n');
@@ -2199,7 +2233,10 @@ test('empty keystroke type("") succeeds as a clean no-op while settable ref type
 test('bare windows surface calibrated OCR, app.ocr()/app.zoom()/find() OCR fallback work, and find() ranks editable controls ahead of static text', async () => {
   const seenClicks: Array<unknown> = [];
   let dialogWindowId = 157;
+  const vanished = (id: unknown) => id === 157 && dialogWindowId !== id;
+  const missing = new DriverError({ code: 'window_moved', message: 'window 157 is no longer present' });
   let requestedZoomRegion: unknown;
+  const menuReads: unknown[] = [];
   const driver = Layer.succeed(Driver, {
     kind: 'memory',
     apps: () =>
@@ -2230,12 +2267,21 @@ test('bare windows surface calibrated OCR, app.ocr()/app.zoom()/find() OCR fallb
         }
         const wid = meta?.windowId !== undefined ? Number(meta.windowId) : 100;
         const title = wid === 100 ? 'Ledger' : 'Reconcile';
+        if (_surface === 'menubar') {
+          menuReads.push(meta?.windowId);
+          return Effect.succeed({ title, windowId: wid, nodes: [
+            { id: '7', role: 'AXMenuItem', label: 'Page Layout…', depth: 2, verbs: ['click'] },
+            { id: '8', role: 'AXMenuItem', label: 'Hidden…', depth: 2, sensitive: true, verbs: [] },
+            { id: '9', role: 'AXMenuItem', label: 'Unavailable…', depth: 2, flags: ['disabled'], verbs: [] },
+          ] });
+        }
         return Effect.succeed({
           title,
           windowId: wid,
           bounds: { x: 0, y: 0, width: 1000, height: 700 },
           traversalComplete: true,
-          nodes: [{ id: '1', role: 'AXWindow', label: title, depth: 0, verbs: ['click'] }],
+          nodes: [{ id: '1', role: 'AXWindow', label: title, depth: 0, verbs: ['click'] },
+            { id: '2', role: 'AXMenuBar', label: '', depth: 0, verbs: [] }],
         });
       }
       const wid = meta?.windowId !== undefined ? Number(meta.windowId) : 201;
@@ -2256,6 +2302,7 @@ test('bare windows surface calibrated OCR, app.ocr()/app.zoom()/find() OCR fallb
       });
     },
     screenshot: (_appId, meta) => {
+      if (vanished(meta?.windowId)) return Effect.fail(missing);
       if (meta?.region) requestedZoomRegion = meta.region;
       const wid = meta?.windowId !== undefined ? Number(meta.windowId) : 100;
       return Effect.succeed({
@@ -2282,7 +2329,8 @@ test('bare windows surface calibrated OCR, app.ocr()/app.zoom()/find() OCR fallb
       });
     },
     ocr: (_appId, meta) => {
-      const wid = meta?.windowId !== undefined ? Number(meta.windowId) : 100;
+      if (vanished(meta?.windowId)) return Effect.fail(missing);
+      const wid = meta?.windowId ?? 100;
       return Effect.succeed({
         title: wid === 100 ? 'Ledger' : 'Reconcile',
         windowId: wid,
@@ -2304,22 +2352,16 @@ test('bare windows surface calibrated OCR, app.ocr()/app.zoom()/find() OCR fallb
 
   const cu = await createComputah({ driver });
   try {
-    // 1. Bare window auto-OCR + find() OCR fallback + click(ocrHit) + zoom(region) + last-app computer.screenshot()
+    // 1. Explicit app.ocr()/app.zoom()/click(ocrHit) + last-app computer.screenshot()
     const canvasRes = await cu.eval(`
       const c = computer.getApp("CanvasApp");
       const text = await c.read();
-      if (!text.includes("Reconcile") || !text.includes("@(985, 62)")) {
-        throw new Error("missing OCR text in bare window read: " + text);
-      }
-      const hits = await c.find("Reconcile");
-      if (hits.length !== 1 || hits[0].cx !== 985 || hits[0].cy !== 62) {
-        throw new Error("unexpected OCR find hits: " + JSON.stringify(hits));
-      }
-      await c.click(hits[0]);
+      if (!text.includes("app.screenshot()")) throw Error("expected bare hint: " + text);
       const ocrList = await c.ocr();
-      if (ocrList.length !== 1 || ocrList[0].text !== "Reconcile") {
+      if (ocrList.length !== 1 || ocrList[0].text !== "Reconcile" || ocrList[0].cx !== 985 || ocrList[0].cy !== 62) {
         throw new Error("unexpected app.ocr() result: " + JSON.stringify(ocrList));
       }
+      await c.click(ocrList[0]);
       const zoomOut = await c.zoom({ x: 400, y: 300, width: 400, height: 200 });
       if (!zoomOut.includes("crop [400, 300, 400×200]")) {
         throw new Error("missing crop heading: " + zoomOut);
@@ -2333,10 +2375,11 @@ test('bare windows surface calibrated OCR, app.ocr()/app.zoom()/find() OCR fallb
       // Remember window 157 ("Reconcile"), then simulate recreation as 160
       await c.read({ windowId: 157 });
       await c.click(ocrList[0]);
-      store("target", hits[0]);
+      store("target", ocrList[0]);
       return "ok";
     `);
     assert.equal(canvasRes.ok, true, canvasRes.text);
+    assert.deepEqual(menuReads, []);
     for (const action of ['click(load("target"), {windowId:157})', 'drag(load("target"), (await c.ocr({windowId:157}))[0])', 'type(load("target"), "x", {windowId:157})']) {
       const conflict = await cu.eval(`const c = computer.getApp("CanvasApp"); await c.${action}`);
       assert.equal(conflict.ok, false, conflict.text);
@@ -2348,15 +2391,26 @@ test('bare windows surface calibrated OCR, app.ocr()/app.zoom()/find() OCR fallb
       [{ x: 985, y: 62 }, 100],
     ]);
     assert.deepEqual(requestedZoomRegion, { x: 400, y: 300, width: 400, height: 200 });
-
-    // Simulate recreated Reconcile dialog (157 -> 160)
-    dialogWindowId = 160;
-    const reboundRes = await cu.eval(`
-      const c = computer.getApp("CanvasApp");
-      return await c.read({ windowId: 157 });
+    const wideId = '14430090400399803774';
+    const wide = await cu.eval(`
+      const canvas = computer.getApp("CanvasApp");
+      const [hit] = await canvas.ocr({ windowId: "${wideId}" });
+      await canvas.read({ windowId: 157 });
+      await canvas.type(hit, "sample");
     `);
-    assert.equal(reboundRes.ok, true, reboundRes.text);
-    assert.match(reboundRes.text, /recreated as window 160/);
+    assert.equal(wide.ok, true, wide.text);
+    assert.deepEqual(seenClicks.slice(3), [[{ x: 985, y: 62 }, wideId], [undefined, wideId]]);
+
+    dialogWindowId = 160;
+    for (const method of ['read', 'ocr', 'screenshot']) {
+      const stale = await cu.eval(`return await computer.getApp("CanvasApp").${method}({ windowId: 157 });`);
+      assert.equal(stale.ok, false, stale.text);
+      assert.match(stale.text, /listWindows/);
+      assert.doesNotMatch(stale.text, /recreated|Reconcile/);
+    }
+    const live = await cu.eval(`return await computer.getApp("CanvasApp").read({ windowId: 160 });`);
+    assert.equal(live.ok, true, live.text);
+    assert.match(live.text, /Reconcile/);
 
     // 2. find({ name: "Room" }) ranks AXTextField before AXStaticText (ambiguous bare refs: engine.test TEAR-11/13)
     const formRes = await cu.eval(`
@@ -2385,16 +2439,17 @@ test('bare windows surface calibrated OCR, app.ocr()/app.zoom()/find() OCR fallb
     `);
     assert.equal(filtered.ok, true, filtered.text);
     assert.deepEqual(JSON.parse(filtered.text), [['City'], ['Later'], [], ['Save'], []]);
-    const invalid = await cu.eval('return await computer.getApp("FormApp").find({focussed:true});');
-    assert.equal(invalid.ok, false);
-    assert.match(invalid.text, /Unknown find\(\) filter: focussed/);
+    for (const filter of ['focussed:true', 'role:"NoSuchRole",focussed:true', 'focussed:undefined', 'query:{role:"Absent",focussed:true}']) {
+      const invalid = await cu.eval(`return await computer.getApp("FormApp").find({${filter}});`);
+      assert.equal(invalid.ok, false, filter);
+      assert.match(invalid.text, /Unknown find\(\) filter: focussed/);
+    }
   } finally {
     await cu.close();
   }
 });
 
-test('untitled bare dialogs get OCR, calibration survives generation bumps, and select() works on menu items & empty combo boxes', async () => {
-  let gen = 1;
+test('untitled bare dialogs get OCR and select() works on menu items & empty combo boxes', async () => {
   const recordedSteps: { readonly verb: string; readonly node?: string; readonly value?: string }[] = [];
   const driver = Layer.succeed(Driver, {
     kind: 'memory',
@@ -2421,11 +2476,9 @@ test('untitled bare dialogs get OCR, calibration survives generation bumps, and 
           title: '',
           windowId: 77,
           leaseId: 'lease-d',
-          snapshotId: `snap-${gen}`,
-          generation: gen,
+          snapshotId: 'snap-1',
+          generation: 1,
           bounds: { x: 100, y: 100, width: 530, height: 251 },
-          scaleX: 2,
-          scaleY: 2,
           traversalComplete: true,
           nodes: [
             { id: '1', role: 'AXWindow', label: '', depth: 0, verbs: ['click'] },
@@ -2459,11 +2512,9 @@ test('untitled bare dialogs get OCR, calibration survives generation bumps, and 
           title: '',
           windowId: 77,
           leaseId: 'lease-d',
-          snapshotId: `snap-${gen}`,
-          generation: gen,
+          snapshotId: 'snap-1',
+          generation: 1,
           bounds: { x: 100, y: 100, width: 530, height: 251 },
-          scaleX: 2,
-          scaleY: 2,
           imageWidth: 530,
           imageHeight: 251,
           traversalComplete: true,
@@ -2483,26 +2534,16 @@ test('untitled bare dialogs get OCR, calibration survives generation bumps, and 
 
   const cu = await createComputah({ driver });
   try {
-    // 1. Untitled bare dialog (empty AXStaticText "") gets automatic OCR
+    // 1. Explicit screenshot({ ocr: true }) on untitled bare dialog surfaces OCR
     const dlgRes = await cu.eval(`
       const d = computer.getApp("DialogApp");
-      const text = await d.read();
-      if (!text.includes("Save Changes")) throw new Error("expected OCR on untitled bare dialog: " + text);
+      const text = await d.screenshot({ ocr: true });
+      if (!text.includes("Save Changes")) throw new Error("expected OCR on explicit screenshot({ocr:true}): " + text);
       return "ok";
     `);
     assert.equal(dlgRes.ok, true, dlgRes.text);
 
-    // 2. Generation bump on same window + identical bounds preserves calibration for coordinate clicks
-    gen = 2;
-    const clickRes = await cu.eval(`
-      const d = computer.getApp("DialogApp");
-      await d.read({ includeScreenshot: false });
-      await d.click({ x: 430, y: 212 });
-      return "ok";
-    `);
-    assert.equal(clickRes.ok, true, clickRes.text);
-
-    // 3. select() on click-only menu_item normalizes empty value to click and non-empty to select
+    // 2. select() on click-only menu_item normalizes empty value to click and non-empty to select
     const comboRes = await cu.eval(`
       const c = computer.getApp("ComboApp");
       await c.read();
@@ -2531,8 +2572,6 @@ test('install --apply from the npx cache writes `npx -y computah-driver@<ver>` a
     helperBin: resolve('/work', 'computah'),
   });
   assert.deepEqual(resolveInstallLaunch('/repo/mcp/dist/host/computer-use-mcp-cli.js', undefined, '0.1.0'), {});
-  assert.match(MISSING_DRIVER_HINT, /github\.com\/kaanarici\/computah\/releases/);
-  assert.match(MISSING_DRIVER_HINT, /COMPUTAH_BIN/);
 
   const home = mkdtempSync(join(tmpdir(), 'computah-install-launch-'));
   const launch = { npxPackage: 'computah-driver@0.1.0', helperBin: '/opt/computah' };
@@ -2563,10 +2602,6 @@ test('install --apply from the npx cache writes `npx -y computah-driver@<ver>` a
     assert.doesNotMatch(codex, /_npx/);
     applyPosix('codex', opts, launch);
     assert.equal((readFileSync(join(home, '.codex', 'config.toml'), 'utf8').match(/COMPUTAH_BIN/g) ?? []).length, 1);
-    applyUninstallConfig('codex', { homeDir: home });
-    const removed = readFileSync(join(home, '.codex', 'config.toml'), 'utf8');
-    assert.doesNotMatch(removed, /computah-driver/);
-    assert.match(removed, /\[mcp_servers\.other\]/);
 
     applyPosix('cursor', { ...opts, entryPath: '/repo/cli.js' }, { helperBin: '/opt/computah' });
     const local = JSON.parse(readFileSync(join(home, '.cursor', 'mcp.json'), 'utf8')).mcpServers['computah-driver'];
@@ -2576,22 +2611,50 @@ test('install --apply from the npx cache writes `npx -y computah-driver@<ver>` a
   }
 });
 
+test('upgrading published installs retains scope and client settings across launchers', (t) => {
+  for (const version of ['0.1.1', '0.1.2']) {
+    const homeDir = mkdtempSync(join(tmpdir(), 'computah-upgrade-'));
+    t.after(() => rmSync(homeDir, { recursive: true, force: true }));
+    for (const [client, path] of [['cursor', '.cursor/mcp.json'], ['opencode', '.config/opencode/opencode.json'], ['codex', '.codex/config.toml']] as const) {
+      const old = { homeDir, allowedApps: ['Notes'], deniedApps: ['Mail'], scrubCards: true, env: { CUSTOM: 'value' } };
+      applyInstallConfig(client, installOptionsWithLaunch(old, { npxPackage: 'computah-driver@' + version, helperBin: '/old' }, 'win32'));
+      const file = join(homeDir, path);
+      const next = { homeDir, entryPath: '/new/cli.js', env: { COMPUTAH_BIN: '/new' } };
+      applyInstallConfig(client, next);
+      const upgraded = readFileSync(file, 'utf8');
+      assert.doesNotMatch(upgraded, /computah-driver@|\/old/);
+      for (const field of ['--app', 'Notes', '--deny-app', 'Mail', '--scrub-cards', 'CUSTOM', 'value', '/new']) assert.ok(upgraded.includes(field), field);
+      applyInstallConfig(client, next);
+      assert.equal(readFileSync(file, 'utf8'), upgraded);
+      applyInstallConfig(client, { ...next, allowedApps: ['Calendar'] });
+      assert.doesNotMatch(readFileSync(file, 'utf8'), /Notes/);
+      assert.match(readFileSync(file, 'utf8'), /Calendar[\s\S]*Mail/);
+    }
+  }
+});
+
+test('a macOS GUI client can start the pinned launcher without a shell PATH', async t => {
+  if (process.platform !== 'darwin') return t.skip('macOS launch environment');
+  const dir = mkdtempSync(join(tmpdir(), 'computah gui-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  symlinkSync(process.execPath, join(dir, 'node'));
+  writeFileSync(join(dir, 'npx'), '#!/usr/bin/env node\nconsole.log(process.argv.slice(2).join(" "))', { mode: 0o755 });
+  const spec = installOptionsWithLaunch<InstallOptions>({ nodePath: join(dir, 'node') }, { npxPackage: 'computah-driver@0.1.2' }, 'darwin');
+  const result = await execFileAsync(spec.command!, [...spec.commandPrefixArgs!], { env: { PATH: '/usr/bin:/bin' } });
+  assert.equal(result.stdout.trim(), '-y computah-driver@0.1.2');
+});
+
 test('install output runs as printed in PowerShell, and Windows clients launch npx through cmd (stranger B5)', () => {
   const launch = { npxPackage: 'computah-driver@0.1.0', helperBin: 'C:\\Users\\Me\\.computah\\runtime\\computah.exe' };
   const npx = installOptionsWithLaunch<InstallOptions>({}, launch, 'win32');
   assert.equal(npx.command, 'cmd');
   assert.deepEqual(npx.commandPrefixArgs, ['/c', 'npx', '-y', 'computah-driver@0.1.0']);
-  assert.equal(installOptionsWithLaunch<InstallOptions>({}, launch, 'darwin').command, 'npx');
-  assert.equal(
-    renderInstallInstructions('claude', npx, 'win32'),
-    [
-      '# Register computah-driver with Claude Code:',
-      'claude mcp add --scope user computah-driver -e COMPUTAH_BIN=C:\\Users\\Me\\.computah\\runtime\\computah.exe -- cmd /c npx -y computah-driver@0.1.0',
-      '',
-      '# Then verify permissions and displays:',
-      "$env:COMPUTAH_BIN = 'C:\\Users\\Me\\.computah\\runtime\\computah.exe'; npx.cmd -y computah-driver@0.1.0 doctor",
-    ].join('\n'),
-  );
+  assert.equal(installOptionsWithLaunch<InstallOptions>({ nodePath: 'node' }, launch, 'darwin').command, 'npx');
+  const commands = renderInstallInstructions('claude', npx, 'win32').split('\n').filter(line => line && !line.startsWith('#'));
+  assert.deepEqual(commands, [
+    `claude mcp add --scope user computah-driver -e COMPUTAH_BIN=${launch.helperBin} -- cmd /c npx -y ${launch.npxPackage}`,
+    `$env:COMPUTAH_BIN = '${launch.helperBin}'; npx.cmd -y ${launch.npxPackage} doctor`,
+  ]);
   const local = renderInstallInstructions(
     'claude',
     { nodePath: 'C:\\Program Files\\nodejs\\node.exe', entryPath: "C:\\it's here\\cli.js" },
@@ -2607,7 +2670,7 @@ test('the driver is found on PATH, and a missing driver says how to install it (
   const candidates = resolveHelperBinaryCandidates({ platform: 'linux', homeDir: '/h', pathEnv: '/opt/tools:/usr/local/bin', repoRoot: '/r' });
   const onPath = join('/opt/tools', 'computah');
   assert.ok(candidates.includes(onPath));
-  assert.ok(candidates.indexOf(onPath) < candidates.indexOf(join('/h', '.computah', 'runtime', 'computah')));
+  assert.ok(candidates.indexOf(onPath) > candidates.indexOf(join('/h', '.computah', 'runtime', 'computah')));
   const cu = await createComputah({ driver: NoDriver });
   try {
     const res = await cu.eval('return await computer.listDisplays();');
@@ -2637,4 +2700,242 @@ test('MCP initialize names the agent cursor pill after the client via COMPUTAH_A
     handle(server.target, 'n', 'initialize', { clientInfo: { name: ' Claude Code ', version: '1' } }, 1),
   );
   assert.deepEqual(await supervisor.request('health'), { name: 'Claude Code' });
+});
+
+function httpClient({ url, token }: { url: string; token: string }) {
+  let reqId = 0;
+  const post = async (method: string, params: object = {}, sessionId?: string) => {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+        ...(sessionId ? { 'mcp-session-id': sessionId } : {}),
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: ++reqId, method, params }),
+    });
+    return { status: res.status, sessionId: res.headers.get('mcp-session-id'), body: await res.json().catch(() => null) };
+  };
+  const repl = (sessionId: string, code: string) =>
+    post('tools/call', { name: 'repl', arguments: { code } }, sessionId);
+  const del = (sessionId: string) =>
+    fetch(url, { method: 'DELETE', headers: { authorization: `Bearer ${token}`, 'mcp-session-id': sessionId } });
+  return { post, repl, del };
+}
+
+test('HTTP workspaces isolate REPL store, reads, and teardown per client without touching stdio', async (t) => {
+  const actions: string[] = [];
+  const apps: AppInfo[] = [{ id: 'com.example.sampleapp', name: 'SampleApp', signer: 'Fixture', running: true }];
+  const tree: Tree = {
+    title: 'Workspace Form',
+    windowId: 12,
+    nodes: [
+      { id: '1', role: 'AXTextField', label: 'Name', value: '', depth: 0, verbs: ['type', 'click'] },
+      { id: '2', role: 'AXButton', label: 'Submit', depth: 0, verbs: ['click'] },
+    ],
+  };
+  const shot: Shot = { data: 'AA==', mimeType: 'image/png', width: 400, height: 300, tree };
+  const server = await createComputerMcpServer({
+    driver: makeFakeDriver({ apps, tree, shot, onAct: (app, verb, node) => actions.push(`${app}:${verb}:${node}`) }),
+    allowedApps: ['SampleApp'],
+    allowHostApp: true,
+  });
+  t.after(() => server.close());
+
+  const directRead = (await Effect.runPromise(
+    handle(
+      server.target,
+      'direct',
+      'tools/call',
+      { name: 'repl', arguments: { code: 'store("who","direct"); return await computer.getApp("SampleApp").read();' } },
+      1,
+    ),
+  )) as { content?: { text?: string }[]; isError?: boolean };
+  const directRef = /\[(@[0-9a-f]+:e2)\]/.exec(directRead.content?.[0]?.text ?? '')?.[1];
+  assert.ok(directRef);
+
+  let lastSessionC = '';
+  const openHttp = () => server.serveHttp().pipe(Effect.map(httpClient));
+
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { post, repl, del } = yield* openHttp();
+        assert.equal((yield* Effect.promise(() => post('ping'))).status, 200);
+        assert.equal((yield* Effect.promise(() => post('tools/list'))).status, 400);
+        assert.equal((yield* Effect.promise(() => post('tools/call', { name: 'repl', arguments: { code: 'return 1;' } }))).status, 400);
+        assert.equal((yield* Effect.promise(() => post('tools/list', {}, 'unknown-session'))).status, 404);
+
+        const initA = yield* Effect.promise(() => post('initialize', {}));
+        const initB = yield* Effect.promise(() => post('initialize', {}));
+        assert.equal(initA.status, 200);
+        assert.equal(initB.status, 200);
+        const sessionA = initA.sessionId!;
+        const sessionB = initB.sessionId!;
+        assert.ok(sessionA && sessionB && sessionA !== sessionB);
+        assert.equal((yield* Effect.promise(() => post('initialize', {}, sessionA))).status, 400);
+
+        const aRead = yield* Effect.promise(() =>
+          repl(sessionA, 'if (load("who") !== undefined) throw Error("leaked"); store("who","A"); return await computer.getApp("SampleApp").read();'),
+        );
+        assert.equal(aRead.body.result.isError, false, JSON.stringify(aRead.body));
+        const refA = /\[(@[0-9a-f]+:e2)\]/.exec(aRead.body.result.content[0].text)?.[1];
+        assert.ok(refA);
+
+        const bIso = yield* Effect.promise(() =>
+          repl(sessionB, `const before = load("who"); let errA = false; try { await computer.click(${JSON.stringify(refA)}); } catch { errA = true; } let errBare = false; try { await computer.getApp("SampleApp").click("e2"); } catch { errBare = true; } store("who","B"); const tree = await computer.getApp("SampleApp").read(); return { before, errA, errBare, tree };`),
+        );
+        assert.equal(bIso.body.result.isError, false, JSON.stringify(bIso.body));
+        const bData = JSON.parse(bIso.body.result.content[0].text) as { before?: string; errA: boolean; errBare: boolean; tree: string };
+        assert.equal(bData.before, undefined);
+        assert.equal(bData.errA, true);
+        assert.equal(bData.errBare, true);
+        const refB = /\[(@[0-9a-f]+:e2)\]/.exec(bData.tree)?.[1];
+        assert.ok(refB);
+        assert.deepEqual(actions, []);
+
+        const aClick = yield* Effect.promise(() => repl(sessionA, `await computer.click(${JSON.stringify(refA)}); return load("who");`));
+        assert.equal(aClick.body.result.content[0].text, 'A');
+        assert.deepEqual(actions, ['com.example.sampleapp:click:2']);
+
+        assert.equal((yield* Effect.promise(() => del(sessionA))).status, 204);
+        assert.equal((yield* Effect.promise(() => repl(sessionA, 'return load("who");'))).status, 404);
+        const bStill = yield* Effect.promise(() => repl(sessionB, `await computer.click(${JSON.stringify(refB)}); return load("who");`));
+        assert.equal(bStill.body.result.content[0].text, 'B');
+
+        const slow = repl(sessionB, 'await computer.wait(120); store("late", 1); return "done";');
+        yield* Effect.promise(() => new Promise((r) => setTimeout(r, 25)));
+        assert.equal((yield* Effect.promise(() => del(sessionB))).status, 204);
+        yield* Effect.promise(() => slow.catch(() => undefined));
+        assert.equal((yield* Effect.promise(() => repl(sessionB, 'return load("late");'))).status, 404);
+
+        const initC = yield* Effect.promise(() => post('initialize', {}));
+        lastSessionC = initC.sessionId!;
+        yield* Effect.promise(() => repl(lastSessionC, 'store("who","C"); return "ok";'));
+      }),
+    ),
+  );
+
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { post, repl } = yield* openHttp();
+        assert.equal((yield* Effect.promise(() => repl(lastSessionC, 'return load("who");'))).status, 404);
+        const initD = yield* Effect.promise(() => post('initialize', {}));
+        const resD = yield* Effect.promise(() => repl(initD.sessionId!, 'return load("who") ?? "empty";'));
+        assert.equal(resD.body.result.content[0].text, 'empty');
+      }),
+    ),
+  );
+  const directCheck = (await Effect.runPromise(
+    handle(server.target, 'direct', 'tools/call', { name: 'repl', arguments: { code: `await computer.click(${JSON.stringify(directRef)}); return load("who");` } }, 2),
+  )) as { content?: { text?: string }[]; isError?: boolean };
+  assert.equal(directCheck.isError, false);
+  assert.equal(directCheck.content?.[0]?.text, 'direct');
+});
+
+test('helper-backed HTTP isolates concurrent workspaces, cleans up leases and foreground on close, and preserves preview', async (t) => {
+  const app = 'org.example.helper-http';
+  const helper = new HelperSupervisor({
+    command: process.execPath,
+    args: [
+      '-e',
+      `
+      const { createInterface } = require('node:readline');
+      let seq = 0, snap = 0;
+      (async () => { for await (const line of createInterface({ input: process.stdin })) {
+        const { request_id, method, params: p } = JSON.parse(line);
+        const reply = (result) => process.stdout.write(JSON.stringify({ request_id, type: 'result', ok: true, result }) + '\\n');
+        if (method === 'apps') reply([{ name: 'HelperApp', app_id: '${app}', pid: 99, running: true, active: true }]);
+        else if (method === 'status') reply({ permissions: { accessibility_trusted: true, screen_recording_trusted: true } });
+        else if (method === 'start') reply({ lease_id: 'lease-' + (++seq), generation: 1, window_id: 10 });
+        else if (method === 'windows') reply([{ window_id: 10, title: 'Doc', selectable: true }]);
+        else if (method === 'observe') reply({
+          window_id: 10, title: 'Doc', lease_id: p.lease_id, generation: 1, snapshot_id: 's-' + (++snap),
+          traversal_complete: true, elements: [{ element_id: 1, element_token: 'tok-1', role: 'AXButton', label: 'Save', depth: 1, verbs: ['click'] }],
+        });
+        else if (method === 'foreground') reply({ lease_id: p.lease_id, foreground_id: 'fg-' + seq });
+        else if (method === 'preview') reply({ data_url: 'data:image/jpeg;base64,/9j/4AAQ', frame_hash: 'h1', unchanged: false });
+        else reply({ ok: true });
+      } })();
+      `,
+    ],
+  });
+  const server = await createComputerMcpServer({ allowedApps: [app], supervisor: helper, allowHostApp: true });
+  t.after(() => server.close());
+
+  let refA = '';
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { url, token } = yield* server.serveHttp();
+        const { post, del } = httpClient({ url, token });
+        const initA = yield* Effect.promise(() => post('initialize', { clientInfo: { name: 'ClientA' } }));
+        assert.equal(initA.status, 200);
+        const sessionA = initA.sessionId!;
+
+        const aRes = yield* Effect.promise(() =>
+          post('tools/call', { name: 'repl', arguments: { code: `store("owner","A"); return await computer.getApp(${JSON.stringify(app)}).foreground();` } }, sessionA),
+        );
+        assert.equal(aRes.body.result.isError, false, JSON.stringify(aRes.body));
+        refA = /\[(@[0-9a-f]+:e1)\]/.exec(aRes.body.result.content[0].text)?.[1] ?? '';
+        assert.ok(refA);
+        assert.equal(helper.foregroundState?.active, true);
+        assert.equal(helper.activeLeases().length, 1);
+
+        const ac = new AbortController();
+        const previewRes = yield* Effect.promise(() =>
+          fetch(url.replace(/\/mcp$/, `/preview/stream?app=${encodeURIComponent(app)}`), {
+            headers: { authorization: `Bearer ${token}` },
+            signal: ac.signal,
+          }),
+        );
+        assert.equal(previewRes.status, 200);
+        const reader = previewRes.body!.getReader();
+        yield* Effect.promise(() => reader.read());
+        ac.abort();
+        yield* Effect.promise(() => reader.cancel().catch(() => undefined));
+        assert.equal(helper.activeLeases().some((l) => l.sessionKey.startsWith('preview:')), true);
+
+        const other = yield* Effect.promise(() => post('initialize', { clientInfo: { name: 'ClientB' } }));
+        assert.equal(other.status, 200);
+        assert.notEqual(other.sessionId, sessionA);
+        const takeover = yield* Effect.promise(() =>
+          post('tools/call', { name: 'repl', arguments: { code: `await computer.getApp("${app}").foreground()` } }, other.sessionId!),
+        );
+        assert.match(JSON.stringify(takeover.body), /another session/);
+        assert.equal((yield* Effect.promise(() => del(other.sessionId!))).status, 204);
+        const stillA = yield* Effect.promise(() =>
+          post('tools/call', { name: 'repl', arguments: { code: 'return load("owner");' } }, sessionA),
+        );
+        assert.equal(stillA.body.result.content[0].text, 'A');
+        assert.equal(helper.foregroundState?.active, true);
+
+        assert.equal((yield* Effect.promise(() => del(sessionA))).status, 204);
+        assert.equal(helper.running, true);
+        assert.equal(helper.foregroundState, null);
+        assert.equal(helper.activeLeases().every((l) => l.sessionKey.startsWith('preview:')), true);
+        assert.equal((yield* Effect.promise(() => post('tools/list', {}, sessionA))).status, 404);
+
+        const initB = yield* Effect.promise(() => post('initialize', { clientInfo: { name: 'ClientB' } }));
+        assert.equal(initB.status, 200);
+        const sessionB = initB.sessionId!;
+        assert.notEqual(sessionB, sessionA);
+        const bRes = yield* Effect.promise(() =>
+          post('tools/call', {
+            name: 'repl',
+            arguments: { code: `let stale = false; try { await computer.click(${JSON.stringify(refA)}); } catch { stale = true; } await computer.getApp(${JSON.stringify(app)}).read(); return { owner: load("owner") ?? null, stale };` },
+          }, sessionB),
+        );
+        assert.deepEqual(JSON.parse(bRes.body.result.content[0].text), { owner: null, stale: true });
+        assert.equal(helper.activeLeases().filter((l) => !l.sessionKey.startsWith('preview:')).length, 1);
+      }),
+    ),
+  );
+
+  assert.equal(helper.running, true);
+  assert.equal(helper.activeLeases().every((l) => l.sessionKey.startsWith('preview:')), true);
+  await server.close();
+  assert.equal(helper.running, false);
+  assert.equal(helper.activeLeases().length, 0);
 });

@@ -1,20 +1,19 @@
-//! Mutation-scoped macOS background focus preservation, synthetic activation lifecycle,
-//! `CPSReleaseKeyFocus` interception, bounded Z-order guard, and `make_key` cooldown.
-//!
-//! Strictly active ONLY during active background mutations (ZERO idle polling timers!).
+//! Activity-scoped macOS background focus preservation, synthetic activation lifecycle,
+//! `CPSReleaseKeyFocus` interception, Z-order restore, and `make_key`.
 
 #![allow(unsafe_code, reason = "isolated macOS CoreGraphics/AppKit/AX focus preservation FFI")]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::thread::{self, JoinHandle};
+use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
+use crate::driver::RevocationFence;
 use crate::protocol::{MouseButton, Rect};
 use crate::receipt::{ActionEffect, RefusalCode};
 
@@ -26,19 +25,35 @@ use super::ffi::{
     AXUIElementCreateApplication, AXUIElementPerformAction, AXUIElementSetAttributeValue,
     AXUIElementSetMessagingTimeout, CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex, CFGetTypeID,
     CGEventPostToPid, CGEventRef, CGEventSetIntegerValueField, CGPoint, CGWindowListCopyWindowInfo, CfRef,
-    GetProcessForPID, ProcessSerialNumber,
-    COMPUTAH_SYNTHETIC_EVENT_MAGIC, K_CG_EVENT_APPKIT_DEFINED, K_CG_EVENT_FOCUS_CHANGE,
-    K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, K_CG_EVENT_SOURCE_USER_DATA,
-    K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS, K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY, SUBTYPE_APP_ACTIVATED,
-    SUBTYPE_APP_DEACTIVATED, SUBTYPE_FOCUS_GAINED, SUBTYPE_FOCUS_LOST, kCFBooleanTrue,
+    COMPUTAH_SYNTHETIC_EVENT_MAGIC, GetProcessForPID, K_CG_EVENT_APPKIT_DEFINED,
+    K_CG_EVENT_FOCUS_CHANGE, K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, K_CG_EVENT_SOURCE_USER_DATA,
+    K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS, K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY, ProcessSerialNumber,
+    SUBTYPE_APP_ACTIVATED, SUBTYPE_APP_DEACTIVATED, SUBTYPE_FOCUS_GAINED, SUBTYPE_FOCUS_LOST, kCFBooleanTrue,
 };
-use super::focus_tap::{MutationTap, release_key_focus};
+use super::focus_tap::{FocusShared, MutationTap, release_key_focus};
 pub use super::focus_tap::{FocusTapDecision, drive_key_focus_claim_for_test, evaluate_focus_tap_event};
 use super::objc_rt::{AutoreleasePool, ensure_appkit_loaded, objc_class, objc_msgSend, objc_sel};
 
 const DEFAULT_DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(500);
 const MAKE_KEY_POLL_SLICE: Duration = Duration::from_millis(10);
+const MAKE_KEY_POST_CLICK_SETTLE: Duration = Duration::from_millis(25);
 const Z_ORDER_AX_TIMEOUT_SECS: f32 = 0.05;
+const SESSION_IDLE_TIMEOUT_MS: u64 = 400;
+
+const SESSION_STATE_RUNNING: u8 = 0;
+const SESSION_STATE_STOPPING: u8 = 1;
+const SESSION_STATE_STOPPED: u8 = 2;
+
+fn monotonic_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let elapsed = START.get_or_init(Instant::now).elapsed().as_millis();
+    u64::try_from(elapsed).unwrap_or(u64::MAX - 1).saturating_add(1)
+}
+
+fn next_session_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 fn synthetic_focus_pids() -> &'static Mutex<HashSet<u32>> {
     static PIDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
@@ -94,6 +109,7 @@ pub(super) fn prepare_window(target_pid: u32, window_id: u64, key_focus: bool) -
 /// Reset synthetic focus on `pid` by posting `(type 21, subtype 0x4000)` + `(type 13, subtype 2)`
 /// if `pid` was synthetically activated, is still alive, and is NOT genuinely frontmost.
 pub(super) fn reset_synthetic_focus(pid: u32) {
+    evict_pid_lock(pid);
     if let Ok(mut guard) = primed_key_windows().lock() {
         guard.retain(|(p, _)| *p != pid);
     }
@@ -106,6 +122,7 @@ pub(super) fn reset_synthetic_focus(pid: u32) {
 
 /// Reset synthetic focus for all tracked background PIDs (invoked on driver drop/shutdown).
 pub(super) fn reset_all_synthetic_focus() {
+    evict_all_pid_locks();
     if let Ok(mut guard) = primed_key_windows().lock() {
         guard.clear();
     }
@@ -222,11 +239,40 @@ pub fn post_focus_event_for_test(pid: i32, gained: bool) -> bool {
     post_synthetic_other_event(pid, K_CG_EVENT_FOCUS_CHANGE, 0, 0, subtype as i16, false).unwrap_or(false)
 }
 
-/// Cross-process per-target-PID `flock` held only for the duration of a short background CGEvent
-/// mutation burst so sibling `computah` agents driving two windows of the SAME app never stomp
-/// each other's synthetic focus/key claims, while agents targeting different apps run in parallel.
+/// Per-PID lock entry refcounted by owning `ThreadId` so nested calls on the same thread re-enter
+/// cleanly while concurrent threads and separate OS processes strictly serialize.
+struct ProcessPidLock {
+    file: File,
+    owner: Option<ThreadId>,
+    refcount: usize,
+}
+
+fn pid_locks() -> &'static Mutex<HashMap<u32, ProcessPidLock>> {
+    static LOCKS: OnceLock<Mutex<HashMap<u32, ProcessPidLock>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn evict_pid_lock(target_pid: u32) {
+    let removed = pid_locks().lock().ok().and_then(|mut map| {
+        if map.get(&target_pid).is_some_and(|e| e.refcount == 0) { map.remove(&target_pid) } else { None }
+    });
+    drop(removed);
+}
+
+fn evict_all_pid_locks() {
+    let removed: Vec<ProcessPidLock> = pid_locks()
+        .lock()
+        .ok()
+        .map(|mut map| {
+            let idle: Vec<u32> = map.iter().filter_map(|(&p, e)| (e.refcount == 0).then_some(p)).collect();
+            idle.into_iter().filter_map(|p| map.remove(&p)).collect()
+        })
+        .unwrap_or_default();
+    drop(removed);
+}
+
 struct TargetPidLock {
-    _file: File,
+    target_pid: u32,
 }
 
 impl TargetPidLock {
@@ -234,22 +280,68 @@ impl TargetPidLock {
     const POLL_SLICE: Duration = Duration::from_millis(5);
 
     fn acquire(target_pid: u32) -> Result<Option<Self>, ActionEffect> {
-        let path = std::env::temp_dir().join(format!("computah-bg-pid-{target_pid}.lock"));
-        let Ok(file) = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&path) else {
-            return Ok(None);
-        };
         let deadline = Instant::now() + Self::MAX_WAIT;
+        let me = thread::current().id();
         loop {
             check_fence()?;
-            // SAFETY: `file` is a valid open file descriptor for the duration of this struct.
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if rc == 0 {
-                return Ok(Some(Self { _file: file }));
+            let mut stale_fd = None;
+            {
+                let Ok(mut map) = pid_locks().lock() else {
+                    return Ok(None);
+                };
+                if let Some(entry) = map.get_mut(&target_pid) {
+                    if entry.refcount > 0 {
+                        if entry.owner == Some(me) {
+                            entry.refcount += 1;
+                            return Ok(Some(Self { target_pid }));
+                        }
+                        // Another thread in this process holds the target PID lock: wait.
+                    } else {
+                        // SAFETY: `entry.file` is a valid open descriptor owned by this entry.
+                        let rc = unsafe { libc::flock(entry.file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                        if rc == 0 {
+                            entry.owner = Some(me);
+                            entry.refcount = 1;
+                            return Ok(Some(Self { target_pid }));
+                        }
+                        let err = std::io::Error::last_os_error();
+                        if err.raw_os_error() != Some(libc::EWOULDBLOCK) && err.raw_os_error() != Some(libc::EAGAIN) {
+                            stale_fd = map.remove(&target_pid);
+                        }
+                    }
+                } else {
+                    drop(map);
+                    let path = std::env::temp_dir().join(format!("computah-bg-pid-{target_pid}.lock"));
+                    let Ok(file) = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&path)
+                    else {
+                        return Ok(None);
+                    };
+                    // SAFETY: `file` is a valid open descriptor for this check.
+                    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                    if rc == 0 {
+                        if let Ok(mut map) = pid_locks().lock() {
+                            if let Some(existing) = map.get_mut(&target_pid) {
+                                if existing.refcount == 0 {
+                                    existing.owner = Some(me);
+                                    existing.refcount = 1;
+                                    drop(map);
+                                    drop(file);
+                                    return Ok(Some(Self { target_pid }));
+                                }
+                            } else {
+                                map.insert(target_pid, ProcessPidLock { file, owner: Some(me), refcount: 1 });
+                                return Ok(Some(Self { target_pid }));
+                            }
+                        }
+                        return Ok(None);
+                    }
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() != Some(libc::EWOULDBLOCK) && err.raw_os_error() != Some(libc::EAGAIN) {
+                        return Ok(None);
+                    }
+                }
             }
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::EWOULDBLOCK) && err.raw_os_error() != Some(libc::EAGAIN) {
-                return Ok(None);
-            }
+            drop(stale_fd);
             if Instant::now() >= deadline {
                 return Err(ActionEffect::refused(
                     RefusalCode::BackgroundUnavailable,
@@ -261,65 +353,281 @@ impl TargetPidLock {
     }
 }
 
-/// RAII focus preservation guard active STRICTLY during an active background mutation
-/// (ZERO idle background threads or polling timers).
+impl Drop for TargetPidLock {
+    fn drop(&mut self) {
+        if let Ok(mut map) = pid_locks().lock()
+            && let Some(entry) = map.get_mut(&self.target_pid)
+        {
+            entry.refcount = entry.refcount.saturating_sub(1);
+            if entry.refcount == 0 {
+                entry.owner = None;
+                // SAFETY: Releases cross-process `flock` while keeping FD cached.
+                unsafe {
+                    let _ = libc::flock(entry.file.as_raw_fd(), libc::LOCK_UN);
+                }
+            }
+        }
+    }
+}
+
+struct ActiveFocusSession {
+    id: u64,
+    target_pid: u32,
+    user_pid: u32,
+    shared: Arc<FocusShared>,
+    state: Arc<AtomicU8>,
+    last_activity_ms: Arc<AtomicU64>,
+    tap: MutationTap,
+}
+
+fn focus_sessions() -> &'static Mutex<HashMap<u32, Arc<ActiveFocusSession>>> {
+    static SESSIONS: OnceLock<Mutex<HashMap<u32, Arc<ActiveFocusSession>>>> = OnceLock::new();
+    SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remove_session_if_matching(target_pid: u32, session_id: u64) -> Option<Arc<ActiveFocusSession>> {
+    let mut map = focus_sessions().lock().ok()?;
+    if map.get(&target_pid).is_some_and(|s| s.id == session_id) { map.remove(&target_pid) } else { None }
+}
+
+/// Flush any captured `0x4000` focus-lost events: if `user_pid` is genuinely frontmost and the
+/// human did not take over, immediately tell it that it is key again (`0x8000`) and release
+/// WindowServer key focus from `target_pid`; otherwise replay the captured loss.
+fn flush_pending_focus_events(shared: &FocusShared, target_pid: u32, user_pid: u32, took_over: bool) {
+    let live_front = frontmost_application_pid();
+    let pending = shared.pending_loss.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
+    for (recipient, ev) in pending {
+        if u32::try_from(recipient).ok().is_some_and(|pid| live_front == Some(pid)) {
+            if !took_over && Some(user_pid) == live_front {
+                drop(post_synthetic_other_event(
+                    recipient,
+                    K_CG_EVENT_FOCUS_CHANGE,
+                    0,
+                    0,
+                    SUBTYPE_FOCUS_GAINED as i16,
+                    false,
+                ));
+                release_target_key_focus(target_pid);
+            }
+            continue;
+        }
+        if let Ok(pid) = u32::try_from(recipient) {
+            clear_primed_key_windows_for_pid(pid);
+        }
+        super::foreground::record_self_input();
+        // SAFETY: `ev` is an owned copy of the swallowed event; self-originated events pass straight through Tap 1.
+        unsafe { CGEventPostToPid(recipient, ev.as_mut_ptr()) };
+    }
+}
+
+/// Finalize focus state on session teardown (Tap 1 & Tap 2 already stopped).
+/// Only restores focus if the user did not take over AND `user_pid` is still frontmost — never
+/// yanks the user out of `target_pid` if they deliberately switched there while the session was idle.
+fn finalize_session_focus(shared: &FocusShared, target_pid: u32, user_pid: u32) {
+    let took_over = shared.user_took_over.load(Ordering::Acquire);
+    let front = frontmost_application_pid();
+    if !took_over && front == Some(user_pid) {
+        let claim = shared.last_key_focus_claim.swap(0, Ordering::AcqRel);
+        if claim != 0 {
+            let _ = release_key_focus(claim);
+        }
+        restore_user_z_order_if_jumped(user_pid, target_pid, shared.last_window_id.load(Ordering::Acquire));
+    }
+
+    flush_pending_focus_events(shared, target_pid, user_pid, took_over);
+    clear_primed_key_windows_for_pid(target_pid);
+}
+
+impl ActiveFocusSession {
+    fn acquire(
+        target_pid: u32,
+        user_pid: u32,
+        target_window_id: u64,
+        action_fence: Option<RevocationFence>,
+    ) -> Option<Arc<Self>> {
+        let stale: Option<Arc<Self>> = {
+            let mut map = focus_sessions().lock().ok()?;
+            if let Some(existing) = map.get(&target_pid) {
+                let reusable = existing.user_pid == user_pid
+                    && existing.state.load(Ordering::Acquire) == SESSION_STATE_RUNNING
+                    && !existing.shared.user_took_over.load(Ordering::Acquire)
+                    && !existing.tap.is_stopped();
+                if reusable {
+                    existing.shared.active_scopes.fetch_add(1, Ordering::AcqRel);
+                    existing.last_activity_ms.store(monotonic_ms(), Ordering::Release);
+                    existing.shared.last_window_id.store(target_window_id, Ordering::Release);
+                    existing.shared.set_action_fence(action_fence);
+                    return Some(Arc::clone(existing));
+                }
+                map.remove(&target_pid)
+            } else {
+                None
+            }
+        };
+        if let Some(old) = stale {
+            old.stop_immediate();
+        }
+
+        let id = next_session_id();
+        let shared = Arc::new(FocusShared::default());
+        shared.active_scopes.store(1, Ordering::Release);
+        shared.last_window_id.store(target_window_id, Ordering::Release);
+        shared.set_action_fence(action_fence);
+        let state = Arc::new(AtomicU8::new(SESSION_STATE_RUNNING));
+        let last_activity_ms = Arc::new(AtomicU64::new(monotonic_ms()));
+
+        let (shared_idle, state_idle, last_idle) =
+            (Arc::clone(&shared), Arc::clone(&state), Arc::clone(&last_activity_ms));
+        let should_idle_stop = move || {
+            if shared_idle.user_took_over.load(Ordering::Acquire) {
+                state_idle.store(SESSION_STATE_STOPPING, Ordering::Release);
+                return true;
+            }
+            if shared_idle.active_scopes.load(Ordering::Acquire) > 0 {
+                return false;
+            }
+            // If the user switched apps while idle (Spotlight, hotkey, gesture, etc.), immediately
+            // mark takeover so teardown never pulls focus back.
+            if frontmost_application_pid() != Some(user_pid) {
+                shared_idle.user_took_over.store(true, Ordering::Release);
+                state_idle.store(SESSION_STATE_STOPPING, Ordering::Release);
+                return true;
+            }
+            if monotonic_ms().saturating_sub(last_idle.load(Ordering::Acquire)) < SESSION_IDLE_TIMEOUT_MS {
+                return false;
+            }
+            let Ok(_map) = focus_sessions().lock() else {
+                return true;
+            };
+            if shared_idle.active_scopes.load(Ordering::Acquire) == 0
+                && monotonic_ms().saturating_sub(last_idle.load(Ordering::Acquire)) >= SESSION_IDLE_TIMEOUT_MS
+            {
+                state_idle.store(SESSION_STATE_STOPPING, Ordering::Release);
+                true
+            } else {
+                false
+            }
+        };
+
+        let state_teardown = Arc::clone(&state);
+        let on_teardown = move |s: &FocusShared| {
+            state_teardown.store(SESSION_STATE_STOPPING, Ordering::Release);
+            finalize_session_focus(s, target_pid, user_pid);
+        };
+
+        let state_done = Arc::clone(&state);
+        let on_finished = move || {
+            state_done.store(SESSION_STATE_STOPPED, Ordering::Release);
+            drop(remove_session_if_matching(target_pid, id));
+        };
+
+        let tap = MutationTap::start_managed(
+            target_pid,
+            user_pid,
+            Arc::clone(&shared),
+            should_idle_stop,
+            on_teardown,
+            on_finished,
+        )?;
+
+        let session = Arc::new(Self { id, target_pid, user_pid, shared, state, last_activity_ms, tap });
+        let displaced = focus_sessions().lock().ok().and_then(|mut map| map.insert(target_pid, Arc::clone(&session)));
+        if let Some(old) = displaced {
+            old.stop_immediate();
+        }
+        Some(session)
+    }
+
+    fn stop_immediate(&self) {
+        self.state.store(SESSION_STATE_STOPPED, Ordering::Release);
+        self.tap.stop_immediate();
+    }
+}
+
+pub(super) fn stop_session_for_pid(pid: u32) {
+    if let Some(session) = focus_sessions().lock().ok().and_then(|mut map| map.remove(&pid)) {
+        session.stop_immediate();
+    }
+    evict_pid_lock(pid);
+}
+
+/// Tear down only idle sessions (`active_scopes == 0`), leaving any concurrent active mutation intact.
+pub(super) fn stop_idle_sessions() {
+    let idle: Vec<Arc<ActiveFocusSession>> = focus_sessions()
+        .lock()
+        .ok()
+        .map(|mut map| {
+            let pids: Vec<u32> = map
+                .iter()
+                .filter_map(|(&p, s)| (s.shared.active_scopes.load(Ordering::Acquire) == 0).then_some(p))
+                .collect();
+            pids.into_iter().filter_map(|p| map.remove(&p)).collect()
+        })
+        .unwrap_or_default();
+    for session in idle {
+        session.stop_immediate();
+    }
+    evict_all_pid_locks();
+}
+
+pub(super) fn stop_all_sessions() {
+    let sessions: Vec<Arc<ActiveFocusSession>> =
+        focus_sessions().lock().ok().map(|mut map| map.drain().map(|(_, s)| s).collect()).unwrap_or_default();
+    for session in sessions {
+        session.stop_immediate();
+    }
+    evict_all_pid_locks();
+}
+
 pub(super) struct BackgroundFocusScope {
     user_pid: Option<u32>,
     target_pid: u32,
     target_window_id: u64,
-    tap: Option<MutationTap>,
+    session: Option<Arc<ActiveFocusSession>>,
     _pid_lock: Option<TargetPidLock>,
 }
 
 impl BackgroundFocusScope {
-    /// Enter a mutation-scoped background focus guard:
-    /// 1. Acquires the per-target-PID `flock` so sibling agents targeting the same app serialize
-    ///    cleanly without crosstalk (different apps never contend).
-    /// 2. Snapshots `user_pid` (if different from `target_pid`).
-    /// 3. Starts the mutation-only session tap, failing closed if it cannot start.
-    /// 4. Calls the fenced `prepare_window(target_pid, target_window_id, key_focus)`; on refusal the
-    ///    scope is dropped normally, so captured focus events are still replayed.
     pub(super) fn enter(target_pid: u32, target_window_id: u64, key_focus: bool) -> Result<Self, ActionEffect> {
         let pid_lock = TargetPidLock::acquire(target_pid)?;
         check_fence()?;
         let user_pid = frontmost_application_pid().filter(|&u| u != target_pid && u != std::process::id());
-        let tap = match user_pid {
-            Some(u_pid) => Some(MutationTap::start(target_pid, u_pid, active_fence()).ok_or_else(|| {
-                ActionEffect::refused(
-                    RefusalCode::BackgroundUnavailable,
-                    "focus-guard event tap could not start (grant Accessibility/Input Monitoring); refusing to \
-                     risk stealing the user's focus",
-                )
-            })?),
+        let session = match user_pid {
+            Some(u_pid) => Some(
+                ActiveFocusSession::acquire(target_pid, u_pid, target_window_id, active_fence()).ok_or_else(|| {
+                    ActionEffect::refused(
+                        RefusalCode::BackgroundUnavailable,
+                        "focus-guard event tap could not start (grant Accessibility/Input Monitoring); refusing to \
+                         risk stealing the user's focus",
+                    )
+                })?,
+            ),
             None => None,
         };
-        let scope = Self { user_pid, target_pid, target_window_id, tap, _pid_lock: pid_lock };
+        let scope = Self { user_pid, target_pid, target_window_id, session, _pid_lock: pid_lock };
         prepare_window(target_pid, target_window_id, key_focus)?;
         Ok(scope)
     }
 
-    /// True while the tap holds a swallowed focus-lost for the user's app with no matching gain yet.
     pub(super) fn user_focus_pending(&self) -> bool {
-        let (Some(tap), Some(Ok(user))) = (&self.tap, self.user_pid.map(i32::try_from)) else {
+        let (Some(session), Some(Ok(user))) = (&self.session, self.user_pid.map(i32::try_from)) else {
             return false;
         };
-        tap.shared.pending_loss.lock().is_ok_and(|g| g.contains_key(&user))
+        session.shared.pending_loss.lock().is_ok_and(|g| g.contains_key(&user))
     }
 
-    /// Start a short-lived concurrent Z-order guard strictly for the duration of a background
-    /// popup-menu selection (`NSPopUpButton`). Pre-resolves `user_pid`'s focused window once and
-    /// issues `AXRaise` (without `AXFrontmost`, so the menu is not aborted) within ~1ms whenever
-    /// `target_window_id` jumps above `user_pid`'s layer-0 window. Stopped and joined on `Drop`.
+    /// Short-lived 1 ms Z-order guard strictly for native `NSPopUpButton` selection: pre-resolves
+    /// `user_pid`'s focused window once and issues `AXRaise` only (never `AXFrontmost`, which would
+    /// abort or flash the popup menu) whenever `target_pid` jumps above `user_pid` at layer 0.
     pub(super) fn start_popup_z_order_guard(&self) -> Option<PopupZOrderGuard> {
-        let tap = self.tap.as_ref()?;
-        let u_pid = self.user_pid?;
-        if tap.shared.user_took_over.load(Ordering::Acquire) {
+        let (session, user_pid) = (self.session.as_ref()?, self.user_pid?);
+        if session.shared.user_took_over.load(Ordering::Acquire) {
             return None;
         }
-        let user_i32 = i32::try_from(u_pid).ok()?;
+        let user_i32 = i32::try_from(user_pid).ok()?;
         // SAFETY: Pre-resolves the user's focused/main window handle once before opening the popup.
         let app_el = CfRef::from_owned(unsafe { AXUIElementCreateApplication(user_i32) })?;
-        // SAFETY: Short timeout prevents stalling the 1ms guard thread.
+        // SAFETY: Short timeout prevents stalling the 1 ms guard thread.
         unsafe {
             let _ = AXUIElementSetMessagingTimeout(app_el.as_ptr(), Z_ORDER_AX_TIMEOUT_SECS);
         }
@@ -330,18 +638,13 @@ impl BackgroundFocusScope {
             let _ = AXUIElementSetMessagingTimeout(user_win.as_ptr(), Z_ORDER_AX_TIMEOUT_SECS);
         }
         let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
-        let shared = Arc::clone(&tap.shared);
-        let target_pid = self.target_pid;
-        let target_window_id = self.target_window_id;
-        let handle = thread::Builder::new()
+        let (stop_bg, shared_bg, target_pid, wid) =
+            (Arc::clone(&stop), Arc::clone(&session.shared), self.target_pid, self.target_window_id);
+        let thread = thread::Builder::new()
             .name("computah-popup-zguard".to_string())
             .spawn(move || {
-                while !stop_bg.load(Ordering::Acquire) {
-                    if shared.user_took_over.load(Ordering::Acquire) {
-                        break;
-                    }
-                    if target_jumped_above_user_l0(u_pid, target_pid, target_window_id)
+                while !stop_bg.load(Ordering::Acquire) && !shared_bg.user_took_over.load(Ordering::Acquire) {
+                    if target_jumped_above_user_l0(user_pid, target_pid, wid)
                         && let Some(raise) = cf_string("AXRaise")
                     {
                         // SAFETY: `user_win` and `raise` are live owned CF objects.
@@ -353,20 +656,19 @@ impl BackgroundFocusScope {
                 }
             })
             .ok()?;
-        Some(PopupZOrderGuard { stop, handle: Some(handle) })
+        Some(PopupZOrderGuard { stop, thread: Some(thread) })
     }
 }
 
-/// RAII handle for the temporary 1ms popup Z-order guard thread (ZERO idle threads after drop).
 pub(super) struct PopupZOrderGuard {
     stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl Drop for PopupZOrderGuard {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(h) = self.handle.take() {
+        if let Some(h) = self.thread.take() {
             drop(h.join());
         }
     }
@@ -418,51 +720,36 @@ fn target_jumped_above_user_l0(user_pid: u32, target_pid: u32, _target_window_id
 
 impl Drop for BackgroundFocusScope {
     fn drop(&mut self) {
-        let Some(mut tap) = self.tap.take() else {
+        let Some(session) = self.session.take() else {
             return;
         };
-        let took_over = tap.shared.user_took_over.load(Ordering::Acquire);
+        session.shared.set_action_fence(None);
+        let took_over = session.shared.user_took_over.load(Ordering::Acquire);
         let front = frontmost_application_pid();
-        // Never yank the old app forward if the human clicked during the mutation or moved on elsewhere.
         if let Some(u_pid) = self.user_pid
             && !took_over
             && (front == Some(u_pid) || front == Some(self.target_pid))
         {
-            let claim = tap.shared.last_key_focus_claim.load(Ordering::Acquire);
+            let claim = session.shared.last_key_focus_claim.swap(0, Ordering::AcqRel);
             if claim != 0 {
                 let _ = release_key_focus(claim);
             }
             restore_user_z_order_if_jumped(u_pid, self.target_pid, self.target_window_id);
         }
-        tap.stop();
-        // Replay the latest swallowed focus-lost per positive recipient PID whose latest event was
-        // neither a gain nor a passed-through loss — except skip any PID that is genuinely the
-        // live frontmost application so a transient background mutation never resigns its key window.
-        let live_front = frontmost_application_pid();
-        let pending = tap.shared.pending_loss.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
-        for (recipient, ev) in pending {
-            if u32::try_from(recipient).ok().is_some_and(|pid| live_front == Some(pid)) {
-                // The frontmost app's loss was swallowed and WindowServer never sent the matching
-                // gain: tell it it is key again and drop the target's WindowServer key focus.
-                if !took_over && self.user_pid == live_front {
-                    drop(post_synthetic_other_event(
-                        recipient,
-                        K_CG_EVENT_FOCUS_CHANGE,
-                        0,
-                        0,
-                        SUBTYPE_FOCUS_GAINED as i16,
-                        false,
-                    ));
-                    release_target_key_focus(self.target_pid);
-                }
-                continue;
-            }
-            if let Ok(pid) = u32::try_from(recipient) {
-                clear_primed_key_windows_for_pid(pid);
-            }
-            super::foreground::record_self_input();
-            // SAFETY: `ev` is an owned copy of the swallowed event; the tap is already stopped.
-            unsafe { CGEventPostToPid(recipient, ev.as_mut_ptr()) };
+        session.last_activity_ms.store(monotonic_ms(), Ordering::Release);
+        let prev_scopes = session.shared.active_scopes.fetch_sub(1, Ordering::AcqRel);
+        if prev_scopes <= 1
+            && let Some(u_pid) = self.user_pid
+        {
+            // Immediately restore the bystander's key state (`0x8000`) and release target key
+            // focus at the end of every action rather than waiting for the idle session timeout.
+            flush_pending_focus_events(&session.shared, self.target_pid, u_pid, took_over);
+        }
+
+        if took_over {
+            let removed = remove_session_if_matching(session.target_pid, session.id);
+            session.stop_immediate();
+            drop(removed);
         }
     }
 }
@@ -615,11 +902,6 @@ impl MakeKeyState {
         if key_focus && already_primed && is_ax_window_focused(pid, window_id) {
             return Ok(MakeKeyOutcome::SkippedAlreadyFocused);
         }
-        if !already_primed {
-            // Let the target run loop (AppKit/GLib/Qt) process synthetic activation and flip
-            // `[NSApp isActive]` before any activation-point or content mouse event arrives.
-            thread::sleep(Duration::from_millis(60));
-        }
         let Some(activation_pt) =
             find_ax_window(pid, window_id).and_then(|win_el| read_activation_point(pid, win_el.as_ptr(), win_bounds))
         else {
@@ -639,8 +921,7 @@ impl MakeKeyState {
         }
         if matches!(outcome, MakeKeyOutcome::Clicked { .. }) {
             mark_key_window_primed(pid, window_id);
-            // Allow the app's run loop to settle `keyWindow` before the content click/keystroke arrives.
-            thread::sleep(Duration::from_millis(60));
+            thread::sleep(MAKE_KEY_POST_CLICK_SETTLE);
         }
         Ok(outcome)
     }
@@ -686,4 +967,24 @@ fn is_ax_window_focused(pid: u32, window_id: u64) -> bool {
         let _ = AXUIElementSetMessagingTimeout(app_el.as_ptr(), Z_ORDER_AX_TIMEOUT_SECS);
     }
     copy_ax_element(app_el.as_ptr(), "AXFocusedWindow").and_then(|win| ax_window_id(win.as_ptr())) == Some(window_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TargetPidLock, evict_pid_lock};
+
+    #[test]
+    fn target_pid_lock_reenters_on_same_thread_and_serializes_other_threads() {
+        let test_pid = 0x7fff_fe99;
+        let first = TargetPidLock::acquire(test_pid);
+        assert!(first.is_ok());
+        let second = TargetPidLock::acquire(test_pid);
+        assert!(second.is_ok());
+        drop(second);
+        drop(first);
+        let third = TargetPidLock::acquire(test_pid);
+        assert!(third.is_ok());
+        drop(third);
+        evict_pid_lock(test_pid);
+    }
 }

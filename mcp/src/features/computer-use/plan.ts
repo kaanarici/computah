@@ -2,17 +2,9 @@ import { Effect } from 'effect';
 import type { AppInfo, Node, SnapshotPin, Step } from './driver.ts';
 import { combineKeyChord, normalizeAppId, plain } from './policy.ts';
 import { readWindowId, type WindowId } from './protocol.ts';
-import {
-  describeNode,
-  describeTarget,
-  latestWindowReadForApp,
-  resolveReadRef,
-  tryRebindNodeToLatest,
-  windowGeometry,
-  type Read,
-} from './render.ts';
+import { describeNode, describeTarget } from './render.ts';
+import { snapshotWindowCenter, windowGeometry, type ObservationHistory, type Read } from './history.ts';
 import { VERBS, type Params, type StepArgs } from './schema.ts';
-import { snapshotWindowCenter } from './helper-driver.ts';
 
 export type Refusal = {
   readonly code: string;
@@ -31,7 +23,7 @@ export type Planned = {
 };
 
 export type PlanContext = {
-  readonly reads: ReadonlyMap<string, Read>;
+  readonly reads: Pick<ObservationHistory, 'latest' | 'resolve' | 'rebind'>;
   readonly activeForegroundApp?: string;
   readonly resolveApp: (name: string | undefined, installed: boolean) => Effect.Effect<AppInfo, Refusal>;
 };
@@ -175,6 +167,24 @@ function buildStepObject(
   };
 }
 
+function scopedRef(ctx: PlanContext, ref: string, windowId: WindowId | undefined, current: AppInfo | undefined, ...names: (string | undefined)[]) {
+  return Effect.gen(function* () {
+    let hit = ctx.reads.resolve(ref, names.find(Boolean) ?? current?.id, windowId);
+    for (const name of new Set(names)) {
+      if (!name || (hit && normalizeAppId(name) === normalizeAppId(hit.read.app.id))) continue;
+      const mismatch = fail('invalid', { message: 'The ref does not belong to the specified app. Read the intended app again.' });
+      const app = yield* ctx.resolveApp(name, false).pipe(
+        Effect.catch((error: Refusal) => error.code === 'unknown-app' && hit ? mismatch : Effect.fail(error)),
+      );
+      hit ??= ctx.reads.resolve(ref, app.id, windowId);
+      if (hit && hit.read.app.id !== app.id) return yield* mismatch;
+    }
+    if (!hit) return yield* fail('unknown-ref', { ref: plain(ref, 30) });
+    if (current && current.id !== hit.read.app.id) return yield* fail('mixed', { ref });
+    return hit;
+  });
+}
+
 function planSingleStep(
   ctx: PlanContext,
   currentApp: AppInfo | undefined,
@@ -187,22 +197,10 @@ function planSingleStep(
     let read: Read | undefined;
     let node: Node | undefined;
     if (s.ref !== undefined) {
-      const hit = resolveReadRef(ctx.reads, s.ref, s.app ?? fallbackAppName ?? app?.id, requestedWindowId);
-      if (!hit) return yield* fail('unknown-ref', { ref: plain(s.ref, 30) });
-      if (app && app.id !== hit.read.app.id) return yield* fail('mixed', { ref: s.ref });
-      if (
-        [s.app, fallbackAppName].some(
-          (name) =>
-            name &&
-            normalizeAppId(name) !== normalizeAppId(hit.read.app.id) &&
-            normalizeAppId(name) !== normalizeAppId(hit.read.app.name),
-        )
-      ) {
-        return yield* fail('invalid', { message: 'The action ref does not belong to the specified app.' });
-      }
+      const hit = yield* scopedRef(ctx, s.ref, requestedWindowId, app, s.app, fallbackAppName);
       app = hit.read.app;
       if (s.action !== 'drag') {
-        const rebound = tryRebindNodeToLatest(ctx.reads, hit.read, hit.node, s.action);
+        const rebound = ctx.reads.rebind(hit.read, hit.node, s.action);
         read = rebound.read;
         node = rebound.node;
       } else {
@@ -228,7 +226,7 @@ function planSingleStep(
       ) {
         return yield* fail('mixed', { ref: plain(targetName, 30) });
       }
-      read = latestWindowReadForApp(ctx.reads, app.id, requestedWindowId);
+      read = ctx.reads.latest(app.id, requestedWindowId);
     } else {
       return yield* fail('unknown-ref', { ref: plain(s.ref ?? '', 30) });
     }
@@ -236,7 +234,7 @@ function planSingleStep(
     let toNode: Node | undefined;
     if (s.action === 'drag') {
       if (s.toRef !== undefined) {
-        const dest = resolveReadRef(ctx.reads, s.toRef, s.app ?? fallbackAppName ?? app.id, requestedWindowId);
+        const dest = ctx.reads.resolve(s.toRef, app.id, requestedWindowId);
         if (!dest) return yield* fail('unknown-ref', { ref: plain(s.toRef, 30) });
         if (dest.read.app.id !== app.id) return yield* fail('mixed', { ref: s.toRef });
         const sourceSnapId = node?.pin?.snapshotId ?? read?.snapshotPin?.snapshotId;
@@ -245,8 +243,8 @@ function planSingleStep(
           return yield* fail('invalid', { message: 'drag source and toRef must come from the same read snapshot' });
         }
         if (node && read) {
-          const reboundSrc = tryRebindNodeToLatest(ctx.reads, read, node, 'drag');
-          const reboundDest = tryRebindNodeToLatest(ctx.reads, dest.read, dest.node, 'drag');
+          const reboundSrc = ctx.reads.rebind(read, node, 'drag');
+          const reboundDest = ctx.reads.rebind(dest.read, dest.node, 'drag');
           if (reboundSrc.read === reboundDest.read) {
             read = reboundSrc.read;
             node = reboundSrc.node;
@@ -324,7 +322,7 @@ export function planCall(ctx: PlanContext, p: Params) {
       });
     }
     if (p.query !== undefined && p.action !== 'read' && p.action !== 'screenshot' && p.action !== 'ocr') {
-      return yield* fail('invalid', { message: 'query is read-only. Use await app.find({label:"…"}), check the matches, then pass the intended node to the action.' });
+      return yield* fail('invalid', { message: 'query is read-only. Use await app.find({ name: "…" }), check the matches, then pass the intended node to the action.' });
     }
     if (p.whole !== undefined && p.action !== 'read') {
       return yield* fail('invalid', { message: 'whole is only available for read' });
@@ -347,15 +345,7 @@ export function planCall(ctx: PlanContext, p: Params) {
     }
     if (p.action === 'read_text') {
       if (!p.ref) return yield* fail('unknown-ref', { ref: '' });
-      const hit = resolveReadRef(ctx.reads, p.ref, p.app, p.windowId);
-      if (!hit) return yield* fail('unknown-ref', { ref: plain(p.ref, 30) });
-      if (
-        p.app &&
-        normalizeAppId(p.app) !== normalizeAppId(hit.read.app.id) &&
-        normalizeAppId(p.app) !== normalizeAppId(hit.read.app.name)
-      ) {
-        return yield* fail('invalid', { message: 'The ref does not belong to the specified app.' });
-      }
+      const hit = yield* scopedRef(ctx, p.ref, p.windowId, undefined, p.app);
       if (p.windowId !== undefined && readWindowId(hit.read.windowId) !== readWindowId(p.windowId)) {
         return yield* fail('invalid', {
           message: 'The ref does not belong to the specified window. Read that window again.',

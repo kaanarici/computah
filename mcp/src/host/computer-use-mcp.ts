@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { Effect, Layer, Schema } from 'effect';
+import { type Layer, Schema } from 'effect';
 import { isJsonObject, type Json, type JsonSchema } from '../contracts/json.ts';
 import {
   McpToolError,
@@ -7,20 +7,21 @@ import {
   serveHttp,
   serveStdio,
   type HttpOptions,
-  type McpEngine,
   type StdioOptions,
   type Target,
   type ToolImage,
   type ToolResult,
   type ToolSpec,
 } from '../domain/agent-mcp.ts';
-import { Driver, DriverError, NoDriver, type AppInfo } from '../features/computer-use/driver.ts';
-import { createComputerEngine, type BlockedAppCheck, type ComputerEngine } from '../features/computer-use/engine.ts';
-import { findInstalledApp, listInstalledLinuxApps, type FindInstalledApp, type ListInstalledApps } from '../features/computer-use/installed.ts';
-import { normalizeAppId } from '../features/computer-use/policy.ts';
+import { CardScrubber } from '../domain/card-scrub.ts';
+import { type Driver, NoDriver, type AppInfo } from '../features/computer-use/driver.ts';
+import { createComputerEngine, type ComputerEngine } from '../features/computer-use/engine.ts';
+import { findInstalledApp, listInstalledApps, type FindInstalledApp, type ListInstalledApps } from '../features/computer-use/installed.ts';
+import { makeHelperDriver } from '../features/computer-use/helper-driver.ts';
+import { matchesAllowedApp, isAppPermitted } from '../features/computer-use/apps.ts';
+import { parseHelperApps } from '../features/computer-use/helper-wire.ts';
 import {
   HelperSupervisor,
-  makeHelperDriver,
   resolveInstalledHelperPathSync,
 } from '../features/computer-use/supervisor.ts';
 import { createCodeModeSandbox } from '../runtime/codemode-standalone.ts';
@@ -28,6 +29,7 @@ import { detectHostAppDenyList } from './host-app-deny.ts';
 
 const REPL_TOOL_NAME = 'repl';
 export const MAX_REPL_RESULT_CHARS = 128 * 1024;
+const MAX_REPL_IMAGES = 4;
 const PREVIEW_APPS_CACHE_TTL_MS = 2_000;
 
 type JsonArgs = { readonly [key: string]: Json };
@@ -47,25 +49,21 @@ const MCP_COMPUTER_TOOL_DESCRIPTION =
   'Operate native desktop apps via their accessibility tree and input driver: list displays/apps/windows, read trees with refs, act on refs or screenshot coordinates, batch actions, wait, screenshot, and toggle foreground mode.';
 
 const REPL_TOOL_DESCRIPTION = [
-  'On macOS, `app.read("menubar")` lists commands and shortcuts without opening menus.',
-  'On Linux, await computer.listApps({ installed: true }) includes permitted launchers. Open by id.',
-  'Sandboxed QuickJS (256 MB, 100k interrupt budget, 300 s, 1 MB store). Fresh scope per call: `const app = computer.getApp(id)`. Only API: `computer`. Use top-level `await` except for `getApp`, `console.log`, and persistent `store(k, v)`/`load(k)`.',
-  'Discovery (structured arrays/objects): `computer.listDisplays()` -> array, `computer.listApps()` -> array of `{ id, name, running }`, `computer.getApp(app)` -> `open()` (tree string), `listWindows()` -> array of `{ id, title, focused, minimized, bounds? }`, `read(surface?, opts?)` (AX tree string; auto-attaches screenshot + calibrated OCR on bare/canvas windows), `readNodes(surface?, opts?)` -> `{ text, nodes, ocr?, title, windowId }`, `text(ref, { from?, length? }?)` (raw text; use explicit length for a slice), `textPage(ref, { from?, length? }?)` -> `{ text, from, length, totalChars?, truncated }` (up to 32768 characters; advance from by length), `find(matcher, surface?, opts?)` -> array of matching AX nodes (or calibrated OCR boxes on bare windows), `ocr(opts?)` -> array of `{ text, x, y, width, height, cx, cy }`, `screenshot(opts?)` (attaches image + AX tree; supports `{ region, ocr }`), `zoom(region, opts?)` (high-res cropped screenshot + OCR in full-window coords).',
-  'Target by ref, node from `await app.find({label, role, verb})` (filters optional), or OCR hit / screenshot `{x,y}` for pointer actions. `app.type(ref, text)` replaces a settable value; use `{mode:"keys"}` to insert at the caret or after `selectText`. Submit separately with `press("Enter")`. Use `select(ref, value)` for dropdowns. Other actions: `click`, `hover`, `drag`, `paste`, `check`, `scroll`, `secondaryAction`, `expand`, `collapse`, `setFrame`, `batch`, `wait(ms)` (pause), `wait("text")` (poll), `foreground({ windowId }?)`, `endForeground`, `stop`.',
-  'Options: `windowId`, `disableDiffing`, `readback` (`"none"` default on clean actions; `"full"` to return updated tree), `expect`, `mode`, `modifiers`, `button`, `clicks`, plus read-only `query` and `whole` (on `read`/`readNodes` only).',
-].join(' ');
+  'Sandboxed QuickJS `repl` (fresh scope; top-level `await`, `return`, `console.log`, `store(k,v)` / `load(k)`).',
+  'Discover: `computer.listApps({ installed?: true })` → `[{id,name,running}]`; `computer.listDisplays()`; `const app = computer.getApp(id, { windowId? })`.',
+  'Windows: `app.open({ paths? })` launches or opens files in background; `app.listWindows()` → `[{id,title,focused,minimized,bounds}]`.',
+  'Inspect: `app.read(surface?, opts?)` → AX tree (diffed after 1st read; `disableDiffing:true` full, `emit:false` quiet, `query`, `whole`, `windowId`; surfaces: `window`, `menubar`, `menu`, `sheet`, `popover`, `alert`, `focused`).',
+  '`app.readNodes(surface?, opts?)` → `{text,nodes,title,windowId}`; `app.find(matcher, surface?, opts?)` → `Node[]`; `app.waitFor(text, opts?)`; `app.text(ref)` / `textPage(ref,{from,length})`.',
+  'Visual: `app.screenshot({ windowId?, ocr?, region? })` (calibrated image; `ocr:true`, `app.ocr()`, `app.zoom(region)`).',
+  'Act (background): `click`, `select`, `type(ref|{x,y},text,{mode?})`, `press("Meta+s")`, `selectText`, `check`, `expand`, `collapse`, `scroll`, `hover`, `drag`, `paste`, `secondaryAction`, `setFrame`, `batch`, `wait(ms)`.',
+  'Focus: `app.foreground()` / `app.endForeground()` in `finally`; `computer.stop(id?)`.',
+].join('\n');
 
 const REPL_PARAMETERS: JsonSchema = {
   type: 'object',
   properties: {
-    code: {
-      type: 'string',
-      description: 'JavaScript to execute. Top-level await is supported.',
-    },
-    title: {
-      type: 'string',
-      description: 'Optional short action label, e.g. "Fill workspace form".',
-    },
+    code: { type: 'string', description: 'JavaScript to execute. Top-level await is supported.' },
+    title: { type: 'string', description: 'Optional short action label, e.g. "Fill workspace form".' },
   },
   required: ['code'],
   additionalProperties: false,
@@ -75,229 +73,10 @@ const NON_MUTATING_ACTIONS = new Set([
   'displays', 'create_display', 'remove_display', 'apps', 'open', 'windows',
   'read', 'read_text', 'wait', 'screenshot', 'ocr', 'foreground', 'end_foreground', 'stop',
 ]);
+const QUIET_ACTIONS = new Set(['apps', 'displays', 'windows', 'ocr', 'read_text']);
+const MAX_ERROR_CHARS = 16_000;
 
-function stripAppSuffix(raw: string): string {
-  return raw.replace(/#\d+$/, '').replace(/\.(?:app|exe)$/i, '');
-}
-
-function stripWindowTitleDisambiguator(raw: string): string {
-  const idx = raw.indexOf(' — ');
-  return idx > 0 ? raw.slice(0, idx).trim() : raw;
-}
-
-function normalizeAppWords(raw: string): string {
-  return raw
-    .replace(/[-_]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function stripLinuxAppSuffix(raw: string): string {
-  return raw.replace(/(?:[-_](?:browser|desktop)|\s+web\s+browser)$/i, '').trim();
-}
-
-const GENERIC_RUNTIME_STEMS = new Set(['electron', 'python', 'python2', 'python3', 'java', 'javaw', 'node']);
-
-function isGenericRuntimeAppId(idStem: string, idTail: string | undefined): boolean {
-  return GENERIC_RUNTIME_STEMS.has(idStem) || (idTail !== undefined && GENERIC_RUNTIME_STEMS.has(idTail));
-}
-
-function bundleTail(id: string): string | undefined {
-  const dot = id.lastIndexOf('.');
-  return dot > 0 && dot < id.length - 1 ? id.slice(dot + 1) : undefined;
-}
-
-function matchesAppList(
-  app: Pick<AppInfo, 'id' | 'name'>,
-  list: readonly string[],
-  mode: 'allow' | 'deny',
-): boolean {
-  const idNorm = normalizeAppId(app.id);
-  const nameNorm = normalizeAppId(app.name);
-  const idBase = idNorm.replace(/#\d+$/, '');
-  const idStem = stripAppSuffix(idBase);
-  const idTail = bundleTail(idStem);
-  const idWords = normalizeAppWords(idStem);
-  const idBare = normalizeAppWords(stripLinuxAppSuffix(idStem));
-  const nameStem = stripAppSuffix(nameNorm);
-  const nameWords = normalizeAppWords(nameStem);
-  const nameBare = normalizeAppWords(stripLinuxAppSuffix(nameStem));
-  const nameBase = stripAppSuffix(stripWindowTitleDisambiguator(nameNorm));
-  const nameBaseWords = normalizeAppWords(nameBase);
-  const genericRuntime = isGenericRuntimeAppId(idStem, idTail);
-
-  for (const entry of list) {
-    const want = normalizeAppId(entry);
-    if (!want) continue;
-    const wantBase = want.replace(/#\d+$/, '');
-    const wantStem = stripAppSuffix(wantBase);
-    const wantWords = normalizeAppWords(wantStem);
-    if (
-      want === idNorm ||
-      wantBase === idBase ||
-      wantStem === idStem ||
-      (wantWords.length >= 2 && (wantWords === idWords || wantWords === idBare))
-    ) {
-      return true;
-    }
-    if (!want.includes('.') && wantStem.length >= 2 && idTail !== undefined && idTail === wantStem) return true;
-    // On `--deny-app`, match both full name and disambiguator-stripped base name so
-    // `--deny-app Calculator` still blocks `"Calculator — Basic"` / `com.apple.calculator#123`.
-    if (mode === 'deny') {
-      if (
-        want === nameNorm ||
-        wantStem === nameStem ||
-        wantStem === nameBase ||
-        (wantWords.length >= 2 && (wantWords === nameWords || wantWords === nameBaseWords || wantWords === nameBare))
-      ) {
-        return true;
-      }
-    } else if (!genericRuntime) {
-      // On `--app` allowlists, never let an untrusted window title on a generic runtime host
-      // (Python/Electron/Java/Node) spoof an allowed app's display name.
-      if (
-        want === nameNorm ||
-        wantStem === nameStem ||
-        (wantWords.length >= 2 && (wantWords === nameWords || wantWords === nameBare))
-      ) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-/**
- * Exact, non-substring allowlist matcher across macOS display names/bundle IDs, Linux app IDs, and Windows exe names.
- * When `allowedApps` is `undefined`, every app is allowed by the allowlist (the safety floor still applies).
- * When `allowedApps` is an empty array, no app matches (fail closed).
- */
-export function matchesAllowedApp(
-  app: Pick<AppInfo, 'id' | 'name'>,
-  allowedApps: readonly string[] | undefined,
-): boolean {
-  if (allowedApps === undefined) return true;
-  if (allowedApps.length === 0) return false;
-  return matchesAppList(app, allowedApps, 'allow');
-}
-
-export function isAppPermitted(
-  app: Pick<AppInfo, 'id' | 'name'>,
-  allowedApps: readonly string[] | undefined,
-  deniedApps: readonly string[] | undefined,
-): boolean {
-  if (deniedApps && deniedApps.length > 0 && matchesAppList(app, deniedApps, 'deny')) return false;
-  return matchesAllowedApp(app, allowedApps);
-}
-
-function scopeDriverLayer(
-  innerLayer: Layer.Layer<Driver>,
-  allowedApps: readonly string[] | undefined,
-  deniedApps: readonly string[] | undefined,
-  knownByNormId: Map<string, AppInfo>,
-): Layer.Layer<Driver> {
-  if (allowedApps === undefined && (!deniedApps || deniedApps.length === 0)) return innerLayer;
-  const emptyApps: readonly AppInfo[] = [];
-  const remember = (apps: readonly AppInfo[]) => {
-    for (const app of apps) knownByNormId.set(normalizeAppId(app.id), app);
-  };
-
-  return Layer.effect(
-    Driver,
-    Effect.gen(function* () {
-      const inner = yield* Driver;
-      const ensureAllowed = (targetApp: string) =>
-        Effect.gen(function* () {
-          const norm = normalizeAppId(targetApp);
-          let meta = knownByNormId.get(norm);
-          if (!meta) {
-            const fresh = yield* inner.apps().pipe(Effect.catch(() => Effect.succeed(emptyApps)));
-            remember(fresh);
-            meta = knownByNormId.get(norm) ??
-              fresh.find((a) => normalizeAppId(a.name) === norm) ?? {
-                id: targetApp,
-                name: targetApp,
-                signer: '',
-                running: false,
-              };
-          }
-          if (!isAppPermitted(meta, allowedApps, deniedApps)) {
-            return yield* Effect.fail(
-              new DriverError({
-                code: 'blocked_app',
-                message: `${meta.name || targetApp} is outside the allowed apps for this session.`,
-              }),
-            );
-          }
-        });
-
-      return {
-        kind: inner.kind,
-        permissions: () => inner.permissions(),
-        ...(inner.displays ? { displays: () => inner.displays!() } : {}),
-        ...(inner.createDisplay ? { createDisplay: (opts) => inner.createDisplay!(opts) } : {}),
-        ...(inner.removeDisplay ? { removeDisplay: (id) => inner.removeDisplay!(id) } : {}),
-        apps: () =>
-          inner.apps().pipe(
-            Effect.tap((all) => Effect.sync(() => remember(all))),
-            Effect.map((all) => all.filter((app) => isAppPermitted(app, allowedApps, deniedApps))),
-          ),
-        windows: (app, meta) => ensureAllowed(app).pipe(Effect.andThen(() => inner.windows(app, meta))),
-        open: (app, meta) => ensureAllowed(app).pipe(Effect.andThen(inner.open(app, meta))),
-        read: (app, surface, meta) => ensureAllowed(app).pipe(Effect.andThen(inner.read(app, surface, meta))),
-        ...(inner.readText
-          ? {
-              readText: (app, pin, opts, meta) =>
-                ensureAllowed(app).pipe(Effect.andThen(inner.readText!(app, pin, opts, meta))),
-            }
-          : {}),
-        act: (app, step, meta) => ensureAllowed(app).pipe(Effect.andThen(inner.act(app, step, meta))),
-        screenshot: (app, meta) => ensureAllowed(app).pipe(Effect.andThen(inner.screenshot(app, meta))),
-        ...(inner.ocr
-          ? {
-              ocr: (app, meta) => ensureAllowed(app).pipe(Effect.andThen(inner.ocr!(app, meta))),
-            }
-          : {}),
-      };
-    }),
-  ).pipe(Layer.provide(innerLayer));
-}
-
-function scopeFindInstalled(
-  findInstalled: FindInstalledApp,
-  allowedApps: readonly string[] | undefined,
-  deniedApps: readonly string[] | undefined,
-): FindInstalledApp {
-  if (allowedApps === undefined && (!deniedApps || deniedApps.length === 0)) return findInstalled;
-  return async (query) => {
-    if (deniedApps && deniedApps.length > 0 && matchesAppList({ id: query, name: query }, deniedApps, 'deny')) {
-      return undefined;
-    }
-    const found = await findInstalled(query);
-    if (!found || !isAppPermitted(found, allowedApps, deniedApps)) return undefined;
-    return found;
-  };
-}
-
-/**
- * Tells a real but off-limits app (denied, or outside `--app`) apart from a typo, so the agent gets
- * the `blocked` block instead of being sent to `listApps()` to retry.
- */
-function scopeBlockedApp(
-  knownByNormId: ReadonlyMap<string, AppInfo>,
-  rawFindInstalled: FindInstalledApp,
-  allowedApps: readonly string[] | undefined,
-  deniedApps: readonly string[] | undefined,
-): BlockedAppCheck | undefined {
-  if (allowedApps === undefined && (!deniedApps || deniedApps.length === 0)) return undefined;
-  return async (name) => {
-    if (deniedApps && deniedApps.length > 0 && matchesAppList({ id: name, name }, deniedApps, 'deny')) return name;
-    const running = [...knownByNormId.values()].find((a) => matchesAllowedApp(a, [name]));
-    if (running) return isAppPermitted(running, allowedApps, deniedApps) ? undefined : running.name;
-    const installed = await rawFindInstalled(name).catch(() => undefined);
-    return installed && !isAppPermitted(installed, allowedApps, deniedApps) ? installed.name : undefined;
-  };
-}
+export { isAppPermitted, matchesAllowedApp } from '../features/computer-use/apps.ts';
 
 /** Header line the code-mode prelude parses back into `err.code` / `err.refusal` inside the sandbox. */
 export const CODED_ERROR_PREFIX = 'computah-error ';
@@ -314,9 +93,7 @@ export class ComputerToolError extends Error {
   }
 }
 
-function formatReplValue(value: Json): string {
-  return typeof value === 'string' ? value : JSON.stringify(value);
-}
+const formatReplValue = (value: Json): string => (typeof value === 'string' ? value : JSON.stringify(value));
 
 function capReplText(text: string): string {
   if (text.length <= MAX_REPL_RESULT_CHARS) return text;
@@ -324,120 +101,79 @@ function capReplText(text: string): string {
   return `${text.slice(0, MAX_REPL_RESULT_CHARS)}\n...[truncated ${omitted} chars; return narrower data or use { query }]`;
 }
 
-function groupGridFields(rows: string[]): string {
-  const result: string[] = [];
-  let group: string | undefined;
-  for (const row of rows) {
-    const cell = /^( +)(\[@\d+:e\d+\]) AXTextField “([A-Z]{1,3})(\d+)” \(settable\)$/.exec(row);
-    if (!cell) { result.push(row); group = undefined; continue; }
-    const [, indent, ref, column, number] = cell;
-    const key = `${indent}${number}`;
-    if (key !== group) result.push(`${indent}AXTextField (settable):`);
-    result[result.length - 1] += ` ${ref} ${column}${number}`;
-    group = key;
-  }
-  return result.join('\n');
-}
+type CollectedImage = { readonly image: ToolImage; readonly source?: string };
 
 function createReplRunner(engine: ComputerEngine) {
   const replStore = new Map<string, Json>();
   let sandboxPromise: ReturnType<typeof createCodeModeSandbox> | undefined;
-  let activeReplImages: ToolImage[] | undefined;
-  let implicitOutput: ToolResult | undefined;
-  let lastShot: { key: string; read: string; lines: string[] } | undefined;
-  let windowNotice: string | undefined;
+  let collectImage: ((image: ToolImage, source?: string) => void) | undefined;
+  let implicitOutput: string | undefined;
   let replChain = Promise.resolve();
   let callSeq = 0;
-  // Foreground entered by the running script; released if the script fails so input never stays locked.
-  let enteredForeground = false;
+  let closed = false;
+  let closePromise: Promise<void> | undefined;
 
-  const invokeComputer = async (args: JsonArgs) => {
+  const dispatch = async (args: JsonArgs) => {
+    if (closed) throw new Error('Session closed.');
     const callId = `cu-${++callSeq}-${randomBytes(4).toString('hex')}`;
     const res = await engine.execute(args, callId);
-    if (res.notice) windowNotice = res.notice;
-    if (res.images && res.images.length > 0 && activeReplImages) {
-      activeReplImages.push(...res.images);
+    const emit = args.emit !== false;
+    if (emit && res.images?.length && collectImage) {
+      const source = res.imageSource;
+      for (const image of res.images) collectImage(image, source);
     }
-    if (typeof args.action === 'string' && !['apps', 'displays', 'windows', 'ocr', 'read_text'].includes(args.action)) {
-      implicitOutput = args.action === 'screenshot' && !args.disableDiffing && !res.isError ? res : { text: res.text };
+    if (emit && typeof args.action === 'string' && !QUIET_ACTIONS.has(args.action)) {
+      implicitOutput = res.text;
     }
     if (res.isError) {
-      const shortErr = res.text.length > 4000 ? `${res.text.slice(0, 4000)}\n...[truncated]` : res.text;
+      const shortErr = res.text.length > MAX_ERROR_CHARS ? `${res.text.slice(0, MAX_ERROR_CHARS)}\n...[truncated]` : res.text;
       throw new ComputerToolError(shortErr, res.code, res.refusal);
     }
-    if (args.action === 'foreground') enteredForeground = true;
-    if (args.action === 'end_foreground') enteredForeground = false;
     return res;
   };
 
-  const getSandbox = () => {
-    sandboxPromise ??= createCodeModeSandbox({
-      namespaces: ['computer'],
-      tools: [
-        {
-          name: 'computer',
-          description: MCP_COMPUTER_TOOL_DESCRIPTION,
-          inputSchema: engine.parameters,
-          execute: async (rawArgs) => {
-            const parsed = decodeJsonArgs(rawArgs);
-            if (parsed._tag !== 'Some') throw new Error('computer tool arguments must be a JSON object');
-            const args = parsed.value;
-            const effective =
-              typeof args.action === 'string' &&
-              !NON_MUTATING_ACTIONS.has(args.action) &&
-              args.readback === undefined &&
-              args.expect === undefined
-                ? { ...args, readback: 'none' }
-                : args;
-            return (await invokeComputer(effective)).text;
-          },
-        },
-      ],
-      globals: [
-        {
-          name: '__computerStructured',
-          execute: async (rawArgs) => {
-            const parsed = decodeJsonArgs(rawArgs);
-            if (parsed._tag !== 'Some') throw new Error('computer tool arguments must be a JSON object');
-            const res = await invokeComputer(parsed.value);
-            return { text: res.text, details: res.details ?? null };
-          },
-        },
-      ],
-    });
-    return sandboxPromise;
+  let pending = Promise.resolve();
+  const invokeComputer = async (raw: unknown, structured = false) => {
+    if (closed) throw new Error('Session closed.');
+    const parsed = decodeJsonArgs(raw);
+    if (parsed._tag !== 'Some') throw new Error('computer tool arguments must be a JSON object');
+    const args = parsed.value;
+    if (args.action === 'stop') return dispatch(args);
+    const silent = !structured && typeof args.action === 'string' && !NON_MUTATING_ACTIONS.has(args.action)
+      && args.readback === undefined && args.expect === undefined;
+    const next = pending.then(() => dispatch(silent ? { ...args, readback: 'none' } : args));
+    pending = next.then(() => undefined, () => undefined);
+    return next;
   };
-
-  const automaticText = ({ text, details }: ToolResult, previous: typeof lastShot) => {
-    if (text.length <= 1000 || !isJsonObject(details) || typeof details.windowId !== 'number' ||
-        typeof details.readId !== 'string' || details.ocr) return text;
-    const key = JSON.stringify([details.app, details.windowId, details.title, details.region]);
-    const read = details.readId;
-    const rows = text.split('\n');
-    const lines = rows.map(row => row.replace(/^(\s*\[@)\d+(:e\d+\])/, '$1$2'));
-    lastShot = { key, read, lines };
-    const full = text.includes('] AXTable ') ? groupGridFields(rows) : text;
-    if (previous?.key !== key || previous.lines.length !== rows.length) return full;
-    const visible = rows.filter((row, index) =>
-      row === lines[index] || lines[index] !== previous.lines[index] || row.includes('focused'));
-    const omitted = rows.length - visible.length;
-    if (!omitted) return full;
-    visible.splice(2, 0, `[${omitted} unchanged rows since @${previous.read} omitted. Use @${read}:eN for current refs or return await app.screenshot() for full text.]`);
-    const compact = visible.join('\n');
-    return compact.length < full.length ? compact : full;
-  };
+  const getSandbox = () => sandboxPromise ??= createCodeModeSandbox({
+    tools: [{ name: 'computer', description: MCP_COMPUTER_TOOL_DESCRIPTION, inputSchema: engine.parameters,
+      execute: async raw => (await invokeComputer(raw)).text }],
+    globals: [{ name: '__computerStructured', execute: async raw => {
+      const { text, details } = await invokeComputer(raw, true);
+      return { text, details: details ?? null };
+    } }],
+  });
 
   const run = (args: JsonArgs): Promise<ToolResult> => {
+    if (closed) return Promise.resolve({ text: 'Session closed.', isError: true });
     const exec = async (): Promise<ToolResult> => {
-      const previous = lastShot;
-      lastShot = undefined;
+      if (closed) return { text: 'Session closed.', isError: true };
       const code = typeof args.code === 'string' ? args.code : '';
       if (!code.trim()) {
         return { text: 'repl requires a non-empty JavaScript `code` string.', isError: true };
       }
       const sandbox = await getSandbox();
-      const collectedImages: ToolImage[] = [];
-      activeReplImages = collectedImages;
+      if (closed) return { text: 'Session closed.', isError: true };
+      const collectedImages: CollectedImage[] = [];
+      let omittedImages = 0;
+      const pushImage = (image: ToolImage, source?: string) => {
+        if (collectedImages.length >= MAX_REPL_IMAGES) {
+          collectedImages.shift();
+          omittedImages++;
+        }
+        collectedImages.push({ image, source });
+      };
+      collectImage = pushImage;
       implicitOutput = undefined;
       const sentinel = `__computah_repl_${randomBytes(8).toString('hex')}`;
       const wrapped = [
@@ -451,26 +187,36 @@ function createReplRunner(engine: ComputerEngine) {
         '}',
       ].join('\n');
       let res;
-      let fallback: ToolResult | undefined;
+      let fallback: string | undefined;
       try {
         res = await sandbox.execute(wrapped, { store: Object.fromEntries(replStore) });
       } finally {
+        await pending;
         fallback = implicitOutput;
         implicitOutput = undefined;
-        activeReplImages = undefined;
+        collectImage = undefined;
       }
 
       const textParts: string[] = [];
       for (const item of res.output) {
         if (item.type === 'text') textParts.push(item.text);
-        else if (item.type === 'image') collectedImages.push({ data: item.data, mimeType: item.mimeType });
+        else if (item.type === 'image') pushImage({ data: item.data, mimeType: item.mimeType });
       }
-      const MAX_REPL_IMAGES = 4;
       const finish = (isError: boolean): ToolResult => {
-        const omitted = collectedImages.length - MAX_REPL_IMAGES;
-        if (omitted > 0) textParts.push(`[${omitted} earlier screenshot${omitted === 1 ? '' : 's'} omitted; showing the last ${MAX_REPL_IMAGES}]`);
+        if (omittedImages > 0) {
+          textParts.push(`[${omittedImages} earlier screenshot${omittedImages === 1 ? '' : 's'} omitted; showing the last ${MAX_REPL_IMAGES}]`);
+        }
         const text = capReplText(textParts.join('\n') || (isError ? '' : 'ok'));
-        return { text, isError, ...(collectedImages.length ? { images: collectedImages.slice(-MAX_REPL_IMAGES) } : {}) };
+        const imageNotice =
+          collectedImages.length > 1 && collectedImages.some((entry) => entry.source)
+            ? `Images: ${collectedImages.map((entry, i) => `#${i + 1} ${entry.source ?? 'image'}`).join('; ')}`
+            : undefined;
+        return {
+          text,
+          isError,
+          ...(imageNotice ? { notice: imageNotice } : {}),
+          ...(collectedImages.length ? { images: collectedImages.map((entry) => entry.image) } : {}),
+        };
       };
       if (!res.ok) {
         const errLine = res.error.name ? `${res.error.name}: ${res.error.message}` : res.error.message;
@@ -491,7 +237,7 @@ function createReplRunner(engine: ComputerEngine) {
       for (const key of res.storeWrites.delete) replStore.delete(key);
 
       const decodedEnvelope = decodeJsonArgs(res.value);
-      if (decodedEnvelope._tag === 'Some' && Object.prototype.hasOwnProperty.call(decodedEnvelope.value, sentinel)) {
+      if (decodedEnvelope._tag === 'Some' && Object.hasOwn(decodedEnvelope.value, sentinel)) {
         const envelope = decodedEnvelope.value;
         if (envelope.ok === false) {
           const name = typeof envelope.name === 'string' && envelope.name ? envelope.name : undefined;
@@ -506,43 +252,39 @@ function createReplRunner(engine: ComputerEngine) {
       }
 
       if (textParts.length === 0 && fallback) {
-        textParts.push(automaticText(fallback, collectedImages.length === 1 ? previous : undefined));
+        textParts.push(fallback);
       }
       return finish(false);
     };
     const guarded = async (): Promise<ToolResult> => {
-      enteredForeground = false;
-      windowNotice = undefined;
       let failed = true;
       try {
         const result = await exec();
         failed = result.isError === true;
-        return windowNotice && !result.text.includes(windowNotice) ? { ...result, notice: windowNotice } : result;
+        return result;
       } finally {
-        if (failed && enteredForeground) {
-          await engine
-            .execute({ action: 'end_foreground' }, `cu-${++callSeq}-release`)
-            .catch(() => undefined);
+        if (failed) {
+          await engine.execute({ action: 'end_foreground' }, `cu-${++callSeq}-release`).catch(() => undefined);
         }
-        enteredForeground = false;
       }
     };
     const next = replChain.then(guarded, guarded);
-    replChain = next.then(
-      () => undefined,
-      () => undefined,
-    );
+    replChain = next.then(() => undefined, () => undefined);
     return next;
   };
 
-  const close = async () => {
-    if (sandboxPromise) {
-      const sb = await sandboxPromise.catch(() => undefined);
-      sb?.close();
-    }
-  };
+  const markClosed = () => { closed = true; };
+  const close = () =>
+    (closePromise ??= (async () => {
+      closed = true;
+      await replChain;
+      replStore.clear();
+      const sb = sandboxPromise;
+      sandboxPromise = undefined;
+      if (sb) (await sb.catch(() => undefined))?.close();
+    })());
 
-  return { run, close };
+  return { run, markClosed, close };
 }
 
 export type ComputerMcpOptions = {
@@ -581,79 +323,94 @@ export type ComputerMcpServer = {
  * Creates a standalone computer-use MCP server exposing only `repl` (QuickJS sandbox with frozen `computer` global).
  */
 export async function createComputerMcpServer(options: ComputerMcpOptions = {}): Promise<ComputerMcpServer> {
-  const allowedApps =
-    options.allowedApps !== undefined ? options.allowedApps.map((s) => s.trim()).filter(Boolean) : undefined;
+  const trimList = (items: readonly string[]) => items.map((s) => s.trim()).filter(Boolean);
+  const allowedApps = options.allowedApps !== undefined ? trimList(options.allowedApps) : undefined;
   const helperBinary = options.helperPath ?? resolveInstalledHelperPathSync();
   const hostDeny = detectHostAppDenyList({
     allowHostApp: options.allowHostApp === true,
     ...(helperBinary ? { helperPath: helperBinary } : {}),
   });
-  const mergedDenied = [
-    ...(options.deniedApps ?? []).map((s) => s.trim()).filter(Boolean),
-    ...hostDeny.apps,
-  ];
+  const mergedDenied = [...(options.deniedApps ? trimList(options.deniedApps) : []), ...hostDeny.apps];
   const deniedApps = mergedDenied.length > 0 ? [...new Set(mergedDenied)] : undefined;
   const now = options.now ?? Date.now;
-  let previewAppsCache: { readonly at: number; readonly list: readonly Record<string, unknown>[] } | undefined;
+  let previewAppsCache: { readonly at: number; readonly list: readonly AppInfo[] } | undefined;
 
-  let ownedSupervisor = options.supervisor;
-  let baseDriver: Layer.Layer<Driver>;
-  if (options.driver) {
-    baseDriver = options.driver;
-  } else if (ownedSupervisor) {
-    baseDriver = makeHelperDriver(ownedSupervisor);
-  } else {
-    if (helperBinary) {
-      ownedSupervisor ??= new HelperSupervisor({
-        command: helperBinary,
-        ...(options.helperArgs ? { args: options.helperArgs } : {}),
-      });
-      baseDriver = makeHelperDriver(ownedSupervisor);
-    } else {
-      baseDriver = NoDriver;
-    }
-  }
-
-  const knownApps = new Map<string, AppInfo>();
-  const scopedDriver = scopeDriverLayer(baseDriver, allowedApps, deniedApps, knownApps);
-  const rawFindInstalled = options.findInstalled ?? findInstalledApp;
-  const listInstalled = options.listInstalled ?? (process.platform === 'linux' ? listInstalledLinuxApps : undefined);
-  const blockedApp = scopeBlockedApp(knownApps, rawFindInstalled, allowedApps, deniedApps);
-  const engine = createComputerEngine(scopedDriver, {
-    ...(blockedApp ? { blockedApp } : {}),
-    ...(ownedSupervisor ? { supervisor: ownedSupervisor } : {}),
-    ...(options.now ? { now: options.now } : {}),
-    ...(options.scrubCards ? { scrubCards: true } : {}),
-    findInstalled: scopeFindInstalled(rawFindInstalled, allowedApps, deniedApps),
-    ...(listInstalled ? {
-      listInstalled: async () => (await listInstalled()).filter((app) => isAppPermitted(app, allowedApps, deniedApps)),
-    } : {}),
-  });
-
+  const ownedSupervisor =
+    options.supervisor ??
+    (!options.driver && helperBinary
+      ? new HelperSupervisor({ command: helperBinary, ...(options.helperArgs ? { args: options.helperArgs } : {}) })
+      : undefined);
+  const baseDriver = options.driver ?? (ownedSupervisor ? makeHelperDriver(ownedSupervisor) : NoDriver);
+  const listInstalled = options.listInstalled ?? (options.helperArgs || options.driver || options.supervisor ? undefined : listInstalledApps);
   const toolSpecs: readonly ToolSpec[] = [
     { name: REPL_TOOL_NAME, description: REPL_TOOL_DESCRIPTION, parameters: REPL_PARAMETERS },
   ];
-  const repl = createReplRunner(engine);
 
-  const mcpEngine: McpEngine = {
-    toolCatalog: async () => [...toolSpecs],
-    runTool: async (_sessionId, name, args) => {
-      const parsed = decodeJsonArgs(args);
-      const safeArgs: JsonArgs = parsed._tag === 'Some' ? parsed.value : {};
-      if (name === REPL_TOOL_NAME) return repl.run(safeArgs);
-      throw new McpToolError('refused', `Unknown tool "${name}". Only "repl" is available.`);
-    },
-  };
-
-  const target: Target = {
-    engine: mcpEngine,
-    instructions: COMPUTER_MCP_INSTRUCTIONS,
-    onClientName: (name: string) => ownedSupervisor?.setAgentName?.(name),
-  };
+  type Workspace = { readonly target: Target; readonly close: () => Promise<void> };
+  const workspaces = new Set<Workspace>();
+  const scrubber = options.scrubCards ? new CardScrubber(now) : undefined;
   let closing: Promise<void> | undefined;
+  const createWorkspace = (): Workspace => {
+    const engine = createComputerEngine(baseDriver, {
+      allowedApps, deniedApps,
+      ...(ownedSupervisor ? { supervisor: ownedSupervisor } : {}),
+      ...(options.now ? { now: options.now } : {}),
+      scrubCards: scrubber,
+      findInstalled: options.findInstalled ?? findInstalledApp,
+      listInstalled,
+    });
+    const repl = createReplRunner(engine);
+    const target: Target = {
+      engine: {
+        toolCatalog: async () => [...toolSpecs],
+        runTool: async (_sessionId, name, args) => {
+          if (name !== REPL_TOOL_NAME) throw new McpToolError('refused', `Unknown tool "${name}". Only "repl" is available.`);
+          return repl.run(isJsonObject(args) ? args : {});
+        },
+      },
+      instructions: COMPUTER_MCP_INSTRUCTIONS,
+      onClientName: (name: string) => ownedSupervisor?.setAgentName?.(name),
+    };
+    let closePromise: Promise<void> | undefined;
+    const workspace: Workspace = {
+      target,
+      close: () => closePromise ??= (async () => {
+        repl.markClosed();
+        try {
+          await Promise.all([engine.close(), repl.close()]);
+        } finally {
+          workspaces.delete(workspace);
+        }
+      })(),
+    };
+    workspaces.add(workspace);
+    return workspace;
+  };
+
+  const defaultWorkspace = createWorkspace();
+  const defaultPreviewFrame: HttpOptions['previewFrame'] = ownedSupervisor
+    ? async (req) => {
+        if (closing) throw new PreviewHttpError(503, 'Server is closing.');
+        if (scrubber?.isScreenshotPaused()) {
+          throw new PreviewHttpError(403, 'Screenshots are paused because a payment card number was recently observed.');
+        }
+        if (!previewAppsCache || now() - previewAppsCache.at >= PREVIEW_APPS_CACHE_TTL_MS) {
+          previewAppsCache = { at: now(), list: parseHelperApps(await ownedSupervisor.request('apps')) };
+        }
+        const resolved = previewAppsCache.list.find(app => matchesAllowedApp(app, [req.app])) ?? { id: req.app, name: req.app };
+        if (!isAppPermitted(resolved, allowedApps, deniedApps)) {
+          throw new PreviewHttpError(403, `App "${req.app}" is not allowed for preview.`);
+        }
+        return ownedSupervisor.previewFrame(`preview:${resolved.id}`, resolved.id, {
+          ...(req.windowId !== undefined ? { windowId: req.windowId } : {}),
+          ...(req.maxSide !== undefined ? { maxSide: req.maxSide } : {}),
+          ...(req.ifChangedHash !== undefined ? { ifChangedHash: req.ifChangedHash } : {}),
+        });
+      }
+    : undefined;
 
   return {
-    target,
+    target: defaultWorkspace.target,
     allowedApps,
     deniedApps,
     hostDenySource: hostDeny.source,
@@ -661,57 +418,16 @@ export async function createComputerMcpServer(options: ComputerMcpOptions = {}):
       instructions: COMPUTER_MCP_INSTRUCTIONS,
       tools: toolSpecs.map((t) => ({ name: t.name, description: t.description, inputSchema: t.parameters })),
     }),
-    serveStdio: (opts) => serveStdio(target, opts),
+    serveStdio: (opts) => serveStdio(defaultWorkspace.target, opts),
     serveHttp: (opts) =>
-      serveHttp(target, {
+      serveHttp(defaultWorkspace.target, () => closing ? undefined : createWorkspace(), {
         ...opts,
-        ...(opts?.previewFrame
-          ? {}
-          : ownedSupervisor
-            ? {
-                previewFrame: async (req) => {
-                  if (engine.isScreenshotPaused()) {
-                    throw new PreviewHttpError(
-                      403,
-                      'Screenshots are paused because a payment card number was recently observed.',
-                    );
-                  }
-                  let list: readonly Record<string, unknown>[];
-                  if (previewAppsCache && now() - previewAppsCache.at < PREVIEW_APPS_CACHE_TTL_MS) {
-                    list = previewAppsCache.list;
-                  } else {
-                    const apps = await ownedSupervisor!.request('apps');
-                    const items: readonly unknown[] = Array.isArray(apps) ? apps : [];
-                    list = items.filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'));
-                    previewAppsCache = { at: now(), list };
-                  }
-                  const match = list.find((rec) => {
-                    const id = String(rec.app_id ?? '');
-                    const name = String(rec.name ?? '');
-                    return matchesAllowedApp({ id, name }, [req.app]);
-                  });
-                  const resolved = match
-                    ? { id: String(match.app_id ?? req.app), name: String(match.name ?? req.app) }
-                    : { id: req.app, name: req.app };
-                  if (!isAppPermitted(resolved, allowedApps, deniedApps)) {
-                    throw new PreviewHttpError(403, `App "${req.app}" is not allowed for preview.`);
-                  }
-                  return ownedSupervisor!.previewFrame(`preview:${resolved.id}`, resolved.id, {
-                    ...(req.windowId !== undefined ? { windowId: req.windowId } : {}),
-                    ...(req.maxSide !== undefined ? { maxSide: req.maxSide } : {}),
-                    ...(req.ifChangedHash !== undefined ? { ifChangedHash: req.ifChangedHash } : {}),
-                  });
-                },
-              }
-            : {}),
+        ...(!opts?.previewFrame && defaultPreviewFrame ? { previewFrame: defaultPreviewFrame } : {}),
       }),
     close: () =>
       (closing ??= (async () => {
-        try {
-          await engine.close();
-        } finally {
-          await repl.close();
-        }
+        await Promise.allSettled([...workspaces].map(w => w.close()));
+        await ownedSupervisor?.shutdown();
       })()),
   };
 }

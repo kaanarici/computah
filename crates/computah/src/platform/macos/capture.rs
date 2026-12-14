@@ -807,7 +807,7 @@ fn capture_window_impl(
     let full_scale_x = bounds_before.width / f64::from(full_out_w.max(1));
     let full_scale_y = bounds_before.height / f64::from(full_out_h.max(1));
 
-    let (encode_source, applied_region, ocr_boxes) = if let Some(req_region) = region {
+    let (encode_source, applied_region) = if let Some(req_region) = region {
         let clamped = clamp_screenshot_region(req_region, full_out_w, full_out_h).map_err(|err| {
             DriverError::refused(
                 RefusalCode::InvalidCoordinate,
@@ -839,31 +839,30 @@ fn capture_window_impl(
         } else {
             cropped
         };
-        let boxes = if include_ocr {
-            super::ocr::recognize_text_in_cg_image_region_with_timeout(
-                zoom_img.as_mut_ptr(),
-                clamped.width,
-                clamped.height,
-                clamped.x,
-                clamped.y,
-                ocr_timeout,
-            )
-        } else {
-            Vec::new()
-        };
-        (zoom_img, Some(clamped), boxes)
+        (zoom_img, Some(clamped))
     } else {
-        let boxes = if include_ocr {
-            super::ocr::recognize_text_in_cg_image_with_timeout(
-                cg_image.as_mut_ptr(),
-                full_out_w,
-                full_out_h,
-                ocr_timeout,
-            )
+        (cg_image, None)
+    };
+    let ocr_boxes = if include_ocr {
+        let area = applied_region.unwrap_or(Rect {
+            x: 0.0, y: 0.0, width: f64::from(full_out_w), height: f64::from(full_out_h),
+        });
+        let single_scale = f64::from(src_w) == bounds_before.width && f64::from(src_h) == bounds_before.height;
+        let enlarged = if applied_region.is_none() && single_scale && src_w.max(src_h) <= max_side / 2 {
+            resize_cg_image(encode_source.as_mut_ptr(), src_w * 2, src_h * 2)
         } else {
-            Vec::new()
+            None
         };
-        (cg_image, None, boxes)
+        super::ocr::recognize_text_in_cg_image_region_with_timeout(
+            enlarged.as_ref().unwrap_or(&encode_source).as_mut_ptr(),
+            area.width,
+            area.height,
+            area.x,
+            area.y,
+            ocr_timeout,
+        )
+    } else {
+        Vec::new()
     };
 
     let (jpeg_bytes, out_w, out_h) = downscale_and_encode_jpeg(&encode_source, max_side, jpeg_quality)?;
@@ -1140,7 +1139,7 @@ fn capture_via_screencapture_cli(wid: u32) -> Option<CfRef> {
     let guard = TempCaptureFile(path);
 
     let mut child = Command::new("/usr/sbin/screencapture")
-        .args(["-x", "-o", "-l", &wid.to_string(), "-t", "png"])
+        .args(["-x", "-o", "-a", "-l", &wid.to_string(), "-t", "png"])
         .arg(&guard.0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

@@ -104,25 +104,8 @@ fn run_with_deadline<T: Send + 'static>(
     rx.recv_timeout(timeout).ok()
 }
 
-/// Run Apple Vision `VNRecognizeTextRequest` with a bounded deadline (default 5 s, overridable via
-/// `COMPUTAH_OCR_TIMEOUT_MS`) on a dedicated worker thread, mapping every recognized line to
-/// calibrated full-window screenshot pixel coordinates.
-#[must_use]
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn recognize_text_in_cg_image(img: CGImageRef, image_width: u32, image_height: u32) -> Vec<OcrBox> {
-    recognize_text_in_cg_image_with_timeout(img, image_width, image_height, DEFAULT_OCR_TIMEOUT)
-}
-
-#[must_use]
-pub(super) fn recognize_text_in_cg_image_with_timeout(
-    img: CGImageRef,
-    image_width: u32,
-    image_height: u32,
-    timeout: Duration,
-) -> Vec<OcrBox> {
-    recognize_text_in_cg_image_region_with_timeout(img, f64::from(image_width), f64::from(image_height), 0.0, 0.0, timeout)
-}
-
+/// Run Apple Vision `VNRecognizeTextRequest` with a bounded deadline on a dedicated worker thread,
+/// mapping every recognized line to calibrated full-window screenshot pixel coordinates.
 #[must_use]
 pub(super) fn recognize_text_in_cg_image_region_with_timeout(
     img: CGImageRef,
@@ -304,7 +287,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        recognize_text_in_cg_image, recognize_text_in_cg_image_with_timeout, run_with_deadline, sort_ocr_boxes,
+        DEFAULT_OCR_TIMEOUT, recognize_text_in_cg_image_region_with_timeout, run_with_deadline, sort_ocr_boxes,
         vision_norm_bbox_to_image_rect,
     };
     use crate::protocol::OcrBox;
@@ -423,7 +406,17 @@ mod tests {
             CTLineDraw(line.as_ptr(), ctx.as_ptr().cast_mut());
             CfRef::from_owned(CGBitmapContextCreateImage(ctx.as_ptr().cast_mut())).ok_or("cgimage")?
         };
-        let boxes = recognize_text_in_cg_image(img.as_ptr().cast_mut(), w as u32, h as u32);
+        let recognize = |timeout| {
+            recognize_text_in_cg_image_region_with_timeout(
+                img.as_ptr().cast_mut(),
+                f64::from(w as u32),
+                f64::from(h as u32),
+                0.0,
+                0.0,
+                timeout,
+            )
+        };
+        let boxes = recognize(DEFAULT_OCR_TIMEOUT);
         let joined = boxes.iter().map(|b| b.text.as_str()).collect::<Vec<_>>().join(" ");
         assert!(joined.contains("10/09/2026"), "expected exact date in 11pt OCR output: {joined:?}");
         assert!(joined.contains("GNC-519"), "expected GNC-519 in 11pt OCR output: {joined:?}");
@@ -432,8 +425,7 @@ mod tests {
         assert!(joined.contains("-2,971.00"), "expected -2,971.00 in 11pt OCR output: {joined:?}");
 
         // Zero-duration deadline must return empty immediately without hanging.
-        let empty = recognize_text_in_cg_image_with_timeout(img.as_ptr().cast_mut(), w as u32, h as u32, Duration::ZERO);
-        assert!(empty.is_empty());
+        assert!(recognize(Duration::ZERO).is_empty());
         Ok(())
     }
 }

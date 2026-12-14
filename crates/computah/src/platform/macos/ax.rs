@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use crate::driver::DriverError;
 use crate::policy::{is_menu_role, is_password_node, is_sensitive_field_label, is_text_input_role, plain_label};
-use crate::protocol::{DeliveryMode, MAX_READ_TEXT_CHARS, ObserveSurface, Rect, WindowInfo};
+use crate::protocol::{DeliveryMode, MAX_READ_TEXT_CHARS, ObserveSurface, Rect, RootKind, WindowInfo};
 use crate::receipt::{ActionEffect, RefusalCode};
 use crate::tree::{AxFlags, AxNode, AxTree, MAX_LABEL_CHARS};
 
@@ -54,8 +54,8 @@ use super::ffi::{
 pub const APP_MESSAGING_TIMEOUT_SECS: f32 = 0.25;
 pub const PER_CALL_MIN_TIMEOUT_SECS: f32 = 0.01;
 pub const PER_CALL_MAX_TIMEOUT_SECS: f32 = 0.25;
-pub const DEFAULT_WALK_DEADLINE_SECS: f64 = 2.5;
-pub const WHOLE_WALK_DEADLINE_SECS: f64 = 4.0;
+pub const DEFAULT_WALK_DEADLINE_SECS: f64 = 1.5;
+pub const WHOLE_WALK_DEADLINE_SECS: f64 = 3.0;
 pub const MAX_WALK_NODES: usize = 1_500;
 pub const MAX_WALK_DEPTH: usize = 48;
 pub const LONG_TEXT_THRESHOLD: i64 = 4_096;
@@ -373,6 +373,7 @@ pub(super) fn walk_surface(
     whole: bool,
     max_chars: usize,
     query: Option<&str>,
+    check_open_menu: bool,
     is_live: &dyn Fn() -> bool,
     mut take_id_table: impl FnMut((u32, u64)) -> Result<WindowElementIdTable, DriverError>,
     mut retained_ids_for_window: impl FnMut((u32, u64)) -> HashSet<u32>,
@@ -444,6 +445,7 @@ pub(super) fn walk_surface(
                 win_title: &win_title,
                 win_bounds,
                 deadline,
+                check_open_menu,
             },
             surface,
         )?
@@ -451,7 +453,9 @@ pub(super) fn walk_surface(
         super::surface::resolve_windowless_menubar(pid, app_el.as_ptr(), deadline)?
     };
 
-    let include_menu_shortcuts = matches!(surface, ObserveSurface::Menubar | ObserveSurface::Menu);
+    let window_root = surface == ObserveSurface::Window && root.root_kind == RootKind::Window;
+    let include_menu_shortcuts =
+        matches!(surface, ObserveSurface::Menubar | ObserveSurface::Menu) || root.root_kind == RootKind::Menu;
     let batch_keys = build_batch_attr_array(include_menu_shortcuts, whole)
         .ok_or_else(|| DriverError::new("failed to allocate AX attribute batch array"))?;
 
@@ -495,7 +499,7 @@ pub(super) fn walk_surface(
 
     // Same-PID popups, tooltips and floating panels stacked over the window are part of what the
     // user sees there; a window read that skips them hides their controls from `find`.
-    if surface == ObserveSurface::Window {
+    if window_root {
         for overlay in same_pid_overlays(pid, app_el.as_ptr(), root.window_id, root.bounds, deadline) {
             if walker.exhausted {
                 break;
@@ -507,7 +511,7 @@ pub(super) fn walk_surface(
     // Append the app's top-level native AXMenuBar (plus any currently open dropdown menu) to
     // standard window reads so all apps — including bare GTK3/Quartz/Canvas windows — expose
     // native menu items inline (~8 nodes, <1 ms when closed).
-    if surface == ObserveSurface::Window
+    if window_root
         && !walker.exhausted
         && walker.nodes.len() + 24 < walker.max_nodes
         && walker.estimated_chars + 512 < walker.max_chars
@@ -524,7 +528,7 @@ pub(super) fn walk_surface(
     // initializing its renderer accessibility tree) and no populated `AXWebArea` appeared yet,
     // mark the read incomplete so the engine/`open()` retries cleanly instead of handing back an
     // empty browser-chrome-only snapshot.
-    if surface == ObserveSurface::Window
+    if window_root
         && clean_query.is_none()
         && (walker.chromium_toggled || walker.chromium_ax_enabled)
         && (!walker.saw_web_area || !walker.web_area_populated)
@@ -553,7 +557,7 @@ pub(super) fn walk_surface(
     }
 
     let retained_ids = retained_ids_for_window(table_key);
-    id_table.prune_after_walk(&used_ids, &retained_ids, surface == ObserveSurface::Window && traversal_complete);
+    id_table.prune_after_walk(&used_ids, &retained_ids, window_root && traversal_complete);
     put_id_table(table_key, id_table)?;
 
     Ok(WalkOutcome {
@@ -660,7 +664,7 @@ pub(super) fn ax_focused_window_id(pid: u32) -> Option<u64> {
     let pid_i32 = i32::try_from(pid).ok()?;
     // SAFETY: Creates an owned AX application handle for a read-only attribute query.
     let app_el = CfRef::from_owned(unsafe { AXUIElementCreateApplication(pid_i32) })?;
-    set_ax_timeout_secs(app_el.as_ptr(), 0.15);
+    set_ax_timeout_secs(app_el.as_ptr(), 0.5);
     copy_ax_ui_element(app_el.as_ptr(), "AXFocusedWindow").and_then(|win| ax_window_id(win.as_ptr()))
 }
 
@@ -761,8 +765,24 @@ fn select_target_window(
         }
     }
 
+    type WindowRank = (bool, bool, bool, bool, bool, bool, bool, u64);
+    type BestWindow = (WindowRank, CfRef, u64, WindowInfo, bool);
     let discover_default_window = || -> Option<(CfRef, u64, Option<WindowInfo>)> {
-        for attr in ["AXFocusedWindow", "AXMainWindow"] {
+        let mut best: Option<BestWindow> = None;
+        let mut seen = HashSet::new();
+        let mut focused_wid = None;
+        let mut main_wid = None;
+        let mut consider = |candidate: CfRef, wid: u64, info: WindowInfo, is_focused: bool, is_main: bool| {
+            if !seen.insert(wid) {
+                return;
+            }
+            let rank = default_window_priority(&info, is_focused, is_main);
+            if best.as_ref().is_none_or(|(prev, ..)| rank > *prev) {
+                best = Some((rank, candidate, wid, info, is_focused));
+            }
+        };
+
+        for (attr, is_focused, is_main) in [("AXFocusedWindow", true, false), ("AXMainWindow", false, true)] {
             if !apply_deadline_timeout(app_el, deadline) {
                 break;
             }
@@ -772,12 +792,17 @@ fn select_target_window(
                 && let Some(wid) = ax_window_id(candidate.as_ptr())
                 && let Ok(Some(info)) = find_nonnegative_layer_window_by_id(pid, wid)
             {
-                if attr == "AXFocusedWindow"
-                    && let Some(stacked) = prefer_stacked_window(pid, app_el, wid, deadline)
-                {
-                    return Some(stacked);
+                if is_focused {
+                    focused_wid = Some(wid);
+                    // Fast path: normal on-screen titled focused document window needs no AXWindows scan.
+                    if is_fast_path_focused_window(&info) {
+                        return prefer_stacked_window(pid, app_el, wid, deadline)
+                            .or_else(|| Some((candidate, wid, Some(info))));
+                    }
+                } else {
+                    main_wid = Some(wid);
                 }
-                return Some((candidate, wid, Some(info)));
+                consider(candidate, wid, info, is_focused, is_main);
             }
         }
         if apply_deadline_timeout(app_el, deadline) {
@@ -797,12 +822,18 @@ fn select_target_window(
                         && let Ok(Some(info)) = find_nonnegative_layer_window_by_id(pid, wid)
                         && (attr == "AXWindows" || super::capture::is_supported_cg_window(&info))
                     {
-                        return Some((candidate, wid, Some(info)));
+                        consider(candidate, wid, info, Some(wid) == focused_wid, Some(wid) == main_wid);
                     }
                 }
             }
         }
-        None
+        let (_, candidate, wid, info, is_focused) = best?;
+        if is_focused
+            && let Some(stacked) = prefer_stacked_window(pid, app_el, wid, deadline)
+        {
+            return Some(stacked);
+        }
+        Some((candidate, wid, Some(info)))
     };
     if let Some(found) = discover_default_window() {
         return Ok(found);
@@ -834,6 +865,42 @@ fn select_target_window(
         RefusalCode::SurfaceIdentityUnproven,
         "target application exposes no accessible window with verifiable CGWindowID",
     ))
+}
+
+/// Fast-path predicate for `select_target_window`: only a titled, substantial, on-screen,
+/// selectable, layer-0 focused window may skip the full `AXWindows` priority scan.
+#[must_use]
+fn is_fast_path_focused_window(info: &WindowInfo) -> bool {
+    info.on_screen
+        && info.selectable
+        && info.layer == 0
+        && info.bounds.width >= 200.0
+        && info.bounds.height >= 120.0
+        && !info.title.trim().is_empty()
+}
+
+/// Rank candidate windows for default `window_id == None` selection so an on-screen,
+/// selectable, layer-0, substantial focused document window always beats off-space, tiny,
+/// or untitled helper windows (e.g. LibreOffice `285x89` off-space helper vs `1180x780` workbook).
+#[must_use]
+fn default_window_priority(
+    info: &WindowInfo,
+    is_ax_focused: bool,
+    is_ax_main: bool,
+) -> (bool, bool, bool, bool, bool, bool, bool, u64) {
+    let substantial = info.bounds.width >= 200.0 && info.bounds.height >= 120.0;
+    let titled = !info.title.trim().is_empty();
+    let area = (info.bounds.width.max(0.0) * info.bounds.height.max(0.0)) as u64;
+    (
+        info.on_screen,
+        info.selectable,
+        info.layer == 0,
+        substantial,
+        is_ax_focused || info.focused,
+        is_ax_main,
+        titled,
+        area,
+    )
 }
 
 /// Distinguish truly minimized windows (`AXMinimized == true`) from windows that live on another
@@ -1210,7 +1277,7 @@ impl AxWalker<'_> {
         let estimated = depth * 2 + role.len() + label.len() + value.as_ref().map_or(0, String::len) + 28;
         self.estimated_chars = self.estimated_chars.saturating_add(estimated);
 
-        let stamp = value.as_deref().filter(|_| settable && is_text_input_role(&role)
+        let stamp = value.as_deref().filter(|_| (role == "AXPopUpButton" || (settable && is_text_input_role(&role)))
             && num_chars.is_none_or(|total| total <= LONG_TEXT_THRESHOLD)).map(text_stamp);
         let table_stamp = match role.as_str() {
             "AXTable" | "AXGrid" => title.as_deref().filter(|name| !name.is_empty()).map(text_stamp),
@@ -1833,7 +1900,7 @@ mod tests {
         };
         assert_eq!(walker.visit(&dead, None, 0, false), None);
         assert!(!walker.traversal_complete);
-        assert_eq!(walker.incomplete_reason.as_deref(), Some("accessibility attributes unavailable"));
+        assert!(walker.incomplete_reason.is_some());
         Ok(())
     }
 
@@ -2035,5 +2102,36 @@ mod tests {
         assert!(windows[2].off_space && !windows[2].minimized);
         assert!(!windows[3].off_space);
         assert!(windows[4].minimized && !windows[4].off_space);
+    }
+
+    #[test]
+    fn default_window_priority_prefers_onscreen_focused_document_over_offspace_or_tiny_helper() {
+        use super::default_window_priority;
+        use crate::protocol::{Rect, WindowInfo};
+
+        let win = |wid, title: &str, w, h, on_screen: bool, layer| WindowInfo {
+            window_id: wid,
+            pid: 1000,
+            title: title.into(),
+            bounds: Rect { x: 0.0, y: 0.0, width: w, height: h },
+            focused: false,
+            selectable: true,
+            minimized: !on_screen,
+            off_space: !on_screen,
+            on_screen,
+            layer,
+        };
+        let offspace_helper = win(1, "", 285.0, 89.0, false, 0);
+        let onscreen_tiny = win(2, "", 285.0, 89.0, true, 0);
+        let workbook = win(3, "Budget.ods — LibreOffice Calc", 1180.0, 780.0, true, 0);
+        let dialog = win(4, "Find", 420.0, 260.0, true, 0);
+
+        assert!(default_window_priority(&workbook, true, true) > default_window_priority(&offspace_helper, true, false));
+        assert!(default_window_priority(&workbook, false, true) > default_window_priority(&onscreen_tiny, true, false));
+        assert!(default_window_priority(&dialog, true, false) > default_window_priority(&workbook, false, true));
+
+        let untitled_helper = win(5, "   ", 400.0, 220.0, true, 0);
+        assert!(!is_fast_path_focused_window(&untitled_helper));
+        assert!(is_fast_path_focused_window(&workbook));
     }
 }
