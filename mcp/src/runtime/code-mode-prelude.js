@@ -446,7 +446,12 @@ const { computer } = (function (__tools) {
     const target = requiredTarget(refOrAppOrOpts, action, boundIfUnset(boundWindowId, opts), opts);
     const base = pointerTarget(action, appId, target);
     const extra = typeof target === "string" ? liftPointOpts(opts) : mergeOpts(liftPointOpts(target), opts);
-    return normalizeArgModifiers(mergeOpts(base, extra));
+    const out = normalizeArgModifiers(mergeOpts(base, extra));
+    if (out.clickCount !== undefined) {
+      if (out.clicks === undefined) out.clicks = out.clickCount;
+      delete out.clickCount;
+    }
+    return out;
   }
 
   function buildCheckArgs(appId, boundWindowId, target, checkedOrOpts, maybeOpts, fourthOpts) {

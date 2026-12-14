@@ -55,7 +55,7 @@ const REPL_TOOL_DESCRIPTION = [
   'Inspect: `app.read(surface?, opts?)` → AX tree (diffed after 1st read; `disableDiffing:true` full, `emit:false` quiet, `query`, `whole`, `windowId`; surfaces: `window`, `menubar`, `menu`, `sheet`, `popover`, `alert`, `focused`).',
   '`app.readNodes(surface?, opts?)` → `{text,nodes,title,windowId}`; `app.find(matcher, surface?, opts?)` → `Node[]`; `app.waitFor(text, opts?)`; `app.text(ref)` / `textPage(ref,{from,length})`.',
   'Visual: `app.screenshot({ windowId?, ocr?, region? })` (calibrated image; `ocr:true`, `app.ocr()`, `app.zoom(region)`).',
-  'Act (background): `click`, `select`, `type(ref|{x,y},text,{mode?})`, `press("Meta+s")`, `selectText`, `check`, `expand`, `collapse`, `scroll`, `hover`, `drag`, `paste`, `secondaryAction`, `setFrame`, `batch`, `wait(ms)`.',
+  'Act (background): `click(target,{clicks?})`, `select`, `type([ref|{x,y},]text,{mode?})`, `press("Meta+s")`, `selectText`, `check`, `expand`, `collapse`, `scroll`, `hover`, `drag`, `paste`, `secondaryAction`, `setFrame`, `batch`, `wait(ms)`.',
   'Focus: `app.foreground()` / `app.endForeground()` in `finally`; `computer.stop(id?)`.',
 ].join('\n');
 
