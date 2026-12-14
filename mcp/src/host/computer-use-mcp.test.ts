@@ -1011,6 +1011,7 @@ test('REPL prelude overloads: scroll, drag and point-target type/press map to th
       { id: 'scrollpane', role: 'AXScrollArea', label: 'Document', depth: 0, verbs: ['scroll'] },
       { id: 'card1', role: 'AXGroup', label: 'Card 1', depth: 0, verbs: ['click', 'drag'] },
       { id: 'col2', role: 'AXGroup', label: 'Column 2', depth: 0, verbs: ['click', 'drag'] },
+      { id: 'cellE2', role: 'AXTextField', label: 'E2', depth: 0, flags: ['settable'], verbs: ['click', 'type'] },
     ],
   };
   const server = await createComputerMcpServer({
@@ -1121,6 +1122,23 @@ test('REPL prelude overloads: scroll, drag and point-target type/press map to th
     await computer.click('Reader', {cx:80, cy:118, text:'Note', windowId:15});
   `);
   assert.deepEqual(steps.map(step => step.snapshotPin?.snapshotId), ['shot-15']);
+  await run(`
+    const reader = computer.getApp('Reader');
+    await reader.screenshot({ windowId: 12 });
+    const { nodes } = await reader.readNodes({ windowId: 12 });
+    const e2 = nodes.find(n => n.label === 'E2');
+    await reader.click({ x: 80, y: 118 }, { clickCount: 2 });
+    await reader.type(e2.ref, 'Alpha\\tBeta\\n');
+    await reader.type(e2.ref, 'Single');
+  `);
+  assert.deepEqual(
+    steps.map(({ verb, clicks, node, value, mode }) => [verb, clicks, node, value, mode]),
+    [
+      ['click', 2, undefined, undefined, undefined],
+      ['type', undefined, 'cellE2', 'Alpha\tBeta\n', 'keys'],
+      ['type', undefined, 'cellE2', 'Single', undefined],
+    ],
+  );
   await run(`
     const reader = computer.getApp('Reader');
     await reader.read();

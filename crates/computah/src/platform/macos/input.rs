@@ -709,6 +709,14 @@ pub(super) fn dispatch_action(
         }
         // Always the verified keyboard path: never a read-modify-write of `AXValue`.
         ActionKind::TypeText { text, newline_mode, .. } => {
+            if let Some(el) = ax_element
+                && super::verify::element_inside_virtual_table(el)
+                && copy_ax_bool_or_int(el.as_ptr(), "AXSelected") == Some(false)
+                && let Err(effect) =
+                    try_select_via_parent_selected_children(el.as_ptr(), Some(&["AXTable", "AXOutline", "AXGrid"]), 1)
+            {
+                return effect;
+            }
             let eff = post_unicode_text(
                 pid,
                 window_id,
