@@ -2531,14 +2531,11 @@ fn shift_keycode(conn: &XConn) -> u8 {
     if left != 0 { left } else { conn.keycode(XK_SHIFT_R) }
 }
 
-/// True when X11 keyboard focus is demonstrably inside `t.xid`, or inside a same-PID window of
-/// `t.pid` while the WM reports `t.xid` as `_NET_ACTIVE_WINDOW` (covering GTK3/LibreOffice/Java
-/// focus-proxy windows without ever accepting a foreign PID).
+/// True when X11 keyboard focus is demonstrably inside `t.xid`, or inside a same-PID window or
+/// PID-less transient / override-redirect popup while `_NET_ACTIVE_WINDOW` is `(t.xid, t.pid)`
+/// (covering GTK3/LibreOffice/Java focus proxies & combobox popups without ever accepting a foreign PID).
 fn has_proven_keyboard_focus(t: &XTarget<'_>) -> bool {
-    if t.conn.focus_within(t.xid) {
-        return true;
-    }
-    t.conn.active_client_window() == Some((t.xid, t.pid)) && t.conn.focus_window_pid() == Some(t.pid)
+    t.conn.focus_is_owned_or_transient_popup(t.xid, t.pid)
 }
 
 fn focus_calc_cell(target: &XTarget<'_>, conn: &Connection, cell: &AtSpiRef) -> Result<bool, ActionEffect> {
@@ -3367,7 +3364,7 @@ pub(super) fn paste_x11(
     if helper.conn.window_pid(xid) != Some(pid) {
         return fail(refused(RefusalCode::SurfaceIdentityUnproven, "X11 window is no longer owned by the leased PID"));
     }
-    if !helper.conn.focus_within(xid) {
+    if !helper.conn.focus_is_owned_or_transient_popup(xid, pid) {
         return fail(refused(
             RefusalCode::CoveredTarget,
             "keyboard focus left the target X11 window during clipboard backup",
@@ -3385,7 +3382,7 @@ pub(super) fn paste_x11(
         Some(eff)
     } else if helper.conn.window_pid(xid) != Some(pid) {
         Some(refused(RefusalCode::SurfaceIdentityUnproven, "X11 window is no longer owned by the leased PID"))
-    } else if !helper.conn.focus_within(xid) {
+    } else if !helper.conn.focus_is_owned_or_transient_popup(xid, pid) {
         Some(refused(RefusalCode::CoveredTarget, "keyboard focus left the target X11 window before Ctrl+V paste"))
     } else {
         None

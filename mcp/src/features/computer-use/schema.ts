@@ -100,6 +100,8 @@ export const Params = Schema.Struct({
   app: Schema.optionalKey(Schema.String),
   surface: Schema.optionalKey(Schema.Literals(['window', 'focused', 'menubar', 'menu', 'sheet', 'popover', 'alert'])),
   disableDiffing: Schema.optionalKey(Schema.Boolean),
+  emit: Schema.optionalKey(Schema.Boolean),
+  openPaths: Schema.optionalKey(Schema.Array(Schema.String).check(Schema.isMaxLength(16))),
   whole: Schema.optionalKey(Schema.Boolean),
   installed: Schema.optionalKey(Schema.Boolean),
   ocr: Schema.optionalKey(Schema.Boolean),
@@ -137,7 +139,7 @@ export const Params = Schema.Struct({
   readback: Schema.optionalKey(
     Schema.Literals(['none', 'diff', 'full']).annotate({
       description:
-        "Post-action observation for a verb or batch. Defaults to diff when available. 'none' skips clean readback only. Pauses, failures and expect still read.",
+        "Post-action observation for a verb or batch. Defaults to diff when available. 'none' skips clean readback; failures and expect still read.",
     }),
   ),
   expect: Schema.optionalKey(Expectation),

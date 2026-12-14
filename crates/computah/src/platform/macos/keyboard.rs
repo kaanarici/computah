@@ -12,7 +12,8 @@ use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode, TextWant, text
 
 use super::ax::{copy_ax_bool_or_int, copy_ax_string, set_ax_timeout_secs};
 use super::ax_security::{MenuShortcutLookup, find_background_menu_shortcut_item};
-use super::cf_helpers::{cf_string, optional_spis};
+use super::ax_security::check_live_element;
+use super::cf_helpers::{cf_string, frontmost_application_pid, optional_spis};
 use super::fence::check_fence;
 use super::ffi::{
     AXUIElementCreateApplication, AXUIElementPerformAction, CGEventCreateKeyboardEvent,
@@ -25,9 +26,17 @@ use super::ffi::{
 };
 use super::focus::{BackgroundFocusScope, MakeKeyState};
 use super::input::{create_synthetic_event_source, post_single_background_click};
-use super::verify::{ensure_background_keyboard_target, ensure_foreground_keyboard_target, recheck_keyboard_recipient};
+use super::verify::{
+    ensure_background_keyboard_target, ensure_foreground_keyboard_target, recheck_keyboard_recipient,
+    values_format_equivalent,
+};
 
 const UNICODE_CHUNK_UNITS: usize = 20;
+const FG_RECHECK_INTERVAL: usize = 8;
+const BG_LIVE_CHECK_INTERVAL: usize = 24;
+const BG_CHAR_DELAY: Duration = Duration::from_millis(1);
+const FG_CHAR_DELAY: Duration = Duration::from_micros(2_500);
+const NAV_SETTLE_DELAY: Duration = Duration::from_millis(30);
 
 #[must_use]
 pub(super) fn background_key_focus_available() -> bool {
@@ -268,6 +277,17 @@ fn macos_ascii_key(ch: char) -> Option<(u16, u64)> {
     Some(mapped)
 }
 
+/// Post a single printable character (ASCII ANSI keycode + shift or UTF-16 Unicode) via `post_key_pair`.
+pub(super) fn post_text_char(pid: u32, window_id: u64, mode: DeliveryMode, ch: char) -> Result<(), ActionEffect> {
+    if let Some((keycode, flags)) = macos_ascii_key(ch) {
+        post_key_pair(pid, window_id, mode, keycode, flags, Some(&[ch as u16]))
+    } else {
+        let mut buf = [0u16; 2];
+        let units = ch.encode_utf16(&mut buf);
+        post_key_pair(pid, window_id, mode, 0, 0, Some(units))
+    }
+}
+
 /// Split typed text so `\r\n`, `\r`, `\n` become real Return (`36`) key events, `\t` becomes a
 /// real Tab (`48`) key event, printable ASCII runs use real ANSI virtual keycodes + shift flags,
 /// and non-ASCII characters use Unicode string injection.
@@ -336,92 +356,106 @@ pub(super) fn post_unicode_text_acquired(
     if segments.is_empty() {
         return ActionEffect::suspected_noop("type_text received empty string");
     }
-    let total_units: u32 = segments
-        .iter()
-        .map(|s| match s {
-            TextSegment::Ascii(a) => u32::try_from(a.len()).unwrap_or(u32::MAX),
-            TextSegment::Unicode(u) => u32::try_from(u.len()).unwrap_or(u32::MAX),
-            TextSegment::ControlKey(_, _) => 1,
-        })
-        .fold(0u32, u32::saturating_add);
+    let folded = text.contains("\r\n").then(|| text.replace("\r\n", "\n"));
+    let normalized = folded.as_deref().unwrap_or(text);
+    let total_units = u32::try_from(normalized.encode_utf16().count()).unwrap_or(u32::MAX);
     let target_el = readback_target.map(|(el, _)| el);
     let before_val = readback_target.and_then(|(el, _)| copy_ax_string(el.as_ptr(), "AXValue"));
     let kept = readback_target.and_then(|(el, _)| kept_chars(el, before_val.as_deref()));
+    let background = mode == DeliveryMode::Background;
+    let pin_field =
+        background && readback_target.is_some_and(|(_, summary)| crate::policy::is_text_input_role(&summary.role));
+    let mut prior = before_val.as_ref().filter(|v| pin_field && v.len() <= 4096).cloned();
+    if let Err(eff) = recheck_keyboard_recipient(pid, window_id, background, target_el) {
+        return eff;
+    }
+
+    let char_delay = if !background {
+        FG_CHAR_DELAY
+    } else if target_el.is_some() {
+        Duration::from_millis(3)
+    } else {
+        BG_CHAR_DELAY
+    };
     let mut delivered: u32 = 0;
+    let mut since_check: usize = 0;
     let mut stopped: Option<ActionEffect> = None;
     let mut navigated = false;
-    let background = mode == DeliveryMode::Background;
-    let table = target_el.filter(|element| super::verify::element_inside_virtual_table(element));
-    let cell = table.filter(|element| copy_ax_bool_or_int(element.as_ptr(), "AXSelected").is_some());
-    let focus = || super::verify::keyboard_focus(pid, mode);
-    let mut editor = None;
-    let direct = cell.is_some_and(|element| copy_ax_bool_or_int(element.as_ptr(), "AXFocused") == Some(true)
-        && focus().is_some_and(|current| super::verify::same_element(&current, element)));
-    if !direct && cell.is_some() && text.strip_suffix(['\r', '\n']).unwrap_or(text).contains(['\t', '\n', '\r']) {
-        return ActionEffect::refused(RefusalCode::CoveredTarget, "click the first cell before typing across a grid");
-    }
-    let pin_field = table.is_none() && readback_target.is_some_and(|(_, summary)| crate::policy::is_text_input_role(&summary.role));
-    let mut prior = before_val.as_ref().filter(|value| pin_field && value.len() <= 4096).cloned();
-    'outer: for seg in &segments {
-        let mut check = |sent| {
-            let mut recipient = target_el.filter(|_| !navigated && (pin_field || sent == 0));
-            if !navigated && let Some(element) = cell {
-                let active = if direct {
-                    let current = focus();
-                    if sent > 0 && editor.is_none() {
-                        editor = current.clone().filter(|item| copy_ax_string(item.as_ptr(), "AXRole").as_deref() == Some("AXTextArea"));
+    let check_mid_stream = |force: bool, count: &mut usize| -> Result<(), ActionEffect> {
+        let interval = if background { BG_LIVE_CHECK_INTERVAL } else { FG_RECHECK_INTERVAL };
+        if !force && *count < interval {
+            return Ok(());
+        }
+        *count = 0;
+        if !background {
+            if frontmost_application_pid() != Some(pid) {
+                return Err(ActionEffect::refused(
+                    RefusalCode::CoveredTarget,
+                    "frontmost application changed mid-typing; stopped to avoid typing into the wrong app",
+                ));
+            }
+        } else if let Some(el) = target_el {
+            let _ = check_live_element(el.as_ptr(), mode)?;
+        }
+        Ok(())
+    };
+
+    for (seg_idx, seg) in segments.iter().enumerate() {
+        let result: Result<(), ActionEffect> = match seg {
+            TextSegment::Ascii(ascii) => ascii.bytes().try_for_each(|byte| {
+                check_mid_stream(false, &mut since_check)?;
+                if delivered > 0 {
+                    if let (Some(el), Some(last)) = (target_el.filter(|_| !navigated), prior.as_ref()) {
+                        let deadline = Instant::now() + Duration::from_millis(35);
+                        loop {
+                            check_fence()?;
+                            let current = copy_ax_string(el.as_ptr(), "AXValue");
+                            if current.as_ref() != Some(last) || Instant::now() >= deadline {
+                                prior = current.filter(|v| v != last && v.len() <= 4096);
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                    } else {
+                        thread::sleep(char_delay);
                     }
-                    recipient = editor.as_ref().or(recipient);
-                    current.is_some_and(|item| super::verify::same_element(&item, editor.as_ref().unwrap_or(element)))
-                } else { copy_ax_bool_or_int(element.as_ptr(), "AXSelected") == Some(true) };
-                if !active { return Err(ActionEffect::refused(RefusalCode::CoveredTarget, "the requested cell is not active")); }
-            }
-            if sent > 0 && let (Some(element), Some(last)) = (recipient, prior.as_ref()) {
-                super::ax_security::check_live_element(element.as_ptr(), mode)?;
-                let deadline = Instant::now() + Duration::from_millis(60);
-                loop {
-                    check_fence()?;
-                    let current = copy_ax_string(element.as_ptr(), "AXValue");
-                    if current.as_ref() != Some(last) || Instant::now() >= deadline {
-                        prior = current.filter(|value| value != last && value.len() <= 4096);
-                        break;
+                    if background && target_el.is_some() {
+                        recheck_keyboard_recipient(pid, window_id, true, target_el.filter(|_| !navigated))?;
                     }
-                    thread::sleep(Duration::from_millis(2));
                 }
-            } else if sent > 0 {
-                thread::sleep(Duration::from_millis(3));
-            }
-            recheck_keyboard_recipient(pid, window_id, background, recipient)
-        };
-        match seg {
-            TextSegment::Ascii(ascii) => {
-                for byte in ascii.bytes() {
-                    let (keycode, flags) = macos_ascii_key(char::from(byte)).unwrap_or((0, 0));
-                    let unit = [u16::from(byte)];
-                    if let Err(eff) = check(delivered).and_then(|()| post_key_pair(pid, window_id, mode, keycode, flags, Some(&unit))) {
-                        stopped = Some(eff);
-                        break 'outer;
-                    }
-                    delivered = delivered.saturating_add(1);
+                let (keycode, flags) = macos_ascii_key(char::from(byte)).unwrap_or((0, 0));
+                post_key_pair(pid, window_id, mode, keycode, flags, Some(&[u16::from(byte)]))?;
+                delivered = delivered.saturating_add(1);
+                since_check += 1;
+                Ok(())
+            }),
+            TextSegment::Unicode(units) => (|| {
+                check_mid_stream(true, &mut since_check)?;
+                if delivered > 0 {
+                    thread::sleep(char_delay);
                 }
-            }
-            TextSegment::Unicode(units) => {
-                if let Err(eff) = check(delivered).and_then(|()| post_key_pair(pid, window_id, mode, 0, 0, Some(units))) {
-                    stopped = Some(eff);
-                    break 'outer;
+                post_key_pair(pid, window_id, mode, 0, 0, Some(units))?;
+                delivered = delivered.saturating_add(units.len() as u32);
+                Ok(())
+            })(),
+            TextSegment::ControlKey(keycode, flags) => (|| {
+                check_mid_stream(true, &mut since_check)?;
+                if delivered > 0 {
+                    thread::sleep(char_delay);
                 }
-                delivered = delivered.saturating_add(u32::try_from(units.len()).unwrap_or(0));
-            }
-            TextSegment::ControlKey(keycode, flags) => {
-                let posted = check(delivered).and_then(|()| post_key_pair(pid, window_id, mode, *keycode, *flags, None));
-                if let Err(eff) = posted {
-                    stopped = Some(eff);
-                    break 'outer;
-                }
+                post_key_pair(pid, window_id, mode, *keycode, *flags, None)?;
                 delivered = delivered.saturating_add(1);
                 navigated = true;
-                thread::sleep(Duration::from_millis(25));
-            }
+                if seg_idx + 1 < segments.len() {
+                    thread::sleep(NAV_SETTLE_DELAY);
+                    recheck_keyboard_recipient(pid, window_id, background, None)?;
+                }
+                Ok(())
+            })(),
+        };
+        if let Err(effect) = result {
+            stopped = Some(effect);
+            break;
         }
     }
     if let Ok(mut guard) = last_self_input.lock() {
@@ -439,11 +473,9 @@ pub(super) fn post_unicode_text_acquired(
     if let Some(eff) = stopped {
         return eff;
     }
-    if direct && !navigated && focus().is_some_and(|current| copy_ax_string(current.as_ptr(), "AXRole").as_deref() == Some("AXTextArea")) {
-        return ActionEffect::unverifiable("A cell editor has focus. Check the draft before pressing Enter to commit it.");
-    }
     if let (Some((el, summary)), Some(kept), false) = (readback_target, kept, navigated) {
         let want = TextWant::Inserted { kept, text };
+        let equiv = |s: &str| before_val.as_deref() != Some(s) && values_format_equivalent(text, s);
         let deadline = Instant::now() + Duration::from_millis(400);
         let after = loop {
             // An inline autocomplete suggestion stays selected after the caret; it is offered, not typed.
@@ -451,11 +483,23 @@ pub(super) fn post_unicode_text_acquired(
                 let offered = copy_ax_string(el.as_ptr(), "AXSelectedText").unwrap_or_default();
                 v.strip_suffix(offered.as_str()).map_or(v.clone(), str::to_string)
             });
-            if sample.as_deref().is_none_or(|s| want.holds(s)) || Instant::now() >= deadline || check_fence().is_err() {
+            if sample.as_deref().is_none_or(|s| want.holds(s) || equiv(s))
+                || Instant::now() >= deadline
+                || check_fence().is_err()
+            {
                 break sample;
             }
             thread::sleep(Duration::from_millis(25));
         };
+        if let Some(ref observed) = after
+            && equiv(observed)
+        {
+            return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                element_id: summary.element_id,
+                observed_value: observed.clone(),
+                expected_value: Some(text.to_string()),
+            });
+        }
         return text_readback(summary.element_id, &want, before_val.as_deref(), after);
     }
     if let Some((el, summary)) = readback_target {
@@ -465,50 +509,38 @@ pub(super) fn post_unicode_text_acquired(
         let mut prev_sample: Option<String> = None;
         let mut stable_ticks = 0u8;
         thread::sleep(Duration::from_millis(20));
+        let expected_trimmed = text.trim_end_matches(['\r', '\n', '\t']);
+        let min_len = before_val.as_ref().map_or(0, String::len) + text.len();
+        let landed = |value: &str| value.len() >= min_len && value.contains(text);
+        let equiv = |value: &str| before_val.as_deref() != Some(value) && values_format_equivalent(expected_trimmed, value);
         let after_val = loop {
             let sample = copy_ax_string(el.as_ptr(), "AXValue");
-            let expected_landed = match (&before_val, &sample) {
-                (Some(before), Some(after)) => after.contains(text) && after.len() >= before.len() + text.len(),
-                (None, Some(after)) => after == text || after.contains(text),
-                _ => false,
-            };
-            if expected_landed {
-                break sample;
-            }
-            if sample.is_some() && sample == prev_sample {
-                stable_ticks = stable_ticks.saturating_add(1);
-                if stable_ticks >= 2 && sample != before_val {
-                    break sample;
-                }
-            } else {
-                stable_ticks = 0;
-            }
-            if Instant::now() >= settle_deadline || check_fence().is_err() {
+            stable_ticks = if sample.is_some() && sample == prev_sample { stable_ticks.saturating_add(1) } else { 0 };
+            if sample.as_deref().is_some_and(|s| landed(s) || equiv(s))
+                || (stable_ticks >= 2 && sample != before_val)
+                || Instant::now() >= settle_deadline
+                || check_fence().is_err()
+            {
                 break sample;
             }
             prev_sample = sample;
             thread::sleep(Duration::from_millis(25));
         };
-        return match (before_val, after_val) {
-            (Some(before), Some(after)) if after == before && !navigated => {
+        return match after_val {
+            Some(after) if before_val.as_ref() == Some(&after) && !navigated => {
                 ActionEffect::suspected_noop("AXValue did not change after typing")
             }
-            (Some(before), Some(after)) if after.contains(text) && after.len() >= before.len() + text.len() => {
+            Some(after) if before_val.as_ref().map_or(after == text, |_| landed(&after)) || equiv(&after) => {
                 ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
                     element_id: summary.element_id,
                     observed_value: after,
                     expected_value: Some(text.to_string()),
                 })
             }
-            (None, Some(after)) if after == text => ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
-                element_id: summary.element_id,
-                observed_value: after,
-                expected_value: Some(text.to_string()),
-            }),
-            (_, Some(after)) => ActionEffect::unverifiable(format!(
+            Some(after) => ActionEffect::unverifiable(format!(
                 "sent {delivered} UTF-16 code units; read-back value was \"{after}\""
             )),
-            (_, None) => ActionEffect::unverifiable("keys sent; verify the text in a screenshot"),
+            None => ActionEffect::unverifiable("keys sent; verify the text in a screenshot"),
         };
     }
     ActionEffect::unverifiable("keys sent; verify the text in a screenshot")
@@ -656,8 +688,14 @@ fn try_dispatch_background_menu_shortcut(
         MenuShortcutLookup::Blocked(reason) => return Some(ActionEffect::refused(RefusalCode::BlockedKeyChord, reason)),
         MenuShortcutLookup::None => return None,
     };
-    if let Some(refusal) = super::input::background_menu_refusal(pid, "AXMenuItem", &title) {
-        return Some(refusal);
+    let trimmed = title.trim();
+    if trimmed.ends_with('…') || trimmed.ends_with("...") {
+        return Some(ActionEffect::refused(
+            RefusalCode::BackgroundUnavailable,
+            format!(
+                "menu shortcut \"{normalized}\" (\"{trimmed}\") opens a dialog that can steal keyboard focus; call foreground() first"
+            ),
+        ));
     }
     if let Err(eff) = check_fence() {
         return Some(eff);

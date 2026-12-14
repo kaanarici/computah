@@ -10,12 +10,10 @@
 //! before the fence's first restamp, or in the same millisecond, takes the focus until the backstop gives it back.
 //!
 //! The user's own focus changes win. A window created while the focus is in the app itself (the user pressed Ctrl+O
-//! there) is left alone. The restamp is skipped while a button or a shortcut modifier (Control, Alt, Super) is held or
-//! within `QUIET` of a click or a shortcut key press, so a click or Alt+Tab the window manager is about to turn into a
-//! focus change is not refused. The backstop acts only when there was no click or shortcut key press since the window
-//! was created, and never without XInput2 to see them. Plain typing does not count: a key typed into the focused
-//! window can't move the focus, and a user typing on in their own window while the app opens one is the user the
-//! fence is for (scenario linux-bg-dialog-while-user-types).
+//! there) is left alone. Clicks, modified shortcuts and keyboard grabs on the root suppress restamps for `QUIET`
+//! and cancel the backstop for windows already created. A grab catches window manager bindings even when the user
+//! already released the modifier or the binding has none. Held buttons and shortcut modifiers also block restamps.
+//! Plain typing does not count. The backstop requires XInput2.
 //!
 //! Some window managers also raise the window they map (xfwm4 raises a modal dialog and its parent, fluxbox any new
 //! window), and none of them offers a hint that stops it. Right after the map, `lower_raised` restacks the app's
@@ -38,7 +36,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::x11::{FenceEvent, WaitOutcome, XConn, new_wake_pipe, signal_wake_pipe};
-use super::xlib::{PROPERTY_CHANGE_MASK, STRUCTURE_NOTIFY_MASK, SUBSTRUCTURE_NOTIFY_MASK};
+use super::xlib::{FOCUS_CHANGE_MASK, PROPERTY_CHANGE_MASK, STRUCTURE_NOTIFY_MASK, SUBSTRUCTURE_NOTIFY_MASK};
 
 /// How long after a background action the windows its app opens are kept from the focus.
 const ARMED_FOR: Duration = Duration::from_secs(10);
@@ -188,7 +186,7 @@ impl Drop for FocusFence {
 
 fn run(conn: &XConn, wake: &OwnedFd, shared: &Mutex<Shared>, notices: &Mutex<Notices>) {
     let sees_input = conn.select_raw_user_input();
-    conn.select_input(conn.root(), SUBSTRUCTURE_NOTIFY_MASK | PROPERTY_CHANGE_MASK);
+    conn.select_input(conn.root(), SUBSTRUCTURE_NOTIFY_MASK | PROPERTY_CHANGE_MASK | FOCUS_CHANGE_MASK);
     conn.flush();
     let mut fresh: HashMap<u64, NewWindow> = HashMap::new();
     let (mut inputs, mut last_input) = (0u64, None::<Instant>);

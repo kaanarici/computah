@@ -1,14 +1,15 @@
-//! Mutation-scoped focus-guard session tap: pure decision logic, swallowed focus-lost capture for
-//! replay (per-PID gain/loss ordering, pass-through when it cannot be captured), human-takeover
-//! detection that ends all interception, a verified keyboard event mask, and `CPSReleaseKeyFocus`
-//! (`ProcessSerialNumber *` ABI) with its real status recorded.
+//! Activity-scoped 2-tap macOS focus guard:
+//! - Tap 1 (`kCGAnnotatedSessionEventTap`): active-scope stray keystroke rescue (`RedirectToUser`),
+//!   `0xf102` `CPSReleaseKeyFocus`, `0x4000` swallow + capture, mouse-down and `Cmd+Tab` takeover.
+//! - Tap 2 (`CGEventTapCreateForPid(target_pid)`): swallows OS deactivation (`type 13 / subtype 2`)
+//!   and focus loss (`type 21 / subtype 0x1000 | 0x4000`) to keep the background target active.
 
 #![allow(unsafe_code, reason = "isolated macOS Quartz event tap & key-focus SPI FFI")]
 
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -17,15 +18,17 @@ use super::cf_helpers::optional_spis;
 use super::ffi::{
     CFMachPortCreateRunLoopSource, CFMachPortInvalidate, CFRelease, CFRunLoopAddSource, CFRunLoopGetCurrent,
     CFRunLoopRemoveSource, CFRunLoopRunInMode, CFRunLoopStop, CGEventCreate, CGEventCreateCopy,
-    CGEventGetIntegerValueField, CGEventPostToPid, CGEventRef, CGEventSetIntegerValueField, CGEventSetType,
-    CGEventTapCreate, CGEventTapEnable, CfRef, GetProcessForPID, K_CG_ANNOTATED_SESSION_EVENT_TAP,
-    K_CG_EVENT_COMPOUND_SUBTYPE, K_CG_EVENT_FLAGS_CHANGED, K_CG_EVENT_FOCUS_CAUSING_PID, K_CG_EVENT_FOCUS_CHANGE,
-    K_CG_EVENT_KEY_DOWN, K_CG_EVENT_KEY_FOCUS_CLAIM, K_CG_EVENT_KEY_UP, K_CG_EVENT_LEFT_MOUSE_DOWN,
-    COMPUTAH_SYNTHETIC_EVENT_MAGIC, K_CG_EVENT_OTHER_MOUSE_DOWN, K_CG_EVENT_RIGHT_MOUSE_DOWN,
-    K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, K_CG_EVENT_SOURCE_USER_DATA,
-    K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT, K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT, K_CG_EVENT_TAP_OPTION_DEFAULT,
-    K_CG_EVENT_TARGET_UNIX_PROCESS_ID, K_CG_TAIL_APPEND_EVENT_TAP, ProcessSerialNumber, SUBTYPE_FOCUS_GAINED,
-    SUBTYPE_FOCUS_LOST, SUBTYPE_KEY_FOCUS_CLAIM, kCFRunLoopDefaultMode,
+    CGEventGetFlags, CGEventGetIntegerValueField, CGEventPostToPid, CGEventRef, CGEventSetIntegerValueField,
+    CGEventSetType, CGEventTapCreate, CGEventTapCreateForPid, CGEventTapEnable, CfRef, GetProcessForPID,
+    COMPUTAH_SYNTHETIC_EVENT_MAGIC, K_CG_ANNOTATED_SESSION_EVENT_TAP, K_CG_EVENT_APPKIT_DEFINED,
+    K_CG_EVENT_COMPOUND_SUBTYPE, K_CG_EVENT_FLAG_MASK_COMMAND, K_CG_EVENT_FLAGS_CHANGED, K_CG_EVENT_FOCUS_CAUSING_PID,
+    K_CG_EVENT_FOCUS_CHANGE, K_CG_EVENT_KEY_DOWN, K_CG_EVENT_KEY_FOCUS_CLAIM, K_CG_EVENT_KEY_UP,
+    K_CG_EVENT_LEFT_MOUSE_DOWN, K_CG_EVENT_OTHER_MOUSE_DOWN, K_CG_EVENT_RIGHT_MOUSE_DOWN,
+    K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, K_CG_EVENT_SOURCE_USER_DATA, K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT,
+    K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT, K_CG_EVENT_TAP_OPTION_DEFAULT, K_CG_EVENT_TARGET_UNIX_PROCESS_ID,
+    K_CG_HEAD_INSERT_EVENT_TAP, K_CG_KEYBOARD_EVENT_KEYCODE, K_CG_TAIL_APPEND_EVENT_TAP, K_VK_TAB,
+    ProcessSerialNumber, SUBTYPE_APP_DEACTIVATED, SUBTYPE_FOCUS_GAINED, SUBTYPE_FOCUS_LOST, SUBTYPE_FOCUS_WINDOW_LOST,
+    SUBTYPE_KEY_FOCUS_CLAIM, kCFRunLoopDefaultMode,
 };
 use crate::driver::RevocationFence;
 
@@ -51,6 +54,30 @@ fn monotonic_ms() -> i64 {
 #[must_use]
 fn should_release_key_focus(prev_claim: u32, prev_ms: i64, claim: u32, now_ms: i64) -> bool {
     prev_claim != claim || prev_ms == 0 || now_ms.saturating_sub(prev_ms) >= RELEASE_KEY_FOCUS_DEDUP_MS
+}
+
+/// True when a keyboard event is a human `Cmd+Tab` app-switcher chord (`keycode 0x30` + `Command`).
+#[must_use]
+fn is_cmd_tab_takeover(event_type: u32, keycode: i64, flags: u64) -> bool {
+    event_type == K_CG_EVENT_KEY_DOWN && keycode == K_VK_TAB && (flags & K_CG_EVENT_FLAG_MASK_COMMAND) != 0
+}
+
+/// Pure decision logic for Tap 2 (`CGEventTapCreateForPid(target_pid)`): swallows OS deactivation
+/// (`type 13 / subtype 2`) and focus-loss (`type 21 / subtype 0x1000 | 0x4000`) from other processes
+/// so the background target stays synthetically active across consecutive actions.
+#[must_use]
+fn should_swallow_target_pid_event(event_type: u32, source_pid: i64, subtype_raw: i64, self_pid: i64) -> bool {
+    if source_pid == self_pid {
+        return false;
+    }
+    let subtype = (subtype_raw & 0xffff) as u16;
+    if event_type == K_CG_EVENT_APPKIT_DEFINED {
+        return subtype == SUBTYPE_APP_DEACTIVATED as u16;
+    }
+    if event_type == K_CG_EVENT_FOCUS_CHANGE {
+        return subtype == SUBTYPE_FOCUS_WINDOW_LOST || subtype == SUBTYPE_FOCUS_LOST;
+    }
+    false
 }
 
 /// Decision produced by the mutation-scoped background focus event tap filter.
@@ -107,18 +134,41 @@ pub fn evaluate_focus_tap_event(
     FocusTapDecision::Pass
 }
 
-/// State the tap thread shares with its owning scope.
+/// State the tap thread shares with its owning session/scope.
 #[derive(Default)]
 pub(super) struct FocusShared {
     /// Latest swallowed `0x4000` focus-lost event per positive recipient PID; cleared whenever a
     /// newer gain or passed-through loss arrives for that PID so stale losses are never replayed.
     pub(super) pending_loss: Mutex<HashMap<i32, CfRef>>,
-    /// A non-self mouse-down arrived during the scope: the human took over, so the tap stops
+    /// A non-self mouse-down or `Cmd+Tab` arrived: the human took over, so the taps stop
     /// redirecting keys and swallowing focus events.
     pub(super) user_took_over: AtomicBool,
-    /// Most recent `0xf102` key-focus claim PSN low word observed for `target_pid` in this scope,
-    /// used on scope exit to issue one final `CPSReleaseKeyFocus` if needed.
+    /// Most recent `0xf102` key-focus claim PSN low word observed for `target_pid`.
     pub(super) last_key_focus_claim: AtomicU32,
+    /// Active action revocation fence for the currently running scope (updated per action).
+    pub(super) action_fence: Mutex<Option<RevocationFence>>,
+    /// Latest target window ID driven under this session.
+    pub(super) last_window_id: AtomicU64,
+    /// Number of currently executing background action scopes using this session.
+    /// Tap 1 only redirects user keystrokes while `active_scopes > 0` so an idle session can
+    /// never hijack keys if the user switches to `target_pid` via Spotlight/hotkey/gesture.
+    pub(super) active_scopes: AtomicUsize,
+}
+
+impl FocusShared {
+    pub(super) fn set_action_fence(&self, fence: Option<RevocationFence>) {
+        if let Ok(mut guard) = self.action_fence.lock() {
+            *guard = fence;
+        }
+    }
+
+    fn revoke_action_fence(&self) {
+        if let Ok(guard) = self.action_fence.lock()
+            && let Some(fence) = guard.as_ref()
+        {
+            fence.revoke();
+        }
+    }
 }
 
 struct FocusTapContext {
@@ -127,12 +177,12 @@ struct FocusTapContext {
     user_pid: i64,
     stop_flag: Arc<AtomicBool>,
     tap_port: AtomicUsize,
+    target_tap_port: AtomicUsize,
     last_released_claim: AtomicU32,
     last_release_ms: AtomicI64,
     /// Status of the last `CPSReleaseKeyFocus` the callback actually issued.
     last_release_status: AtomicI64,
     shared: Arc<FocusShared>,
-    action_fence: Option<RevocationFence>,
 }
 
 /// Release WindowServer key focus for the process whose PSN low word is `claim`.
@@ -194,12 +244,20 @@ extern "C" fn focus_guard_tap_cb(
         if matches!(event_type, K_CG_EVENT_LEFT_MOUSE_DOWN | K_CG_EVENT_RIGHT_MOUSE_DOWN | K_CG_EVENT_OTHER_MOUSE_DOWN)
         {
             ctx.shared.user_took_over.store(true, Ordering::Release);
-            if target_pid_field == ctx.target_pid
-                && let Some(fence) = &ctx.action_fence
-            {
-                fence.revoke();
+            if target_pid_field == ctx.target_pid {
+                ctx.shared.revoke_action_fence();
             }
             return event;
+        }
+        if event_type == K_CG_EVENT_KEY_DOWN {
+            // SAFETY: `event` is a live key-down CGEventRef.
+            let (keycode, flags) = unsafe {
+                (CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE), CGEventGetFlags(event))
+            };
+            if is_cmd_tab_takeover(event_type, keycode, flags) {
+                ctx.shared.user_took_over.store(true, Ordering::Release);
+                return event;
+            }
         }
         // A newer gain (or any focus event passing through after takeover) obsoletes any prior
         // swallowed loss for that PID.
@@ -217,8 +275,9 @@ extern "C" fn focus_guard_tap_cb(
                 _ => {}
             }
         }
-        // The human is driving now: never redirect their keys or hide their focus changes.
-        if ctx.shared.user_took_over.load(Ordering::Acquire) {
+        // The human is driving now, or no background action is actively executing: never redirect
+        // keys, swallow focus events, or release key focus while idle between actions.
+        if ctx.shared.user_took_over.load(Ordering::Acquire) || ctx.shared.active_scopes.load(Ordering::Acquire) == 0 {
             return event;
         }
     }
@@ -246,7 +305,7 @@ extern "C" fn focus_guard_tap_cb(
             event
         }
         FocusTapDecision::Swallow => {
-            // SAFETY: `event` is live; the copy is owned (+1) and replayed or released on scope drop.
+            // SAFETY: `event` is live; the copy is owned (+1) and replayed or released on session teardown.
             let copy = CfRef::from_owned(unsafe { CGEventCreateCopy(event) }.cast_const());
             if let (Some(copy), Some(recipient), Ok(mut pending)) =
                 (copy, positive_recipient, ctx.shared.pending_loss.lock())
@@ -265,7 +324,10 @@ extern "C" fn focus_guard_tap_cb(
             event
         }
         FocusTapDecision::RedirectToUser { user_pid } => {
-            // SAFETY: Redirects stray user keystroke back to the user's frontmost app.
+            if ctx.shared.active_scopes.load(Ordering::Acquire) == 0 {
+                return event;
+            }
+            // SAFETY: Redirects stray user keystroke back to the user's frontmost app during an active mutation.
             unsafe { CGEventPostToPid(user_pid, event) };
             ptr::null_mut()
         }
@@ -284,6 +346,53 @@ extern "C" fn focus_guard_tap_cb(
             event
         }
     }
+}
+
+extern "C" fn target_pid_tap_cb(
+    _proxy: *mut c_void,
+    event_type: u32,
+    event: CGEventRef,
+    user_info: *mut c_void,
+) -> CGEventRef {
+    if user_info.is_null() {
+        return event;
+    }
+    // SAFETY: `user_info` points to heap-pinned `FocusTapContext` kept alive until port invalidation.
+    let ctx = unsafe { &*(user_info.cast::<FocusTapContext>()) };
+
+    if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT {
+        if !ctx.stop_flag.load(Ordering::Acquire) {
+            let port = ctx.target_tap_port.load(Ordering::Acquire);
+            if port != 0 {
+                // SAFETY: Re-enables our own live per-PID CFMachPortRef.
+                unsafe { CGEventTapEnable(port as *mut c_void, 1) };
+            }
+        }
+        return event;
+    }
+
+    if event.is_null()
+        || ctx.shared.user_took_over.load(Ordering::Acquire)
+        || ctx.shared.active_scopes.load(Ordering::Acquire) == 0
+    {
+        return event;
+    }
+
+    // SAFETY: `event` is a non-null CGEventRef.
+    let (source_pid, user_data, subtype_raw) = unsafe {
+        (
+            CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_UNIX_PROCESS_ID),
+            CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA),
+            CGEventGetIntegerValueField(event, K_CG_EVENT_COMPOUND_SUBTYPE),
+        )
+    };
+    if user_data == COMPUTAH_SYNTHETIC_EVENT_MAGIC {
+        return event;
+    }
+    if should_swallow_target_pid_event(event_type, source_pid, subtype_raw, ctx.self_pid) {
+        return ptr::null_mut();
+    }
+    event
 }
 
 /// Live qualification hook: drive a real `0xf102` key-focus-claim `CGEvent` through the focus tap
@@ -321,17 +430,19 @@ pub fn drive_key_focus_claim_for_test() -> Option<(bool, Option<i32>)> {
         self_pid,
         0,
     );
+    let shared = Arc::new(FocusShared::default());
+    shared.active_scopes.store(1, Ordering::Release);
     let ctx = Box::new(FocusTapContext {
         self_pid: -1,
         target_pid: self_pid,
         user_pid: 0,
         stop_flag: Arc::new(AtomicBool::new(false)),
         tap_port: AtomicUsize::new(0),
+        target_tap_port: AtomicUsize::new(0),
         last_released_claim: AtomicU32::new(claim.wrapping_add(1)),
         last_release_ms: AtomicI64::new(0),
         last_release_status: AtomicI64::new(NO_RELEASE_STATUS),
-        shared: Arc::new(FocusShared::default()),
-        action_fence: None,
+        shared,
     });
     let ret = focus_guard_tap_cb(
         ptr::null_mut(),
@@ -346,37 +457,67 @@ pub fn drive_key_focus_claim_for_test() -> Option<(bool, Option<i32>)> {
     Some((passed && released && decision == FocusTapDecision::ReleaseKeyFocus { claim }, status))
 }
 
-/// Running focus-guard tap thread owned by a `BackgroundFocusScope`.
+/// Running focus-guard tap thread (Tap 1 + optional Tap 2).
 pub(super) struct MutationTap {
-    pub(super) shared: Arc<FocusShared>,
     stop_flag: Arc<AtomicBool>,
     run_loop: Arc<Mutex<Option<CfRef>>>,
-    thread: Option<JoinHandle<()>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl MutationTap {
-    /// Start the tap and wait for it to be live. Retries once on transient WindowServer startup or
-    /// event-tap table settlement races, and still fails closed (`None`) when permissions are
-    /// missing or the tap cannot keep keyboard events.
     pub(super) fn start(target_pid: u32, user_pid: u32, action_fence: Option<RevocationFence>) -> Option<Self> {
+        let shared = Arc::new(FocusShared::default());
+        shared.set_action_fence(action_fence);
+        Self::start_managed(target_pid, user_pid, shared, || false, |_| {}, || {})
+    }
+
+    pub(super) fn start_managed<I, T, F>(
+        target_pid: u32,
+        user_pid: u32,
+        shared: Arc<FocusShared>,
+        should_idle_stop: I,
+        on_teardown: T,
+        on_finished: F,
+    ) -> Option<Self>
+    where
+        I: Fn() -> bool + Send + Sync + 'static,
+        T: Fn(&FocusShared) + Send + Sync + 'static,
+        F: Fn() + Send + Sync + 'static,
+    {
+        let should_idle_stop: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(should_idle_stop);
+        let on_teardown: Arc<dyn Fn(&FocusShared) + Send + Sync> = Arc::new(on_teardown);
+        let on_finished: Arc<dyn Fn() + Send + Sync> = Arc::new(on_finished);
         for attempt in 0..TAP_START_ATTEMPTS {
             if attempt > 0 {
                 thread::sleep(Duration::from_millis(25));
             }
-            if let Some(tap) = Self::start_once(target_pid, user_pid, action_fence.clone()) {
+            if let Some(tap) = Self::start_once(
+                target_pid,
+                user_pid,
+                Arc::clone(&shared),
+                Arc::clone(&should_idle_stop),
+                Arc::clone(&on_teardown),
+                Arc::clone(&on_finished),
+            ) {
                 return Some(tap);
             }
         }
         None
     }
 
-    fn start_once(target_pid: u32, user_pid: u32, action_fence: Option<RevocationFence>) -> Option<Self> {
+    fn start_once(
+        target_pid: u32,
+        user_pid: u32,
+        shared: Arc<FocusShared>,
+        should_idle_stop: Arc<dyn Fn() -> bool + Send + Sync>,
+        on_teardown: Arc<dyn Fn(&FocusShared) + Send + Sync>,
+        on_finished: Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<Self> {
         let ready = Arc::new((Mutex::new(None::<bool>), Condvar::new()));
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let shared = Arc::new(FocusShared::default());
         let run_loop: Arc<Mutex<Option<CfRef>>> = Arc::new(Mutex::new(None));
-        let (ready_bg, stop_bg, shared_bg) = (Arc::clone(&ready), Arc::clone(&stop_flag), Arc::clone(&shared));
-        let rl_bg = Arc::clone(&run_loop);
+        let (ready_bg, stop_bg, shared_bg, rl_bg) =
+            (Arc::clone(&ready), Arc::clone(&stop_flag), Arc::clone(&shared), Arc::clone(&run_loop));
         let self_pid = i64::from(std::process::id());
         let signal = move |ok: bool| {
             if let Ok(mut g) = ready_bg.0.lock() {
@@ -394,11 +535,11 @@ impl MutationTap {
                     user_pid: i64::from(user_pid),
                     stop_flag: Arc::clone(&stop_bg),
                     tap_port: AtomicUsize::new(0),
+                    target_tap_port: AtomicUsize::new(0),
                     last_released_claim: AtomicU32::new(0),
                     last_release_ms: AtomicI64::new(0),
                     last_release_status: AtomicI64::new(NO_RELEASE_STATUS),
-                    shared: shared_bg,
-                    action_fence,
+                    shared: Arc::clone(&shared_bg),
                 });
                 let mask: u64 = (1u64 << K_CG_EVENT_KEY_DOWN)
                     | (1u64 << K_CG_EVENT_KEY_UP)
@@ -429,8 +570,6 @@ impl MutationTap {
                     return;
                 }
                 // Without key down/up the tap could not redirect stray keystrokes: fail closed.
-                // Poll briefly in case WindowServer takes a few milliseconds under load to publish
-                // the new tap in `CGGetEventTapList`.
                 let mut keys_granted = false;
                 for poll in 0..TAP_LIST_POLL_ATTEMPTS {
                     if poll > 0 {
@@ -456,8 +595,44 @@ impl MutationTap {
                     signal(false);
                     return;
                 }
+
+                // Tap 2: optional per-PID target tap swallowing deactivation & focus-loss so the
+                // background target stays synthetically active across consecutive actions.
+                let target_mask: u64 = (1u64 << K_CG_EVENT_APPKIT_DEFINED) | (1u64 << K_CG_EVENT_FOCUS_CHANGE);
+                let (target_tap, target_src) = i32::try_from(target_pid).ok().map_or((ptr::null_mut(), ptr::null_mut()), |t_pid| {
+                    // SAFETY: `ctx_ptr` remains pinned until both taps are invalidated below.
+                    let port = unsafe {
+                        CGEventTapCreateForPid(
+                            t_pid,
+                            K_CG_HEAD_INSERT_EVENT_TAP,
+                            K_CG_EVENT_TAP_OPTION_DEFAULT,
+                            target_mask,
+                            target_pid_tap_cb,
+                            ctx_ptr.cast(),
+                        )
+                    };
+                    if port.is_null() {
+                        return (ptr::null_mut(), ptr::null_mut());
+                    }
+                    // SAFETY: `port` is a live owned CFMachPortRef.
+                    let rls = unsafe { CFMachPortCreateRunLoopSource(ptr::null(), port, 0) };
+                    if rls.is_null() {
+                        // SAFETY: Cleanly invalidates/releases `port` if runloop source fails.
+                        unsafe {
+                            CFMachPortInvalidate(port);
+                            CFRelease(port.cast());
+                        }
+                        return (ptr::null_mut(), ptr::null_mut());
+                    }
+                    (port, rls)
+                });
+
                 ctx.tap_port.store(tap as usize, Ordering::Release);
-                // SAFETY: `tap` and `src` are live; both are removed, invalidated, and released below.
+                if !target_tap.is_null() {
+                    ctx.target_tap_port.store(target_tap as usize, Ordering::Release);
+                }
+
+                // SAFETY: `tap`, `src`, and optional `target_tap`/`target_src` are live and removed/released below.
                 unsafe {
                     let rl = CFRunLoopGetCurrent();
                     if let (Some(retained), Ok(mut g)) = (CfRef::retain_borrowed(rl.cast_const()), rl_bg.lock()) {
@@ -465,21 +640,43 @@ impl MutationTap {
                     }
                     CFRunLoopAddSource(rl, src, kCFRunLoopDefaultMode);
                     CGEventTapEnable(tap, 1);
+                    if !target_tap.is_null() && !target_src.is_null() {
+                        CFRunLoopAddSource(rl, target_src, kCFRunLoopDefaultMode);
+                        CGEventTapEnable(target_tap, 1);
+                    }
                     signal(true);
+
                     while !stop_bg.load(Ordering::Acquire) {
                         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, 0);
+                        if stop_bg.load(Ordering::Acquire) || should_idle_stop() {
+                            break;
+                        }
+                    }
+
+                    if !target_tap.is_null() && !target_src.is_null() {
+                        CGEventTapEnable(target_tap, 0);
+                        CFRunLoopRemoveSource(rl, target_src, kCFRunLoopDefaultMode);
+                        CFMachPortInvalidate(target_tap);
+                        ctx.target_tap_port.store(0, Ordering::Release);
+                        CFRelease(target_src.cast());
+                        CFRelease(target_tap.cast());
                     }
                     CGEventTapEnable(tap, 0);
                     CFRunLoopRemoveSource(rl, src, kCFRunLoopDefaultMode);
                     CFMachPortInvalidate(tap);
-                    if let Ok(mut g) = rl_bg.lock() {
-                        *g = None;
-                    }
                     ctx.tap_port.store(0, Ordering::Release);
                     CFRelease(src.cast());
                     CFRelease(tap.cast());
+
+                    // Release/replay focus while Tap 1 & Tap 2 are already stopped.
+                    on_teardown(&shared_bg);
+
+                    if let Ok(mut g) = rl_bg.lock() {
+                        *g = None;
+                    }
                 }
                 drop(ctx);
+                on_finished();
             })
             .ok()?;
 
@@ -490,18 +687,21 @@ impl MutationTap {
             .and_then(|g| cvar.wait_timeout_while(g, TAP_STARTUP_TIMEOUT, |r| r.is_none()).ok())
             .and_then(|(g, _)| *g)
             .unwrap_or(false);
-        let tap = Self { shared, stop_flag, run_loop, thread: Some(handle) };
-        ok.then_some(tap)
+        ok.then_some(Self { stop_flag, run_loop, thread: Mutex::new(Some(handle)) })
     }
 
-    /// Stop the tap thread (waking its run loop) and wait for it to tear down the port.
-    pub(super) fn stop(&mut self) {
+    pub(super) fn is_stopped(&self) -> bool {
+        self.stop_flag.load(Ordering::Acquire)
+    }
+
+    pub(super) fn stop_immediate(&self) {
         self.stop_flag.store(true, Ordering::Release);
         if let Some(rl) = self.run_loop.lock().ok().and_then(|mut g| g.take()) {
-            // SAFETY: `rl` is a CFRetain-owned CFRunLoopRef; stopping it only wakes `CFRunLoopRunInMode`.
+            // SAFETY: `rl` is CFRetain-owned; stopping it only wakes `CFRunLoopRunInMode`.
             unsafe { CFRunLoopStop(rl.as_mut_ptr()) };
         }
-        if let Some(handle) = self.thread.take()
+        let handle = self.thread.lock().ok().and_then(|mut g| g.take());
+        if let Some(handle) = handle
             && handle.thread().id() != thread::current().id()
         {
             drop(handle.join());
@@ -511,7 +711,7 @@ impl MutationTap {
 
 impl Drop for MutationTap {
     fn drop(&mut self) {
-        self.stop();
+        self.stop_immediate();
     }
 }
 
@@ -519,10 +719,10 @@ impl Drop for MutationTap {
 /// (verifying `CGGetEventTapList` kept its key down/up bits on this host).
 #[must_use]
 pub fn qualify_focus_tap_for_test(target_pid: u32, user_pid: u32) -> bool {
-    let Some(mut tap) = MutationTap::start(target_pid, user_pid, None) else {
+    let Some(tap) = MutationTap::start(target_pid, user_pid, None) else {
         return false;
     };
-    tap.stop();
+    tap.stop_immediate();
     true
 }
 
@@ -532,12 +732,15 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicI64, AtomicU32, AtomicUsize, Ordering};
 
+    use super::super::ffi::{CGEventSetFlags, SUBTYPE_APP_ACTIVATED};
     use super::{
         CGEventCreate, CGEventSetIntegerValueField, CGEventSetType, CfRef, FocusTapContext,
-        K_CG_EVENT_COMPOUND_SUBTYPE, K_CG_EVENT_FOCUS_CAUSING_PID, K_CG_EVENT_FOCUS_CHANGE, K_CG_EVENT_KEY_DOWN,
-        K_CG_EVENT_LEFT_MOUSE_DOWN, K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, K_CG_EVENT_TARGET_UNIX_PROCESS_ID,
-        MAX_SWALLOWED_FOCUS_EVENTS, NO_RELEASE_STATUS, SUBTYPE_FOCUS_GAINED, SUBTYPE_FOCUS_LOST, focus_guard_tap_cb,
-        should_release_key_focus,
+        K_CG_EVENT_APPKIT_DEFINED, K_CG_EVENT_COMPOUND_SUBTYPE, K_CG_EVENT_FLAG_MASK_COMMAND,
+        K_CG_EVENT_FOCUS_CAUSING_PID, K_CG_EVENT_FOCUS_CHANGE, K_CG_EVENT_KEY_DOWN, K_CG_EVENT_LEFT_MOUSE_DOWN,
+        K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, K_CG_EVENT_TARGET_UNIX_PROCESS_ID, K_CG_KEYBOARD_EVENT_KEYCODE, K_VK_TAB,
+        MAX_SWALLOWED_FOCUS_EVENTS, NO_RELEASE_STATUS, SUBTYPE_APP_DEACTIVATED, SUBTYPE_FOCUS_GAINED,
+        SUBTYPE_FOCUS_LOST, SUBTYPE_FOCUS_WINDOW_LOST, focus_guard_tap_cb, is_cmd_tab_takeover,
+        should_release_key_focus, should_swallow_target_pid_event,
     };
 
     #[test]
@@ -554,24 +757,72 @@ mod tests {
         assert!(should_release_key_focus(psn, 100, psn + 1, 101));
     }
 
+    #[test]
+    fn target_pid_tap_swallows_only_external_deactivation_and_focus_loss() {
+        assert!(should_swallow_target_pid_event(K_CG_EVENT_APPKIT_DEFINED, 0, i64::from(SUBTYPE_APP_DEACTIVATED), 100));
+        assert!(!should_swallow_target_pid_event(K_CG_EVENT_APPKIT_DEFINED, 100, i64::from(SUBTYPE_APP_DEACTIVATED), 100));
+        assert!(!should_swallow_target_pid_event(K_CG_EVENT_APPKIT_DEFINED, 0, i64::from(SUBTYPE_APP_ACTIVATED), 100));
+        assert!(should_swallow_target_pid_event(K_CG_EVENT_FOCUS_CHANGE, 0, i64::from(SUBTYPE_FOCUS_LOST), 100));
+        assert!(should_swallow_target_pid_event(K_CG_EVENT_FOCUS_CHANGE, 0, i64::from(SUBTYPE_FOCUS_WINDOW_LOST), 100));
+        assert!(!should_swallow_target_pid_event(K_CG_EVENT_FOCUS_CHANGE, 0, i64::from(SUBTYPE_FOCUS_GAINED), 100));
+    }
+
+    #[test]
+    fn cmd_tab_triggers_human_takeover_and_passes_through() {
+        assert!(is_cmd_tab_takeover(K_CG_EVENT_KEY_DOWN, K_VK_TAB, K_CG_EVENT_FLAG_MASK_COMMAND));
+        assert!(!is_cmd_tab_takeover(K_CG_EVENT_KEY_DOWN, K_VK_TAB, 0));
+
+        let c = ctx();
+        // SAFETY: Creates an owned blank CGEvent configured as Cmd+Tab aimed at target.
+        let Some(ev) = CfRef::from_owned(unsafe { CGEventCreate(ptr::null_mut()) }.cast_const()) else {
+            return;
+        };
+        // SAFETY: `ev` is a live owned CGEventRef.
+        unsafe {
+            CGEventSetType(ev.as_mut_ptr(), K_CG_EVENT_KEY_DOWN);
+            CGEventSetIntegerValueField(ev.as_mut_ptr(), K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, 0);
+            CGEventSetIntegerValueField(ev.as_mut_ptr(), K_CG_EVENT_TARGET_UNIX_PROCESS_ID, TARGET);
+            CGEventSetIntegerValueField(ev.as_mut_ptr(), K_CG_KEYBOARD_EVENT_KEYCODE, K_VK_TAB);
+            CGEventSetFlags(ev.as_mut_ptr(), K_CG_EVENT_FLAG_MASK_COMMAND);
+        }
+        let ret = focus_guard_tap_cb(
+            ptr::null_mut(),
+            K_CG_EVENT_KEY_DOWN,
+            ev.as_mut_ptr(),
+            (&raw const *c).cast_mut().cast(),
+        );
+        assert!(!ret.is_null(), "Cmd+Tab must pass through to macOS app switcher");
+        assert!(c.shared.user_took_over.load(Ordering::Acquire), "Cmd+Tab must set user_took_over");
+    }
+
     // Pids no process can hold; no event below is ever posted.
     const SELF: i64 = 0x7fff_ff01;
     const TARGET: i64 = 0x7fff_ff02;
     const USER: i64 = 0x7fff_ff03;
 
     fn ctx() -> Box<FocusTapContext> {
+        let shared = Arc::new(super::FocusShared::default());
+        shared.active_scopes.store(1, Ordering::Release);
         Box::new(FocusTapContext {
             self_pid: SELF,
             target_pid: TARGET,
             user_pid: USER,
             stop_flag: Arc::default(),
             tap_port: AtomicUsize::new(0),
+            target_tap_port: AtomicUsize::new(0),
             last_released_claim: AtomicU32::new(0),
             last_release_ms: AtomicI64::new(0),
             last_release_status: AtomicI64::new(NO_RELEASE_STATUS),
-            shared: Arc::default(),
-            action_fence: None,
+            shared,
         })
+    }
+
+    #[test]
+    fn idle_session_passes_focus_events_through_without_swallowing() {
+        let c = ctx();
+        c.shared.active_scopes.store(0, Ordering::Release);
+        assert!(focus(&c, SUBTYPE_FOCUS_LOST, USER, TARGET), "idle tap must not swallow 0x4000");
+        assert_eq!(pending_len(&c), 0);
     }
 
     /// Drive one real `CGEvent` (from a non-self source) through the tap callback.
@@ -636,9 +887,9 @@ mod tests {
 
     #[test]
     fn click_in_the_target_interrupts_dispatch_but_other_apps_do_not() {
-        let mut context = ctx();
+        let context = ctx();
         let fence = crate::driver::RevocationFence::new();
-        context.action_fence = Some(fence.clone());
+        context.shared.set_action_fence(Some(fence.clone()));
         assert!(passes(&context, K_CG_EVENT_LEFT_MOUSE_DOWN, &[(K_CG_EVENT_TARGET_UNIX_PROCESS_ID, USER)]));
         assert!(!fence.is_revoked());
         assert!(passes(&context, K_CG_EVENT_LEFT_MOUSE_DOWN, &[(K_CG_EVENT_TARGET_UNIX_PROCESS_ID, TARGET)]));
@@ -674,9 +925,9 @@ mod tests {
     fn sibling_computah_synthetic_events_do_not_trigger_human_takeover_or_revoke_fence() {
         use super::super::ffi::{COMPUTAH_SYNTHETIC_EVENT_MAGIC, K_CG_EVENT_SOURCE_USER_DATA};
 
-        let mut context = ctx();
+        let context = ctx();
         let fence = crate::driver::RevocationFence::new();
-        context.action_fence = Some(fence.clone());
+        context.shared.set_action_fence(Some(fence.clone()));
         // Sibling computah process clicking the same target app with the shared synthetic magic:
         assert!(passes(
             &context,

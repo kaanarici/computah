@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use computah::{
     ActRequest, ActionKind, ActionTarget, ComputerEngine, DeliveryMode, ElementTarget, ForegroundRequest, MouseButton,
-    ObserveRequest, RefusalCode, StopRequest, SurfaceDriver,
+    ObserveRequest, Rect, RefusalCode, StopRequest, SurfaceDriver,
 };
 
 use common::{HarnessDriver, start_and_observe};
@@ -39,7 +39,7 @@ fn screenshot_then_read_preserves_calibration_and_resets_when_window_moves() -> 
     assert_eq!(read_obs.image_height, Some(300));
 
     // Clicking an image-space point against the read-only snapshot maps through the preserved 2.0 scale.
-    let click = engine.act(&ActRequest {
+    let click_req = ActRequest {
         lease_id: lease_id.clone(),
         snapshot_id: read_obs.snapshot_id,
         generation: Some(generation),
@@ -52,18 +52,19 @@ fn screenshot_then_read_preserves_calibration_and_resets_when_window_moves() -> 
             click_count: 1,
             modifiers: Vec::new(),
         },
-    });
+    };
+    let click = engine.act(&click_req);
     assert_eq!(click.effect.refusal_code(), None);
     let points = driver.dispatched_points.lock().map(|g| g.clone()).unwrap_or_default();
     assert_eq!(points.last().copied(), Some((Some((300.0, 340.0)), None)));
 
-    // Moving the window beyond tolerance invalidates inherited screenshot calibration on the next read.
+    // Moving the window to a negative origin and new size resets read calibration until re-captured.
     if let Ok(mut b) = driver.window_bounds.lock() {
-        b.x += 25.0;
+        *b = Rect { x: -1600.0, y: -1300.0, width: 600.0, height: 150.0 };
     }
     let moved_read = engine
         .observe(&ObserveRequest {
-            lease_id,
+            lease_id: lease_id.clone(),
             generation: Some(generation),
             permission_fingerprint: Some("fp-v1".to_string()),
             include_screenshot: false,
@@ -74,6 +75,18 @@ fn screenshot_then_read_preserves_calibration_and_resets_when_window_moves() -> 
     assert!((moved_read.scale_y - 1.0).abs() < 1e-6, "moved window must reset scale_y to 1.0");
     assert_eq!(moved_read.image_width, None);
     assert_eq!(moved_read.image_height, None);
+
+    // Re-observing with a screenshot picks up the new scale (1.5x, 0.5x) and dispatches at the negative origin.
+    let moved_shot = engine
+        .observe(&ObserveRequest { lease_id, include_screenshot: true, ..ObserveRequest::default() })
+        .map_err(|e| e.message)?;
+    assert!((moved_shot.scale_x - 1.5).abs() < 1e-6 && (moved_shot.scale_y - 0.5).abs() < 1e-6);
+    let moved_click = engine.act(&ActRequest { snapshot_id: moved_shot.snapshot_id, ..click_req });
+    assert_eq!(moved_click.effect.refusal_code(), None);
+    assert_eq!(
+        driver.dispatched_points.lock().ok().and_then(|g| g.last().copied()),
+        Some((Some((-1450.0, -1240.0)), None))
+    );
     Ok(())
 }
 

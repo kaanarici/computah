@@ -22,6 +22,7 @@ fn start_req() -> StartRequest {
         delivery_mode: DeliveryMode::Background,
         reset_user_stop: false,
         launch_if_closed: false,
+        open_paths: Vec::new(),
     }
 }
 
@@ -139,9 +140,10 @@ fn moved_window_refuses_action_before_dispatch() -> Result<(), String> {
         b.x += 15.0;
     }
 
-    let receipt = engine.act(&ActRequest {
-        lease_id,
-        snapshot_id: snap_id,
+    // Semantic element target succeeds across a 15 pt window move (translating cached bounds).
+    let semantic = engine.act(&ActRequest {
+        lease_id: lease_id.clone(),
+        snapshot_id: snap_id.clone(),
         generation: None,
         permission_fingerprint: None,
         delivery_mode: None,
@@ -153,8 +155,26 @@ fn moved_window_refuses_action_before_dispatch() -> Result<(), String> {
             modifiers: Vec::new(),
         },
     });
+    assert_eq!(semantic.effect.refusal_code(), None);
+    assert_eq!(driver.dispatched(), 1);
+
+    // Explicit coordinate target refuses as WindowMoved after the 15 pt drift.
+    let receipt = engine.act(&ActRequest {
+        lease_id,
+        snapshot_id: snap_id,
+        generation: None,
+        permission_fingerprint: None,
+        delivery_mode: None,
+        tool_call_id: None,
+        kind: ActionKind::Click {
+            target: ActionTarget::Point { x: 40.0, y: 40.0 },
+            button: MouseButton::Left,
+            click_count: 1,
+            modifiers: Vec::new(),
+        },
+    });
     assert_eq!(receipt.effect.refusal_code(), Some(RefusalCode::WindowMoved));
-    assert_eq!(driver.dispatched(), 0);
+    assert_eq!(driver.dispatched(), 1);
     Ok(())
 }
 

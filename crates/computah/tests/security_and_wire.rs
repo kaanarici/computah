@@ -30,6 +30,7 @@ fn security_guards_block_apps_passwords_secure_input_lock_chords_and_identity() 
                 delivery_mode: DeliveryMode::Background,
                 reset_user_stop: false,
                 launch_if_closed: false,
+                open_paths: Vec::new(),
             })
             .err();
         assert_eq!(err.and_then(|e| e.refusal), Some(RefusalCode::BlockedApp));

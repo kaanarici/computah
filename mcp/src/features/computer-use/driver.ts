@@ -107,6 +107,7 @@ export type Tree = {
   readonly leaseId?: string;
   readonly generation?: number;
   readonly outputMode?: TreeOutputMode;
+  readonly rootKind?: 'window' | 'menu';
   readonly treeMarkdown?: string;
   readonly traversalComplete?: boolean;
   readonly incompleteReason?: string;
@@ -192,7 +193,10 @@ export class Driver extends Context.Service<
     readonly removeDisplay?: (displayId: number) => Effect.Effect<boolean, DriverError>;
     readonly apps: () => Effect.Effect<readonly AppInfo[], DriverError>;
     readonly windows: (app: string, meta: CallMeta) => Effect.Effect<readonly AppWindow[], DriverError>;
-    readonly open: (app: string, meta?: CallMeta) => Effect.Effect<void, DriverError>;
+    readonly open: (
+      app: string,
+      meta?: CallMeta & { readonly running?: boolean; readonly openPaths?: readonly string[] },
+    ) => Effect.Effect<void, DriverError>;
     readonly read: (app: string, surface: Surface, meta?: CallMeta) => Effect.Effect<Tree, DriverError>;
     readonly readText?: (
       app: string,

@@ -34,6 +34,7 @@ fn start(session: &str, app_id: &str, window_id: Option<u64>) -> StartRequest {
         delivery_mode: DeliveryMode::Background,
         reset_user_stop: false,
         launch_if_closed: false,
+        open_paths: Vec::new(),
     }
 }
 

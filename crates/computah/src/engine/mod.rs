@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crate::diff::diff_trees;
 use crate::driver::{DriverError, SurfaceDriver};
 use crate::lease::{
-    ForegroundAcquisition, LeaseManager, LeaseRecord, WINDOW_MOVED_TOLERANCE_PT,
+    ForegroundAcquisition, ForegroundCommit, LeaseManager, LeaseRecord, WINDOW_MOVED_TOLERANCE_PT,
 };
 use crate::policy::blocked_app_info_reason;
 use crate::protocol::{
@@ -80,6 +80,7 @@ impl ComputerEngine {
             pending_events: Mutex::new(Vec::new()),
             last_activity: Mutex::new(Instant::now()),
             fg_watchdog: Mutex::new(None),
+            foreground_transition: Mutex::new(()),
             shutting_down: AtomicBool::new(false),
         });
         let weak: Weak<EngineInner> = Arc::downgrade(&inner);
@@ -188,6 +189,7 @@ impl ComputerEngine {
             Err(_) => (0, None),
         };
         StatusResponse {
+            version: env!("CARGO_PKG_VERSION").to_string(),
             ok: self.inner.driver.supported_os(),
             platform: self.inner.driver.platform_name().to_string(),
             protocol_version: PROTOCOL_VERSION,
@@ -281,9 +283,9 @@ impl ComputerEngine {
     pub fn start(&self, req: &StartRequest) -> Result<StartResponse, DriverError> {
         self.inner.touch_activity();
         let apps = self.inner.driver.list_apps()?;
-        let app = match resolve_app(&apps, req.app_id.as_deref(), req.pid) {
-            Ok(app) => app,
-            Err(not_running) => self.launch_closed_app(req, not_running)?,
+        let (app, already_running) = match resolve_app(&apps, req.app_id.as_deref(), req.pid) {
+            Ok(app) => (app, true),
+            Err(not_running) => (self.launch_closed_app(req, not_running)?, false),
         };
         if let Some(reason) = blocked_app_info_reason(&app) {
             return Err(DriverError::refused(
@@ -314,13 +316,7 @@ impl ComputerEngine {
                 .map_err(violation_to_error)?
         };
         if let Some(fg) = started.released_foreground {
-            self.inner.cancel_watchdog(Some(&fg.foreground_id));
-            self.inner.driver.leave_foreground(&fg.foreground_id);
-            self.inner.emit_event(AsyncEvent::ForegroundEnded {
-                lease_id: fg.lease_id,
-                foreground_id: fg.foreground_id,
-                reason: "lease_replaced".to_string(),
-            });
+            self.inner.finish_foreground(fg, "lease_replaced".to_string());
         }
         for replaced in &started.replaced_lease_ids {
             self.inner.driver.on_lease_stopped(replaced);
@@ -332,6 +328,9 @@ impl ComputerEngine {
             self.inner.reconcile_unleased_pid(pid);
         }
         let lease = started.lease;
+        if already_running && !req.open_paths.is_empty() {
+            self.open_paths_in_running_app(req, &lease.app)?;
+        }
         self.bind_indicator(&lease, lease.window_id);
         Ok(StartResponse {
             lease_id: lease.lease_id,
@@ -352,13 +351,7 @@ impl ComputerEngine {
             self.inner.driver.on_lease_stopped(&req.lease_id);
         }
         if let Some(fg) = outcome.released_foreground {
-            self.inner.cancel_watchdog(Some(&fg.foreground_id));
-            self.inner.driver.leave_foreground(&fg.foreground_id);
-            self.inner.emit_event(AsyncEvent::ForegroundEnded {
-                lease_id: fg.lease_id,
-                foreground_id: fg.foreground_id,
-                reason: req.reason.clone().unwrap_or_else(|| "lease_stopped".to_string()),
-            });
+            self.inner.finish_foreground(fg, req.reason.clone().unwrap_or_else(|| "lease_stopped".to_string()));
         }
         for snap_id in outcome.evicted_snapshots {
             self.inner.driver.release_snapshot(&snap_id);
@@ -432,6 +425,10 @@ impl ComputerEngine {
                 }
             }
         }
+        let _transition = self.inner.foreground_transition.try_lock().map_err(|_| {
+            DriverError::refused(RefusalCode::ForegroundBusy, "foreground transition in progress")
+        })?;
+        self.inner.check_expired_foreground_now();
         let (acquisition, target_pid, target_window_id) = {
             let mut guard = self.lock_leases()?;
             let acq = guard
@@ -445,13 +442,7 @@ impl ComputerEngine {
         let renewing = matches!(acquisition, ForegroundAcquisition::AlreadyHeld(_));
         let lock = match acquisition {
             ForegroundAcquisition::HandedOff { previous, current } => {
-                self.inner.cancel_watchdog(Some(&previous.foreground_id));
-                self.inner.driver.leave_foreground(&previous.foreground_id);
-                self.inner.emit_event(AsyncEvent::ForegroundEnded {
-                    lease_id: previous.lease_id,
-                    foreground_id: previous.foreground_id,
-                    reason: "handed_off".to_string(),
-                });
+                self.inner.finish_foreground(previous, "handed_off".to_string());
                 current
             }
             ForegroundAcquisition::Acquired(lock) | ForegroundAcquisition::AlreadyHeld(lock) => lock,
@@ -462,24 +453,22 @@ impl ComputerEngine {
             }
             return Err(err);
         }
-        // Reconcile: Escape, `-3817`, a stop, or a replacement may have revoked the reservation while
-        // the native lock was engaging. Arm the watchdog (at the reservation's absolute expiry) under
-        // the same lease-lock check, so a concurrent release can never be overtaken by a stale arm.
-        let live = self.inner.leases.lock().is_ok_and(|guard| {
-            let live = guard.foreground_is_live(&lock.foreground_id);
-            if live {
-                self.inner.arm_watchdog(lock.foreground_id.clone(), lock.expires_at);
+        let id = &lock.foreground_id;
+        {
+            let guard = self.lock_leases()?;
+            if !guard.foreground_is_live(id) {
+                drop(guard);
+                if !renewing {
+                    self.inner.driver.leave_foreground(id);
+                }
+                return Err(DriverError::refused(RefusalCode::LeaseRevoked, "reservation revoked during engage"));
             }
-            live
-        });
-        if !live {
-            if !renewing {
-                self.inner.driver.leave_foreground(&lock.foreground_id);
+            if Instant::now() >= lock.expires_at {
+                drop(guard);
+                self.inner.check_expired_foreground_now();
+                return Err(DriverError::refused(RefusalCode::ForegroundBusy, "reservation expired during engage"));
             }
-            return Err(DriverError::refused(
-                RefusalCode::LeaseRevoked,
-                format!("foreground reservation {} was revoked while the OS lock was engaging", lock.foreground_id),
-            ));
+            self.inner.arm_watchdog(id.clone(), lock.expires_at);
         }
         let activated = target_pid.ok_or("the leased app disappeared").and_then(|pid| {
             self.inner.driver.activate_foreground_app(&lock.foreground_id, pid, target_window_id)?;
@@ -493,19 +482,21 @@ impl ComputerEngine {
             }
             Ok(())
         });
-        if !self.inner.leases.lock().is_ok_and(|guard| guard.foreground_is_live(&lock.foreground_id)) {
-            if !renewing {
-                self.inner.driver.leave_foreground(&lock.foreground_id);
-            }
-            return Err(DriverError::refused(
-                RefusalCode::LeaseRevoked,
-                format!("foreground reservation {} was revoked while activating", lock.foreground_id),
-            ));
-        }
         if let Err(why) = activated {
-            return Err(self.not_activated(&lock.foreground_id, why));
+            self.inner.check_expired_foreground_now();
+            return Err(self.not_activated(id, why));
         }
-        Ok(ForegroundResponse { foreground_id: lock.foreground_id, lease_id: lock.lease_id, active: true })
+        let commit = self.lock_leases()?.activate_foreground(id);
+        match commit {
+            ForegroundCommit::Activated => Ok(ForegroundResponse {
+                foreground_id: lock.foreground_id, lease_id: lock.lease_id, active: true,
+            }),
+            ForegroundCommit::Expired => {
+                self.inner.finish_foreground(lock, "foreground_timeout".into());
+                Err(DriverError::refused(RefusalCode::ForegroundBusy, "reservation expired during activation"))
+            }
+            ForegroundCommit::Revoked => Err(DriverError::refused(RefusalCode::LeaseRevoked, "reservation revoked during activation")),
+        }
     }
 
     /// The target did not get the foreground. End the reservation, so focus-only actions stay refused.
@@ -530,14 +521,9 @@ impl ComputerEngine {
             }
         };
         if let Some(lock) = released {
-            self.inner.cancel_watchdog(Some(&lock.foreground_id));
-            self.inner.driver.leave_foreground(&lock.foreground_id);
-            self.inner.emit_event(AsyncEvent::ForegroundEnded {
-                lease_id: lock.lease_id.clone(),
-                foreground_id: lock.foreground_id,
-                reason: req.reason.clone().unwrap_or_else(|| "released".to_string()),
-            });
-            return Ok(EndForegroundResponse { ended: true, lease_id: lock.lease_id });
+            let lease_id = lock.lease_id.clone();
+            self.inner.finish_foreground(lock, req.reason.clone().unwrap_or_else(|| "released".to_string()));
+            return Ok(EndForegroundResponse { ended: true, lease_id });
         }
         Ok(EndForegroundResponse { ended: false, lease_id: req.lease_id.clone() })
     }
@@ -596,7 +582,7 @@ impl ComputerEngine {
     pub fn observe(&self, req: &ObserveRequest) -> Result<ObserveResponse, DriverError> {
         self.inner.touch_activity();
         let started = Instant::now();
-        let (lease, snapshot_id, speculative_wid, renewed_fg) = {
+        let (lease, snapshot_id, speculative_wid) = {
             let mut guard = self.lock_leases()?;
             let lease = guard
                 .validate_lease(&req.lease_id, req.generation, req.permission_fingerprint.as_deref())
@@ -608,12 +594,9 @@ impl ComputerEngine {
                     .then(|| guard.latest_snapshot(&lease.lease_id).map(|s| s.window_id))
                     .flatten()
             });
-            let renewed = guard.renew_foreground_on_activity(&lease.lease_id);
-            (lease, snap_id, spec_wid, renewed)
+            guard.renew_foreground_on_activity(&lease.lease_id);
+            (lease, snap_id, spec_wid)
         };
-        if let Some((fg_id, expires_at)) = renewed_fg {
-            self.inner.arm_watchdog(fg_id, expires_at);
-        }
         if self.inner.driver.session_security().0 {
             return Err(DriverError::refused(
                 RefusalCode::ScreenLocked,
@@ -745,7 +728,10 @@ impl ComputerEngine {
                     &elements,
                     rendered.clone(),
                     &options_key,
-                    !is_query_projection && !req.skip_diff_baseline,
+                    !(is_query_projection
+                        || req.skip_diff_baseline
+                        || (req.surface == ObserveSurface::Window
+                            && tree.root_kind == crate::protocol::RootKind::Menu)),
                     is_query_projection,
                 )
                 .map_err(violation_to_error)?
@@ -882,7 +868,7 @@ impl ComputerEngine {
         for attempt in 0..2 {
             let requested_wid = req.window_id.or(lease.window_id).or(uwp_default_wid);
             let parallel_wid = (attempt == 0 && need_capture).then_some(speculative_wid).flatten();
-            let (tree, cap_out) = if let Some(spec_wid) = parallel_wid {
+            let (tree, (img, ocr, applied_region)) = if let Some(spec_wid) = parallel_wid {
                 let (tree_res, img_res) = std::thread::scope(|s| {
                     let cap = s.spawn(|| {
                         self.inner.driver.capture_window_with_options(
@@ -920,7 +906,7 @@ impl ComputerEngine {
                         req.screenshot_region,
                     )?,
                 };
-                (tree, Some(out))
+                (tree, out)
             } else {
                 let tree = self.inner.driver.observe_surface_tree_with_query(
                     lease.app.pid,
@@ -946,10 +932,7 @@ impl ComputerEngine {
                     req.include_ocr,
                     req.screenshot_region,
                 )?;
-                (tree, Some(out))
-            };
-            let Some((img, ocr, applied_region)) = cap_out else {
-                return Ok((tree, None, Vec::new(), None));
+                (tree, out)
             };
             if !tree.bounds.moved_beyond(&img.captured_bounds, WINDOW_MOVED_TOLERANCE_PT) {
                 return Ok((tree, Some(img), ocr, applied_region));

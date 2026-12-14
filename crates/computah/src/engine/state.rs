@@ -6,7 +6,7 @@ use std::thread;
 use std::time::Instant;
 
 use crate::driver::SurfaceDriver;
-use crate::lease::LeaseManager;
+use crate::lease::{ForegroundLock, LeaseManager};
 use crate::protocol::AsyncEvent;
 
 pub(super) type EventSink = Arc<dyn Fn(AsyncEvent) + Send + Sync>;
@@ -25,6 +25,7 @@ pub(super) struct EngineInner {
     pub(super) next_event_sink_id: AtomicU64,
     pub(super) pending_events: Mutex<Vec<AsyncEvent>>,
     pub(super) last_activity: Mutex<Instant>,
+    pub(super) foreground_transition: Mutex<()>,
     pub(super) fg_watchdog: Mutex<Option<Watchdog>>,
     /// Set by `shutdown_all` so bounded waits (e.g. a background app launch) stop early.
     pub(super) shutting_down: AtomicBool,
@@ -109,19 +110,32 @@ impl EngineInner {
         let weak = Arc::downgrade(self);
         drop(thread::Builder::new().name("computah-fg-watchdog".to_string()).spawn(move || {
             let (lock, cvar) = &*cancel;
-            let Ok(guard) = lock.lock() else {
-                return;
-            };
-            let remaining = expires_at.saturating_duration_since(Instant::now());
-            let Ok((done, _)) = cvar.wait_timeout_while(guard, remaining, |cancelled| !*cancelled) else {
-                return;
-            };
-            let was_cancelled = *done;
-            drop(done);
-            if !was_cancelled && let Some(engine) = weak.upgrade() {
-                let _ = engine.expire_foreground(&foreground_id, "foreground_timeout");
+            let mut deadline = expires_at;
+            loop {
+                let Ok(guard) = lock.lock() else { return };
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let Ok((done, _)) = cvar.wait_timeout_while(guard, remaining, |cancelled| !*cancelled) else {
+                    return;
+                };
+                if *done {
+                    return;
+                }
+                drop(done);
+                let Some(engine) = weak.upgrade() else { return };
+                let Some(next) = engine.next_deadline(Some(&foreground_id)) else { return };
+                deadline = next;
             }
         }));
+    }
+
+    pub(super) fn finish_foreground(&self, fg: ForegroundLock, reason: String) {
+        self.cancel_watchdog(Some(&fg.foreground_id));
+        self.driver.leave_foreground(&fg.foreground_id);
+        self.emit_event(AsyncEvent::ForegroundEnded {
+            lease_id: fg.lease_id,
+            foreground_id: fg.foreground_id,
+            reason,
+        });
     }
 
     pub(super) fn expire_foreground(&self, foreground_id: &str, reason: &str) -> bool {
@@ -130,13 +144,7 @@ impl EngineInner {
             Err(_) => None,
         };
         if let Some(lock) = released {
-            self.cancel_watchdog(Some(&lock.foreground_id));
-            self.driver.leave_foreground(&lock.foreground_id);
-            self.emit_event(AsyncEvent::ForegroundEnded {
-                lease_id: lock.lease_id,
-                foreground_id: lock.foreground_id,
-                reason: reason.to_string(),
-            });
+            self.finish_foreground(lock, reason.to_string());
             return true;
         }
         false
@@ -157,13 +165,7 @@ impl EngineInner {
         };
         // Stopping the owner also ends any newer reservation it holds: tear that native lock down too.
         if let Some(fg_lock) = fg_lock.or_else(|| stop_outcome.released_foreground.take()) {
-            self.cancel_watchdog(Some(&fg_lock.foreground_id));
-            self.driver.leave_foreground(&fg_lock.foreground_id);
-            self.emit_event(AsyncEvent::ForegroundEnded {
-                lease_id: fg_lock.lease_id,
-                foreground_id: fg_lock.foreground_id,
-                reason: "escape_pressed".to_string(),
-            });
+            self.finish_foreground(fg_lock, "escape_pressed".to_string());
         }
         if !stop_outcome.stopped {
             return None;
@@ -192,13 +194,7 @@ impl EngineInner {
         }
         self.driver.on_lease_stopped(lease_id);
         if let Some(fg) = outcome.released_foreground {
-            self.cancel_watchdog(Some(&fg.foreground_id));
-            self.driver.leave_foreground(&fg.foreground_id);
-            self.emit_event(AsyncEvent::ForegroundEnded {
-                lease_id: fg.lease_id,
-                foreground_id: fg.foreground_id,
-                reason: reason.to_string(),
-            });
+            self.finish_foreground(fg, reason.to_string());
         }
         for snap_id in outcome.evicted_snapshots {
             self.driver.release_snapshot(&snap_id);
@@ -220,13 +216,21 @@ impl EngineInner {
     }
 
     pub(super) fn check_expired_foreground_now(&self) {
-        let expired_id = self.leases.lock().ok().and_then(|guard| {
-            guard
-                .foreground_lock()
-                .and_then(|lock| (Instant::now() >= lock.expires_at).then(|| lock.foreground_id.clone()))
-        });
-        if let Some(fg_id) = expired_id {
-            let _ = self.expire_foreground(&fg_id, "foreground_timeout");
+        self.next_deadline(None);
+    }
+
+    fn next_deadline(&self, expected: Option<&str>) -> Option<Instant> {
+        let mut guard = self.leases.lock().ok()?;
+        let lock = guard.foreground_lock()?;
+        if expected.is_some_and(|id| id != lock.foreground_id) {
+            return None;
         }
+        if Instant::now() < lock.expires_at {
+            return Some(lock.expires_at);
+        }
+        let expired = guard.release_foreground_any()?;
+        drop(guard);
+        self.finish_foreground(expired, "foreground_timeout".into());
+        None
     }
 }

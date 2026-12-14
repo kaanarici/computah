@@ -33,7 +33,7 @@ use zbus::blocking::Connection;
 use self::atspi::{AtSpiAppCandidate, AtSpiRef, DbusPool, Obj, Walk, WindowElementIdStore, state};
 use self::focus_fence::{Arm, FocusFence, Notices};
 use self::identity::{
-    PortalCapabilities, app_info, derive_surface_id, disambiguate_linux_apps, is_xvfb_display, match_x11_window,
+    PortalCapabilities, app_info, derive_surface_id, disambiguate_linux_apps_with_meta, is_xvfb_display, match_x11_window,
     probe_desktop_portals, resolve_launch_command,
 };
 use self::input::{ClipboardRestoreHolder, SelfEscapeGate, Stateful, XTarget};
@@ -503,7 +503,9 @@ impl LinuxDriver {
         );
         let started_as_xvfb =
             matches!(backend, LinuxDisplayBackend::HeadlessVirtual { compositor: VirtualCompositor::Xvfb, .. });
-        // Eagerly resolve AT-SPI2 address once through the cached session bus if not set in env.
+        // Eagerly enable desktop accessibility and resolve the AT-SPI2 bus address once so apps
+        // launched after the driver starts see accessibility enabled immediately.
+        dbus.ensure_a11y_enabled();
         let _ = dbus.a11y_address();
         Self {
             backend,
@@ -1257,6 +1259,130 @@ impl LinuxDriver {
             restore_once();
         }
     }
+
+    fn spawn_background(
+        &self,
+        bundle_id: &str,
+        paths: &[String],
+        open_mode: bool,
+        deadline: Instant,
+        shutting_down: &AtomicBool,
+    ) -> Result<(), DriverError> {
+        if shutting_down.load(Ordering::Acquire) {
+            return Err(DriverError::refused(
+                RefusalCode::LeaseRevoked,
+                "helper is shutting down; cancelled background launch",
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(DriverError::new(format!("launch deadline already elapsed for {bundle_id}")));
+        }
+        let (program, args) = match resolve_launch_command(bundle_id, self.home_dir.as_deref()) {
+            Ok(cmd) => cmd,
+            Err(err) if !open_mode || err.refusal.is_some() => return Err(err),
+            Err(err) => {
+                let Some(path) = self.list_apps().ok().and_then(|apps| {
+                    apps.into_iter()
+                        .filter(|a| crate::policy::blocked_app_info_reason(a).is_none())
+                        .find(|a| {
+                            let base = a.app_id.split('#').next().unwrap_or(&a.app_id);
+                            base.eq_ignore_ascii_case(bundle_id)
+                                || a.app_id.eq_ignore_ascii_case(bundle_id)
+                                || a.name.eq_ignore_ascii_case(bundle_id)
+                        })
+                        .and_then(|a| a.bundle_path)
+                }) else {
+                    return Err(err);
+                };
+                let canonical = identity::resolve_and_verify_executable_in_dirs(&path, &[])?;
+                (canonical.to_string_lossy().into_owned(), Vec::new())
+            }
+        };
+        let prev_active = open_mode.then(|| self.with_x(|c| c.active_client_window()).flatten()).flatten();
+        // Toolkits that check the desktop accessibility setting at startup must see it on.
+        self.dbus.ensure_a11y_enabled();
+        let mut cmd = Command::new(&program);
+        cmd.args(&args)
+            .args(paths)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .env("ACCESSIBILITY_ENABLED", "1")
+            .env("NO_AT_BRIDGE", "0")
+            .env_remove("DESKTOP_STARTUP_ID");
+        if let Some(display) = self.x_display.as_deref() {
+            cmd.env("DISPLAY", display);
+            if self.started_as_xvfb {
+                // Keep GTK/Qt/Electron apps pinned inside Xvfb even when the host has an active
+                // Wayland session (`trycua/cua#9339`).
+                cmd.env_remove("WAYLAND_DISPLAY")
+                    .env("GDK_BACKEND", "x11")
+                    .env("QT_QPA_PLATFORM", "xcb")
+                    .env("ELECTRON_OZONE_PLATFORM_HINT", "x11");
+            }
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| DriverError::new(format!("failed to launch {program} for {bundle_id}: {err}")))?;
+
+        let probe_until = (Instant::now() + Duration::from_millis(60)).min(deadline);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => break,
+                Ok(Some(status)) => {
+                    return Err(DriverError::new(format!("{program} exited immediately with status {status}")));
+                }
+                Ok(None) => {
+                    if shutting_down.load(Ordering::Acquire) {
+                        drop(child.kill());
+                        drop(child.wait());
+                        return Err(DriverError::refused(
+                            RefusalCode::LeaseRevoked,
+                            "helper is shutting down; cancelled background launch",
+                        ));
+                    }
+                    if Instant::now() >= probe_until {
+                        // Detach a lightweight reaper so the running GUI app never becomes a zombie.
+                        drop(thread::Builder::new().name("computah-reaper".to_string()).spawn(move || {
+                            drop(child.wait());
+                        }));
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                }
+                Err(err) => {
+                    drop(child.kill());
+                    drop(child.wait());
+                    return Err(DriverError::new(format!("failed waiting for {program}: {err}")));
+                }
+            }
+        }
+        if let Some((prev_xid, prev_pid)) = prev_active {
+            let until = (Instant::now() + Duration::from_millis(250)).min(deadline);
+            while !shutting_down.load(Ordering::Acquire) {
+                let done = self.with_x(|c| {
+                    let stolen = c.active_client_window().is_some_and(|(_, p)| p != prev_pid)
+                        || c.focus_window_pid().is_some_and(|p| p != prev_pid);
+                    if !stolen {
+                        return false;
+                    }
+                    if c.window_pid(prev_xid) == Some(prev_pid) && c.geometry(prev_xid).is_some_and(|g| g.viewable) {
+                        c.request_active(prev_xid);
+                        if !c.has_wm() {
+                            c.set_focus(prev_xid);
+                        }
+                        c.flush();
+                    }
+                    true
+                });
+                if done != Some(false) || Instant::now() >= until {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl SurfaceDriver for LinuxDriver {
@@ -1353,6 +1479,7 @@ impl SurfaceDriver for LinuxDriver {
         let active: HashSet<u32> = windows.iter().filter(|w| w.focused).map(|w| w.surface.pid).collect();
         let wm_class_by_pid = pick_primary_wm_class_by_pid(&windows);
         let mut seen = HashSet::new();
+        let mut atspi_by_pid = HashMap::new();
         let mut apps = Vec::new();
         if let Ok(conn) = self.connect_a11y() {
             let mut candidates = Vec::new();
@@ -1365,6 +1492,9 @@ impl SurfaceDriver for LinuxDriver {
             }
             for merged in atspi::merge_atspi_apps_by_pid(candidates) {
                 if seen.insert(merged.pid) {
+                    if let Some(ref name) = merged.name {
+                        atspi_by_pid.insert(merged.pid, name.clone());
+                    }
                     apps.push(app_info(
                         merged.pid,
                         merged.name,
@@ -1385,7 +1515,7 @@ impl SurfaceDriver for LinuxDriver {
             }
         }
         let title_by_pid = primary_labels(&windows, |window| Some((&window.title, 0)));
-        disambiguate_linux_apps(&mut apps, &title_by_pid);
+        disambiguate_linux_apps_with_meta(&mut apps, &title_by_pid, &wm_class_by_pid, &atspi_by_pid);
         Ok(apps)
     }
 
@@ -1430,79 +1560,18 @@ impl SurfaceDriver for LinuxDriver {
             .collect()
     }
 
-    fn launch_app_background(
+    fn launch_app_background(&self, bundle_id: &str, deadline: Instant, shutting_down: &AtomicBool) -> Result<(), DriverError> {
+        self.spawn_background(bundle_id, &[], false, deadline, shutting_down)
+    }
+
+    fn open_documents_background(
         &self,
         bundle_id: &str,
+        paths: &[String],
         deadline: Instant,
         shutting_down: &AtomicBool,
     ) -> Result<(), DriverError> {
-        if shutting_down.load(Ordering::Acquire) {
-            return Err(DriverError::refused(
-                RefusalCode::LeaseRevoked,
-                "helper is shutting down; cancelled background launch",
-            ));
-        }
-        if Instant::now() >= deadline {
-            return Err(DriverError::new(format!("launch deadline already elapsed for {bundle_id}")));
-        }
-        let (program, args) = resolve_launch_command(bundle_id, self.home_dir.as_deref())?;
-        // Toolkits that check the desktop accessibility setting at startup must see it on.
-        self.dbus.ensure_a11y_enabled();
-        let mut cmd = Command::new(&program);
-        cmd.args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .env("ACCESSIBILITY_ENABLED", "1")
-            .env("NO_AT_BRIDGE", "0")
-            .env_remove("DESKTOP_STARTUP_ID");
-        if let Some(display) = self.x_display.as_deref() {
-            cmd.env("DISPLAY", display);
-            if self.started_as_xvfb {
-                // Keep GTK/Qt/Electron apps pinned inside Xvfb even when the host has an active
-                // Wayland session (`trycua/cua#9339`).
-                cmd.env_remove("WAYLAND_DISPLAY")
-                    .env("GDK_BACKEND", "x11")
-                    .env("QT_QPA_PLATFORM", "xcb")
-                    .env("ELECTRON_OZONE_PLATFORM_HINT", "x11");
-            }
-        }
-        let mut child = cmd
-            .spawn()
-            .map_err(|err| DriverError::new(format!("failed to launch {program} for {bundle_id}: {err}")))?;
-
-        let probe_until = (Instant::now() + Duration::from_millis(60)).min(deadline);
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) if status.success() => return Ok(()),
-                Ok(Some(status)) => {
-                    return Err(DriverError::new(format!("{program} exited immediately with status {status}")));
-                }
-                Ok(None) => {
-                    if shutting_down.load(Ordering::Acquire) {
-                        drop(child.kill());
-                        drop(child.wait());
-                        return Err(DriverError::refused(
-                            RefusalCode::LeaseRevoked,
-                            "helper is shutting down; cancelled background launch",
-                        ));
-                    }
-                    if Instant::now() >= probe_until {
-                        // Detach a lightweight reaper so the running GUI app never becomes a zombie.
-                        drop(thread::Builder::new().name("computah-reaper".to_string()).spawn(move || {
-                            drop(child.wait());
-                        }));
-                        return Ok(());
-                    }
-                    thread::sleep(Duration::from_millis(15));
-                }
-                Err(err) => {
-                    drop(child.kill());
-                    drop(child.wait());
-                    return Err(DriverError::new(format!("failed waiting for {program}: {err}")));
-                }
-            }
-        }
+        self.spawn_background(bundle_id, paths, true, deadline, shutting_down)
     }
 
     fn list_windows(&self, filter_pid: Option<u32>) -> Result<Vec<WindowInfo>, DriverError> {

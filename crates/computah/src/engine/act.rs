@@ -26,7 +26,7 @@ impl ComputerEngine {
             return refuse(req, 0, req_mode, RefusalCode::LeaseRevoked, "user pressed Escape", started, None);
         }
 
-        let (lease, snapshot, fg_holder, renewed_fg) = match self.inner.leases.lock() {
+        let (lease, snapshot, fg_holder, fg_engaging) = match self.inner.leases.lock() {
             Ok(mut guard) => match guard.validate_snapshot(
                 &req.lease_id,
                 &req.snapshot_id,
@@ -36,8 +36,9 @@ impl ComputerEngine {
                 Ok((l, s)) => {
                     let lease = l.clone();
                     let fg_holder = guard.foreground_lease_id().map(ToString::to_string);
-                    let renewed = guard.renew_foreground_on_activity(&lease.lease_id);
-                    (lease, s, fg_holder, renewed)
+                    let fg_engaging = guard.is_foreground_engaging(&lease.lease_id);
+                    guard.renew_foreground_on_activity(&lease.lease_id);
+                    (lease, s, fg_holder, fg_engaging)
                 }
                 Err(v) => return refuse(req, 0, req_mode, v.code, v.reason, started, None),
             },
@@ -45,62 +46,34 @@ impl ComputerEngine {
                 return refuse(req, 0, req_mode, RefusalCode::LeaseRevoked, "lease lock poisoned", started, None);
             }
         };
-        if let Some((fg_id, expires_at)) = renewed_fg {
-            self.inner.arm_watchdog(fg_id, expires_at);
+        let owns_foreground = fg_holder.as_deref() == Some(lease.lease_id.as_str());
+        let mode = req.delivery_mode.unwrap_or(if owns_foreground { DeliveryMode::Foreground } else { lease.delivery_mode });
+        let fail = |code, reason: String| refuse(req, lease.generation, mode, code, reason, started, None);
+        if fg_engaging {
+            return fail(RefusalCode::ForegroundBusy, "foreground lock is still engaging".to_string());
         }
-
-        let mode = req.delivery_mode.unwrap_or(lease.delivery_mode);
-        if mode == DeliveryMode::Foreground && fg_holder.as_deref() != Some(lease.lease_id.as_str()) {
-            return refuse(
-                req,
-                lease.generation,
-                mode,
+        if mode == DeliveryMode::Foreground && !owns_foreground {
+            return fail(
                 RefusalCode::ForegroundBusy,
-                "foreground delivery requires an explicit foreground lock first",
-                started,
-                None,
+                "foreground delivery requires an explicit foreground lock first".to_string(),
             );
         }
 
         if let Some(reason) = blocked_app_info_reason(&lease.app) {
-            return refuse(
-                req,
-                lease.generation,
-                mode,
-                RefusalCode::BlockedApp,
-                format!("application {} is blocked: {reason}", lease.app.app_id),
-                started,
-                None,
-            );
+            return fail(RefusalCode::BlockedApp, format!("application {} is blocked: {reason}", lease.app.app_id));
         }
         let (screen_locked, secure_input_active) = self.inner.driver.session_security();
         if screen_locked {
-            return refuse(req, lease.generation, mode, RefusalCode::ScreenLocked, "screen is locked", started, None);
+            return fail(RefusalCode::ScreenLocked, "screen is locked".to_string());
         }
         if secure_input_active {
-            return refuse(
-                req,
-                lease.generation,
-                mode,
-                RefusalCode::SecureInput,
-                "OS Secure Event Input is active; input refused",
-                started,
-                None,
-            );
+            return fail(RefusalCode::SecureInput, "OS Secure Event Input is active; input refused".to_string());
         }
         if let Err(code) = self.inner.driver.verify_app_identity(&lease.app) {
-            return refuse(
-                req,
-                lease.generation,
-                mode,
-                code,
-                "application code identity changed since lease started",
-                started,
-                None,
-            );
+            return fail(code, "application code identity changed since lease started".to_string());
         }
 
-        let resolved = match self.inner.leases.lock() {
+        let mut resolved = match self.inner.leases.lock() {
             Ok(guard) => match validate_action_targets(
                 &guard,
                 &snapshot,
@@ -109,52 +82,41 @@ impl ComputerEngine {
                 !matches!(self.inner.driver.platform_name(), "windows" | "linux"),
             ) {
                 Ok(res) => res,
-                Err(v) => return refuse(req, lease.generation, mode, v.code, v.reason, started, None),
+                Err(v) => return fail(v.code, v.reason),
             },
-            Err(_) => {
-                return refuse(
-                    req,
-                    lease.generation,
-                    mode,
-                    RefusalCode::LeaseRevoked,
-                    "lease lock poisoned",
-                    started,
-                    None,
-                );
-            }
+            Err(_) => return fail(RefusalCode::LeaseRevoked, "lease lock poisoned".to_string()),
         };
 
+        let uses_point_target = (resolved.point.is_some() && resolved.element.is_none())
+            || (resolved.secondary_point.is_some() && resolved.secondary_element.is_none());
         if !(snapshot.surface == ObserveSurface::Menubar && snapshot.window_id == 0) {
             match self.inner.driver.window_bounds(lease.app.pid, snapshot.window_id) {
                 Ok(Some(live_bounds)) => {
-                    if !matches!(req.kind, crate::protocol::ActionKind::WindowOp { .. })
-                        && let Err(v) = LeaseManager::check_window_bounds(&snapshot, &live_bounds)
-                    {
-                        return refuse(req, lease.generation, mode, v.code, v.reason, started, None);
+                    if !matches!(req.kind, crate::protocol::ActionKind::WindowOp { .. }) {
+                        if uses_point_target {
+                            if let Err(v) = LeaseManager::check_window_bounds(&snapshot, &live_bounds) {
+                                return fail(v.code, v.reason);
+                            }
+                        } else if LeaseManager::check_window_bounds(&snapshot, &live_bounds).is_err() {
+                            let same_size = (live_bounds.width - snapshot.window_bounds.width).abs() <= 2.5
+                                && (live_bounds.height - snapshot.window_bounds.height).abs() <= 2.5;
+                            let translate = |pt: (f64, f64)| {
+                                same_size.then(|| {
+                                    (
+                                        pt.0 + (live_bounds.x - snapshot.window_bounds.x),
+                                        pt.1 + (live_bounds.y - snapshot.window_bounds.y),
+                                    )
+                                })
+                            };
+                            resolved.point = resolved.point.and_then(translate);
+                            resolved.secondary_point = resolved.secondary_point.and_then(translate);
+                        }
                     }
                 }
                 Ok(None) => {
-                    return refuse(
-                        req,
-                        lease.generation,
-                        mode,
-                        RefusalCode::WindowMoved,
-                        format!("window {} is no longer present", snapshot.window_id),
-                        started,
-                        None,
-                    );
+                    return fail(RefusalCode::WindowMoved, format!("window {} is no longer present", snapshot.window_id));
                 }
-                Err(err) => {
-                    return refuse(
-                        req,
-                        lease.generation,
-                        mode,
-                        err.refusal.unwrap_or(RefusalCode::WindowMoved),
-                        err.message,
-                        started,
-                        None,
-                    );
-                }
+                Err(err) => return fail(err.refusal.unwrap_or(RefusalCode::WindowMoved), err.message),
             }
         }
 
@@ -191,22 +153,12 @@ impl ComputerEngine {
         let fence = match self.inner.leases.lock() {
             Ok(mut guard) => match guard.arm_fence(&lease.lease_id, mode == DeliveryMode::Foreground) {
                 Ok(fence) => fence,
-                Err(v) => return refuse(req, lease.generation, mode, v.code, v.reason, started, None),
+                Err(v) => return fail(v.code, v.reason),
             },
-            Err(_) => {
-                return refuse(
-                    req,
-                    lease.generation,
-                    mode,
-                    RefusalCode::LeaseRevoked,
-                    "lease lock poisoned",
-                    started,
-                    None,
-                );
-            }
+            Err(_) => return fail(RefusalCode::LeaseRevoked, "lease lock poisoned".to_string()),
         };
         let Ok(marker_id) = self.inner.leases.lock().map(|guard| guard.non_replayable_id(&lease)) else {
-            return refuse(req, lease.generation, mode, RefusalCode::LeaseRevoked, "lease lock poisoned", started, None);
+            return fail(RefusalCode::LeaseRevoked, "lease lock poisoned".to_string());
         };
 
         let ctx = ActionContext {
@@ -222,15 +174,7 @@ impl ComputerEngine {
             action_id: &marker_id,
         };
         if let Err(err) = self.inner.driver.preflight_action(&ctx) {
-            return refuse(
-                req,
-                lease.generation,
-                mode,
-                err.refusal.unwrap_or(RefusalCode::InvalidAction),
-                err.message,
-                started,
-                None,
-            );
+            return fail(err.refusal.unwrap_or(RefusalCode::InvalidAction), err.message);
         }
 
         let mut effect = self.inner.driver.perform_action(&ctx);

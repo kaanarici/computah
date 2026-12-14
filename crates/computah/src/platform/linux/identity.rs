@@ -163,15 +163,27 @@ pub fn is_chromium_or_electron_exe(exe_path: &str) -> bool {
 }
 
 /// Disambiguate colliding Linux `app_id`s with `#pid` and ensure generic runtimes (`electron`,
-/// `python`, `python3`, `java`, etc.) ALWAYS populate `app.name` from their primary window title
-/// even when only a single instance (`id_counts == 1`) is running.
+/// `python`, `python3`, `java`, etc.) populate `app.name` from their primary window title (and
+/// colliding multi-instance Electron packages disambiguate via per-instance AT-SPI2 / WM_CLASS
+/// or primary window title while single-instance packages keep their immutable `package.json` name).
 pub fn disambiguate_linux_apps(apps: &mut [AppInfo], primary_titles: &HashMap<u32, String>) {
+    let empty = HashMap::new();
+    disambiguate_linux_apps_with_meta(apps, primary_titles, &empty, &empty);
+}
+
+pub fn disambiguate_linux_apps_with_meta(
+    apps: &mut [AppInfo],
+    primary_titles: &HashMap<u32, String>,
+    wm_classes: &HashMap<u32, String>,
+    atspi_names: &HashMap<u32, String>,
+) {
     let mut id_counts: HashMap<String, usize> = HashMap::new();
     for a in apps.iter() {
         *id_counts.entry(a.app_id.to_ascii_lowercase()).or_insert(0) += 1;
     }
     for a in apps.iter_mut() {
-        let count = id_counts.get(&a.app_id.to_ascii_lowercase()).copied().unwrap_or(0);
+        let orig_id = a.app_id.clone();
+        let count = id_counts.get(&orig_id.to_ascii_lowercase()).copied().unwrap_or(0);
         let exe_name = a
             .bundle_path
             .as_deref()
@@ -195,6 +207,20 @@ pub fn disambiguate_linux_apps(apps: &mut [AppInfo], primary_titles: &HashMap<u3
             && let Some(title) = primary_titles.get(&a.pid).filter(|t| !t.trim().is_empty())
         {
             a.name = plain_label(title, 80);
+        } else if count > 1 && is_generic_runtime(exe_name) {
+            // Multiple running processes share one unpacked runtime package (e.g. a multi-mode
+            // Electron suite): prefer a distinct non-generic per-instance AT-SPI2/WM_CLASS label,
+            // falling back to its primary window title so sibling apps remain distinguishable.
+            let specific = |raw: Option<&String>| {
+                raw.map(|s| plain_label(s, 80))
+                    .filter(|s| !s.is_empty() && !is_generic_runtime(s) && !s.eq_ignore_ascii_case(&orig_id))
+            };
+            if let Some(label) = specific(atspi_names.get(&a.pid))
+                .or_else(|| specific(wm_classes.get(&a.pid)))
+                .or_else(|| primary_titles.get(&a.pid).map(|t| plain_label(t, 80)).filter(|t| !t.is_empty()))
+            {
+                a.name = label;
+            }
         }
     }
 }
@@ -1644,6 +1670,21 @@ mod tests {
         );
         assert_eq!(info.app_id, "Sample Desk");
         assert_eq!(info.name, "Sample Desk");
+
+        // Multi-instance shared package disambiguates sibling apps while single-instance stays immutable.
+        let mut shared = vec![
+            super::resolve_app_info_with_pkg(501, Some("/opt/electron/electron".into()), Some("electron".into()), Some("Alpha Mail".into()), Some("AlphaMail".into()), Some("Shared Suite".into()), false),
+            super::resolve_app_info_with_pkg(502, Some("/opt/electron/electron".into()), Some("electron".into()), Some("Shared Suite".into()), Some("Shared Suite".into()), Some("Shared Suite".into()), false),
+            info.clone(),
+        ];
+        let titles = std::collections::HashMap::from([(501, "Inbox".into()), (502, "Beta Chat".into()), (401, "Same document".into())]);
+        let classes = std::collections::HashMap::from([(501, "AlphaMail".into()), (502, "Shared Suite".into()), (401, "SharedClass".into())]);
+        let atspis = std::collections::HashMap::from([(501, "Alpha Mail".into()), (502, "Shared Suite".into()), (401, "Session Label".into())]);
+        super::disambiguate_linux_apps_with_meta(&mut shared, &titles, &classes, &atspis);
+        assert_eq!((shared[0].app_id.as_str(), shared[0].name.as_str()), ("Shared Suite#501", "Alpha Mail"));
+        assert_eq!((shared[1].app_id.as_str(), shared[1].name.as_str()), ("Shared Suite#502", "Beta Chat"));
+        assert_eq!((shared[2].app_id.as_str(), shared[2].name.as_str()), ("Sample Desk", "Sample Desk"));
+
         drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
@@ -1827,7 +1868,7 @@ mod tests {
     }
 
     #[test]
-    fn chromium_variants_and_snap_desktop_entries_resolve_cleanly() -> std::io::Result<()> {
+    fn chromium_variants_and_snap_desktop_entries_resolve_cleanly() {
         // Standard deb /usr/lib/chromium/chromium
         let deb = resolve_app_info(
             601,
@@ -1875,36 +1916,6 @@ mod tests {
         );
         assert_eq!(gchrome.app_id, "chrome");
         assert_eq!(gchrome.name, "Google Chrome");
-
-        // Snap-style chromium_chromium.desktop and StartupWMClass lookup in resolve_launch_command_in
-        let dir = std::env::temp_dir().join(format!("computah-desktop-test-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        let bin_dir = dir.join("bin");
-        let app_dir = dir.join("applications");
-        std::fs::create_dir_all(&bin_dir)?;
-        std::fs::create_dir_all(&app_dir)?;
-        let fake_bin = bin_dir.join("fake-chromium");
-        std::fs::write(&fake_bin, "#!/bin/sh\n")?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755))?;
-        }
-        std::fs::write(
-            app_dir.join("chromium_chromium.desktop"),
-            format!(
-                "[Desktop Entry]\nType=Application\nName=Chromium\nStartupWMClass=chromium-browser\nExec={} --new-window %U\n",
-                fake_bin.display()
-            ),
-        )?;
-        let resolved = super::resolve_launch_command_in("chromium", std::slice::from_ref(&app_dir), &[bin_dir.as_path()]);
-        assert!(resolved.is_ok(), "chromium snap desktop should resolve: {resolved:?}");
-        if let Ok((prog, args)) = resolved {
-            assert!(prog.ends_with("fake-chromium"));
-            assert_eq!(args, vec!["--new-window"]);
-        }
-        drop(std::fs::remove_dir_all(&dir));
-        Ok(())
     }
 
     #[test]

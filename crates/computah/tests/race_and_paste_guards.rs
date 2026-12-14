@@ -13,7 +13,7 @@ use computah::{
     ObserveRequest, ObserveSurface, RefusalCode, RootKind, StartRequest, SurfaceDriver, TreeOutputMode,
 };
 
-use common::{HarnessDriver, start_and_observe};
+use common::{HarnessDriver, start_and_observe, start_req};
 
 fn drag(lease: &str, generation: u64, snap: &str, mode: Option<DeliveryMode>) -> ActRequest {
     ActRequest {
@@ -134,16 +134,7 @@ fn paste_without_target_is_allowed() -> Result<(), String> {
 fn replacing_a_lease_stops_the_replaced_lease_indicator() -> Result<(), String> {
     let d = HarnessDriver::new();
     let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
-    let start = |reset| StartRequest {
-        session_id: "sess-1".to_string(),
-        app_id: Some("com.example.notes".to_string()),
-        pid: None,
-        window_id: Some(42),
-        permission_fingerprint: "fp-v1".to_string(),
-        delivery_mode: DeliveryMode::Background,
-        reset_user_stop: reset,
-        launch_if_closed: false,
-    };
+    let start = |reset| StartRequest { reset_user_stop: reset, ..start_req("sess-1", "com.example.notes", Some(42), "fp-v1") };
     let first = e.start(&start(false)).map_err(|err| err.message)?;
     let second = e.start(&start(false)).map_err(|err| err.message)?;
     assert_ne!(first.lease_id, second.lease_id);
@@ -221,18 +212,7 @@ fn p0_4_observe_surface_deserializes_forwards_and_isolates_diff_baselines() -> R
 
     let driver = Arc::new(SurfaceCaptureDriver { inner: HarnessDriver::new(), surfaces: Mutex::new(Vec::new()) });
     let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
-    let started = engine
-        .start(&StartRequest {
-            session_id: "surf-1".to_string(),
-            app_id: Some("com.example.notes".to_string()),
-            pid: None,
-            window_id: Some(42),
-            permission_fingerprint: "fp-v1".to_string(),
-            delivery_mode: DeliveryMode::Background,
-            reset_user_stop: false,
-            launch_if_closed: false,
-        })
-        .map_err(|e| e.message)?;
+    let started = engine.start(&start_req("surf-1", "com.example.notes", Some(42), "fp-v1")).map_err(|e| e.message)?;
 
     let win_obs = engine
         .observe(&ObserveRequest {

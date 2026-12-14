@@ -482,22 +482,6 @@ pub fn render_tree(tree: &AxTree, max_chars: usize) -> RenderedTree {
         }
         let needed = formatted.len() + usize::from(!markdown.is_empty());
         if markdown.len() + needed > body_budget {
-            if markdown.is_empty() && body_budget > 0 {
-                formatted = truncate_utf8_bytes(&formatted, body_budget).to_string();
-                markdown.push_str(&formatted);
-                if node.parent_id.is_none() {
-                    root_children.push(node.id);
-                }
-                let idx = lines.len();
-                line_by_id.insert(node.id, idx);
-                lines.push(RenderedLine {
-                    id: node.id,
-                    parent_id: node.parent_id,
-                    depth: node.depth,
-                    text: formatted,
-                    children: node.children.clone(),
-                });
-            }
             truncated = true;
             break;
         }
@@ -666,10 +650,6 @@ pub fn project_query(tree: &AxTree, query: &str, max_chars: usize) -> QueryProje
         };
         let needed = line.len() + usize::from(!body.is_empty());
         if body.len() + needed > body_budget {
-            if body.is_empty() && body_budget > 0 {
-                body.push_str(truncate_utf8_bytes(line, body_budget));
-                shown_nodes += 1;
-            }
             truncated = true;
             break;
         }

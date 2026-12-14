@@ -21,6 +21,7 @@ mod indicator;
 pub mod input;
 mod keyboard;
 mod objc_rt;
+mod observer;
 pub mod ocr;
 pub mod paste;
 mod pointer;
@@ -96,7 +97,7 @@ fn return_focus_after_launch(user_pid: u32, bundle_id: String, since_ms: u64) {
                 .as_deref()
                 .and_then(bundle_root_from_exec)
                 .and_then(|root| bundle_identifier_for_path(&root))
-                .is_some_and(|id| id == bundle_id);
+                .is_some_and(|id| id.eq_ignore_ascii_case(&bundle_id));
             if !launched_is_front
                 || FOREGROUND_HELD.load(Ordering::Acquire)
                 || foreground::hid_interacted_since(since_ms, None)
@@ -107,6 +108,131 @@ fn return_focus_after_launch(user_pid: u32, bundle_id: String, since_ms: u64) {
         }
     };
     drop(thread::Builder::new().name("computah-launch-focus".to_string()).spawn(watch));
+}
+
+const MAX_KNOWN_BUNDLE_PATHS: usize = 256;
+
+fn record_known_bundle_paths(cache: &mut HashMap<String, String>, apps: &[AppInfo]) {
+    for app in apps {
+        let Some(path) = app.bundle_path.as_deref() else {
+            continue;
+        };
+        let key = app.app_id.trim().to_ascii_lowercase();
+        if key.is_empty() || path.trim().is_empty() {
+            continue;
+        }
+        if !cache.contains_key(&key)
+            && cache.len() >= MAX_KNOWN_BUNDLE_PATHS
+            && let Some(evict) = cache.keys().next().cloned()
+        {
+            cache.remove(&evict);
+        }
+        cache.insert(key, path.to_string());
+    }
+}
+
+fn lookup_known_bundle_path(cache: &HashMap<String, String>, bundle_id: &str) -> Option<String> {
+    let key = bundle_id.trim().to_ascii_lowercase();
+    let path = cache.get(&key)?;
+    Path::new(path).exists().then(|| path.clone())
+}
+
+/// Run `/usr/bin/open -g <flag> <target> [-- <canonical_paths>]` without a shell, bounded by
+/// `deadline` and cancelled promptly on shutdown, followed by post-launch focus restoration.
+fn run_open_background(
+    flag: &str,
+    target: &str,
+    focus_bundle_id: &str,
+    paths: &[String],
+    deadline: Instant,
+    shutting_down: &AtomicBool,
+) -> Result<(), DriverError> {
+    let user_pid = frontmost_application_pid().filter(|&p| p != std::process::id());
+    let since_ms = crate::lease::now_epoch_ms();
+    let mut cmd = Command::new("/usr/bin/open");
+    cmd.args(["-g", flag, target]);
+    if !paths.is_empty() {
+        cmd.arg("--").args(paths);
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| DriverError::new(format!("failed to run /usr/bin/open: {err}")))?;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                if let Some(user_pid) = user_pid {
+                    return_focus_after_launch(user_pid, focus_bundle_id.to_string(), since_ms);
+                }
+                return Ok(());
+            }
+            Ok(Some(status)) => {
+                return Err(DriverError::new(format!("/usr/bin/open -g {flag} {target} failed ({status})")));
+            }
+            Ok(None) => {
+                if shutting_down.load(Ordering::Acquire) {
+                    drop(child.kill());
+                    drop(child.wait());
+                    return Err(DriverError::refused(
+                        RefusalCode::LeaseRevoked,
+                        "helper is shutting down; cancelled background launch",
+                    ));
+                }
+                if Instant::now() >= deadline {
+                    drop(child.kill());
+                    drop(child.wait());
+                    return Err(DriverError::new(format!(
+                        "/usr/bin/open -g {flag} {target} timed out before the launch deadline"
+                    )));
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(Duration::from_millis(25).min(remaining));
+            }
+            Err(err) => {
+                drop(child.kill());
+                drop(child.wait());
+                return Err(DriverError::new(format!("failed waiting for /usr/bin/open: {err}")));
+            }
+        }
+    }
+}
+
+fn action_is_navigation(kind: &ActionKind) -> bool {
+    match kind {
+        ActionKind::PressKey { chord, .. } => chord
+            .split(['+', '-'])
+            .map(|part| part.trim().to_ascii_lowercase())
+            .any(|tok| {
+                matches!(
+                    tok.as_str(),
+                    "cmd"
+                        | "command"
+                        | "meta"
+                        | "ctrl"
+                        | "control"
+                        | "alt"
+                        | "option"
+                        | "return"
+                        | "enter"
+                        | "tab"
+                        | "escape"
+                        | "esc"
+                        | "up"
+                        | "down"
+                        | "left"
+                        | "right"
+                        | "pageup"
+                        | "pagedown"
+                        | "home"
+                        | "end"
+                        | "space"
+                )
+            }),
+        ActionKind::SelectOption { .. } | ActionKind::SecondaryAction { .. } | ActionKind::WindowOp { .. } => true,
+        _ => false,
+    }
 }
 
 fn is_helper_service_path(exec_path: &str) -> bool {
@@ -263,9 +389,11 @@ pub struct MacOsDriver {
     foreground_lease_cfg: ForegroundLeaseConfig,
     ocr_timeout: Duration,
     retained_snapshots: Mutex<HashMap<String, RetainedSnapshot>>,
+    known_bundle_paths: Mutex<HashMap<String, String>>,
     pid_state: Mutex<PidCleanupState>,
     last_self_input: Mutex<Option<Instant>>,
     make_key: MakeKeyState,
+    observers: observer::AxObserverRegistry,
     foreground: Mutex<ForegroundSlot>,
     indicator: SharingIndicatorManager,
     cursor_overlay: cursor_overlay::AgentCursorOverlay,
@@ -284,9 +412,11 @@ impl MacOsDriver {
             foreground_lease_cfg: env.foreground_lease_config(),
             ocr_timeout: Duration::from_millis(env.ocr_timeout_ms.unwrap_or(ocr::DEFAULT_OCR_TIMEOUT_MS)),
             retained_snapshots: Mutex::new(HashMap::new()),
+            known_bundle_paths: Mutex::new(HashMap::new()),
             pid_state: Mutex::new(PidCleanupState::default()),
             last_self_input: Mutex::new(None),
             make_key: MakeKeyState::new(),
+            observers: observer::AxObserverRegistry::default(),
             foreground: Mutex::new(ForegroundSlot::default()),
             indicator: SharingIndicatorManager::new(),
             cursor_overlay: cursor_overlay::AgentCursorOverlay::new(env.agent_cursor),
@@ -295,12 +425,40 @@ impl MacOsDriver {
             escape_callback: Mutex::new(None),
         }
     }
+
+    fn open_background_with_fallback(
+        &self,
+        bundle_id: &str,
+        paths: &[String],
+        deadline: Instant,
+        shutting_down: &AtomicBool,
+    ) -> Result<(), DriverError> {
+        match run_open_background("-b", bundle_id, bundle_id, paths, deadline, shutting_down) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if err.refusal.is_some() || shutting_down.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    return Err(err);
+                }
+                let Some(bundle_path) = self
+                    .known_bundle_paths
+                    .lock()
+                    .ok()
+                    .and_then(|cache| lookup_known_bundle_path(&cache, bundle_id))
+                else {
+                    return Err(err);
+                };
+                run_open_background("-a", &bundle_path, bundle_id, paths, deadline, shutting_down)
+            }
+        }
+    }
 }
 
 impl Drop for MacOsDriver {
     fn drop(&mut self) {
+        self.observers.stop_all();
         self.indicator.stop_all();
         self.virtual_displays.remove_all();
+        focus::stop_all_sessions();
         focus::reset_all_synthetic_focus();
     }
 }
@@ -490,6 +648,9 @@ impl SurfaceDriver for MacOsDriver {
             }
             apps.push(app);
         }
+        if let Ok(mut cache) = self.known_bundle_paths.lock() {
+            record_known_bundle_paths(&mut cache, &apps);
+        }
         disambiguate_macos_apps(&mut apps, &title_by_pid);
         apps.sort_by(|a, b| a.name.cmp(&b.name).then(a.pid.cmp(&b.pid)));
         Ok(apps)
@@ -532,60 +693,28 @@ impl SurfaceDriver for MacOsDriver {
         Ok(windows)
     }
 
-    /// `/usr/bin/open -g -b <bundle_id>`: no shell, launched behind the frontmost app, bounded by
-    /// `deadline` and killed/reaped cleanly on timeout or shutdown cancellation.
+    /// `/usr/bin/open -g -b <bundle_id>` (falling back to `-a <cached_bundle_path>` for unpacked
+    /// `.app` bundles): no shell, launched behind the frontmost app, bounded by `deadline`.
     fn launch_app_background(
         &self,
         bundle_id: &str,
         deadline: Instant,
         shutting_down: &AtomicBool,
     ) -> Result<(), DriverError> {
-        let user_pid = frontmost_application_pid().filter(|&p| p != std::process::id());
-        let since_ms = crate::lease::now_epoch_ms();
-        let mut child = Command::new("/usr/bin/open")
-            .args(["-g", "-b", bundle_id])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|err| DriverError::new(format!("failed to run /usr/bin/open: {err}")))?;
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) if status.success() => {
-                    if let Some(user_pid) = user_pid {
-                        return_focus_after_launch(user_pid, bundle_id.to_string(), since_ms);
-                    }
-                    return Ok(());
-                }
-                Ok(Some(status)) => {
-                    return Err(DriverError::new(format!("/usr/bin/open -g -b {bundle_id} failed ({status})")));
-                }
-                Ok(None) => {
-                    if shutting_down.load(Ordering::Acquire) {
-                        drop(child.kill());
-                        drop(child.wait());
-                        return Err(DriverError::refused(
-                            RefusalCode::LeaseRevoked,
-                            "helper is shutting down; cancelled background launch",
-                        ));
-                    }
-                    if Instant::now() >= deadline {
-                        drop(child.kill());
-                        drop(child.wait());
-                        return Err(DriverError::new(format!(
-                            "/usr/bin/open -g -b {bundle_id} timed out before the launch deadline"
-                        )));
-                    }
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    thread::sleep(Duration::from_millis(25).min(remaining));
-                }
-                Err(err) => {
-                    drop(child.kill());
-                    drop(child.wait());
-                    return Err(DriverError::new(format!("failed waiting for /usr/bin/open: {err}")));
-                }
-            }
-        }
+        self.open_background_with_fallback(bundle_id, &[], deadline, shutting_down)
+    }
+
+    /// `/usr/bin/open -g -b <bundle_id> -- <canonical_paths>` (falling back to `-a <cached_bundle_path>`):
+    /// opens documents in the target app without activating it, bounded by `deadline`, followed by
+    /// post-launch focus restoration.
+    fn open_documents_background(
+        &self,
+        bundle_id: &str,
+        paths: &[String],
+        deadline: Instant,
+        shutting_down: &AtomicBool,
+    ) -> Result<(), DriverError> {
+        self.open_background_with_fallback(bundle_id, paths, deadline, shutting_down)
     }
 
     fn window_bounds(&self, pid: u32, window_id: u64) -> Result<Option<Rect>, DriverError> {
@@ -673,6 +802,9 @@ impl SurfaceDriver for MacOsDriver {
             self.pid_state.lock().ok().is_some_and(|state| state.is_observe_live(pid, start_epoch, fence_revoked))
         };
 
+        self.observers.settle_after_input(pid);
+        let check_open_menu = frontmost_application_pid() == Some(pid) || self.observers.is_menu_open(pid);
+
         let outcome =
             ax::walk_surface(
                 pid,
@@ -682,6 +814,7 @@ impl SurfaceDriver for MacOsDriver {
                 whole,
                 max_chars,
                 query,
+                check_open_menu,
                 &is_live,
                 |key| {
                     self.pid_state
@@ -884,7 +1017,10 @@ impl SurfaceDriver for MacOsDriver {
                 self.cursor_overlay.emit_action(&ctx.lease.lease_id, kind, pt, ripple);
             }
         }
+        let is_nav = action_is_navigation(ctx.kind);
+        self.observers.note_input(ctx.lease.app.pid, is_nav);
         let effect = input::dispatch_action(ctx, retained_el.as_ref(), secondary_el.as_ref(), &self.last_self_input, &self.make_key);
+        self.observers.note_input_finished(ctx.lease.app.pid, !matches!(effect, ActionEffect::Refused { .. }));
         if matches!(ctx.kind, ActionKind::Drag { .. })
             && let Some(end_pt) = ctx.secondary_point
         {
@@ -894,6 +1030,7 @@ impl SurfaceDriver for MacOsDriver {
     }
 
     fn enter_foreground(&self, foreground_id: &str, _reason: &str) -> Result<(), DriverError> {
+        focus::stop_idle_sessions();
         let user_pid = frontmost_application_pid().filter(|&p| p != std::process::id());
         let cross_agent = CrossAgentForegroundLease::acquire_with_config(&self.foreground_lease_cfg, foreground_id)?;
         let on_escape = self.escape_callback.lock().ok().and_then(|g| g.clone());
@@ -1013,6 +1150,8 @@ impl SurfaceDriver for MacOsDriver {
         if let Some(attrs) = attrs {
             ax::revert_chromium_ax(pid, &attrs);
         }
+        self.observers.stop_pid(pid);
+        focus::stop_session_for_pid(pid);
         focus::reset_synthetic_focus(pid);
     }
 
@@ -1213,5 +1352,43 @@ mod tests {
             },
         ];
         assert_eq!(representative_window_title(&wins, 400).as_deref(), Some("Floating Inspector"));
+    }
+
+    #[test]
+    fn known_bundle_path_cache_records_case_insensitively_bounds_size_and_checks_disk() {
+        use std::collections::HashMap;
+
+        use super::{MAX_KNOWN_BUNDLE_PATHS, lookup_known_bundle_path, record_known_bundle_paths};
+        use crate::protocol::AppInfo;
+
+        let existing = std::env::temp_dir().to_string_lossy().into_owned();
+        let make_app = |app_id: &str, bundle_path: Option<String>| AppInfo {
+            app_id: app_id.into(),
+            name: "App".into(),
+            pid: 1,
+            bundle_path,
+            code_identity: None,
+            active: false,
+            hidden: false,
+        };
+
+        let mut cache = HashMap::new();
+        record_known_bundle_paths(
+            &mut cache,
+            &[
+                make_app("com.Example.Unpacked", Some(existing.clone())),
+                make_app("com.example.missing", Some("/nonexistent/computah-missing.app".into())),
+                make_app("com.example.nobundle", None),
+            ],
+        );
+        assert_eq!(lookup_known_bundle_path(&cache, "COM.EXAMPLE.UNPACKED").as_deref(), Some(existing.as_str()));
+        assert_eq!(lookup_known_bundle_path(&cache, "com.example.missing"), None);
+        assert_eq!(lookup_known_bundle_path(&cache, "com.example.nobundle"), None);
+        assert_eq!(lookup_known_bundle_path(&cache, "com.example.unknown"), None);
+
+        let overflow: Vec<AppInfo> =
+            (0..300).map(|i| make_app(&format!("com.example.app{i}"), Some(existing.clone()))).collect();
+        record_known_bundle_paths(&mut cache, &overflow);
+        assert!(cache.len() <= MAX_KNOWN_BUNDLE_PATHS);
     }
 }

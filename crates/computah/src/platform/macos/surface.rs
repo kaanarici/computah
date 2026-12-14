@@ -51,6 +51,7 @@ pub(super) struct SurfaceContext<'a> {
     pub(super) win_title: &'a str,
     pub(super) win_bounds: Rect,
     pub(super) deadline: Instant,
+    pub(super) check_open_menu: bool,
 }
 
 /// Resolved AX root element for an `ObserveSurface` walk.
@@ -300,6 +301,61 @@ fn prove_menu_window_target(
     })
 }
 
+/// Bounded check on `AXMenuBar` children (skipping index 0 / Apple menu) for an open `AXMenu`.
+fn resolve_open_menubar_menu(ctx: &SurfaceContext<'_>, budget: &mut usize) -> Option<SurfaceRoot> {
+    if !consume_budget(budget, ctx.app_el, ctx.deadline) {
+        return None;
+    }
+    let bar = copy_ax_ui_element(ctx.app_el, "AXMenuBar")?;
+    if !same_pid(bar.as_ptr(), ctx.pid) || !consume_budget(budget, bar.as_ptr(), ctx.deadline) {
+        return None;
+    }
+    for (idx, item) in copy_ax_element_array_paged(bar.as_ptr(), "AXChildren", (*budget).min(MAX_CHILDREN_PER_NODE))
+        .into_iter()
+        .enumerate()
+    {
+        if idx == 0 {
+            continue;
+        }
+        if !consume_budget(budget, item.as_ptr(), ctx.deadline) {
+            break;
+        }
+        if !same_pid(item.as_ptr(), ctx.pid) {
+            continue;
+        }
+        let (checked_title, skip) = classify_menubar_item(item.as_ptr(), ctx.deadline);
+        if skip {
+            continue;
+        }
+        let title = checked_title.unwrap_or_default();
+        if !apply_deadline_timeout(item.as_ptr(), ctx.deadline) {
+            break;
+        }
+        let item_selected = copy_ax_bool_or_int(item.as_ptr(), "AXSelected") == Some(true);
+        if !apply_deadline_timeout(item.as_ptr(), ctx.deadline) {
+            break;
+        }
+        for sub in copy_ax_element_array_paged(item.as_ptr(), "AXChildren", 4) {
+            if !consume_budget(budget, sub.as_ptr(), ctx.deadline) {
+                break;
+            }
+            if same_pid(sub.as_ptr(), ctx.pid)
+                && copy_ax_string(sub.as_ptr(), "AXRole").as_deref() == Some("AXMenu")
+                && (item_selected || menu_has_visible_items(sub.as_ptr(), ctx.deadline))
+            {
+                return Some(SurfaceRoot {
+                    element: sub,
+                    root_kind: RootKind::Menu,
+                    window_id: ctx.window_id,
+                    title: if title.is_empty() { "Menu".to_string() } else { format!("{title} Menu") },
+                    bounds: ctx.win_bounds,
+                });
+            }
+        }
+    }
+    None
+}
+
 fn resolve_open_menu(ctx: &SurfaceContext<'_>, budget: &mut usize) -> Result<SurfaceRoot, DriverError> {
     let mut identity_err: Option<DriverError> = None;
 
@@ -337,54 +393,8 @@ fn resolve_open_menu(ctx: &SurfaceContext<'_>, budget: &mut usize) -> Result<Sur
     }
 
     // 2. Open menu bar dropdown: skip index 0 (Apple menu) AND any item whose identity is Apple or unreadable.
-    if consume_budget(budget, ctx.app_el, ctx.deadline)
-        && let Some(bar) = copy_ax_ui_element(ctx.app_el, "AXMenuBar")
-        && same_pid(bar.as_ptr(), ctx.pid)
-        && consume_budget(budget, bar.as_ptr(), ctx.deadline)
-    {
-        for (idx, item) in copy_ax_element_array_paged(bar.as_ptr(), "AXChildren", (*budget).min(MAX_CHILDREN_PER_NODE))
-            .into_iter()
-            .enumerate()
-        {
-            if idx == 0 {
-                continue;
-            }
-            if !consume_budget(budget, item.as_ptr(), ctx.deadline) {
-                break;
-            }
-            if !same_pid(item.as_ptr(), ctx.pid) {
-                continue;
-            }
-            let (checked_title, skip) = classify_menubar_item(item.as_ptr(), ctx.deadline);
-            if skip {
-                continue;
-            }
-            let title = checked_title.unwrap_or_default();
-            if !apply_deadline_timeout(item.as_ptr(), ctx.deadline) {
-                break;
-            }
-            let item_selected = copy_ax_bool_or_int(item.as_ptr(), "AXSelected") == Some(true);
-            if !apply_deadline_timeout(item.as_ptr(), ctx.deadline) {
-                break;
-            }
-            for sub in copy_ax_element_array_paged(item.as_ptr(), "AXChildren", 4) {
-                if !consume_budget(budget, sub.as_ptr(), ctx.deadline) {
-                    break;
-                }
-                if same_pid(sub.as_ptr(), ctx.pid)
-                    && copy_ax_string(sub.as_ptr(), "AXRole").as_deref() == Some("AXMenu")
-                    && (item_selected || menu_has_visible_items(sub.as_ptr(), ctx.deadline))
-                {
-                    return Ok(SurfaceRoot {
-                        element: sub,
-                        root_kind: RootKind::Menu,
-                        window_id: ctx.window_id,
-                        title: if title.is_empty() { "Menu".to_string() } else { format!("{title} Menu") },
-                        bounds: ctx.win_bounds,
-                    });
-                }
-            }
-        }
+    if let Some(menu) = resolve_open_menubar_menu(ctx, budget) {
+        return Ok(menu);
     }
 
     // 3. Open popup/context menu inside the bound window (or app windows when no explicit window was pinned).
@@ -447,13 +457,20 @@ pub(super) fn resolve_surface_root(
 ) -> Result<SurfaceRoot, DriverError> {
     let mut budget = MAX_SURFACE_SEARCH_NODES;
     match surface {
-        ObserveSurface::Window => Ok(SurfaceRoot {
-            element: ctx.win_el.clone(),
-            root_kind: RootKind::Window,
-            window_id: ctx.window_id,
-            title: ctx.win_title.to_string(),
-            bounds: ctx.win_bounds,
-        }),
+        ObserveSurface::Window => {
+            if ctx.check_open_menu
+                && let Some(menu) = resolve_open_menubar_menu(ctx, &mut budget)
+            {
+                return Ok(menu);
+            }
+            Ok(SurfaceRoot {
+                element: ctx.win_el.clone(),
+                root_kind: RootKind::Window,
+                window_id: ctx.window_id,
+                title: ctx.win_title.to_string(),
+                bounds: ctx.win_bounds,
+            })
+        }
         ObserveSurface::Focused => {
             if !ctx.explicit_window
                 && consume_budget(&mut budget, ctx.app_el, ctx.deadline)

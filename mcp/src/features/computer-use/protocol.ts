@@ -1,4 +1,4 @@
-import type { Json } from '../../contracts/json.ts';
+import { isJsonObject, type Json } from '../../contracts/json.ts';
 
 export type ForegroundState = {
   readonly active: boolean;
@@ -32,108 +32,20 @@ export type HelperMethod = (typeof HELPER_METHODS)[number];
 
 export type WindowId = number | string;
 
+const MAX_U64 = 18446744073709551615n;
+const MAX_SAFE_WINDOW_ID = BigInt(Number.MAX_SAFE_INTEGER);
+
 export function readWindowId(value: Json | undefined): WindowId | undefined {
   if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? value : undefined;
   if (typeof value !== 'string' || !/^[1-9][0-9]{0,19}$/.test(value)) return undefined;
   const n = BigInt(value);
-  if (n > 18446744073709551615n) return undefined;
-  return n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : value;
+  if (n > MAX_U64) return undefined;
+  return n <= MAX_SAFE_WINDOW_ID ? Number(n) : value;
 }
 
 export type Permission = 'granted' | 'missing' | 'not-checked' | 'unsupported';
 
-type EvidenceKind =
-  | 'value_readback'
-  | 'checked_flipped'
-  | 'focus_changed'
-  | 'window_opened'
-  | 'window_state_changed'
-  | 'menu_opened'
-  | 'tree_mutated'
-  | 'selection_changed'
-  | 'scroll_changed'
-  | 'url_changed'
-  | 'tree_diff';
-
-type ReceiptEvidence = {
-  readonly kind: EvidenceKind;
-  readonly detail: string;
-};
-
-type RefusalCode =
-  | 'stale_snapshot'
-  | 'stale_element'
-  | 'window_moved'
-  | 'user_active'
-  | 'human_activity_yield'
-  | 'background_unavailable'
-  | 'surface_identity_unproven'
-  | 'blocked_app'
-  | 'secure_input'
-  | 'secure_input_active'
-  | 'password_field'
-  | 'lease_revoked'
-  | 'screen_locked'
-  | 'blocked_key_chord'
-  | 'sensitive_field'
-  | 'title_bar_click'
-  | 'covered_target'
-  | 'app_identity_changed'
-  | 'permission_denied'
-  | 'unsupported_platform'
-  | 'foreground_busy'
-  | 'invalid_coordinate'
-  | 'invalid_action'
-  | 'blocked';
-
-type ConfirmedReceipt = {
-  readonly effect: 'confirmed';
-  readonly evidence: ReceiptEvidence;
-  readonly snapshot_id?: string;
-  readonly summary?: string;
-};
-
-type PartialReceipt = {
-  readonly effect: 'partial';
-  readonly delivered_count: number;
-  readonly total_count?: number;
-  readonly snapshot_id?: string;
-  readonly summary?: string;
-};
-
-type UnverifiableReceipt = {
-  readonly effect: 'unverifiable';
-  readonly snapshot_id?: string;
-  readonly summary?: string;
-  /** True when delivery itself was uncertain (RPC timeout or malformed helper reply), not a normal clean dispatch. */
-  readonly deliveryUncertain?: true;
-};
-
-type SuspectedNoopReceipt = {
-  readonly effect: 'suspected_noop';
-  readonly snapshot_id?: string;
-  readonly summary?: string;
-};
-
-type RefusedReceipt = {
-  readonly effect: 'refused';
-  readonly reason: string;
-  readonly code?: RefusalCode;
-  readonly snapshot_id?: string;
-};
-
-export type ActionReceipt =
-  | ConfirmedReceipt
-  | PartialReceipt
-  | UnverifiableReceipt
-  | SuspectedNoopReceipt
-  | RefusedReceipt;
-
-type ReceiptValidationResult =
-  | { readonly ok: true; readonly receipt: ActionReceipt }
-  | { readonly ok: false; readonly reason: string };
-
-const EVIDENCE_KINDS: ReadonlySet<string> = new Set<EvidenceKind>([
+const EVIDENCE_KINDS = [
   'value_readback',
   'checked_flipped',
   'focus_changed',
@@ -145,9 +57,17 @@ const EVIDENCE_KINDS: ReadonlySet<string> = new Set<EvidenceKind>([
   'scroll_changed',
   'url_changed',
   'tree_diff',
-]);
+] as const;
 
-const REFUSAL_CODES: ReadonlySet<string> = new Set<RefusalCode>([
+type EvidenceKind = (typeof EVIDENCE_KINDS)[number];
+const isEvidenceKind = memberOf(EVIDENCE_KINDS);
+
+type ReceiptEvidence = {
+  readonly kind: EvidenceKind;
+  readonly detail: string;
+};
+
+const REFUSAL_CODES = [
   'stale_snapshot',
   'stale_element',
   'window_moved',
@@ -172,13 +92,54 @@ const REFUSAL_CODES: ReadonlySet<string> = new Set<RefusalCode>([
   'invalid_coordinate',
   'invalid_action',
   'blocked',
-]);
+] as const;
+
+type RefusalCode = (typeof REFUSAL_CODES)[number];
+const isRefusalCode = memberOf(REFUSAL_CODES);
+
+export type ActionReceipt =
+  | {
+      readonly effect: 'confirmed';
+      readonly evidence: ReceiptEvidence;
+      readonly snapshot_id?: string;
+      readonly summary?: string;
+    }
+  | {
+      readonly effect: 'partial';
+      readonly delivered_count: number;
+      readonly total_count?: number;
+      readonly snapshot_id?: string;
+      readonly summary?: string;
+    }
+  | {
+      readonly effect: 'unverifiable';
+      readonly snapshot_id?: string;
+      readonly summary?: string;
+      readonly deliveryUncertain?: true;
+    }
+  | {
+      readonly effect: 'suspected_noop';
+      readonly snapshot_id?: string;
+      readonly summary?: string;
+    }
+  | {
+      readonly effect: 'refused';
+      readonly reason: string;
+      readonly code?: RefusalCode;
+      readonly snapshot_id?: string;
+    };
+
+type ReceiptValidationResult =
+  | { readonly ok: true; readonly receipt: ActionReceipt }
+  | { readonly ok: false; readonly reason: string };
 
 type JsonObject = { readonly [key: string]: Json | undefined };
 
-function asJsonObject(raw: Json | undefined): JsonObject | undefined {
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
-  return raw;
+const asJsonObject = (raw: Json | undefined): JsonObject | undefined => (isJsonObject(raw) ? raw : undefined);
+
+function memberOf<T extends string>(values: readonly T[]) {
+  const set = new Set<string>(values);
+  return (value: Json | undefined): value is T => typeof value === 'string' && set.has(value);
 }
 
 function readOptionalNonEmptyString(obj: JsonObject, key: string): string | undefined {
@@ -186,45 +147,34 @@ function readOptionalNonEmptyString(obj: JsonObject, key: string): string | unde
   return typeof value === 'string' && value.trim().length > 0 ? value : undefined;
 }
 
-function summarizeEvidenceItem(obj: JsonObject, kind: EvidenceKind): string | undefined {
-  const detail = readOptionalNonEmptyString(obj, 'detail');
-  if (detail) return detail;
-  const parts: string[] = [];
-  for (const [key, val] of Object.entries(obj)) {
-    if (key === 'kind' || val === undefined || val === null) continue;
-    if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
-      parts.push(`${key}=${String(val)}`);
-    }
-  }
-  return parts.length > 0 ? parts.join(', ') : kind === 'focus_changed' ? 'focus changed' : undefined;
-}
-
 function parseSingleEvidence(raw: Json | undefined): ReceiptEvidence | undefined {
   const obj = asJsonObject(raw);
-  if (!obj) return undefined;
-  const kind = obj.kind;
-  if (typeof kind !== 'string' || !EVIDENCE_KINDS.has(kind)) return undefined;
-  // SAFETY: `kind` was checked against `EVIDENCE_KINDS` directly above.
-  const typedKind = kind as EvidenceKind;
-  const detail = summarizeEvidenceItem(obj, typedKind);
-  if (!detail) return undefined;
-  return { kind: typedKind, detail };
+  if (!obj || !isEvidenceKind(obj.kind)) return undefined;
+  let detail = readOptionalNonEmptyString(obj, 'detail');
+  if (!detail) {
+    const parts = Object.entries(obj).flatMap(([key, val]) =>
+      key !== 'kind' && (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean')
+        ? [`${key}=${String(val)}`]
+        : [],
+    );
+    detail = parts.length > 0 ? parts.join(', ') : obj.kind === 'focus_changed' ? 'focus changed' : undefined;
+  }
+  return detail ? { kind: obj.kind, detail } : undefined;
 }
 
 function parseEvidence(raw: Json | undefined): ReceiptEvidence | undefined {
-  if (Array.isArray(raw)) {
-    if (raw.length === 0) return undefined;
-    const parsed: ReceiptEvidence[] = [];
-    for (const item of raw) {
-      const one = parseSingleEvidence(item);
-      if (!one) return undefined;
-      parsed.push(one);
-    }
-    const first = parsed[0]!;
-    if (parsed.length === 1) return first;
-    return { kind: first.kind, detail: parsed.map((e) => `${e.kind}(${e.detail})`).join('; ') };
+  const items = Array.isArray(raw) ? raw : [raw];
+  if (items.length === 0) return undefined;
+  const parsed: ReceiptEvidence[] = [];
+  for (const item of items) {
+    const one = parseSingleEvidence(item);
+    if (!one) return undefined;
+    parsed.push(one);
   }
-  return parseSingleEvidence(raw);
+  const first = parsed[0]!;
+  return parsed.length === 1
+    ? first
+    : { kind: first.kind, detail: parsed.map((e) => `${e.kind}(${e.detail})`).join('; ') };
 }
 
 /**
@@ -234,103 +184,78 @@ function parseEvidence(raw: Json | undefined): ReceiptEvidence | undefined {
  * - Rejects `refused` without non-empty `reason`.
  */
 export function validateActionReceipt(raw: Json | undefined): ReceiptValidationResult {
+  const fail = (reason: string): ReceiptValidationResult => ({ ok: false, reason });
   const obj = asJsonObject(raw);
-  if (!obj) return { ok: false, reason: 'Action receipt must be a JSON object.' };
-  const effect = obj.effect;
+  if (!obj) return fail('Action receipt must be a JSON object.');
+
   const snapshotId = readOptionalNonEmptyString(obj, 'snapshot_id');
   const summary = readOptionalNonEmptyString(obj, 'summary') ?? readOptionalNonEmptyString(obj, 'reason');
-
-  if (effect === 'confirmed') {
-    const evidence = parseEvidence(obj.evidence);
-    if (!evidence) {
-      return {
-        ok: false,
-        reason: 'Protocol violation: receipt with effect "confirmed" must include non-empty typed evidence.',
-      };
-    }
-    return {
-      ok: true,
-      receipt: {
-        effect: 'confirmed',
-        evidence,
-        ...(snapshotId !== undefined ? { snapshot_id: snapshotId } : {}),
-        ...(summary !== undefined ? { summary } : {}),
-      },
-    };
-  }
-
-  if (effect === 'partial') {
-    const delivered = obj.delivered_count;
-    if (typeof delivered !== 'number' || !Number.isInteger(delivered) || delivered < 1) {
-      return {
-        ok: false,
-        reason: 'Protocol violation: receipt with effect "partial" must include positive integer delivered_count.',
-      };
-    }
-    const total = obj.total_count;
-    if (total !== undefined) {
-      if (typeof total !== 'number' || !Number.isInteger(total) || total <= delivered) {
-        return {
-          ok: false,
-          reason: 'Protocol violation: partial receipt total_count must be an integer greater than delivered_count.',
-        };
-      }
-    }
-    return {
-      ok: true,
-      receipt: {
-        effect: 'partial',
-        delivered_count: delivered,
-        ...(typeof total === 'number' ? { total_count: total } : {}),
-        ...(snapshotId !== undefined ? { snapshot_id: snapshotId } : {}),
-        ...(summary !== undefined ? { summary } : {}),
-      },
-    };
-  }
-
-  if (effect === 'unverifiable' || effect === 'suspected_noop') {
-    return {
-      ok: true,
-      receipt: {
-        effect,
-        ...(snapshotId !== undefined ? { snapshot_id: snapshotId } : {}),
-        ...(summary !== undefined ? { summary } : {}),
-      },
-    };
-  }
-
-  if (effect === 'refused') {
-    const reason = readOptionalNonEmptyString(obj, 'reason');
-    if (!reason) {
-      return {
-        ok: false,
-        reason: 'Protocol violation: receipt with effect "refused" must include a non-empty reason.',
-      };
-    }
-    const rawCode = obj.code;
-    if (rawCode !== undefined && (typeof rawCode !== 'string' || !REFUSAL_CODES.has(rawCode))) {
-      return {
-        ok: false,
-        reason: 'Protocol violation: refused receipt contains an unknown refusal code.',
-      };
-    }
-    // SAFETY: `rawCode` was validated against `REFUSAL_CODES` above when present.
-    const code = rawCode as RefusalCode | undefined;
-    return {
-      ok: true,
-      receipt: {
-        effect: 'refused',
-        reason,
-        ...(code !== undefined ? { code } : {}),
-        ...(snapshotId !== undefined ? { snapshot_id: snapshotId } : {}),
-      },
-    };
-  }
-
-  return {
-    ok: false,
-    reason: `Protocol violation: unsupported receipt effect "${String(effect)}".`,
+  const common = {
+    ...(snapshotId !== undefined ? { snapshot_id: snapshotId } : {}),
+    ...(summary !== undefined ? { summary } : {}),
   };
+
+  switch (obj.effect) {
+    case 'confirmed': {
+      const evidence = parseEvidence(obj.evidence);
+      if (!evidence) {
+        return fail('Protocol violation: receipt with effect "confirmed" must include non-empty typed evidence.');
+      }
+      return { ok: true, receipt: { effect: 'confirmed', evidence, ...common } };
+    }
+    case 'partial': {
+      const delivered = obj.delivered_count;
+      if (typeof delivered !== 'number' || !Number.isInteger(delivered) || delivered < 1) {
+        return fail('Protocol violation: receipt with effect "partial" must include positive integer delivered_count.');
+      }
+      const total = obj.total_count;
+      if (total !== undefined && (typeof total !== 'number' || !Number.isInteger(total) || total <= delivered)) {
+        return fail('Protocol violation: partial receipt total_count must be an integer greater than delivered_count.');
+      }
+      return {
+        ok: true,
+        receipt: {
+          effect: 'partial',
+          delivered_count: delivered,
+          ...(total !== undefined ? { total_count: total } : {}),
+          ...common,
+        },
+      };
+    }
+    case 'unverifiable':
+    case 'suspected_noop':
+      return {
+        ok: true,
+        receipt: {
+          effect: obj.effect,
+          ...(obj.effect === 'unverifiable' && obj.delivery_uncertain === true
+            ? { deliveryUncertain: true as const }
+            : {}),
+          ...common,
+        },
+      };
+    case 'refused': {
+      const reason = readOptionalNonEmptyString(obj, 'reason');
+      if (!reason) {
+        return fail('Protocol violation: receipt with effect "refused" must include a non-empty reason.');
+      }
+      const code = obj.code;
+      if (code !== undefined && !isRefusalCode(code)) {
+        return fail('Protocol violation: refused receipt contains an unknown refusal code.');
+      }
+      return {
+        ok: true,
+        receipt: {
+          effect: 'refused',
+          reason,
+          ...(code !== undefined ? { code } : {}),
+          ...(snapshotId !== undefined ? { snapshot_id: snapshotId } : {}),
+        },
+      };
+    }
+    default:
+      return fail(`Protocol violation: unsupported receipt effect "${String(obj.effect)}".`);
+  }
 }
 
 export type HelperRequest = {
@@ -339,7 +264,11 @@ export type HelperRequest = {
   readonly params?: { readonly [key: string]: Json };
 };
 
-export type HelperPushEventKind = 'foreground_ended' | 'lease_stopped' | 'shutdown_ack';
+const PUSH_EVENTS = ['foreground_ended', 'lease_stopped', 'shutdown_ack'] as const;
+
+export type HelperPushEventKind = (typeof PUSH_EVENTS)[number];
+
+const isPushEvent = memberOf(PUSH_EVENTS);
 
 export type HelperPushEvent = {
   readonly type: 'event';
@@ -349,25 +278,15 @@ export type HelperPushEvent = {
   readonly reason?: string;
 };
 
-const VALID_PUSH_EVENTS: ReadonlySet<string> = new Set<HelperPushEventKind>([
-  'foreground_ended',
-  'lease_stopped',
-  'shutdown_ack',
-]);
-
 export function parseHelperPushEvent(raw: Json | undefined): HelperPushEvent | undefined {
   const obj = asJsonObject(raw);
-  if (!obj) return undefined;
-  if (obj.type !== 'event') return undefined;
-  if (typeof obj.event !== 'string' || !VALID_PUSH_EVENTS.has(obj.event)) return undefined;
-  // SAFETY: `obj.event` was checked against `VALID_PUSH_EVENTS` directly above.
-  const event = obj.event as HelperPushEventKind;
+  if (!obj || obj.type !== 'event' || !isPushEvent(obj.event)) return undefined;
   const leaseId = readOptionalNonEmptyString(obj, 'lease_id');
   const foregroundId = readOptionalNonEmptyString(obj, 'foreground_id');
   const reason = readOptionalNonEmptyString(obj, 'reason');
   return {
     type: 'event',
-    event,
+    event: obj.event,
     ...(leaseId !== undefined ? { lease_id: leaseId } : {}),
     ...(foregroundId !== undefined ? { foreground_id: foregroundId } : {}),
     ...(reason !== undefined ? { reason } : {}),

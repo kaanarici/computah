@@ -1,7 +1,7 @@
 //! Falsifying tests for the id-keyed AX tree renderer, budget enforcement, query projection, and diff engine.
 
 use computah::{AxFlags, AxNode, AxTree, Rect, RootKind, TreeOutputMode};
-use computah::{DIFF_CONTEXT_CHARS, NO_CHANGES_NOTICE, diff_trees, format_id_ranges};
+use computah::{NO_CHANGES_NOTICE, diff_trees, format_id_ranges};
 use computah::{EMPTY_TREE_NOTICE, MAX_QUERY_DESCENDANTS, TREE_INCOMPLETE_NOTICE, project_query, render_tree};
 
 fn build_synthetic_tree(list_items: u32, mutate_idx: Option<(u32, &str)>) -> AxTree {
@@ -186,7 +186,6 @@ fn diff_handles_changed_spans_collapsed_removals_reorders_and_fallback() {
     assert!(diff.text.contains("NEW_TOKEN"));
     assert!(diff.text.contains("unchanged chars]"));
     assert!(diff.text.len() < r2.markdown.len());
-    const { assert!(DIFF_CONTEXT_CHARS == 60) };
 
     // 2. Identical trees -> Unchanged.
     let same = diff_trees(&r1, &r1);

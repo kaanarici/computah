@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { readFileSync, realpathSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Effect } from 'effect';
 import { MISSING_DRIVER_HINT } from '../features/computer-use/helper-bundle.ts';
@@ -16,6 +16,7 @@ import {
   installScopeWarning,
   isInstallClient,
   renderInstallInstructions,
+  resolvePortableNodePath,
   type ApplyInstallOptions,
   type InstallClient,
   type InstallOptions,
@@ -33,7 +34,7 @@ export function resolveInstallLaunch(
   version: string | undefined,
   cwd: string = process.cwd(),
 ): InstallLaunch {
-  const fromNpxCache = /[\\/]_npx[\\/]/.test(cliPath) && version !== undefined;
+  const fromNpxCache = /[\\/](?:_npx|dlx|bunx-[^\\/]+)[\\/]/.test(cliPath) && version !== undefined;
   return {
     ...(fromNpxCache ? { npxPackage: `${PACKAGE_NAME}@${version}` } : {}),
     ...(helperPath ? { helperBin: resolve(cwd, helperPath) } : {}),
@@ -50,6 +51,14 @@ export function installOptionsWithLaunch<T extends InstallOptions>(
     platform === 'win32'
       ? { command: 'cmd', commandPrefixArgs: ['/c', 'npx', '-y', launch.npxPackage!] }
       : { command: 'npx', commandPrefixArgs: ['-y', launch.npxPackage!] };
+  if (platform === 'darwin' && launch.npxPackage) {
+    const node = resolvePortableNodePath(options.nodePath);
+    const dir = dirname(node);
+    if (dir.startsWith('/') && existsSync(join(dir, 'npx'))) {
+      npx.command = '/usr/bin/env';
+      npx.commandPrefixArgs.unshift(`PATH=${dir}:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`, 'npx');
+    }
+  }
   return {
     ...options,
     ...(launch.npxPackage ? npx : {}),
@@ -232,6 +241,7 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
           '  --helper <path>         Path to native computah binary',
           '  --helper-ssh <u@host>   Drive a remote Linux/VM host over SSH stdio (`ssh -T -o BatchMode=yes --`)',
           '  --remote-bin <path>     Remote computah binary path for --helper-ssh (default: computah)',
+          '  --version               Print the installed CLI version',
           '  --doctor, doctor        Check binary, permissions, displays, and live read',
           '  eval <code> | -f <file> Run a one-shot QuickJS script against the `computer` API',
           '  install <client>        Print MCP config (claude, claude-desktop, codex, cursor, opencode, antigravity); --apply to write',
@@ -300,6 +310,7 @@ function formatDoctorHuman(report: Record<string, unknown>, missing: readonly st
     );
   }
   const status = report.status as Record<string, unknown> | undefined;
+  if (status) lines.push(`[INFO] CLI ${report.version}, native driver ${status.version ?? 'version unavailable'}`);
   const perms = status?.permissions as Record<string, unknown> | undefined;
   if (perms) {
     lines.push(`[${mark(perms.accessibility_trusted !== false)}] Accessibility permission`);
@@ -333,6 +344,7 @@ export async function runDoctor(helperPathOverride: string | undefined, asJson: 
     platform: process.platform,
     arch: process.arch,
     node: process.version,
+    version: packageVersion(),
     helperBinary: binaryPath ?? null,
     tccSelfDisclaim: binaryPath ? shouldDisclaimHelper(binaryPath) : false,
   };
@@ -360,6 +372,9 @@ export async function runDoctor(helperPathOverride: string | undefined, asJson: 
         ? (statusObj.permissions as Record<string, unknown>)
         : {};
     const missing: string[] = [];
+    if (typeof statusObj.version === 'string' && report.version && statusObj.version !== report.version) {
+      missing.push(`The native driver (${statusObj.version}) and CLI (${report.version}) differ. Install the matching driver at ${binaryPath}.`);
+    }
     if (process.platform === 'darwin') {
       if (perms.accessibility_trusted === false) {
         missing.push(
@@ -407,6 +422,10 @@ export async function runDoctor(helperPathOverride: string | undefined, asJson: 
 }
 
 async function main() {
+  if (process.argv[2] === '--version') {
+    process.stdout.write((packageVersion() ?? 'unknown') + '\n');
+    return;
+  }
   const args = parseCliArgs(process.argv.slice(2));
   if (args.uninstallClient) {
     process.stdout.write(`${applyUninstallConfig(args.uninstallClient)}\n`);

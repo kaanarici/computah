@@ -174,6 +174,8 @@ pub struct SelfTestReport {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusResponse {
+    #[serde(default)]
+    pub version: String,
     pub ok: bool,
     pub platform: String,
     pub protocol_version: u32,
@@ -377,6 +379,9 @@ pub struct StartRequest {
     /// Launch a closed (non-blocked) app by bundle ID in the background, then lease it.
     #[serde(default)]
     pub launch_if_closed: bool,
+    /// Optional document/file paths to open in the app without activating it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_paths: Vec<String>,
 }
 
 fn default_session_id() -> String {

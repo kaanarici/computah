@@ -27,9 +27,10 @@ use logic::{
     has_populated_document, hwnd_matches_target, is_generic_windows_runtime, is_overlay_popup_candidate,
     is_tiny_ghost_window,
     is_uia_container_control_type, normalize_uia_name, option_label_matches, point_in_rect_with_tolerance,
-    point_to_screen_pixel, rect_intersection, select_default_window, select_fallback_observe_window,
-    select_observe_window, select_rebind_candidate, splice_char_range, splice_text_pattern_selection, strip_pid_suffix,
-    visible_point_in_window, window_root_identity_valid, windows_exe_file_and_stem, windows_launch_command,
+    point_to_screen_pixel, rect_intersection, resolve_windows_open_target, select_default_window,
+    select_fallback_observe_window, select_observe_window, select_rebind_candidate, splice_char_range,
+    splice_text_pattern_selection, split_windows_command_line, strip_pid_suffix, visible_point_in_window,
+    window_root_identity_valid, windows_exe_file_and_stem, windows_launch_command, windows_open_documents_command,
 };
 
 fn win(window_id: u64, pid: u32, title: &str, layer: i32, focused: bool, bounds: Rect) -> WindowInfo {
@@ -161,8 +162,9 @@ fn generic_runtime_hosts_disambiguate_single_and_multi_instance_by_pid_and_title
     }, |pid| (pid == 5001).then(|| "Alpha Desk".to_string()));
 
     assert_eq!(apps.len(), 7);
-    // An unpacked Electron app is named by its package product name, not its window title.
-    assert!(apps.iter().any(|a| a.app_id == "electron.exe#5001" && a.name == "Alpha Desk"));
+    // An unpacked Electron app gets an immutable package-derived `<slug>#<pid>` app_id and product name,
+    // while untrusted generic runtime instances without a package manifest keep `<exe>#<pid>`.
+    assert!(apps.iter().any(|a| a.app_id == "alpha-desk#5001" && a.name == "Alpha Desk"));
     assert!(apps.iter().any(|a| a.app_id == "electron.exe#5002" && a.name == "Beta Notes"));
     assert!(apps.iter().any(|a| a.app_id == "pythonw.exe#5003" && a.name == "pythonw.exe"));
 
@@ -182,6 +184,27 @@ fn generic_runtime_hosts_disambiguate_single_and_multi_instance_by_pid_and_title
     assert!(colliding.iter().any(|a| a.app_id == "custom-shell.exe#501" && a.name == "Inbox — Mail"));
     assert!(colliding.iter().any(|a| a.app_id == "custom-shell.exe#502" && a.name == "Team Chat"));
     assert!(colliding.iter().any(|a| a.app_id == "notepad.exe" && a.name == "notepad"));
+
+    // PE FileDescription/ProductName upgrades standard `.exe` display names (e.g. Chrome for Testing),
+    // and multiple Electron instances sharing one package.json disambiguate via primary window title.
+    let pe_and_shared_wins = vec![
+        win(10, 701, "Archive - Google Chrome for Testing", 0, false, rect(0.0, 0.0, 1000.0, 700.0)),
+        win(11, 702, "Alpha Mail", 0, false, rect(10.0, 10.0, 900.0, 650.0)),
+        win(12, 703, "Beta Chat", 0, false, rect(20.0, 20.0, 900.0, 650.0)),
+    ];
+    let pe_and_shared = build_windows_apps(&pe_and_shared_wins, |pid| match pid {
+        701 => Some((r"C:\Tools\chrome-win64\chrome.exe".to_string(), 10)),
+        702 => Some((r"C:\Tools\electron\electron.exe".to_string(), 20)),
+        703 => Some((r"C:\Tools\electron\electron.exe".to_string(), 30)),
+        _ => None,
+    }, |pid| match pid {
+        701 => Some("Google Chrome for Testing".to_string()),
+        702 | 703 => Some("Shared Suite".to_string()),
+        _ => None,
+    });
+    assert!(pe_and_shared.iter().any(|a| a.app_id == "chrome.exe" && a.name == "Google Chrome for Testing"));
+    assert!(pe_and_shared.iter().any(|a| a.app_id == "shared-suite#702" && a.name == "Alpha Mail"));
+    assert!(pe_and_shared.iter().any(|a| a.app_id == "shared-suite#703" && a.name == "Beta Chat"));
 
     // Launch command preserves UWP AUMIDs, standard `.exe`, and strips `#pid` suffixes cleanly.
     assert_eq!(
@@ -1060,4 +1083,66 @@ fn foreground_counts_as_taken_only_when_it_holds() {
     assert_eq!(run(&[Nobody, Other]), Some(false), "taken back before the target activated");
     assert_eq!(run(&[Target, Target, Target, Other]), Some(false), "lost before the last poll");
     assert_eq!(run(&[Nobody]), None, "never activated");
+}
+
+#[test]
+fn windows_open_documents_command_quotes_args_and_resolves_running_targets() {
+    let apps = vec![
+        protocol::AppInfo {
+            app_id: "libreoffice".into(),
+            name: "LibreOffice Calc".into(),
+            pid: 4001,
+            bundle_path: Some(r"C:\Program Files\LibreOffice\program\soffice.bin".into()),
+            code_identity: None,
+            active: false,
+            hidden: false,
+        },
+        protocol::AppInfo {
+            app_id: "notepad.exe#4002".into(),
+            name: "Notes.txt - Notepad".into(),
+            pid: 4002,
+            bundle_path: Some(r"C:\Windows\System32\notepad.exe".into()),
+            code_identity: None,
+            active: false,
+            hidden: false,
+        },
+    ];
+    // Matches running app by app_id, PID-stripped app_id, or display name (case-insensitive), else falls back.
+    assert_eq!(
+        resolve_windows_open_target(&apps, "LIBREOFFICE"),
+        (r"C:\Program Files\LibreOffice\program\soffice.bin".into(), vec![4001])
+    );
+    assert_eq!(
+        resolve_windows_open_target(&apps, "libreoffice calc"),
+        (r"C:\Program Files\LibreOffice\program\soffice.bin".into(), vec![4001])
+    );
+    assert_eq!(
+        resolve_windows_open_target(&apps, "notepad.exe"),
+        (r"C:\Windows\System32\notepad.exe".into(), vec![4002])
+    );
+    assert_eq!(resolve_windows_open_target(&apps, "chrome.exe"), ("chrome.exe".into(), vec![]));
+    assert_eq!(
+        resolve_windows_open_target(&apps, "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"),
+        (r"explorer.exe shell:AppsFolder\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App".into(), vec![])
+    );
+
+    // Command quoting handles spaces, trailing backslashes, embedded quotes, multiple paths, and `\\?\` prefixes.
+    let docs = vec![
+        r"C:\Users\Alice\My Sheet.ods".into(),
+        r"C:\Trailing\Slash\".into(),
+        r#"C:\Has\"Quote"\And\Two\\"#.into(),
+        r"\\?\C:\Users\Alice\Canonical.txt".into(),
+    ];
+    let cmd = windows_open_documents_command(r"C:\Program Files\LibreOffice\program\soffice.bin", &docs);
+    let argv = split_windows_command_line(&cmd);
+    assert_eq!(
+        argv,
+        [
+            r"C:\Program Files\LibreOffice\program\soffice.bin",
+            r"C:\Users\Alice\My Sheet.ods",
+            r"C:\Trailing\Slash\",
+            r#"C:\Has\"Quote"\And\Two\\"#,
+            r"C:\Users\Alice\Canonical.txt",
+        ]
+    );
 }

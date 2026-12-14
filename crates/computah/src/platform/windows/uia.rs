@@ -35,7 +35,7 @@ use super::logic::{
     is_native_richedit_class, is_native_win32_edit_class, is_native_win32_pushbutton, is_native_win32_radiobutton,
     is_win32_edit_writable_non_password, normalize_uia_name, option_label_matches, point_in_rect_with_tolerance,
     point_to_screen_pixel_with_dwm_tolerance, select_rebind_candidate, splice_text_pattern_selection,
-    visible_point_in_window_with_tolerance, window_root_identity_valid,
+    values_match_with_newlines, visible_point_in_window_with_tolerance, window_root_identity_valid,
 };
 use super::runtime_id;
 use super::window::{
@@ -1599,6 +1599,32 @@ fn set_value_with_readback(
     if let Some(effect) = try_native_win32_edit_set_value(root, el, element_id, value, mode, fence)? {
         return Ok(effect);
     }
+    let settle = |before: Option<&str>, write_err: &Option<ActionEffect>, read: &dyn Fn() -> Option<String>| {
+        let check = || {
+            root.check(el, None, mode)
+                .map_err(|_| ActionEffect::unverifiable("live UIA security state changed after SetValue"))
+        };
+        check()?;
+        let mut observed = read();
+        if write_err.is_none()
+            && before.is_some()
+            && observed.as_deref() == before
+            && !observed.as_deref().is_some_and(|a| values_match_with_newlines(a, value))
+        {
+            let deadline = Instant::now() + Duration::from_millis(150);
+            while Instant::now() < deadline && !fence.is_revoked() {
+                std::thread::sleep(Duration::from_millis(15));
+                check()?;
+                observed = read();
+                if observed.as_deref() != before
+                    || observed.as_deref().is_some_and(|a| values_match_with_newlines(a, value))
+                {
+                    break;
+                }
+            }
+        }
+        Ok(observed)
+    };
     // SAFETY: Reads live ValuePattern (or LegacyIAccessiblePattern) writability and invokes SetValue with fenced read-back.
     unsafe {
         if let Ok(pattern) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
@@ -1608,10 +1634,10 @@ fn set_value_with_readback(
             let before = pattern.CurrentValue().ok().map(|v| v.to_string());
             let text = BSTR::from(value);
             let write_err = fenced_mutate(root, el, mode, fence, "SetValue", || pattern.SetValue(&text)).err();
-            if root.check(el, None, mode).is_err() {
-                return Ok(ActionEffect::unverifiable("live UIA security state changed after SetValue"));
-            }
-            let observed = pattern.CurrentValue().ok().map(|actual| actual.to_string());
+            let observed = match settle(before.as_deref(), &write_err, &|| pattern.CurrentValue().ok().map(|v| v.to_string())) {
+                Ok(obs) => obs,
+                Err(unverifiable) => return Ok(unverifiable),
+            };
             return Ok(evaluate_value_pattern_readback(element_id, value, before.as_deref(), observed.as_deref(), write_err));
         }
         let legacy: IUIAutomationLegacyIAccessiblePattern = el
@@ -1628,10 +1654,10 @@ fn set_value_with_readback(
         let text = BSTR::from(value);
         let write_err =
             fenced_mutate(root, el, mode, fence, "LegacyIAccessible.SetValue", || legacy.SetValue(&text)).err();
-        if root.check(el, None, mode).is_err() {
-            return Ok(ActionEffect::unverifiable("live UIA security state changed after LegacyIAccessible SetValue"));
-        }
-        let observed = legacy.CurrentValue().ok().map(|actual| actual.to_string());
+        let observed = match settle(before.as_deref(), &write_err, &|| legacy.CurrentValue().ok().map(|v| v.to_string())) {
+            Ok(obs) => obs,
+            Err(unverifiable) => return Ok(unverifiable),
+        };
         Ok(evaluate_value_pattern_readback(element_id, value, before.as_deref(), observed.as_deref(), write_err))
     }
 }
@@ -1841,7 +1867,14 @@ fn type_text_background(
             splice_text_pattern_selection(doc_text.as_deref(), current_val.as_deref(), start_chars, sel_chars, text)
         })
     };
-    if let Some(next_value) = background_type_text_next_value(spliced, current_val.as_deref(), text) {
+    let effective_val = if current_val.as_deref() == Some("\r")
+        && verified_native_control_hwnd(root, el).is_some_and(|h| is_native_richedit_class(&class_name(h)))
+    {
+        Some("")
+    } else {
+        current_val.as_deref()
+    };
+    if let Some(next_value) = background_type_text_next_value(spliced, effective_val, text) {
         return set_value_with_readback(root, el, element_id, &next_value, mode, fence);
     }
     Err(refuse(

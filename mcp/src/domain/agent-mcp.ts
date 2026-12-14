@@ -23,6 +23,7 @@ export type ToolImage = { readonly data: string; readonly mimeType: string };
 export type ToolResult = {
   readonly text: string;
   readonly notice?: string;
+  readonly imageSource?: string;
   readonly isError?: boolean;
   readonly details?: Json;
   readonly images?: readonly ToolImage[];
@@ -64,6 +65,7 @@ class RpcError extends Data.TaggedError('RpcError')<{
   readonly code: number;
   readonly message: string;
   readonly httpStatus?: number;
+  readonly id?: string | number | null;
 }> {}
 class ListenError extends Data.TaggedError('ListenError')<{ readonly cause: unknown }> {}
 
@@ -208,12 +210,17 @@ const readBody = (req: IncomingMessage) =>
     catch: (e) => (e instanceof RpcError ? e : new RpcError({ code: -32700, message: 'parse error' })),
   });
 
-const reply = (res: ServerResponse, status: number, json?: string) =>
+const sendJson = (res: ServerResponse, status: number, body: unknown): void => {
+  res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
+};
+
+const reply = (res: ServerResponse, status: number, body?: unknown) =>
   Effect.sync(() => {
-    if (json === undefined) res.writeHead(status).end();
-    else res.writeHead(status, { 'content-type': 'application/json' }).end(json);
+    if (body === undefined) res.writeHead(status).end();
+    else sendJson(res, status, body);
   });
 
+type HttpSession = { readonly target: Target; readonly close: () => Promise<void> };
 const authorized = (req: IncomingMessage, token: string) => {
   const given = Buffer.from(req.headers.authorization ?? '');
   const want = Buffer.from(`Bearer ${token}`);
@@ -268,135 +275,109 @@ async function streamMjpegPreview(
   const url = new URL(req.url ?? '/preview/stream', 'http://127.0.0.1');
   const app = url.searchParams.get('app')?.trim();
   if (!app) {
-    res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'missing ?app=<app>' }));
+    sendJson(res, 400, { error: 'missing ?app=<app>' });
     onFinished();
     return;
   }
   const rawWin = url.searchParams.get('windowId');
   const windowId = rawWin && /^\d+$/.test(rawWin) ? Number(rawWin) : undefined;
-  const rawFps = Number(url.searchParams.get('fps') ?? '2');
-  const fps = Number.isFinite(rawFps) ? Math.max(1, Math.min(5, Math.round(rawFps))) : 2;
-  const rawMaxSide = Number(url.searchParams.get('maxSide') ?? '960');
-  const maxSide = Number.isFinite(rawMaxSide) ? Math.max(128, Math.min(1280, Math.round(rawMaxSide))) : 960;
+  const clamp = (raw: string | null, fallback: number, min: number, max: number) => {
+    const n = Number(raw ?? String(fallback));
+    return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.round(n))) : fallback;
+  };
+  const fps = clamp(url.searchParams.get('fps'), 2, 1, 5);
+  const maxSide = clamp(url.searchParams.get('maxSide'), 960, 128, 1280);
+  const baseReq = { app, maxSide, ...(windowId !== undefined ? { windowId } : {}) };
 
   let closed = false;
-  const onClose = () => {
-    closed = true;
-  };
+  let started = false;
+  const onClose = () => { closed = true; };
+  const alive = () => !closed && !isClosing() && !res.writableEnded && !res.destroyed;
+  const waitClose = (on: 'drain' | number) =>
+    new Promise<void>((resolve) => {
+      const done = () => {
+        if (typeof on === 'number') clearTimeout(timer);
+        else res.off('drain', done);
+        req.off('close', done);
+        res.off('close', done);
+        resolve();
+      };
+      const timer = typeof on === 'number' ? setTimeout(done, on) : undefined;
+      if (on === 'drain') res.once('drain', done);
+      req.once('close', done);
+      res.once('close', done);
+    });
   req.on('close', onClose);
   res.on('close', onClose);
 
-  // Preflight the first frame BEFORE writing 200 headers so denied/paused apps return 403 JSON
-  // instead of a 200 response with 0 bytes.
-  let firstFrame: PreviewFrameResult;
   try {
-    firstFrame = await previewFrame({
-      app,
-      ...(windowId !== undefined ? { windowId } : {}),
-      maxSide,
-    });
-  } catch (err) {
-    req.off('close', onClose);
-    res.off('close', onClose);
-    const status = err instanceof PreviewHttpError ? err.status : 502;
-    const message = err instanceof Error ? err.message : String(err);
-    if (!res.writableEnded && !res.destroyed) {
-      res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify({ error: message }));
-    }
-    onFinished();
-    return;
-  }
-
-  if (closed || isClosing() || res.writableEnded || res.destroyed) {
-    req.off('close', onClose);
-    res.off('close', onClose);
-    onFinished();
-    return;
-  }
-
-  const boundary = 'computah-frame';
-  res.writeHead(200, {
-    'content-type': `multipart/x-mixed-replace; boundary=${boundary}`,
-    'cache-control': 'no-store, no-cache, must-revalidate',
-    pragma: 'no-cache',
-    connection: 'close',
-  });
-
-  const baseDelayMs = Math.round(1000 / fps);
-  let lastHash: string | undefined;
-  let idleStreak = 0;
-  let pendingFrame: PreviewFrameResult | undefined = firstFrame;
-
-  try {
-    while (!closed && !isClosing() && !res.writableEnded && !res.destroyed) {
-      let frame: PreviewFrameResult;
-      if (pendingFrame !== undefined) {
-        frame = pendingFrame;
-        pendingFrame = undefined;
-      } else {
-        try {
-          frame = await previewFrame({
-            app,
-            ...(windowId !== undefined ? { windowId } : {}),
-            maxSide,
-            ...(lastHash !== undefined ? { ifChangedHash: lastHash } : {}),
-          });
-        } catch {
-          break;
-        }
+    // Preflight the first frame BEFORE writing 200 headers so denied/paused apps return 403 JSON
+    // instead of a 200 response with 0 bytes.
+    let frame: PreviewFrameResult;
+    try {
+      frame = await previewFrame(baseReq);
+    } catch (err) {
+      const status = err instanceof PreviewHttpError ? err.status : 502;
+      if (!res.writableEnded && !res.destroyed) {
+        sendJson(res, status, { error: err instanceof Error ? err.message : String(err) });
       }
-      if (closed || isClosing() || res.writableEnded || res.destroyed) break;
+      return;
+    }
+    if (!alive()) return;
+
+    const boundary = 'computah-frame';
+    started = true;
+    res.writeHead(200, {
+      'content-type': `multipart/x-mixed-replace; boundary=${boundary}`,
+      'cache-control': 'no-store, no-cache, must-revalidate',
+      pragma: 'no-cache',
+      connection: 'close',
+    });
+
+    const baseDelayMs = Math.round(1000 / fps);
+    let lastHash: string | undefined;
+    let idleStreak = 0;
+
+    while (alive()) {
       if (frame.frameHash) lastHash = frame.frameHash;
-      if (!frame.unchanged && frame.dataUrl) {
-        const decoded = decodeDataUrlBytes(frame.dataUrl);
-        if (decoded) {
-          idleStreak = 0;
-          const header = `--${boundary}\r\nContent-Type: ${decoded.mimeType}\r\nContent-Length: ${decoded.bytes.length}\r\n\r\n`;
-          const chunk = Buffer.concat([Buffer.from(header, 'utf8'), decoded.bytes, Buffer.from('\r\n', 'utf8')]);
-          if (!res.write(chunk) && !closed && !isClosing() && !res.writableEnded && !res.destroyed) {
-            await new Promise<void>((resolve) => {
-              const finish = () => {
-                res.off('drain', finish);
-                req.off('close', finish);
-                res.off('close', finish);
-                resolve();
-              };
-              res.once('drain', finish);
-              req.once('close', finish);
-              res.once('close', finish);
-            });
-          }
-        }
-      } else {
+      const decoded = !frame.unchanged && frame.dataUrl ? decodeDataUrlBytes(frame.dataUrl) : undefined;
+      if (decoded) {
+        idleStreak = 0;
+        const header = `--${boundary}\r\nContent-Type: ${decoded.mimeType}\r\nContent-Length: ${decoded.bytes.length}\r\n\r\n`;
+        const chunk = Buffer.concat([Buffer.from(header, 'utf8'), decoded.bytes, Buffer.from('\r\n', 'utf8')]);
+        if (!res.write(chunk) && alive()) await waitClose('drain');
+      } else if (frame.unchanged || !frame.dataUrl) {
         idleStreak = Math.min(idleStreak + 1, 4);
       }
-      if (closed || isClosing() || res.writableEnded || res.destroyed) break;
-      const delayMs = idleStreak > 0 ? Math.min(1000, baseDelayMs * (idleStreak + 1)) : baseDelayMs;
-      await new Promise<void>((resolve) => {
-        const stop = () => {
-          clearTimeout(t);
-          req.off('close', stop);
-          res.off('close', stop);
-          resolve();
-        };
-        const t = setTimeout(stop, delayMs);
-        req.once('close', stop);
-        res.once('close', stop);
-      });
+      if (!alive()) break;
+      await waitClose(idleStreak > 0 ? Math.min(1000, baseDelayMs * (idleStreak + 1)) : baseDelayMs);
+      if (!alive()) break;
+      try {
+        frame = await previewFrame({ ...baseReq, ...(lastHash !== undefined ? { ifChangedHash: lastHash } : {}) });
+      } catch {
+        break;
+      }
     }
   } finally {
     req.off('close', onClose);
     res.off('close', onClose);
-    if (!res.writableEnded && !res.destroyed) res.end();
+    if (started && !res.writableEnded && !res.destroyed) res.end();
     onFinished();
   }
 }
 
-export const serveHttp = (target: Target, options: HttpOptions = {}) =>
+export const serveHttp = (target: Target, open: () => HttpSession | undefined, options: HttpOptions = {}) =>
   Effect.gen(function* () {
     const token = options.token?.trim() || randomBytes(24).toString('base64url');
     const port = options.port ?? 0;
-    const sessions = new Set<string>();
+    const sessions = new Map<string, HttpSession>();
+    const closingSessions = new Set<Promise<void>>();
+    const closeSession = (session: HttpSession) => {
+      const done = session.close().catch(() => undefined);
+      closingSessions.add(done);
+      void done.finally(() => closingSessions.delete(done));
+      return done;
+    };
     let activePreviewStreams = 0;
     let closing = false;
     const server = yield* Effect.acquireRelease(
@@ -405,88 +386,89 @@ export const serveHttp = (target: Target, options: HttpOptions = {}) =>
           // Close loopback/tunnel sockets after each response so clients that ignore Keep-Alive timeouts (e.g. Bun) never hit ECONNRESET.
           res.setHeader('connection', 'close');
           const originHeader = Array.isArray(req.headers.origin) ? req.headers.origin[0] : req.headers.origin;
-          if (!isAllowedLoopbackOrigin(originHeader)) {
-            res.writeHead(403, { 'content-type': 'application/json' }).end(
-              JSON.stringify({ error: 'forbidden origin' }),
-            );
-            return;
-          }
+          if (!isAllowedLoopbackOrigin(originHeader)) return sendJson(res, 403, { error: 'forbidden origin' });
           if (req.method === 'GET' && (req.url ?? '').startsWith('/preview/stream')) {
-            if (!authorized(req, token)) {
-              res.writeHead(401).end();
-              return;
-            }
-            if (!options.previewFrame) {
-              res.writeHead(404, { 'content-type': 'application/json' }).end(
-                JSON.stringify({ error: 'preview stream unavailable' }),
-              );
-              return;
-            }
+            if (!authorized(req, token)) return void res.writeHead(401).end();
+            if (!options.previewFrame) return sendJson(res, 404, { error: 'preview stream unavailable' });
             if (activePreviewStreams >= MAX_PREVIEW_STREAMS) {
-              res.writeHead(429, { 'content-type': 'application/json' }).end(
-                JSON.stringify({ error: `too many concurrent preview streams (max ${MAX_PREVIEW_STREAMS})` }),
-              );
-              return;
+              return sendJson(res, 429, { error: `too many concurrent preview streams (max ${MAX_PREVIEW_STREAMS})` });
             }
             activePreviewStreams++;
             let released = false;
-            const release = () => {
-              if (!released) {
-                released = true;
-                activePreviewStreams = Math.max(0, activePreviewStreams - 1);
-              }
-            };
-            void streamMjpegPreview(req, res, options.previewFrame, () => closing, release);
+            void streamMjpegPreview(req, res, options.previewFrame, () => closing, () => {
+              if (released) return;
+              released = true;
+              activePreviewStreams = Math.max(0, activePreviewStreams - 1);
+            });
             return;
           }
+          let created: { readonly id: string; readonly session: HttpSession } | undefined;
           void Effect.runPromise(
             Effect.gen(function* () {
               if (!authorized(req, token)) return yield* reply(res, 401);
+              const sessionHeader = req.headers['mcp-session-id'];
               if (req.method === 'DELETE') {
-                const session = req.headers['mcp-session-id'];
-                if (typeof session === 'string') sessions.delete(session);
+                const active = typeof sessionHeader === 'string' ? sessions.get(sessionHeader) : undefined;
+                if (active && typeof sessionHeader === 'string') {
+                  sessions.delete(sessionHeader);
+                  yield* Effect.promise(() => closeSession(active));
+                }
                 return yield* reply(res, 204);
               }
               if (req.method !== 'POST') return yield* reply(res, 405);
-              const session = req.headers['mcp-session-id'];
-              if (session !== undefined && (typeof session !== 'string' || !sessions.has(session))) {
+              if (sessionHeader !== undefined && (typeof sessionHeader !== 'string' || !sessions.has(sessionHeader))) {
                 return yield* reply(res, 404);
               }
               const raw = yield* readBody(req);
               const msg = yield* decodeRequest(raw).pipe(
                 Effect.mapError(() => new RpcError({ code: -32600, message: 'invalid request' })),
               );
+              let active = typeof sessionHeader === 'string' ? sessions.get(sessionHeader) : undefined;
+              if (sessionHeader !== undefined && !active) return yield* reply(res, 404);
               if (msg.id === undefined) return yield* reply(res, 202);
+              const failHttp = (httpStatus: number, code: number, message: string) =>
+                new RpcError({ code, message, httpStatus, id: msg.id });
+              let id = typeof sessionHeader === 'string' ? sessionHeader : 'http';
               if (msg.method === 'initialize') {
-                const id = randomBytes(16).toString('hex');
-                if (sessions.size >= MAX_HTTP_SESSIONS) {
-                  const oldest = sessions.values().next().value;
-                  if (oldest !== undefined) sessions.delete(oldest);
-                }
-                sessions.add(id);
-                res.setHeader('Mcp-Session-Id', id);
+                if (sessionHeader !== undefined) return yield* failHttp(400, -32600, 'session already initialized');
+                if (sessions.size + closingSessions.size >= MAX_HTTP_SESSIONS)
+                  return yield* failHttp(429, -32000, 'Too many active sessions. Close unused sessions with DELETE.');
+                const opened = closing ? undefined : open();
+                if (!opened) return yield* failHttp(503, -32603, 'server is closing');
+                id = randomBytes(16).toString('hex');
+                active = opened;
+                created = { id, session: active };
+                sessions.set(id, active);
+              } else if (msg.method !== 'ping' && !active) {
+                return yield* failHttp(400, -32600, 'Mcp-Session-Id header required; call initialize first');
               }
-              const body = yield* handle(target, session ?? 'http', msg.method, msg.params, msg.id, closing).pipe(
+              const body = yield* handle(active?.target ?? target, id, msg.method, msg.params, msg.id, closing).pipe(
                 Effect.map((result) => ({ jsonrpc: '2.0', id: msg.id, result })),
                 Effect.catch((e: RpcError) =>
                   Effect.succeed({ jsonrpc: '2.0', id: msg.id, error: { code: e.code, message: e.message } }),
                 ),
               );
-              return yield* reply(res, 200, JSON.stringify(body));
+              if (created) {
+                res.setHeader('Mcp-Session-Id', created.id);
+                created = undefined;
+              }
+              return yield* reply(res, 200, body);
             }).pipe(
               Effect.catch((e: RpcError) => {
                 if (e.httpStatus === 413) {
                   res.setHeader('connection', 'close');
                   req.resume();
                 }
-                return reply(
-                  res,
-                  e.httpStatus ?? 400,
-                  JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: e.code, message: e.message } }),
-                );
+                return reply(res, e.httpStatus ?? 400, {
+                  jsonrpc: '2.0', id: e.id ?? null, error: { code: e.code, message: e.message },
+                });
               }),
             ),
           ).catch(() => {
+            if (created) {
+              sessions.delete(created.id);
+              void closeSession(created.session);
+            }
             if (!res.headersSent) res.writeHead(500).end();
             else if (!res.writableEnded) res.end();
           });
@@ -495,10 +477,13 @@ export const serveHttp = (target: Target, options: HttpOptions = {}) =>
         s.listen(port, '127.0.0.1', () => resume(Effect.succeed(s)));
       }),
       (s) =>
-        Effect.callback<void>((resume) => {
+        Effect.promise(async () => {
           closing = true;
           s.closeAllConnections();
-          s.close(() => resume(Effect.void));
+          await new Promise<void>((resolve) => s.close(() => resolve()));
+          const active = [...sessions.values()];
+          sessions.clear();
+          await Promise.allSettled([...active.map(closeSession), ...closingSessions]);
         }),
     );
     const address = server.address();

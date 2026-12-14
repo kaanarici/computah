@@ -48,8 +48,7 @@ pub(crate) enum FenceEvent {
     Mapped(Window),
     Gone(Window),
     ActiveChanged,
-    /// A physical or XTest button press, or key press with Control, Alt or Super held (XInput2 raw event): input that
-    /// can move the focus. A key typed into the focused window can't, so it is not reported.
+    /// A click, modified shortcut or root keyboard grab, not ordinary typing.
     UserInput,
     Other,
 }
@@ -837,27 +836,17 @@ impl XConn {
         self.longs(check, self.atoms.wm_check, XA_WINDOW).first() == Some(&check)
     }
 
-    /// Root child under the pointer (0 when none) and the pointer's root coordinates.
-    fn query_pointer(&self) -> Option<(Window, i32, i32)> {
+    /// Root child under the pointer (0 when none), root coordinates and key-button mask.
+    fn query_pointer(&self) -> Option<(Window, i32, i32, c_uint)> {
         if self.is_dead() {
             return None;
         }
         let (mut root, mut child, mut rx, mut ry, mut wx, mut wy, mut mask) = (0, 0, 0, 0, 0, 0, 0);
         // SAFETY: out-params are live locals; the Display is live.
         let ok = unsafe {
-            (self.x().query_pointer)(
-                self.d(),
-                self.root,
-                &mut root,
-                &mut child,
-                &mut rx,
-                &mut ry,
-                &mut wx,
-                &mut wy,
-                &mut mask,
-            )
+            (self.x().query_pointer)(self.d(), self.root, &mut root, &mut child, &mut rx, &mut ry, &mut wx, &mut wy, &mut mask)
         };
-        (!self.io_failed() && ok != 0).then_some((child, rx, ry))
+        (!self.io_failed() && ok != 0).then_some((child, rx, ry, mask))
     }
 
     fn pointer_root_child(&self) -> Option<Window> {
@@ -865,7 +854,7 @@ impl XConn {
     }
 
     pub(crate) fn pointer_position(&self) -> Option<(i32, i32)> {
-        self.query_pointer().map(|(_, x, y)| (x, y))
+        self.query_pointer().map(|(_, x, y, _)| (x, y))
     }
 
     /// Viewable override-redirect `_NET_WM_WINDOW_TYPE_TOOLTIP` windows owned by `pid`.
@@ -882,18 +871,18 @@ impl XConn {
             .collect()
     }
 
-    pub(crate) fn focus_top_level(&self) -> Option<Window> {
+    fn raw_input_focus(&self) -> Option<Window> {
         if self.is_dead() {
             return None;
         }
         let (mut focus, mut revert) = (0, 0);
         // SAFETY: out-params are live locals; the Display is live.
         unsafe { (self.x().get_input_focus)(self.d(), &mut focus, &mut revert) };
-        if self.io_failed() {
-            return None;
-        }
-        match focus {
-            0 => None,
+        (!self.io_failed() && focus != 0).then_some(focus)
+    }
+
+    pub(crate) fn focus_top_level(&self) -> Option<Window> {
+        match self.raw_input_focus()? {
             POINTER_ROOT => self.pointer_root_child(),
             f if f == self.root => self.pointer_root_child(),
             f => self.top_level(f),
@@ -908,6 +897,37 @@ impl XConn {
     /// PID owning the current X11 keyboard focus top-level, if verifiable via `_NET_WM_PID`.
     pub(crate) fn focus_window_pid(&self) -> Option<u32> {
         self.focus_top_level().and_then(|top| self.window_pid(top))
+    }
+
+    /// True when keyboard focus is inside `target_xid`, a same-PID window, or a PID-less transient
+    /// or override-redirect popup while `_NET_ACTIVE_WINDOW` is `(target_xid, target_pid)`.
+    pub(crate) fn focus_is_owned_or_transient_popup(&self, target_xid: u64, target_pid: u32) -> bool {
+        let Some(raw) = self.raw_input_focus() else { return false };
+        let is_real = raw != POINTER_ROOT && raw != self.root;
+        let top = if is_real { self.top_level(raw) } else { self.pointer_root_child() };
+        let target_top = self.top_level(target_xid);
+        if top.is_some() && target_top == top {
+            return true;
+        }
+        if self.active_client_window() != Some((target_xid, target_pid)) {
+            return false;
+        }
+        let Some(top) = top else { return false };
+        let transient_owner_pid = is_real
+            .then(|| self.transient_for(raw).or_else(|| self.transient_for(top)))
+            .flatten()
+            .and_then(|o| if o == target_xid || Some(o) == target_top { Some(target_pid) } else { self.window_pid(o) });
+        focus_is_owned_by_target(
+            FocusOwnership {
+                focus_within_target: false,
+                active_matches_target: true,
+                focus_pid: is_real.then(|| self.window_pid(raw)).flatten(),
+                focus_top_pid: self.window_pid(top),
+                focus_transient_owner_pid: transient_owner_pid,
+                focus_top_override_redirect: is_real && self.attributes(top).is_some_and(|a| a.override_redirect != 0),
+            },
+            target_pid,
+        )
     }
 
     /// Currently active EWMH client window `(xid, pid)` via `_NET_ACTIVE_WINDOW` (falling back to
@@ -1251,12 +1271,7 @@ impl XConn {
 
     /// The pointer buttons and modifiers held now (the X key-button mask), None when it can't be read.
     fn modifiers(&self) -> Option<c_uint> {
-        let (mut root, mut child, mut rx, mut ry, mut wx, mut wy, mut mask) = (0, 0, 0, 0, 0, 0, 0);
-        // SAFETY: out-params are live locals; the Display is live.
-        let ok = unsafe {
-            (self.x().query_pointer)(self.d(), self.root, &mut root, &mut child, &mut rx, &mut ry, &mut wx, &mut wy, &mut mask)
-        };
-        (!self.io_failed() && ok != 0).then_some(mask)
+        self.query_pointer().map(|(.., mask)| mask)
     }
 
     pub(crate) fn select_input(&self, w: u64, mask: c_long) -> bool {
@@ -1282,6 +1297,7 @@ impl XConn {
         // is the Xlib layout of that type and fits in the buffer.
         Some(unsafe {
             let words = event.words.as_ptr();
+            let input = |matched| if matched { FenceEvent::UserInput } else { FenceEvent::Other };
             match *words.cast::<c_int>() {
                 CREATE_NOTIFY => {
                     let ev = &*words.cast::<XCreateWindowEvent>();
@@ -1302,17 +1318,16 @@ impl XConn {
                 REPARENT_NOTIFY => FenceEvent::Touched((*words.cast::<XStructureEvent>()).window),
                 MAP_NOTIFY => FenceEvent::Mapped((*words.cast::<XStructureEvent>()).window),
                 DESTROY_NOTIFY => FenceEvent::Gone((*words.cast::<XStructureEvent>()).window),
+                FOCUS_IN => {
+                    let ev = &*words.cast::<XFocusChangeEvent>();
+                    input(ev.send_event == 0 && ev.window == self.root && ev.mode == NOTIFY_GRAB)
+                }
                 GENERIC_EVENT => {
                     // Xlib frees the cookie data of a generic event nobody claimed at the next event read.
                     let cookie = &*words.cast::<XGenericEventCookie>();
                     let shortcut = || self.modifiers().is_none_or(|m| m & SHORTCUT_MODIFIERS != 0);
-                    if Some(cookie.extension) == self.xi_opcode
-                        && (cookie.evtype == XI_RAW_BUTTON_PRESS || (cookie.evtype == XI_RAW_KEY_PRESS && shortcut()))
-                    {
-                        FenceEvent::UserInput
-                    } else {
-                        FenceEvent::Other
-                    }
+                    input(Some(cookie.extension) == self.xi_opcode
+                        && (cookie.evtype == XI_RAW_BUTTON_PRESS || (cookie.evtype == XI_RAW_KEY_PRESS && shortcut())))
                 }
                 _ => FenceEvent::Other,
             }
@@ -2258,5 +2273,53 @@ pub(super) fn choose_wm_class_name(instance: Option<String>, class: Option<Strin
         }
         (Some(c), _) => Some(c),
         (None, i) => i,
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FocusOwnership {
+    pub(crate) focus_within_target: bool,
+    pub(crate) active_matches_target: bool,
+    pub(crate) focus_pid: Option<u32>,
+    pub(crate) focus_top_pid: Option<u32>,
+    pub(crate) focus_transient_owner_pid: Option<u32>,
+    pub(crate) focus_top_override_redirect: bool,
+}
+
+/// Pure focus-ownership predicate rejecting any foreign PID while allowing same-PID windows and
+/// PID-less transient or override-redirect popups while the target window is active.
+pub(crate) fn focus_is_owned_by_target(info: FocusOwnership, target_pid: u32) -> bool {
+    if info.focus_within_target {
+        return true;
+    }
+    if !info.active_matches_target {
+        return false;
+    }
+    match info.focus_pid.or(info.focus_top_pid) {
+        Some(p) => p == target_pid,
+        None => {
+            !info.focus_transient_owner_pid.is_some_and(|p| p != target_pid)
+                && (info.focus_transient_owner_pid == Some(target_pid) || info.focus_top_override_redirect)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FocusOwnership, focus_is_owned_by_target};
+
+    #[test]
+    fn focus_ownership_allows_same_pid_and_pidless_popups_but_rejects_foreign_pids() {
+        let active = FocusOwnership { active_matches_target: true, ..FocusOwnership::default() };
+        assert!(focus_is_owned_by_target(FocusOwnership { focus_within_target: true, ..FocusOwnership::default() }, 42));
+        assert!(focus_is_owned_by_target(FocusOwnership { focus_top_pid: Some(42), ..active }, 42));
+        assert!(focus_is_owned_by_target(FocusOwnership { focus_pid: Some(42), focus_top_pid: Some(999), ..active }, 42));
+        assert!(focus_is_owned_by_target(FocusOwnership { focus_top_override_redirect: true, ..active }, 42));
+        assert!(focus_is_owned_by_target(FocusOwnership { focus_transient_owner_pid: Some(42), ..active }, 42));
+        assert!(!focus_is_owned_by_target(FocusOwnership { focus_top_override_redirect: true, ..FocusOwnership::default() }, 42));
+        assert!(!focus_is_owned_by_target(active, 42));
+        assert!(!focus_is_owned_by_target(FocusOwnership { focus_top_pid: Some(77), focus_top_override_redirect: true, ..active }, 42));
+        assert!(!focus_is_owned_by_target(FocusOwnership { focus_pid: Some(77), focus_transient_owner_pid: Some(42), ..active }, 42));
+        assert!(!focus_is_owned_by_target(FocusOwnership { focus_transient_owner_pid: Some(77), focus_top_override_redirect: true, ..active }, 42));
     }
 }
