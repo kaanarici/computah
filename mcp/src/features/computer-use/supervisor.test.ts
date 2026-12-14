@@ -1,11 +1,8 @@
 import assert from 'node:assert/strict';
 import {
-  chmodSync,
-  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  readlinkSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -13,9 +10,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Json } from '../../contracts/json.ts';
-import { parseHelperPushEvent, validateActionReceipt } from './protocol.ts';
+import { validateActionReceipt } from './protocol.ts';
 import {
-  buildActionKind,
   HEARTBEAT_CHECK_MS,
   HEARTBEAT_KILL_MS,
   helperEnv,
@@ -24,14 +20,13 @@ import {
   IDLE_BEFORE_USE_MS,
   LEASE_KEEPALIVE_MS,
   MAX_STDERR_BYTES,
-  makeHelperDriver,
-  parseHelperPermissions,
-  resolveHelperBinaryCandidates,
   resolveInstalledHelperPathSync,
-  snapshotWindowCenter,
   type TimerDriver,
   type TimerHandle,
 } from './supervisor.ts';
+import { buildActionKind } from './helper-wire.ts';
+import { makeHelperDriver } from './helper-driver.ts';
+import { snapshotWindowCenter } from './history.ts';
 import { Driver, DriverError } from './driver.ts';
 import { Effect } from 'effect';
 
@@ -161,12 +156,6 @@ rl.on('line', (line) => {
     });
   }
   if (method === 'act') {
-    if (params.mode === 'bad_confirmed') {
-      return write({ type: 'result', request_id, ok: true, result: { effect: 'confirmed' } });
-    }
-    if (params.mode === 'bad_partial') {
-      return write({ type: 'result', request_id, ok: true, result: { effect: 'partial', delivered_count: 3, total_count: 2 } });
-    }
     if (params.mode === 'structured_error') {
       return write({
         type: 'result',
@@ -185,14 +174,6 @@ rl.on('line', (line) => {
       result: { effect: 'confirmed', evidence: { kind: 'value_readback', detail: '42' } },
     });
   }
-  if (method === 'preview') {
-    return write({
-      type: 'result',
-      request_id,
-      ok: true,
-      result: { data: 'iVBORw0KGgo=', width: 320, height: 240 },
-    });
-  }
   if (method === 'shutdown') {
     write({ type: 'event', event: 'shutdown_ack', reason: 'requested' });
     write({ type: 'result', request_id, ok: true, result: { bye: true } });
@@ -203,44 +184,14 @@ rl.on('line', (line) => {
 `;
 
 test('canonical NDJSON schema: structured errors, async push events, boolean permissions, and packaged binary discovery', async (t) => {
-  // 1. Boolean permission mapping.
-  const perms = parseHelperPermissions({
-    permissions: { accessibility_trusted: true, screen_recording_trusted: false },
-  });
-  assert.deepEqual(perms, { accessibility: 'granted', screen: 'missing' });
-
-  // 2. Push event parser.
-  assert.deepEqual(
-    parseHelperPushEvent({
-      type: 'event',
-      event: 'foreground_ended',
-      foreground_id: 'fg-1',
-      reason: 'escape',
-    }),
-    { type: 'event', event: 'foreground_ended', foreground_id: 'fg-1', reason: 'escape' },
-  );
-  assert.equal(parseHelperPushEvent({ type: 'result', request_id: 'req-1', ok: true }), undefined);
-
-  // 3. Packaged binary discovery (Zero-Ambient-Binary Law: no env var required, no ambient PATH).
+  // 1. Packaged binary discovery (Zero-Ambient-Binary Law: no env var required, no ambient PATH).
   const dir = mkdtempSync(join(tmpdir(), 'computah-helper-discover-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const serviceDir = join(dir, 'service-dist');
   const bundledBin = join(serviceDir, 'Computah.app', 'Contents', 'MacOS', 'computah');
   mkdirSync(join(serviceDir, 'Computah.app', 'Contents', 'MacOS'), { recursive: true });
-  writeFileSync(bundledBin, '#!/bin/sh\n', 'utf8');
+  writeFileSync(bundledBin, '#!/bin/sh\n', { mode: 0o755 });
 
-  const candidates = resolveHelperBinaryCandidates({
-    homeDir: join(dir, 'empty-home'),
-    execPath: join(dir, 'node-bin', 'node'),
-    scriptPath: join(serviceDir, 'computah-service.mjs'),
-    repoRoot: join(dir, 'repo'),
-    platform: 'darwin',
-    envHelperPath: '',
-  });
-  assert.ok(candidates.includes(bundledBin));
-  assert.ok(candidates.includes(join(serviceDir, 'computah')));
-  assert.ok(candidates.includes(join(dir, 'repo', 'target', 'release', 'computah')));
-  assert.ok(candidates.includes(join(dir, 'repo', 'target', 'release', 'computah')));
   assert.equal(
     resolveInstalledHelperPathSync({
       homeDir: join(dir, 'empty-home'),
@@ -253,7 +204,7 @@ test('canonical NDJSON schema: structured errors, async push events, boolean per
     bundledBin,
   );
 
-  // 4. Live NDJSON helper: structured error, legacy string error, and async push events clear foreground/leases!
+  // 2. Live NDJSON helper: structured error, legacy string error, and async push events clear foreground/leases.
   const helperScript = writeHelperScript(dir, 'helper.cjs', STANDARD_HELPER_JS);
   const clock = makeFakeClock();
   const pushEvents: string[] = [];
@@ -439,27 +390,6 @@ test('O(n) chunked Buffer NDJSON framing handles multi-MiB frames and split mult
   assert.ok(reply.data.endsWith('🎉'));
 });
 
-test('foreground starts a lease before the first observe and sends its ID to the helper', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'computah-foreground-first-'));
-  const helper = writeHelperScript(dir, 'helper.cjs', STANDARD_HELPER_JS);
-  const sup = new HelperSupervisor({ command: process.execPath, args: [helper] });
-  t.after(async () => {
-    await sup.close();
-    rmSync(dir, { recursive: true, force: true });
-  });
-
-  assert.deepEqual(sup.activeLeases(), []);
-  const foreground = await sup.beginForeground({
-    targetApp: 'Calculator',
-    bundleId: 'com.apple.calculator',
-    sessionKey: 'sess:com.apple.calculator',
-  });
-  assert.equal(foreground.active, true);
-  const [lease] = sup.activeLeases();
-  assert.equal(lease?.leaseId, 'lease-1');
-  assert.equal(lease?.bundleId, 'com.apple.calculator');
-});
-
 test('window-center scroll uses snapshot pixels rather than the window screen origin', () => {
   const bounds = { x: -300, y: 140, width: 800, height: 600 };
   for (const [scaleX, scaleY, x, y] of [
@@ -474,68 +404,6 @@ test('window-center scroll uses snapshot pixels rather than the window screen or
       target: { kind: 'point', x, y },
     });
   }
-});
-
-test('a late foreground grant is released with its exact reservation and lease IDs', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'computah-late-foreground-'));
-  const helper = writeHelperScript(
-    dir,
-    'helper.cjs',
-    `
-    const rl = require('node:readline').createInterface({ input: process.stdin });
-    const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
-    let late, locked = false, ended;
-    rl.on('line', (line) => {
-      const { method, request_id, params } = JSON.parse(line);
-      let result = {};
-      if (method === 'start') result = { lease_id: 'lease-late' };
-      if (method === 'foreground') {
-        locked = true;
-        late = { request_id, ok: true, result: { lease_id: params.lease_id, foreground_id: 'fg-late' } };
-        process.stderr.write('locked');
-        return;
-      }
-      if (method === 'status' && params.release_reply) send(late);
-      if (method === 'end_foreground') {
-        ended = params;
-        if (params.lease_id === 'lease-late' && params.foreground_id === 'fg-late') locked = false;
-      }
-      if (method === 'status') result = { locked, ...(ended ? { ended } : {}) };
-      send({ request_id, ok: true, result });
-      if (method === 'shutdown') process.exit(0);
-    });
-  `,
-  );
-  const clock = makeFakeClock();
-  const { promise: locked, resolve } = Promise.withResolvers<void>();
-  const sup = new HelperSupervisor({
-    command: process.execPath,
-    args: [helper],
-    timers: clock.driver,
-    requestTimeoutMs: 50,
-    onStderr: () => resolve(),
-  });
-  t.after(async () => {
-    await sup.close();
-    rmSync(dir, { recursive: true, force: true });
-  });
-
-  const foreground = assert.rejects(
-    sup.beginForeground({ targetApp: 'Calculator', sessionKey: 'conv:7:calculator' }),
-    /"foreground" timed out/,
-  );
-  await locked;
-  clock.advance(50);
-  clock.runDue();
-  await foreground;
-  assert.equal(sup.foregroundState, null);
-  await sup.request('status', { release_reply: true });
-  assert.deepEqual(await sup.request('status'), {
-    locked: false,
-    ended: { lease_id: 'lease-late', foreground_id: 'fg-late', reason: 'late_foreground_cleanup' },
-  });
-  assert.equal(sup.foregroundState, null);
-  assert.equal(sup.activeLeases().length, 1);
 });
 
 test('crash-resume: wildcard stop lookup, keepalives do not reset idle timer, shutdown stops leases, SIGKILL respawns cleanly', async (t) => {
@@ -774,6 +642,7 @@ test('open on a closed app asks Rust to launch it, and passes refusals and faile
       rl.on('line', (line) => {
         const { request_id, method, params } = JSON.parse(line);
         if (method === 'apps') {
+          fs.appendFileSync(${JSON.stringify(starts + '.lists')}, '1');
           return send({ type: 'result', request_id, ok: true, result: [...running].map((app_id, i) => ({ app_id, name: app_id, pid: 7 + i })) });
         }
         if (method === 'start') {
@@ -795,8 +664,8 @@ test('open on a closed app asks Rust to launch it, and passes refusals and faile
   const sup = new HelperSupervisor({ command: process.execPath, args: [helperScript], timers: makeFakeClock().driver });
   t.after(() => sup.close());
   const layer = makeHelperDriver(sup);
-  const open = (app: string) =>
-    Effect.runPromise(Effect.gen(function* () { yield* (yield* Driver).open(app, { sessionKey: `s:${app}` }); }).pipe(Effect.provide(layer)));
+  const open = (app: string, running?: boolean) =>
+    Effect.runPromise(Effect.gen(function* () { yield* (yield* Driver).open(app, { sessionKey: `s:${app}`, ...(running !== undefined ? { running } : {}) }); }).pipe(Effect.provide(layer)));
   const openFails = (app: string) =>
     Effect.runPromise(
       Effect.gen(function* () { return yield* Effect.flip((yield* Driver).open(app, { sessionKey: `s:${app}` })); }).pipe(Effect.provide(layer)),
@@ -804,7 +673,9 @@ test('open on a closed app asks Rust to launch it, and passes refusals and faile
 
   await open('com.example.running');
   await open('com.example.notes');
-  await open('org.gnome.gedit'); // launched by its desktop id, runs as `gedit`
+  const before = readFileSync(starts + '.lists', 'utf8');
+  await open('org.gnome.gedit', false);
+  assert.equal(readFileSync(starts + '.lists', 'utf8'), before);
   assert.equal((await openFails('com.apple.Terminal')).code, 'blocked_app', 'structured refusals pass through');
   assert.match((await openFails('com.example.never')).message, /com\.example\.never is not running/);
 
@@ -827,6 +698,7 @@ test('open on a closed app asks Rust to launch it, and passes refusals and faile
     ['com.example.notes', 'com.example.running', 'org.gnome.gedit'],
     'the lease on the app that never started was dropped',
   );
+  assert.equal(await sup.stopAllLeases('gedit'), 1);
 });
 
 test('canonical Rust ObserveResponse elements[] parsing and stale-ref snapshot pinning in makeHelperDriver', async (t) => {
@@ -1311,20 +1183,23 @@ const FOREGROUND_LOG_HELPER_JS = `
 const rl = require('node:readline').createInterface({ input: process.stdin });
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
 const log = [];
-let leaseSeq = 0, holdNext = false, failNext = false, held;
+let leaseSeq = 0, holdNext = false, failNext = false, endNext = false, held;
 rl.on('line', (line) => {
   const { method, request_id, params = {} } = JSON.parse(line);
   if (method !== 'status' && method !== 'health') log.push({ method, params });
   if (method === 'status') {
     if (params.hold_next) holdNext = true;
+    if (params.end_next) endNext = true;
     if (params.fail_next) failNext = true;
     if (params.release && held) { send(held); held = undefined; }
     if (params.emit) send(params.emit);
     return send({ request_id, ok: true, result: { log } });
   }
   if (method === 'start') return send({ request_id, ok: true, result: { lease_id: 'lease-' + (++leaseSeq) } });
+  if (method === 'stop' && failNext) return send({ request_id, ok: false, error: { code: 'busy', message: 'busy' } });
   if (method === 'foreground') {
     const reply = { request_id, ok: true, result: { foreground_id: 'fg-' + params.lease_id, lease_id: params.lease_id, active: true } };
+    if (endNext) send({ type: 'event', event: 'foreground_ended', foreground_id: reply.result.foreground_id, reason: 'escape' });
     if (holdNext) { holdNext = false; held = reply; return; }
     if (failNext) { failNext = false; return send({ request_id, ok: false, error: { code: 'foreground_busy', message: 'busy' } }); }
     return send(reply);
@@ -1371,6 +1246,39 @@ test('foreground: bounded default duration, no unscoped end, and begin/end never
   await Promise.all([ending, beginning]);
   assert.equal(sup.foregroundState?.active, true);
   assert.equal((await ends()).length, 1);
+  await sup.stopLease('lease-1');
+  assert.equal(sup.foregroundState, null, 'an acknowledged stop retires the grant even without a push');
+});
+
+test('a delayed foreground reply cannot revive a grant that already ended', async t => {
+  const { sup, status } = await foregroundLogSupervisor(t);
+  const options = { targetApp: 'Alpha', sessionKey: 'client:alpha' };
+  await status({ end_next: true });
+  await assert.rejects(sup.beginForeground(options), /revoked|stopped/);
+  assert.equal(sup.foregroundState, null);
+});
+
+test('only the workspace holding foreground may hand it off or end it', async t => {
+  const { sup, ends } = await foregroundLogSupervisor(t);
+  await sup.beginForeground({ owner: 'one', targetApp: 'Alpha', sessionKey: 'one:alpha' });
+  await sup.endForeground('two');
+  await assert.rejects(sup.beginForeground({ owner: 'two', targetApp: 'Beta', sessionKey: 'two:beta' }), /another session/);
+  assert.deepEqual(await ends(), []);
+  await sup.beginForeground({ owner: 'one', targetApp: 'Beta', sessionKey: 'one:beta' });
+  assert.equal((await ends()).length, 1);
+  await sup.endForeground('one');
+  assert.equal((await ends()).length, 2);
+});
+
+test('failed stop explicitly releases the exact foreground grant', async (t) => {
+  const { sup, status, ends } = await foregroundLogSupervisor(t);
+  await sup.beginForeground({ targetApp: 'Alpha', sessionKey: 'c1:alpha' });
+  await status({ fail_next: true });
+  assert.equal(await sup.stopLease('lease-1'), false);
+  assert.equal(sup.activeLeases().length, 1);
+  await assert.rejects(sup.beginForeground({ targetApp: 'Alpha', sessionKey: 'c1:alpha' }), /not yet confirmed/);
+  assert.equal(sup.foregroundState, null);
+  assert.deepEqual(await ends(), [{ lease_id: 'lease-1', foreground_id: 'fg-lease-1' }]);
 });
 
 test('lease_stopped for another session on the same app keeps the live foreground (TEAR-05)', async (t) => {

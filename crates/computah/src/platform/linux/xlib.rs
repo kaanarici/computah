@@ -38,6 +38,8 @@ pub(super) const MSB_FIRST: c_int = 1;
 pub(super) const ALL_PLANES: c_ulong = !0;
 pub(super) const POINTER_ROOT: Window = 1;
 pub(super) const REVERT_TO_PARENT: c_int = 2;
+pub(super) const FOCUS_IN: c_int = 9;
+pub(super) const NOTIFY_GRAB: c_int = 1;
 pub(super) const EXPOSE: c_int = 12;
 pub(super) const VISIBILITY_NOTIFY: c_int = 15;
 pub(super) const CREATE_NOTIFY: c_int = 16;
@@ -59,6 +61,7 @@ pub(super) const VISIBILITY_UNOBSCURED: c_int = 0;
 pub(super) const STRUCTURE_NOTIFY_MASK: c_long = 1 << 17;
 pub(super) const SUBSTRUCTURE_MASKS: c_long = (1 << 19) | (1 << 20);
 pub(super) const SUBSTRUCTURE_NOTIFY_MASK: c_long = 1 << 19;
+pub(super) const FOCUS_CHANGE_MASK: c_long = 1 << 21;
 pub(super) const PROPERTY_CHANGE_MASK: c_long = 1 << 22;
 pub(super) const COMPOSITE_REDIRECT_AUTOMATIC: c_int = 0;
 pub(super) const ICONIC_STATE: u64 = 3;
@@ -259,6 +262,17 @@ pub(super) struct XExposeEvent {
     pub(super) width: c_int,
     pub(super) height: c_int,
     pub(super) count: c_int,
+}
+
+#[repr(C)]
+pub(super) struct XFocusChangeEvent {
+    pub(super) kind: c_int,
+    pub(super) serial: c_ulong,
+    pub(super) send_event: c_int,
+    pub(super) display: *mut XDisplay,
+    pub(super) window: Window,
+    pub(super) mode: c_int,
+    pub(super) detail: c_int,
 }
 
 #[repr(C)]

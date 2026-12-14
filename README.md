@@ -17,7 +17,7 @@
 
 ---
 
-> **Alpha software (`0.1.2`):** `computah` is an early alpha release (not `1.0`). APIs, wire schemas, and defaults may change, and macOS binaries are currently unsigned/un-notarized. macOS `arm64` is the primary tested platform; Windows and Linux (X11) are under active development.
+> **Alpha software (`0.1.3`):** `computah` is an early alpha release (not `1.0`). APIs, wire schemas, and defaults may change, and macOS binaries are currently unsigned/un-notarized. macOS `arm64` is the primary tested platform; Windows and Linux (X11) are under active development.
 
 `computah` (MCP package & CLI: **`computah-driver`**) lets AI agents read accessibility trees, click, type, scroll, select text, arrange windows across monitors, and capture window screenshots even when other windows cover them. Most actions run in the background without moving your mouse or changing your active window. Some apps and controls still need focus: see [Background limits](#background-limits).
 
@@ -30,7 +30,7 @@
 
 ## Quickstart
 
-Requires **Node.js 22.19+**. macOS binaries are unsigned in `v0.1.2`; downloading with `curl` as below avoids the Gatekeeper prompt a browser download gets.
+Requires **Node.js 22.19+**. macOS binaries are unsigned in `v0.1.3`; downloading with `curl` as below avoids the Gatekeeper prompt a browser download gets.
 
 ### 1. Install the native driver
 
@@ -40,21 +40,21 @@ Requires **Node.js 22.19+**. macOS binaries are unsigned in `v0.1.2`; downloadin
 
 ```bash
 mkdir -p ~/.computah/runtime
-curl -fsSL https://github.com/kaanarici/computah/releases/download/v0.1.2/computah-darwin-arm64.tar.gz | tar -xz -C ~/.computah/runtime
+curl -fsSL https://github.com/kaanarici/computah/releases/download/v0.1.3/computah-darwin-arm64.tar.gz | tar -xz -C ~/.computah/runtime
 ```
 
 **Linux** (x64, X11 session; on arm64 use `computah-linux-arm64`). Wayland is not supported yet: on Ubuntu pick "Ubuntu on Xorg" at the login screen.
 
 ```bash
 mkdir -p ~/.computah/runtime
-curl -fsSL https://github.com/kaanarici/computah/releases/download/v0.1.2/computah-linux-x64.tar.gz | tar -xz -C ~/.computah/runtime
+curl -fsSL https://github.com/kaanarici/computah/releases/download/v0.1.3/computah-linux-x64.tar.gz | tar -xz -C ~/.computah/runtime
 ```
 
 **Windows** (x64, PowerShell; on arm64 use `computah-win32-arm64`):
 
 ```powershell
 New-Item -ItemType Directory -Force "$HOME\.computah\runtime" | Out-Null
-Invoke-WebRequest -UseBasicParsing https://github.com/kaanarici/computah/releases/download/v0.1.2/computah-win32-x64.zip -OutFile "$env:TEMP\computah.zip"
+Invoke-WebRequest -UseBasicParsing https://github.com/kaanarici/computah/releases/download/v0.1.3/computah-win32-x64.zip -OutFile "$env:TEMP\computah.zip"
 Expand-Archive -Force "$env:TEMP\computah.zip" "$HOME\.computah\runtime"
 ```
 
@@ -103,7 +103,9 @@ npx computah-driver install codex --apply
 npx computah-driver install antigravity --apply
 ```
 
-`install claude` prints a `claude mcp add` command to run in the same shell.
+`install claude` prints a `claude mcp add` command for a new registration. For an existing Claude Code registration, update its package version in place and keep the existing flags and environment.
+
+To upgrade other clients, replace the native driver at its installed path and run `npx computah-driver@latest install <client> --apply`. This refreshes the pinned launcher and keeps your app restrictions and card scrubbing. Supplying `--app` replaces the allowlist. Restart the client after updating.
 
 ### Or build from source
 
@@ -245,7 +247,8 @@ node bench/claims.mjs --write    # regenerate this table from bench/receipts/
 
 ### Background limits
 
-- **App discovery:** `await computer.listApps()` lists running apps. On Linux, `await computer.listApps({ installed: true })` also scans permitted desktop launchers and marks closed entries `running: false`. Use `await computer.getApp(id).open()` to request launch. Listing does not open anything.
+- **App discovery:** `await computer.listApps()` lists running apps, and `await computer.listApps({ installed: true })` also lists installed closed apps on macOS, Linux, and Windows (`running: false`). Use `await computer.getApp(id).open()` (or `open({ paths: [...] })` to open files in the background) to request launch. Listing does not open anything.
+- **Multiple documents:** Choose a window from `await app.listWindows()`, then use `const doc = computer.getApp(id, { windowId })`. Reads and actions default to that window for this REPL call. You can override it per call or give a dialog its own handle. Opening and stopping still apply to the app.
 - **Windows drag:** Use `foreground()` by default. A system drag can drop into the window under the real cursor, even when the source is covered. Background drag requires both endpoints in the same Win32 control and an explicit control opt-in: `SetPropW(hwnd, L"Computah.LocalDragOnly.v1", (HANDLE)1)`. Only set this on a control that handles the full gesture locally, never activates or captures input, and never starts system drag-and-drop. This is an application promise, not OS isolation. Chromium still requires foreground. Verify the result before retrying.
 - **macOS:** Most AX actions, targeted events, window moves, and window-scoped screenshots run in the background without stealing focus or moving the cursor. Hover menus, custom canvas drags, clipboard shortcuts, and apps that ignore background events require `app.foreground()`.
 - **Windows:** `observe`, `PrintWindow`, and `SetFrame` are focus- and cursor-silent, while some WinUI 3, UWP, and Chromium UIA providers self-activate on `Invoke` or `SetValue` (see [docs/driver.md](docs/driver.md)).

@@ -1,4 +1,4 @@
-import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants, closeSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -86,14 +86,6 @@ export type HelperDiscoveryOptions = {
   readonly pathEnv?: string;
 };
 
-/**
- * Resolves candidate paths for the native `computah` binary in strict precedence order:
- * 1. Explicit override (`--helper` / `COMPUTAH_BIN`)
- * 2. Bundled beside the package/entrypoint (`bin/`, `scriptDir`, `execDir`)
- * 3. Workspace release build (`target/release-quick`, `target/release`)
- * 4. `computah` on PATH
- * 5. Fixed installed runtime location (`~/.computah/runtime/...`)
- */
 export function resolveHelperBinaryCandidates(options: HelperDiscoveryOptions = {}): readonly string[] {
   const platform = options.platform ?? process.platform;
   const binName = platform === 'win32' ? `${DEFAULT_HELPER_BINARY_NAME}.exe` : DEFAULT_HELPER_BINARY_NAME;
@@ -112,37 +104,30 @@ export function resolveHelperBinaryCandidates(options: HelperDiscoveryOptions = 
     if (candidate && !candidates.includes(candidate)) candidates.push(candidate);
   };
 
-  if (options.envHelperPath?.trim()) pushUnique(options.envHelperPath.trim());
+  const override = (options.envHelperPath ?? process.env.COMPUTAH_BIN)?.trim();
+  if (override) return [override];
 
-  // 1. Bundled beside the package / entrypoint.
-  pushUnique(join(pkgRoot, 'bin', binName));
-  for (const dir of [scriptDir, execDir]) {
-    if (!dir) continue;
+  const beside = (dir: string) => {
     if (platform === 'darwin') {
       pushUnique(join(dir, DEFAULT_RUNTIME_HELPER_APP, 'Contents', 'MacOS', binName));
       pushUnique(join(dir, '..', 'Helpers', DEFAULT_RUNTIME_HELPER_APP, 'Contents', 'MacOS', binName));
     }
     pushUnique(join(dir, binName));
     pushUnique(join(dir, '..', 'Helpers', binName));
-  }
-
-  // 2. Built release artifacts inside the workspace checkout.
+  };
+  pushUnique(join(pkgRoot, 'bin', binName));
+  if (scriptDir) beside(scriptDir);
   pushUnique(join(repoRoot, 'target', 'release-quick', binName));
   pushUnique(join(repoRoot, 'target', 'release', binName));
 
-  const pathEnv = options.pathEnv ?? process.env.PATH ?? '';
-  for (const dir of pathEnv.split(platform === 'win32' ? ';' : ':')) {
+  const runtimeDir = join(home, '.computah', 'runtime');
+  if (platform === 'darwin') pushUnique(join(runtimeDir, DEFAULT_RUNTIME_HELPER_APP, 'Contents', 'MacOS', binName));
+  pushUnique(join(runtimeDir, binName));
+  if (platform === 'darwin') pushUnique(join('/Applications', DEFAULT_RUNTIME_HELPER_APP, 'Contents', 'MacOS', binName));
+  beside(execDir);
+  for (const dir of (options.pathEnv ?? process.env.PATH ?? '').split(platform === 'win32' ? ';' : ':')) {
     if (dir.trim()) pushUnique(join(dir.trim(), binName));
   }
-
-  // 3. Fixed installed runtime path (never shadows a freshly built workspace binary).
-  const runtimeDir = join(home, '.computah', 'runtime');
-  if (platform === 'darwin') {
-    pushUnique(join('/Applications', DEFAULT_RUNTIME_HELPER_APP, 'Contents', 'MacOS', binName));
-    pushUnique(join(runtimeDir, DEFAULT_RUNTIME_HELPER_APP, 'Contents', 'MacOS', binName));
-  }
-  pushUnique(join(runtimeDir, binName));
-
   return candidates;
 }
 
@@ -182,8 +167,8 @@ function isNodeScriptShim(target: string): boolean {
 }
 
 function isUsableNativeHelper(candidate: string, selfRealpaths: ReadonlySet<string>): boolean {
-  if (!existsSync(candidate)) return false;
   try {
+    accessSync(candidate, constants.X_OK);
     if (!statSync(candidate).isFile()) return false;
   } catch {
     return false;

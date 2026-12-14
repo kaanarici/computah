@@ -860,10 +860,10 @@ fn labels_match_exact(candidate: &str, expected: &str) -> bool {
         return true;
     }
     // Cached snapshot labels are truncated with a trailing `…` (`plain_label`); allow normalized
-    // prefix matching ONLY for long truncated labels (>= 16 chars before `…`) so short labels
+    // prefix matching ONLY for truncated labels (>= 12 chars before `…`) so short labels
     // like "Save" vs "Don't Save" can never falsely match.
     if let Some(prefix) = want.strip_suffix('…').map(str::trim)
-        && prefix.chars().count() >= 16
+        && prefix.chars().count() >= 12
     {
         return got.starts_with(prefix);
     }
@@ -891,6 +891,38 @@ fn rebind_short_search_query(search_q: &str) -> Option<&str> {
     (prefix.chars().count() >= 4 && prefix.len() < search_q.len()).then_some(prefix)
 }
 
+fn collect_nested_static_text(el: AXUIElementRef, depth: u8, expected: &str, out: &mut Vec<String>) -> bool {
+    const MAX_LEAVES: usize = 12;
+    if depth == 0 || out.len() >= MAX_LEAVES {
+        return false;
+    }
+    for child in copy_ax_element_array_paged(el, "AXChildren", MAX_LEAVES) {
+        if out.len() >= MAX_LEAVES {
+            break;
+        }
+        let role = copy_ax_raw(child.as_ptr(), "AXRole").ok().flatten().and_then(|r| cf_string_to_rust(r.as_ptr()));
+        if role.as_deref() == Some("AXStaticText") {
+            for attr in ["AXValue", "AXTitle", "AXDescription"] {
+                if let Ok(Some(raw)) = copy_ax_raw(child.as_ptr(), attr)
+                    && let Some(val) = cf_string_to_rust(raw.as_ptr())
+                {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        if labels_match_exact(trimmed, expected) {
+                            return true;
+                        }
+                        out.push(trimmed.to_string());
+                        break;
+                    }
+                }
+            }
+        } else if depth > 1 && collect_nested_static_text(child.as_ptr(), depth - 1, expected, out) {
+            return true;
+        }
+    }
+    false
+}
+
 fn live_label_matches_exact(el: AXUIElementRef, expected_label: &str) -> bool {
     if normalize_rebind_label(expected_label).is_empty() {
         return false;
@@ -903,29 +935,12 @@ fn live_label_matches_exact(el: AXUIElementRef, expected_label: &str) -> bool {
             return true;
         }
     }
-    // Chromium/Electron web buttons often expose their visible text via a direct `AXStaticText`
-    // child while leaving `AXTitle`/`AXDescription` blank on the `AXButton` itself. Check direct
-    // child text strictly for exact normalized equality (never substring matching).
+    // Chromium/Electron controls and multi-child rows (e.g. `AXCheckBox -> AXGroup -> AXStaticText`)
+    // often expose visible text via nested `AXStaticText` descendants while leaving direct attributes
+    // blank. Collect up to 12 leaves within depth 2 and match strictly.
     let mut parts = Vec::new();
-    for child in copy_ax_element_array_paged(el, "AXChildren", 8) {
-        if let Ok(Some(raw_role)) = copy_ax_raw(child.as_ptr(), "AXRole")
-            && cf_string_to_rust(raw_role.as_ptr()).as_deref() == Some("AXStaticText")
-        {
-            for attr in ["AXValue", "AXTitle", "AXDescription"] {
-                if let Ok(Some(raw)) = copy_ax_raw(child.as_ptr(), attr)
-                    && let Some(val) = cf_string_to_rust(raw.as_ptr())
-                {
-                    let trimmed = val.trim();
-                    if !trimmed.is_empty() {
-                        if labels_match_exact(trimmed, expected_label) {
-                            return true;
-                        }
-                        parts.push(trimmed.to_string());
-                        break;
-                    }
-                }
-            }
-        }
+    if collect_nested_static_text(el, 2, expected_label, &mut parts) {
+        return true;
     }
     !parts.is_empty() && labels_match_exact(&parts.join(" "), expected_label)
 }
@@ -1672,12 +1687,19 @@ mod tests {
         assert!(!labels_match_exact("Book", "OK"));
         assert!(!labels_match_exact("OK", "Book"));
         assert!(!labels_match_exact("", ""));
-        // Truncated long labels ending with `…` (>= 16 chars before `…`) match their full live label.
+        // Truncated labels ending with `…` (>= 12 normalized chars before `…`) match full live labels.
         assert!(labels_match_exact(
             "Ione Pell Oct 10, 4:08 PM NAR-773 bench amplifier repair invoice",
             "Ione Pell Oct 10, 4:08 PM NAR-773 bench amplifier…"
         ));
+        assert!(labels_match_exact("Project Plan Q4 draft", "project   plan\t…"));
+        assert!(labels_match_exact("123456789012 trailing text", "123456789012…"));
+        // Short prefixes (< 12 normalized chars before `…`) and non-matching prefixes are rejected.
+        assert!(!labels_match_exact("12345678901 trailing text", "12345678901…"));
+        assert!(!labels_match_exact("short label trailing text", "   short   …"));
+        assert!(!labels_match_exact("Save changes now", "Save…"));
         assert!(!labels_match_exact("Don't Save changes", "Save…"));
+        assert!(!labels_match_exact("Actual Prefix Text here", "Other Prefix Text…"));
         assert_eq!(rebind_search_query("Ione Pell Oct 10, 4:08 PM…"), "Ione Pell Oct 10, 4:08 PM");
         assert_eq!(rebind_short_search_query("Ione Pell Oct 10, 4:08 PM"), Some("Ione Pell"));
         assert_eq!(rebind_short_search_query("Ione Pell"), None);

@@ -347,16 +347,26 @@ fn live_macos_bogus_window_refuses_and_background_hover_scroll_never_steal_focus
             delivery_mode: DeliveryMode::Background,
             reset_user_stop: false,
             launch_if_closed: false,
+            open_paths: Vec::new(),
         })
         .map_err(|e| e.message)?;
-    let fast = engine
-        .observe(&ObserveRequest {
-            lease_id: st.lease_id.clone(),
-            window_id: Some(win.window_id),
-            disable_diffing: true,
-            ..ObserveRequest::default()
+    let fast = (0..15)
+        .find_map(|attempt| {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            match engine.observe(&ObserveRequest {
+                lease_id: st.lease_id.clone(),
+                window_id: Some(win.window_id),
+                disable_diffing: true,
+                ..ObserveRequest::default()
+            }) {
+                Ok(obs) => Some(Ok(obs)),
+                Err(err) if err.message.contains("not present in accessible windows") && attempt < 14 => None,
+                Err(err) => Some(Err(err.message)),
+            }
         })
-        .map_err(|e| e.message)?;
+        .unwrap_or_else(|| Err("fixture window never appeared in accessible windows".to_string()))?;
     // `whole == false` omits element bounds, so hovering an element resolves its live AX position at dispatch.
     let hover_target = fast
         .elements

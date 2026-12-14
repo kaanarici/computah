@@ -4,33 +4,25 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { safetyEntries, safetyTableProblems } from './repro.mjs';
+import { safetyTableProblems } from './repro.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
-const files = execFileSync('git', ['grep', '-l', '-E', 'const (BLOCKED_|SENSITIVE_FIELD|LOCKER_PROC|SCREENSAVER_SERV)|fn screen_lock_evaluation', '--', 'crates'], { cwd: ROOT, encoding: 'utf8' })
-  .split('\n')
-  .filter(Boolean)
-  .map((f) => [f, readFileSync(join(ROOT, f), 'utf8')]);
-const POLICY = 'crates/computah/src/policy.rs';
-const edit = (from, to) => files.map(([f, s]) => [f, f === POLICY ? s.replace(from, to) : s]);
+const files = execFileSync('git', [
+  'grep', '-l', '-E', 'const (BLOCKED_|SENSITIVE_FIELD|LOCKER_PROC|SCREENSAVER_SERV)|fn screen_lock_evaluation', '--', 'crates',
+], { cwd: ROOT, encoding: 'utf8' }).trim().split('\n').map(file => [file, readFileSync(join(ROOT, file), 'utf8')]);
 
-test('every safety table is found, with entries, and the tree passes against itself', () => {
+test('all required safety tables must be present and nonempty', () => {
   assert.deepEqual(safetyTableProblems(files, files), []);
-  assert.deepEqual([...safetyEntries(files)[`${POLICY}: BLOCKED_BG_MENU_PREFIXES`]], ['"copy "', '"cut "', '"paste "']);
+  const renamed = files.map(([file, src]) => [file, src.replace('const BLOCKED_MENU_PREFIXES:', 'const MENU_PREFIXES:')]);
+  assert.ok(safetyTableProblems(renamed, renamed).some(problem => problem.includes('BLOCKED_MENU_PREFIXES')));
 });
 
-test('deleting "cut " from the one-line BLOCKED_BG_MENU_PREFIXES fails the guard', () => {
-  const now = edit('&["copy ", "cut ", "paste "]', '&["copy ", "paste "]');
-  assert.notDeepEqual(now, files);
-  assert.deepEqual(safetyTableProblems(files, now), [`safety table ${POLICY}: BLOCKED_BG_MENU_PREFIXES: "cut " removed; safety tables are append-only`]);
-});
-
-test('a listed table that is renamed away is an error, not a silent skip', () => {
-  const problems = safetyTableProblems(files, edit('const BLOCKED_MENU_PREFIXES:', 'const MENU_PREFIXES:'));
-  assert.ok(problems.includes('safety table BLOCKED_MENU_PREFIXES: not found; the guard cannot check it'), problems.join('\n'));
-});
-
-test('a table is scoped to its file: moving an entry to the same-named table elsewhere still fails', () => {
-  const now = edit('"cut ", ', '').concat([['crates/other.rs', 'const BLOCKED_BG_MENU_PREFIXES: &[&str] = &["cut "];']]);
-  assert.ok(safetyTableProblems(files, now).some((p) => p.includes(`${POLICY}: BLOCKED_BG_MENU_PREFIXES: "cut " removed`)));
+test('a safety table can grow, but entries cannot disappear or move to a different file', () => {
+  const table = (file, entries) => [file, `const BLOCKED_BG_MENU_PREFIXES: &[&str] = &${JSON.stringify(entries)};`];
+  const before = [...files, table('a.rs', ['alpha', 'beta'])];
+  const removed = [...files, table('a.rs', ['alpha'])];
+  assert.deepEqual(safetyTableProblems(before, [...files, table('a.rs', ['alpha', 'beta', 'gamma'])]), []);
+  for (const after of [removed, [...removed, table('b.rs', ['beta'])]]) {
+    assert.ok(safetyTableProblems(before, after).some(problem => problem.includes('a.rs') && problem.includes('beta')));
+  }
 });

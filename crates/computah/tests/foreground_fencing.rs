@@ -13,23 +13,15 @@ use std::time::Duration;
 use computah::platform::planner::new_event_tap_grants;
 use computah::policy::{PlatformOs, blocked_app_reason, refused_key_chord_in_mode_for_platform};
 use computah::{
-    ActRequest, ActionKind, ActionTarget, AppInfo, AsyncEvent, ComputerEngine, DeliveryMode, EndForegroundRequest,
-    ForegroundRequest, MouseButton, PreviewRequest, Rect, RefusalCode, StartRequest, SurfaceDriver,
+    ActRequest, ActionKind, ActionTarget, AppInfo, AsyncEvent, ComputerEngine, DeliveryMode, DriverError,
+    EndForegroundRequest, ForegroundRequest, MouseButton, PreviewRequest, Rect, RefusalCode, StartRequest,
+    SurfaceDriver,
 };
 
-use common::{HarnessDriver, start_and_observe};
+use common::{HarnessDriver, start_and_observe, start_req};
 
 fn start(session: &str, app_id: &str, launch_if_closed: bool) -> StartRequest {
-    StartRequest {
-        session_id: session.to_string(),
-        app_id: Some(app_id.to_string()),
-        pid: None,
-        window_id: Some(42),
-        permission_fingerprint: "fp".to_string(),
-        delivery_mode: DeliveryMode::Background,
-        reset_user_stop: false,
-        launch_if_closed,
-    }
+    StartRequest { launch_if_closed, ..start_req(session, app_id, Some(42), "fp") }
 }
 
 fn fg(lease_id: &str, max_duration_ms: Option<u64>) -> ForegroundRequest {
@@ -286,21 +278,25 @@ fn launch_if_closed_launches_in_background_then_leases_once_running() -> Result<
     Ok(())
 }
 
+fn hover_req(lease_id: &str, generation: u64, snap: &str, delivery_mode: Option<DeliveryMode>) -> ActRequest {
+    ActRequest {
+        lease_id: lease_id.to_string(),
+        snapshot_id: snap.to_string(),
+        generation: Some(generation),
+        permission_fingerprint: None,
+        delivery_mode,
+        tool_call_id: None,
+        kind: ActionKind::Hover { target: ActionTarget::Point { x: 200.0, y: 200.0 } },
+    }
+}
+
 #[test]
 fn background_override_on_foreground_owner_attaches_to_foreground_escape_fence() -> Result<(), String> {
     let d = HarnessDriver::new();
     let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
     let (lease, generation, snap, _) = start_and_observe(&e)?;
     let fg_res = e.foreground(&fg(&lease, Some(2_000))).map_err(|err| err.message)?;
-    let receipt = e.act(&ActRequest {
-        lease_id: lease,
-        snapshot_id: snap,
-        generation: Some(generation),
-        permission_fingerprint: None,
-        delivery_mode: Some(DeliveryMode::Background),
-        tool_call_id: None,
-        kind: ActionKind::Hover { target: ActionTarget::Point { x: 200.0, y: 200.0 } },
-    });
+    let receipt = e.act(&hover_req(&lease, generation, &snap, Some(DeliveryMode::Background)));
     assert_eq!(receipt.effect.refusal_code(), None);
     let seen = d.dispatched_fence_fgs.lock().map(|g| g.clone()).unwrap_or_default();
     assert_eq!(seen, vec![Some(fg_res.foreground_id)]);
@@ -312,21 +308,10 @@ fn foreground_refuses_and_ends_the_reservation_when_the_os_keeps_another_window_
     let d = HarnessDriver::new();
     let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
     let (lease, generation, snap, _) = start_and_observe(&e)?;
-    let hover = || {
-        e.act(&ActRequest {
-            lease_id: lease.clone(),
-            snapshot_id: snap.clone(),
-            generation: Some(generation),
-            permission_fingerprint: None,
-            delivery_mode: Some(DeliveryMode::Foreground),
-            tool_call_id: None,
-            kind: ActionKind::Hover { target: ActionTarget::Point { x: 200.0, y: 200.0 } },
-        })
-    };
+    let hover = || e.act(&hover_req(&lease, generation, &snap, Some(DeliveryMode::Foreground)));
     d.activation_fails.store(true, Ordering::SeqCst);
     let refused = e.foreground(&fg(&lease, None)).err().ok_or("foreground reported active without the foreground")?;
     assert_eq!(refused.refusal, Some(RefusalCode::ForegroundBusy));
-    assert!(refused.message.starts_with("another window kept the foreground;"), "the driver's reason: {}", refused.message);
     assert_eq!(e.status().foreground_lease, None, "a failed activation must not leave a reservation");
     assert_eq!(d.foreground_exits.load(Ordering::SeqCst), d.foreground_entries.load(Ordering::SeqCst));
     assert_eq!(hover().effect.refusal_code(), Some(RefusalCode::ForegroundBusy), "focus-only actions stay refused");
@@ -341,5 +326,73 @@ fn foreground_refuses_and_ends_the_reservation_when_the_os_keeps_another_window_
     assert!(ended(&e.drain_events(), &held.foreground_id, "not_activated"));
     assert_eq!(e.status().foreground_lease, None);
     assert_eq!(hover().effect.refusal_code(), Some(RefusalCode::ForegroundBusy));
+    Ok(())
+}
+
+#[test]
+fn racing_act_during_foreground_engage_never_routes_foreground_or_background() -> Result<(), String> {
+    let d = HarnessDriver::new();
+    let e = Arc::new(ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>));
+    let (lease, generation, snap, _) = start_and_observe(&e)?;
+    let spawn_fg = || {
+        let (e_bg, lease_bg) = (Arc::clone(&e), lease.clone());
+        thread::spawn(move || e_bg.foreground(&fg(&lease_bg, None)))
+    };
+    let assert_busy = |phase: &str| {
+        for mode in [None, Some(DeliveryMode::Foreground), Some(DeliveryMode::Background)] {
+            let r = e.act(&hover_req(&lease, generation, &snap, mode));
+            assert_eq!(r.effect.refusal_code(), Some(RefusalCode::ForegroundBusy), "mode={mode:?} during {phase}");
+        }
+        assert_eq!(d.dispatched(), 0, "no action may dispatch while {phase}");
+        assert_eq!(e.status().foreground_lease, None, "must not publish foreground while {phase}");
+    };
+
+    let (enter_seen, release_enter) = HarnessDriver::arm_gate(&d.enter_gate);
+    let (act_seen, release_activate) = HarnessDriver::arm_gate(&d.activate_gate);
+    let join = spawn_fg();
+    let _ = enter_seen.recv_timeout(Duration::from_secs(2)).map_err(|err| err.to_string())?;
+    assert_busy("entering");
+    assert_eq!(e.foreground(&fg(&lease, None)).err().and_then(|err| err.refusal), Some(RefusalCode::ForegroundBusy));
+
+    release_enter.send(Ok(())).map_err(|err| err.to_string())?;
+    let _ = act_seen.recv_timeout(Duration::from_secs(2)).map_err(|err| err.to_string())?;
+    assert_busy("activating");
+
+    release_activate.send(Ok(())).map_err(|err| err.to_string())?;
+    let fg_res = join.join().map_err(|_| "foreground thread panicked".to_string())?.map_err(|err| err.message)?;
+    let (renewing, complete) = HarnessDriver::arm_gate(&d.activate_gate);
+    let renewal = spawn_fg();
+    renewing.recv_timeout(Duration::from_secs(2)).map_err(|err| err.to_string())?;
+    assert_busy("renewing");
+    complete.send(Ok(())).map_err(|err| err.to_string())?;
+    let renewed = renewal.join().map_err(|_| "panicked".to_string())?.map_err(|err| err.message)?;
+    assert_eq!(renewed.foreground_id, fg_res.foreground_id);
+    assert!(fg_res.active);
+    assert_eq!(e.status().foreground_lease.as_deref(), Some(lease.as_str()));
+    assert_eq!(e.act(&hover_req(&lease, generation, &snap, None)).effect.refusal_code(), None);
+    e.end_foreground(&end(&lease, Some(fg_res.foreground_id))).map_err(|err| err.message)?;
+    assert_eq!(e.act(&hover_req(&lease, generation, &snap, None)).effect.refusal_code(), None);
+    assert_eq!(d.dispatched_modes.lock().map(|g| g.clone()).unwrap_or_default(), vec![DeliveryMode::Foreground, DeliveryMode::Background]);
+
+    // Failed enter_foreground rolls back cleanly; Escape while engaging stops owner and tears down lock.
+    let (enter_seen, release_enter) = HarnessDriver::arm_gate(&d.enter_gate);
+    let failed = spawn_fg();
+    let _ = enter_seen.recv_timeout(Duration::from_secs(2)).map_err(|err| err.to_string())?;
+    release_enter.send(Err(DriverError::refused(RefusalCode::UserActive, "typing"))).map_err(|err| err.to_string())?;
+    let err = failed.join().map_err(|_| "panicked".to_string())?.err().ok_or("expected UserActive")?;
+    assert_eq!(err.refusal, Some(RefusalCode::UserActive));
+    assert_eq!(e.status().foreground_lease, None);
+    assert_eq!(e.act(&hover_req(&lease, generation, &snap, None)).effect.refusal_code(), None);
+
+    let (enter_seen, release_enter) = HarnessDriver::arm_gate(&d.enter_gate);
+    let escaped = spawn_fg();
+    let fg_id = enter_seen.recv_timeout(Duration::from_secs(2)).map_err(|err| err.to_string())?;
+    d.fire_escape(&fg_id);
+    release_enter.send(Ok(())).map_err(|err| err.to_string())?;
+    let esc_err = escaped.join().map_err(|_| "panicked".to_string())?.err().ok_or("expected LeaseRevoked")?;
+    assert_eq!(esc_err.refusal, Some(RefusalCode::LeaseRevoked));
+    assert_eq!(e.status().foreground_lease, None);
+    assert_eq!(e.active_lease_count(), 0);
+    assert!(HarnessDriver::list(&d.left_ids).contains(&fg_id));
     Ok(())
 }

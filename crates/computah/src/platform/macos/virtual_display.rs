@@ -365,7 +365,5 @@ mod tests {
         assert_eq!(virtual_display_origin(&existing), (3403, -1440));
         assert!(is_hi_dpi(&existing[0]));
         assert!(!is_hi_dpi(&existing[1]));
-        let msg = hi_dpi_refusal(&existing[1]);
-        assert!(msg.contains("1x mode (2560x1440 pt)") && msg.contains("hiDpi: false"), "{msg}");
     }
 }

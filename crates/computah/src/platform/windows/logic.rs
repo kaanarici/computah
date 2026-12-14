@@ -127,6 +127,73 @@ pub(crate) fn windows_launch_command(bundle_id: &str) -> String {
     }
 }
 
+fn quote_windows_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut slashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => slashes += 1,
+            '"' => { out.extend(std::iter::repeat_n('\\', slashes * 2 + 1)); out.push('"'); slashes = 0; }
+            _ => { out.extend(std::iter::repeat_n('\\', slashes)); slashes = 0; out.push(ch); }
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', slashes * 2));
+    out.push('"');
+    out
+}
+
+fn strip_windows_verbatim_prefix(path: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\").filter(|r| r.len() + 2 < 260) {
+        return std::borrow::Cow::Owned(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if (3..260).contains(&b.len()) && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+            return std::borrow::Cow::Borrowed(rest);
+        }
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
+/// Build a `CreateProcessW` command line from `base_cmd` and Win32-quoted document paths
+/// (`CommandLineToArgvW` rules, normalizing short `\\?\` prefixes from `std::fs::canonicalize`).
+pub(crate) fn windows_open_documents_command(base_cmd: &str, paths: &[String]) -> String {
+    let base = base_cmd.trim();
+    let is_multi_token = base.split_once([' ', '\t']).is_some_and(|(first, _)| {
+        let lower = first.to_ascii_lowercase();
+        lower.ends_with(".exe") || lower.ends_with(".bin") || lower.ends_with(".com")
+    });
+    let mut cmd = if !base.is_empty() && !base.starts_with('"') && base.contains([' ', '\t']) && !is_multi_token {
+        quote_windows_arg(base)
+    } else {
+        base.to_string()
+    };
+    for path in paths {
+        if !cmd.is_empty() { cmd.push(' '); }
+        cmd.push_str(&quote_windows_arg(&strip_windows_verbatim_prefix(path)));
+    }
+    cmd
+}
+
+/// Resolve the base executable/command and matching running PIDs for `open_documents_background`.
+pub(crate) fn resolve_windows_open_target(apps: &[AppInfo], bundle_id: &str) -> (String, Vec<u32>) {
+    let (want, want_base) = (bundle_id.trim(), strip_pid_suffix(bundle_id.trim()));
+    fn exe_of(a: &AppInfo) -> Option<&str> { a.bundle_path.as_deref().map(str::trim).filter(|p| !p.is_empty()) }
+    let running_pids = apps
+        .iter()
+        .filter(|a| a.app_id.eq_ignore_ascii_case(want) || strip_pid_suffix(&a.app_id).eq_ignore_ascii_case(want_base) || a.name.eq_ignore_ascii_case(want))
+        .map(|a| a.pid)
+        .collect();
+    let base = apps
+        .iter()
+        .find_map(|a| a.app_id.eq_ignore_ascii_case(want).then(|| exe_of(a)).flatten())
+        .or_else(|| apps.iter().find_map(|a| strip_pid_suffix(&a.app_id).eq_ignore_ascii_case(want_base).then(|| exe_of(a)).flatten()))
+        .or_else(|| apps.iter().find_map(|a| a.name.eq_ignore_ascii_case(want).then(|| exe_of(a)).flatten()))
+        .map_or_else(|| windows_launch_command(bundle_id), str::to_string);
+    (base, running_pids)
+}
+
 /// Split a Windows command line the way `CommandLineToArgvW` does for arguments after argv[0].
 pub(crate) fn split_windows_command_line(line: &str) -> Vec<String> {
     let (mut args, mut cur, mut quoted, mut slashes, mut started) = (Vec::new(), String::new(), false, 0usize, false);
@@ -161,21 +228,86 @@ pub(crate) fn split_windows_command_line(line: &str) -> Vec<String> {
     args
 }
 
+fn package_name_at(app: &std::path::Path) -> Option<String> {
+    let dir = if app.is_dir() { app } else { app.parent().filter(|_| app.is_file())? };
+    let pkg = dir.join("package.json");
+    if std::fs::metadata(&pkg).ok().is_none_or(|m| !m.is_file() || m.len() > 32 * 1024) {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(pkg).ok()?).ok()?;
+    let name = parsed.get("productName").or_else(|| parsed.get("name")).and_then(serde_json::Value::as_str)?;
+    let name = plain_label(name, 80);
+    (!name.is_empty() && !name.eq_ignore_ascii_case("electron")).then_some(name)
+}
+
+/// Sanitize a Win32 PE `FileDescription` / `ProductName` string, filtering out empty strings,
+/// generic runtime names, and Windows OS suite boilerplate.
+#[allow(dead_code, reason = "called on Windows from platform::windows::mod and tested cross-platform")]
+pub(crate) fn sanitize_pe_product_name(raw: &str) -> Option<String> {
+    let name = plain_label(raw, 80);
+    if name.is_empty() || is_generic_windows_runtime(&name) || name.eq_ignore_ascii_case("electron") {
+        return None;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("windows") && lower.contains("operating system") {
+        return None;
+    }
+    Some(name)
+}
+
+/// Product name (`productName`, else `name`) of an unpacked or bundled Electron app on Windows:
+/// 1. `<exe_dir>/resources/app/package.json` (when no `resources/app.asar` bundle is present),
+/// 2. the first command-line path argument (absolute, or relative to `cwd`) pointing at an app dir/file,
+/// 3. `<app_dir>/package.json` when `exe_path` sits inside `<app_dir>/node_modules/electron/dist/`.
+pub(crate) fn electron_product_name_with_context(
+    command_line: Option<&str>,
+    exe_path: Option<&str>,
+    cwd: Option<&std::path::Path>,
+) -> Option<String> {
+    if let Some(exe) = exe_path.map(std::path::Path::new).and_then(std::path::Path::parent) {
+        let resources = exe.join("resources");
+        if !resources.join("app.asar").is_file() {
+            let bundled = resources.join("app");
+            if bundled.is_dir()
+                && let Some(name) = package_name_at(&bundled)
+            {
+                return Some(name);
+            }
+        }
+    }
+    if let Some(cmd) = command_line {
+        let args = split_windows_command_line(cmd);
+        let found = args.iter().skip(1).filter(|a| !a.is_empty() && !a.starts_with('-')).find_map(|arg| {
+            let p = std::path::Path::new(arg);
+            if p.is_absolute() {
+                package_name_at(p)
+            } else {
+                cwd.and_then(|base| package_name_at(&base.join(p)))
+            }
+        });
+        if found.is_some() {
+            return found;
+        }
+    }
+    // `npm start` / `npx electron .` runs `<app_dir>/node_modules/electron/dist/electron.exe`.
+    if let Some(dist_dir) = exe_path.map(std::path::Path::new).and_then(std::path::Path::parent)
+        && dist_dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("dist"))
+        && let Some(electron_dir) = dist_dir.parent()
+        && electron_dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("electron"))
+        && let Some(nm_dir) = electron_dir.parent()
+        && nm_dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("node_modules"))
+        && let Some(app_dir) = nm_dir.parent()
+    {
+        return package_name_at(app_dir);
+    }
+    None
+}
+
 /// Product name (`productName`, else `name`) of the unpacked Electron app an `electron.exe` command line
 /// runs: the first absolute path argument that is the app directory or a file in it.
+#[allow(dead_code, reason = "convenience wrapper tested in logic::tests")]
 pub(crate) fn electron_product_name(command_line: &str) -> Option<String> {
-    let args = split_windows_command_line(command_line);
-    args.iter().skip(1).map(std::path::Path::new).filter(|a| a.is_absolute()).find_map(|app| {
-        let dir = if app.is_dir() { app } else { app.parent().filter(|_| app.is_file())? };
-        let pkg = dir.join("package.json");
-        if std::fs::metadata(&pkg).ok().is_none_or(|m| !m.is_file() || m.len() > 32 * 1024) {
-            return None;
-        }
-        let parsed: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(pkg).ok()?).ok()?;
-        let name = parsed.get("productName").or_else(|| parsed.get("name")).and_then(serde_json::Value::as_str)?;
-        let name = plain_label(name, 80);
-        (!name.is_empty() && !name.eq_ignore_ascii_case("electron")).then_some(name)
-    })
+    electron_product_name_with_context(Some(command_line), None, None)
 }
 
 /// Choose the primary visible window title for a process from all its enumerated windows.
@@ -227,7 +359,9 @@ where
 
     let mut apps = Vec::with_capacity(grouped.len());
     let mut primary_titles: Vec<Option<String>> = Vec::with_capacity(grouped.len());
+    let mut electron_slugs: Vec<Option<String>> = Vec::with_capacity(grouped.len());
     let mut id_counts: HashMap<String, usize> = HashMap::new();
+    let mut slug_counts: HashMap<String, usize> = HashMap::new();
     for ((pid, uwp_title), wins) in grouped {
         let identity = id_cache.get(&pid).and_then(|v| v.as_ref());
         let code_identity = identity.map(|(path, creation)| format!("{path}@{creation}"));
@@ -237,20 +371,45 @@ where
         let primary_title = select_primary_window_title(&wins);
         let active = wins.iter().any(|w| w.focused);
         let hidden = wins.iter().all(|w| w.minimized);
+        let mut electron_slug = None;
 
         let (app_id, name) = if let Some(title) = uwp_title {
             let id = format!("uwp:{}", title.to_ascii_lowercase().replace(' ', "-"));
             (id, title)
         } else if let Some(file) = exe_file.filter(|f| is_generic_windows_runtime(f)) {
-            let id = format!("{file}#{pid}");
             let product = file.eq_ignore_ascii_case("electron.exe").then(|| product_for_pid(pid)).flatten();
-            let display = product.or_else(|| primary_title.clone()).unwrap_or_else(|| file.to_string());
-            (id, display)
+            if let Some(prod) = product {
+                let slug: String = prod
+                    .to_ascii_lowercase()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                    .collect::<String>()
+                    .split('-')
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("-");
+                if !slug.is_empty() {
+                    *slug_counts.entry(slug.clone()).or_insert(0) += 1;
+                    electron_slug = Some(slug.clone());
+                }
+                let id = if slug.is_empty() { format!("{file}#{pid}") } else { format!("{slug}#{pid}") };
+                (id, prod)
+            } else {
+                let display = primary_title.clone().unwrap_or_else(|| file.to_string());
+                (format!("{file}#{pid}"), display)
+            }
+        } else if exe_file.is_some_and(|f| f.eq_ignore_ascii_case("soffice.bin") || f.eq_ignore_ascii_case("soffice.exe")) {
+            let component = primary_title.as_deref().and_then(|t| {
+                ["LibreOffice Calc", "LibreOffice Writer", "LibreOffice Impress", "LibreOffice Draw", "LibreOffice Base", "LibreOffice Math"]
+                    .into_iter()
+                    .find(|p| t.to_ascii_lowercase().contains(&p.to_ascii_lowercase()))
+            });
+            ("libreoffice".to_string(), component.unwrap_or("LibreOffice").to_string())
         } else {
             let id = exe_file.map_or_else(|| format!("pid-{pid}"), ToString::to_string);
-            let display = exe_stem
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
+            let pe_name = product_for_pid(pid).and_then(|p| sanitize_pe_product_name(&p));
+            let display = pe_name
+                .or_else(|| exe_stem.filter(|s| !s.is_empty()).map(ToString::to_string))
                 .or_else(|| primary_title.clone())
                 .unwrap_or_else(|| format!("process-{pid}"));
             (id, display)
@@ -258,12 +417,13 @@ where
 
         *id_counts.entry(app_id.to_ascii_lowercase()).or_insert(0) += 1;
         primary_titles.push(primary_title);
+        electron_slugs.push(electron_slug);
         apps.push(AppInfo { app_id, name, pid, bundle_path: exe_path, code_identity, active, hidden });
     }
 
-    // Disambiguate colliding multi-instance executables (e.g. multiple apps sharing one custom-named
-    // Electron/runtime shell binary) with `<exe>#<pid>` and their primary window title.
-    for (app, title) in apps.iter_mut().zip(primary_titles) {
+    // Disambiguate colliding multi-instance executables (and multiple Electron processes sharing
+    // one multi-mode package.json) with `#pid` and their primary window title.
+    for ((app, title), slug) in apps.iter_mut().zip(primary_titles).zip(electron_slugs) {
         if !app.app_id.starts_with("uwp:")
             && !app.app_id.contains('#')
             && id_counts.get(&app.app_id.to_ascii_lowercase()).copied().unwrap_or(0) > 1
@@ -272,6 +432,11 @@ where
             if let Some(window_title) = title {
                 app.name = window_title;
             }
+        } else if let Some(s) = slug
+            && slug_counts.get(&s).copied().unwrap_or(0) > 1
+            && let Some(window_title) = title
+        {
+            app.name = window_title;
         }
     }
 
@@ -928,7 +1093,7 @@ pub(crate) fn option_label_matches(candidate: &str, wanted: &str) -> bool {
 
 /// Win32 edits end lines with `\r\n` and RichEdit (Notepad's editor) with a bare `\r`; all read as `\n`.
 /// RichEdit also reports the paragraph mark that ends its text (an empty one reads as `"\r"`).
-fn values_match_with_newlines(actual: &str, expected: &str) -> bool {
+pub(crate) fn values_match_with_newlines(actual: &str, expected: &str) -> bool {
     let lf = |s: &str| s.replace("\r\n", "\n").replace('\r', "\n");
     let (actual, expected) = (lf(actual), lf(expected));
     actual == expected || (!expected.ends_with('\n') && actual.strip_suffix('\n') == Some(expected.as_str()))
@@ -1707,7 +1872,47 @@ mod tests {
         let file = format!(r#""C:\e\electron.exe" "{}""#, dir.join("main.js").display());
         assert_eq!(super::electron_product_name(&file).as_deref(), Some("Sample Desk"));
         assert_eq!(super::electron_product_name("electron.exe . --flag"), None);
+        // Relative arg resolves with CWD; bundled resources/app and node_modules/electron/dist also resolve.
+        assert_eq!(
+            super::electron_product_name_with_context(Some("electron.exe . --flag"), None, Some(&dir)).as_deref(),
+            Some("Sample Desk")
+        );
+        let nm_exe = dir.join("node_modules").join("electron").join("dist").join("electron.exe");
+        assert_eq!(
+            super::electron_product_name_with_context(Some("electron.exe --flag"), nm_exe.to_str(), None).as_deref(),
+            Some("Sample Desk")
+        );
+        let bundle = dir.join("bundle");
+        let res_app = bundle.join("resources").join("app");
+        std::fs::create_dir_all(&res_app)?;
+        std::fs::write(res_app.join("package.json"), r#"{"productName":"Bundled App"}"#)?;
+        assert_eq!(
+            super::electron_product_name_with_context(None, bundle.join("electron.exe").to_str(), None).as_deref(),
+            Some("Bundled App")
+        );
+        assert_eq!(
+            super::sanitize_pe_product_name("Google Chrome for Testing").as_deref(),
+            Some("Google Chrome for Testing")
+        );
+        assert_eq!(super::sanitize_pe_product_name("Microsoft® Windows® Operating System"), None);
+        assert_eq!(super::sanitize_pe_product_name("Electron"), None);
         drop(std::fs::remove_dir_all(&dir));
         Ok(())
+    }
+
+    #[test]
+    fn open_documents_command_round_trips_quotes_backslashes_and_verbatim_paths() {
+        let paths: Vec<String> = [r"C:\Users\Alice\My Docs\Q1 Report.ods", r"C:\Folder With Trailing Slash\", r#"C:\dir\quote"in"name.txt"#, r#"C:\dir\\"both"\\"#].into_iter().map(str::to_string).collect();
+        let parsed = super::split_windows_command_line(&super::windows_open_documents_command(r"C:\Program Files\LibreOffice\program\soffice.bin", &paths));
+        assert_eq!(parsed[0], r"C:\Program Files\LibreOffice\program\soffice.bin");
+        assert_eq!(&parsed[1..], paths.as_slice());
+        assert_eq!(
+            super::split_windows_command_line(&super::windows_open_documents_command("notepad.exe", &[r"\\?\C:\Users\Alice\notes.txt".into(), r"\\?\UNC\srv\share\a b.txt".into()])),
+            ["notepad.exe", r"C:\Users\Alice\notes.txt", r"\\srv\share\a b.txt"]
+        );
+        let uwp = super::windows_launch_command("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App");
+        assert_eq!(super::windows_open_documents_command(&uwp, &[r"C:\a.txt".into()]), r#"explorer.exe shell:AppsFolder\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App "C:\a.txt""#);
+        assert_eq!(super::windows_open_documents_command(r#""C:\Program Files\App\app.exe""#, &[r"C:\a.txt".into()]), r#""C:\Program Files\App\app.exe" "C:\a.txt""#);
+        assert_eq!(super::windows_open_documents_command("notepad.exe", &[]), "notepad.exe");
     }
 }

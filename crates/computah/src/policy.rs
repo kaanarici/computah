@@ -243,7 +243,7 @@ pub fn blocked_app_reason(app_id: &str) -> Option<&'static str> {
         }
     }
     for (prefix, reason) in BLOCKED_PREFIXES {
-        if base.starts_with(prefix) || stem.starts_with(prefix) {
+        if base.starts_with(prefix) {
             return Some(reason);
         }
     }
@@ -344,13 +344,7 @@ pub fn is_sensitive_field_label(label: &str) -> bool {
         .map(fold_confusable_char)
         .flat_map(char::to_lowercase)
         .collect();
-    if SENSITIVE_FIELD_PATTERNS.iter().any(|p| normalized.contains(p)) {
-        return true;
-    }
-    // Whole-word check for unambiguous payment/OTP acronyms.
-    normalized
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| tok == "cvv" || tok == "cvc" || tok == "otp")
+    SENSITIVE_FIELD_PATTERNS.iter().any(|p| normalized.contains(p))
 }
 
 /// Returns true when `role` names a desktop menu bar item or menu item across macOS/Linux/Windows.
@@ -418,14 +412,7 @@ pub fn blocked_menu_item_reason_in_mode(
         }
     }
     let clean = plain_label(label, 256);
-    let normalized = clean
-        .trim()
-        .trim_end_matches(['…', '.'])
-        .trim()
-        .to_ascii_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let normalized = clean.trim_end_matches(['…', '.']).trim().to_ascii_lowercase();
     if normalized.is_empty() {
         return None;
     }
@@ -532,7 +519,7 @@ fn normalize_key_name(key: &str) -> Option<(String, bool)> {
         return Some((shifted.to_string(), true));
     }
     let (mapped, needs_shift) = match key {
-        "return" | "enter" | "kp_enter" => ("return", false),
+        "return" | "enter" | "kp_enter" | "kpenter" | "numpadenter" => ("return", false),
         "tab" => ("tab", false),
         "escape" | "esc" => ("escape", false),
         "space" => ("space", false),
@@ -680,4 +667,18 @@ fn is_stripped_char(ch: char) -> bool {
             | 0xFFA0
             | 0xE0000..=0xE007F
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_key_chord;
+
+    #[test]
+    fn numpad_enter_aliases_normalize_to_return() {
+        for raw in ["NumpadEnter", "numpadenter", "KP_Enter", "kp_enter", "kpenter", "Enter", "return"] {
+            assert_eq!(normalize_key_chord(raw).as_deref(), Ok("return"), "{raw}");
+        }
+        assert_eq!(normalize_key_chord("Ctrl+NumpadEnter").as_deref(), Ok("ctrl+return"));
+        assert_eq!(normalize_key_chord("Shift+KP_Enter").as_deref(), Ok("shift+return"));
+    }
 }

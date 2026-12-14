@@ -7,14 +7,8 @@ import {
   resolveInstalledHelperPathSync,
   shouldDisclaimHelper,
 } from './helper-bundle.ts';
-import {
-  buildActionKind,
-  makeHelperDriver,
-  parseHelperPermissions,
-  parseHelperWindows,
-  snapshotWindowCenter,
-} from './helper-driver.ts';
-import { matchesAppIdentifier, normalizeAppId } from './policy.ts';
+import { parseHelperWindows } from './helper-wire.ts';
+import { matchesAppIdentifier } from './policy.ts';
 import {
   type ActionReceipt,
   type ForegroundState,
@@ -28,14 +22,10 @@ import {
 } from './protocol.ts';
 
 export {
-  buildActionKind,
   helperEnv,
-  makeHelperDriver,
-  parseHelperPermissions,
   resolveHelperBinaryCandidates,
   resolveInstalledHelperPathSync,
   shouldDisclaimHelper,
-  snapshotWindowCenter,
 };
 
 export const HEARTBEAT_CHECK_MS = 10_000;
@@ -55,6 +45,7 @@ export type LeaseOptions = {
   readonly displayName?: string;
   readonly sessionKey: string;
   readonly launchIfClosed?: boolean;
+  readonly openPaths?: readonly string[];
   readonly timeoutMs?: number;
   readonly deadlineMs?: number;
   readonly expectedPid?: number;
@@ -84,11 +75,6 @@ function defaultTimerDriver(): TimerDriver {
   };
 }
 
-export type CachedElementRef = {
-  readonly elementId: number;
-  readonly elementToken: string;
-};
-
 export type ActiveLease = {
   readonly leaseId: string;
   readonly generation?: number;
@@ -96,6 +82,7 @@ export type ActiveLease = {
   readonly bundleId?: string;
   /** The id the helper resolved the app to, which a launched Linux app may change (`org.gnome.gedit` -> `gedit`). */
   readonly appId?: string;
+  readonly appPid?: number;
   readonly displayName?: string;
   readonly sessionKey: string;
   lastKeepaliveAt: number;
@@ -165,10 +152,6 @@ function isDataLaneMethod(method: HelperMethod): boolean {
   );
 }
 
-function observeBaselineKey(sessionKey: string, targetApp: string, surface: Surface, windowId?: WindowId): string {
-  return `${sessionKey}\u0000${normalizeAppId(targetApp)}\u0000${surface}\u0000${windowId ?? 'selected'}`;
-}
-
 /**
  * Supervises one `computah` NDJSON stdio child process:
  * - Global launch mutex + per-session serialization mutex
@@ -201,11 +184,10 @@ export class HelperSupervisor {
   // Serializes begin/end so an end never clobbers a grant that a concurrent begin just made.
   readonly #foregroundMutex = new AsyncMutex();
   #foregroundTransitions = 0;
+  readonly #endedDuringTransition = new Set<string>();
   readonly #lateForegroundGrants: { readonly foregroundId: string; readonly leaseId: string; readonly pid: number | undefined }[] = [];
   readonly #leases = new Map<string, ActiveLease>();
   readonly #nativeStops = new Map<string, { generation: number; stopped: boolean }>();
-  // When each observe baseline last got a full tree: query projections and diffs never count as one.
-  readonly #lastFullObserveAt = new Map<string, number>();
 
   #child: ChildProcessWithoutNullStreams | undefined;
   #stdoutChunks: Buffer[] = [];
@@ -216,9 +198,8 @@ export class HelperSupervisor {
   #lastActivityAt = 0;
   #usedAppSession = false;
   #heartbeatTimer: TimerHandle | undefined;
-  #foreground: ForegroundState | null = null;
-  #foregroundLeaseId: string | undefined;
-  #foregroundId: string | undefined;
+  readonly #stopping = new WeakSet<ActiveLease>();
+  #foreground: { state: ForegroundState; owner?: string; leaseId: string; foregroundId?: string } | null = null;
   #healthInFlight = false;
   #consecutiveDataTimeouts = 0;
   #closed = false;
@@ -256,8 +237,12 @@ export class HelperSupervisor {
     return this.#child?.pid;
   }
 
+  foregroundFor(owner: string) {
+    return this.#foreground?.owner === owner ? this.foregroundState : null;
+  }
+
   get foregroundState(): ForegroundState | null {
-    return this.#foreground ? { ...this.#foreground } : null;
+    return this.#foreground ? { ...this.#foreground.state } : null;
   }
 
   get recentStderr(): string {
@@ -375,6 +360,7 @@ export class HelperSupervisor {
     }
 
     for (const lease of this.#leases.values()) {
+      if (this.#stopping.has(lease)) continue;
       if (now - lease.lastKeepaliveAt >= this.#leaseKeepaliveMs) {
         lease.lastKeepaliveAt = now;
         await this.#sendRaw('keepalive', {
@@ -414,10 +400,7 @@ export class HelperSupervisor {
     this.#heartbeatTimer?.cancel();
     this.#heartbeatTimer = undefined;
     this.#leases.clear();
-    this.#lastFullObserveAt.clear();
-    if (this.#foreground?.active) {
-      this.#setForeground(null);
-    }
+    this.#foreground = null;
     for (const pending of this.#pending.values()) {
       pending.timeout.cancel();
       pending.reject(rpcDeliveryError(pending.method, reason));
@@ -480,26 +463,19 @@ export class HelperSupervisor {
   #handleHelperPushEvent(event: HelperPushEvent): void {
     this.#onHelperEvent?.(event);
     if (event.event === 'foreground_ended') {
-      if (this.#foreground?.active) {
-        if (this.#foregroundId !== undefined && event.foreground_id !== this.#foregroundId) return;
-        this.#setForeground(null);
+      if (this.#foregroundTransitions && event.foreground_id) this.#endedDuringTransition.add(event.foreground_id);
+      if (this.#foreground) {
+        if (this.#foreground.foregroundId !== undefined && event.foreground_id !== this.#foreground.foregroundId) return;
+        this.#foreground = null;
       }
       return;
     }
     if (event.event === 'lease_stopped') {
-      const removed = event.lease_id ? this.#leases.get(event.lease_id) : undefined;
-      if (event.lease_id) this.#leases.delete(event.lease_id);
+      const removed = event.lease_id ? this.#forgetLease(event.lease_id) : undefined;
       if (removed && (event.reason === 'escape_pressed' || event.reason === 'sharing_stopped')) {
         this.#markNativeStop(removed.sessionKey);
       }
-      // Only the lease that holds foreground can end it; another session's lease on the same app cannot.
-      if (
-        this.#foreground?.active &&
-        ((event.lease_id !== undefined && event.lease_id === this.#foregroundLeaseId) ||
-          (event.foreground_id !== undefined && event.foreground_id === this.#foregroundId))
-      ) {
-        this.#setForeground(null);
-      }
+      if (event.foreground_id !== undefined && event.foreground_id === this.#foreground?.foregroundId) this.#foreground = null;
     }
   }
 
@@ -692,7 +668,7 @@ export class HelperSupervisor {
   #flushLateForegroundGrants(): void {
     if (this.#foregroundTransitions > 0) return;
     for (const grant of this.#lateForegroundGrants.splice(0)) {
-      if (this.#foreground?.active && this.#foregroundId === grant.foregroundId) continue;
+      if (this.#foreground && this.#foreground.foregroundId === grant.foregroundId) continue;
       const child = this.#child;
       if (!child || !this.running || child.pid !== grant.pid) continue;
       void this.#sendRaw(
@@ -711,21 +687,23 @@ export class HelperSupervisor {
       return await this.#foregroundMutex.run(fn);
     } finally {
       this.#foregroundTransitions -= 1;
+      if (!this.#foregroundTransitions) this.#endedDuringTransition.clear();
       this.#flushLateForegroundGrants();
     }
   }
 
-  #setForeground(next: ForegroundState | null): void {
-    this.#foreground = next;
-    if (!next?.active) {
-      this.#foregroundLeaseId = undefined;
-      this.#foregroundId = undefined;
-    }
+  #forgetLease(leaseId: string) {
+    const lease = this.#leases.get(leaseId);
+    this.#leases.delete(leaseId);
+    if (this.#foreground?.leaseId === leaseId) this.#foreground = null;
+    return lease;
   }
 
-  #findLease(sessionKey: string, _targetApp?: string): ActiveLease | undefined {
+  #findLease(sessionKey: string): ActiveLease | undefined {
     for (const lease of this.#leases.values()) {
-      if (lease.sessionKey === sessionKey) return lease;
+      if (lease.sessionKey !== sessionKey) continue;
+      if (this.#stopping.has(lease)) throw new DriverError({ code: 'lease_revoked', message: 'Release not yet confirmed.' });
+      return lease;
     }
     return undefined;
   }
@@ -757,15 +735,13 @@ export class HelperSupervisor {
         session_id: options.sessionKey,
         app_id: appId,
         ...(options.launchIfClosed === true ? { launch_if_closed: true } : {}),
+        ...(options.openPaths && options.openPaths.length > 0 ? { open_paths: [...options.openPaths] } : {}),
       },
       sendOpts,
     ).catch((error) => {
       if (error instanceof DriverError && error.code === 'user_stopped') {
         const stale = this.#findLease(options.sessionKey);
-        if (stale) {
-          this.#leases.delete(stale.leaseId);
-          if (stale.leaseId === this.#foregroundLeaseId) this.#setForeground(null);
-        }
+        if (stale) this.#forgetLease(stale.leaseId);
         this.#markNativeStop(options.sessionKey);
       }
       throw error;
@@ -782,22 +758,20 @@ export class HelperSupervisor {
         message: 'The person stopped computer use while the lease was starting.',
       });
     }
-    const resolvedId = asJsonObject(obj?.app ?? null)?.app_id;
+    const resolved = asJsonObject(obj?.app ?? null);
     const lease: ActiveLease = {
       leaseId,
       ...(generation !== undefined ? { generation } : {}),
       targetApp: options.targetApp,
       bundleId: appId,
-      ...(typeof resolvedId === 'string' ? { appId: resolvedId } : {}),
+      ...(typeof resolved?.app_id === 'string' ? { appId: resolved.app_id } : {}),
+      ...(typeof resolved?.pid === 'number' && Number.isSafeInteger(resolved.pid) && resolved.pid > 0 ? { appPid: resolved.pid } : {}),
       ...(options.displayName !== undefined ? { displayName: options.displayName } : {}),
       sessionKey: options.sessionKey,
       lastKeepaliveAt: this.#timers.now(),
     };
     const previous = this.#findLease(options.sessionKey);
-    if (previous && previous.leaseId !== leaseId) {
-      this.#leases.delete(previous.leaseId);
-      if (previous.leaseId === this.#foregroundLeaseId) this.#setForeground(null);
-    }
+    if (previous && previous.leaseId !== leaseId) this.#forgetLease(previous.leaseId);
     this.#leases.set(leaseId, lease);
     this.#usedAppSession = true;
     return lease;
@@ -864,19 +838,24 @@ export class HelperSupervisor {
       readonly userInitiated?: boolean;
     },
   ): Promise<boolean> {
+    const grant = this.#foreground?.leaseId === leaseId ? this.#foreground : null;
+    const child = this.#child;
     const existing = this.#leases.get(leaseId);
-    this.#leases.delete(leaseId);
+    if (existing) this.#stopping.add(existing);
+    if (grant) this.#foreground = null;
     if (existing && opts?.userInitiated) this.#markNativeStop(existing.sessionKey);
-    if (!this.running) return existing !== undefined;
-    await this.#sendRaw(
-      'stop',
-      {
+    if (!this.running) return !!this.#forgetLease(leaseId);
+    try {
+      await this.#sendRaw('stop', {
         lease_id: leaseId,
         ...(opts?.userInitiated ? { user_initiated: true } : {}),
-      },
-      opts,
-    ).catch(() => undefined);
-    return true;
+      }, opts);
+      this.#forgetLease(leaseId);
+      return true;
+    } catch {
+      if (grant && child === this.#child) await this.#releaseGrant(grant);
+      return false;
+    }
   }
 
   async stopAllLeases(targetApp?: string): Promise<number> {
@@ -890,17 +869,8 @@ export class HelperSupervisor {
     return stopped;
   }
 
-  async #invalidateStaleLeaseLocked(lease: ActiveLease, sessionKey: string, targetApp: string): Promise<void> {
-    if (this.#leases.get(lease.leaseId) === lease) {
-      this.#leases.delete(lease.leaseId);
-    }
-    if (this.#foregroundLeaseId === lease.leaseId) {
-      this.#setForeground(null);
-    }
-    const prefix = `${sessionKey}\u0000${normalizeAppId(targetApp)}\u0000`;
-    for (const key of this.#lastFullObserveAt.keys()) {
-      if (key.startsWith(prefix)) this.#lastFullObserveAt.delete(key);
-    }
+  async #invalidateStaleLeaseLocked(lease: ActiveLease): Promise<void> {
+    if (this.#leases.get(lease.leaseId) === lease) this.#forgetLease(lease.leaseId);
     if (this.running) {
       await this.#sendRaw('stop', { lease_id: lease.leaseId }).catch(() => undefined);
     }
@@ -913,7 +883,7 @@ export class HelperSupervisor {
         return parseHelperWindows(await this.#sendRaw('windows', { lease_id: lease.leaseId }));
       } catch (error) {
         if (!(error instanceof DriverError) || error.code !== 'app_identity_changed') throw error;
-        await this.#invalidateStaleLeaseLocked(lease, options.sessionKey, options.targetApp);
+        await this.#invalidateStaleLeaseLocked(lease);
         lease = await this.#startLeaseLocked(options);
         return parseHelperWindows(await this.#sendRaw('windows', { lease_id: lease.leaseId }));
       }
@@ -942,10 +912,6 @@ export class HelperSupervisor {
       let lease = await this.#authorizedLeaseLocked(leaseOpts, options.ensureLease === true);
       this.#usedAppSession = true;
       const surface = options.surface ?? 'window';
-      const obsKey = observeBaselineKey(options.sessionKey, options.targetApp, surface, options.windowId);
-      const lastFull = this.#lastFullObserveAt.get(obsKey);
-      let disableDiffing = options.disableDiffing === true;
-      let full = options.query === undefined && (disableDiffing || lastFull === undefined);
       const sendObserve = (active: ActiveLease | undefined, forceFull: boolean) =>
         this.#sendRaw('observe', {
           ...(active ? { lease_id: active.leaseId } : {}),
@@ -972,14 +938,12 @@ export class HelperSupervisor {
         });
       let reply: Json;
       try {
-        reply = await sendObserve(lease, disableDiffing);
+        reply = await sendObserve(lease, options.disableDiffing === true);
       } catch (error) {
         if (!(error instanceof DriverError) || error.code !== 'app_identity_changed' || !lease) throw error;
-        await this.#invalidateStaleLeaseLocked(lease, options.sessionKey, options.targetApp);
+        await this.#invalidateStaleLeaseLocked(lease);
         if (options.ensureLease !== true) throw error;
         lease = await this.#startLeaseLocked(leaseOpts);
-        disableDiffing = true;
-        full = options.query === undefined;
         reply = await sendObserve(lease, true);
       }
       if (
@@ -988,12 +952,6 @@ export class HelperSupervisor {
         readWindowId(asJsonObject(reply)?.window_id) !== readWindowId(options.windowId)
       ) {
         throw new DriverError({ code: 'window_moved', message: 'The helper did not observe the requested window.' });
-      }
-      if (options.windowId !== undefined && surface === 'window') {
-        this.#lastFullObserveAt.delete(observeBaselineKey(options.sessionKey, options.targetApp, surface));
-      }
-      if (full && options.recordBaseline !== false) {
-        this.#lastFullObserveAt.set(obsKey, this.#timers.now());
       }
       return reply;
     });
@@ -1053,7 +1011,7 @@ export class HelperSupervisor {
   }): Promise<ActionReceipt> {
     return this.#sessionMutex(options.sessionKey).run(async () => {
       this.#usedAppSession = true;
-      const lease = this.#findLease(options.sessionKey, options.targetApp);
+      const lease = this.#findLease(options.sessionKey);
       let reply: Json;
       try {
         reply = await this.#sendRaw('act', {
@@ -1065,7 +1023,7 @@ export class HelperSupervisor {
         });
       } catch (error) {
         if (error instanceof DriverError && error.code === 'app_identity_changed' && lease) {
-          await this.#invalidateStaleLeaseLocked(lease, options.sessionKey, options.targetApp);
+          await this.#invalidateStaleLeaseLocked(lease);
           throw error;
         }
         if (!(error instanceof DriverError) || error.code !== 'action_delivery_unknown') throw error;
@@ -1084,13 +1042,14 @@ export class HelperSupervisor {
         };
       }
       if (validated.receipt.effect === 'refused' && validated.receipt.code === 'app_identity_changed' && lease) {
-        await this.#invalidateStaleLeaseLocked(lease, options.sessionKey, options.targetApp);
+        await this.#invalidateStaleLeaseLocked(lease);
       }
       return validated.receipt;
     });
   }
 
   async beginForeground(options: {
+    readonly owner?: string;
     readonly targetApp: string;
     readonly windowId?: WindowId;
     readonly bundleId?: string;
@@ -1102,17 +1061,14 @@ export class HelperSupervisor {
     const appId = options.bundleId ?? options.targetApp;
     const maxDurationMs = options.maxDurationMs ?? DEFAULT_FOREGROUND_MAX_MS;
     return this.#foregroundTransition(() => this.#sessionMutex(options.sessionKey).run(async () => {
+      if (this.#foreground && this.#foreground.owner !== options.owner)
+        throw new DriverError({ code: 'foreground_busy', message: 'Foreground is held by another session.' });
       let lease = (await this.#authorizedLeaseLocked(options, true))!;
       this.#usedAppSession = true;
-      if (
-        this.#foreground?.active &&
-        this.#foregroundLeaseId !== undefined &&
-        this.#foregroundLeaseId !== lease.leaseId
-      ) {
-        await this.#endForegroundLocked();
-      }
-      const sendForeground = (active: ActiveLease) =>
-        this.#sendRaw('foreground', {
+      if (this.#foreground && this.#foreground.leaseId !== lease.leaseId) await this.#endForegroundLocked();
+      const sendForeground = (active: ActiveLease) => {
+        this.#endedDuringTransition.clear();
+        return this.#sendRaw('foreground', {
           lease_id: active.leaseId,
           ...(options.windowId !== undefined ? { window_id: options.windowId } : {}),
           reason: options.action ?? 'foreground action',
@@ -1121,67 +1077,80 @@ export class HelperSupervisor {
           ...(options.bundleId !== undefined ? { bundle_id: options.bundleId } : {}),
           ...(options.action !== undefined ? { action: options.action } : {}),
         });
+      };
       let reply: Json;
       try {
         reply = await sendForeground(lease);
       } catch (error) {
         if (!(error instanceof DriverError) || error.code !== 'app_identity_changed') throw error;
-        await this.#invalidateStaleLeaseLocked(lease, options.sessionKey, options.targetApp);
+        await this.#invalidateStaleLeaseLocked(lease);
         lease = await this.#startLeaseLocked(options);
         reply = await sendForeground(lease);
       }
-      if (this.#leases.get(lease.leaseId) !== lease)
-        throw new DriverError({
-          code: 'lease_revoked',
-          message: 'The person stopped computer use during foreground takeover.',
-        });
       const obj = asJsonObject(reply);
-      this.#foregroundLeaseId = typeof obj?.lease_id === 'string' ? obj.lease_id : lease.leaseId;
-      this.#foregroundId = typeof obj?.foreground_id === 'string' ? obj.foreground_id : undefined;
+      const foregroundId = typeof obj?.foreground_id === 'string' ? obj.foreground_id : undefined;
+      const ended = foregroundId && this.#endedDuringTransition.has(foregroundId);
+      if (ended || this.#leases.get(lease.leaseId) !== lease || this.#stopping.has(lease)) {
+        if (foregroundId && !ended) this.#lateForegroundGrants.push({ foregroundId, leaseId: lease.leaseId, pid: this.pid });
+        throw new DriverError({ code: 'lease_revoked', message: 'Computer use stopped during foreground takeover.' });
+      }
       const state: ForegroundState = {
         active: true,
         targetApp: options.targetApp,
         bundleId: appId,
         ...(options.action !== undefined ? { action: options.action } : {}),
       };
-      this.#setForeground(state);
+      this.#foreground = {
+        state: { ...state }, owner: options.owner,
+        leaseId: typeof obj?.lease_id === 'string' ? obj.lease_id : lease.leaseId,
+        foregroundId,
+      };
       return state;
     }));
   }
 
-  async endForeground(): Promise<void> {
-    return this.#foregroundTransition(() => this.#endForegroundLocked());
+  async endForeground(owner?: string): Promise<void> {
+    return this.#foregroundTransition(async () => {
+      if (owner === undefined || owner === this.#foreground?.owner) await this.#endForegroundLocked();
+    });
+  }
+
+  forgetWorkspace(prefix: string) {
+    for (const map of [this.#sessionLocks, this.#nativeStops]) {
+      for (const key of map.keys()) if (key.startsWith(`${prefix}:`)) map.delete(key);
+    }
   }
 
   async #endForegroundLocked(): Promise<void> {
-    const leaseId = this.#foregroundLeaseId;
-    const foregroundId = this.#foregroundId;
-    // Never send an unscoped end: on a shared daemon it would end whichever client holds foreground.
-    if (leaseId === undefined && foregroundId === undefined) {
-      this.#setForeground(null);
-      return;
-    }
-    if (this.running) {
+    const grant = this.#foreground;
+    if (!grant) return;
+    await this.#releaseGrant(grant);
+    if (this.#foreground === grant) this.#foreground = null;
+  }
+
+  async #releaseGrant({ leaseId, foregroundId }: { leaseId: string; foregroundId?: string }) {
+    const child = this.#child;
+    if (child && this.running) {
       await this.#sendRaw('end_foreground', {
-        ...(leaseId !== undefined ? { lease_id: leaseId } : {}),
+        lease_id: leaseId,
         ...(foregroundId !== undefined ? { foreground_id: foregroundId } : {}),
-      }).catch(() => undefined);
+      }, { expectedPid: child.pid }).catch(() => {
+        if (this.#child === child) this.#killHelper(child, 'Could not confirm foreground release.');
+      });
     }
-    if (this.#foregroundLeaseId === leaseId && this.#foregroundId === foregroundId) this.#setForeground(null);
   }
 
   async shutdown(): Promise<void> {
     const child = this.#child;
     if (!child) {
       this.#leases.clear();
-      this.#lastFullObserveAt.clear();
-      if (this.#foreground?.active) this.#setForeground(null);
+      this.#foreground = null;
       return;
     }
     this.#heartbeatTimer?.cancel();
     this.#heartbeatTimer = undefined;
     await this.stopAllLeases().catch(() => undefined);
-    if (this.#foreground?.active) {
+    if (this.#foreground) {
       await this.endForeground().catch(() => undefined);
     }
     try {

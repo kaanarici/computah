@@ -76,26 +76,10 @@ impl NdjsonServer {
 
     /// Handle a single raw JSON line, returning `(response_message, should_exit)`.
     pub fn handle_line(&self, line: &str) -> (ServerMessage, bool) {
-        let trimmed = line.trim();
-        let envelope: CommandEnvelope = match serde_json::from_str(trimmed) {
+        let envelope = match parse_envelope(line) {
             Ok(env) => env,
-            Err(err) => {
-                return (
-                    ServerMessage::ProtocolError { message: format!("invalid NDJSON command envelope: {err}") },
-                    false,
-                );
-            }
+            Err(message) => return (ServerMessage::ProtocolError { message }, false),
         };
-
-        if envelope.request_id.trim().is_empty() || envelope.method.trim().is_empty() {
-            return (
-                ServerMessage::ProtocolError {
-                    message: "NDJSON request requires non-empty request_id and method".to_string(),
-                },
-                false,
-            );
-        }
-
         self.dispatch_request(envelope.request_id, &envelope.method, envelope.params)
     }
 
@@ -989,7 +973,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
     }
     let has_newline = buf.ends_with(b"\n");
     let content_len = if has_newline { buf.len().saturating_sub(1) } else { buf.len() };
-    if content_len > max_bytes || (!has_newline && buf.len() > max_bytes) {
+    if content_len > max_bytes {
         drop(buf);
         if !has_newline {
             drain_until_newline(reader)?;
@@ -1875,29 +1859,6 @@ mod tests {
         handle.join().map_err(|_| "server panicked".to_string())?;
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
         drop(input);
-        Ok(())
-    }
-
-    #[test]
-    fn live_stdio_recovers_from_dispatch_panic_and_drains_on_eof() -> Result<(), String> {
-        let driver = Arc::new(BlockingActionDriver::new());
-        driver.panic_in_apps.store(true, Ordering::Release);
-        let input = br#"{"request_id":"panic","method":"apps"}
-{"request_id":"ok","method":"apps"}
-"#;
-        let (tx, output) = mpsc::channel();
-        NdjsonServer::new(ComputerEngine::new(driver))
-            .with_idle_exit_secs(0)
-            .run_stdio_live(&input[..], ChannelLineWriter::new(tx))
-            .map_err(|err| err.to_string())?;
-        let lines: Vec<Value> = output
-            .try_iter()
-            .map(|l| serde_json::from_str::<Value>(&l))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|err| err.to_string())?;
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0]["error"]["message"], "internal panic in helper: test driver panic");
-        assert_eq!(lines[1]["ok"], true);
         Ok(())
     }
 

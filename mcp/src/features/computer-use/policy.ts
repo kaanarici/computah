@@ -41,20 +41,18 @@ export function normalizeAppId(raw: string): string {
 }
 
 type AppIdentityLike = {
+  readonly appId?: string;
   readonly targetApp?: string;
   readonly bundleId?: string;
   readonly displayName?: string;
 };
 
-/** Returns true when `query` matches `candidate`'s `targetApp`, `bundleId`, or `displayName` (or wildcard `'*'`). */
 export function matchesAppIdentifier(candidate: AppIdentityLike, query: string): boolean {
   const normQuery = normalizeAppId(query);
   if (!normQuery) return false;
   if (normQuery === '*') return true;
-  if (candidate.targetApp && normalizeAppId(candidate.targetApp) === normQuery) return true;
-  if (candidate.bundleId && normalizeAppId(candidate.bundleId) === normQuery) return true;
-  if (candidate.displayName && normalizeAppId(candidate.displayName) === normQuery) return true;
-  return false;
+  return [candidate.targetApp, candidate.bundleId, candidate.appId, candidate.displayName]
+    .some(id => id !== undefined && normalizeAppId(id) === normQuery);
 }
 
 function isHiddenControlCodePoint(cp: number): boolean {

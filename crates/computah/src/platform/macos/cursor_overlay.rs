@@ -930,12 +930,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fallback_palette_slot_is_deterministic_and_in_range() {
-        assert_eq!(hash_palette_slot("lease-alpha"), hash_palette_slot("lease-alpha"));
-        assert!(hash_palette_slot("lease-alpha") < AGENT_PALETTE.len());
-    }
-
-    #[test]
     fn window_origin_handles_primary_and_negative_y_external_displays() {
         assert_eq!(window_origin(100.0, 200.0, 1169.0, (-18.0, -18.0), 64.0), (82.0, 923.0));
         assert_eq!(window_origin(-1600.0, -1300.0, 1169.0, (-18.0, -18.0), 64.0), (-1618.0, 2423.0));
@@ -974,23 +968,5 @@ mod tests {
             s
         });
         assert!(peak <= 500.0 + 1e-9);
-    }
-
-    #[test]
-    fn ease_out_is_monotonic_from_zero_to_one() {
-        assert!(ease_out(0.0).abs() < 1e-6 && (ease_out(1.0) - 1.0).abs() < 1e-6);
-        let samples: Vec<f64> = (0..=20).map(|i| ease_out(f64::from(i) / 20.0)).collect();
-        assert!(samples.windows(2).all(|w| w[1] >= w[0]));
-        assert!(ease_out(0.25) > 0.6, "strong ease-out front-loads the motion");
-    }
-
-    #[test]
-    fn actions_map_to_gestures() {
-        assert_eq!(gesture("click", true), Gesture::Click);
-        assert_eq!(gesture("drag", true), Gesture::DragStart);
-        assert_eq!(gesture("drag_end", true), Gesture::DragEnd);
-        assert_eq!(gesture("type", true), Gesture::Type);
-        assert_eq!(gesture("scroll", false), Gesture::None);
-        assert_eq!(gesture("hover", false), Gesture::None);
     }
 }

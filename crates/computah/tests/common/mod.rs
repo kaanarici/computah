@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -72,6 +72,7 @@ macro_rules! delegate {
 pub type Point = Option<(f64, f64)>;
 pub type EscapeHook = Arc<dyn Fn(String) + Send + Sync>;
 pub type SharingHook = Arc<dyn Fn(String, String) + Send + Sync>;
+pub type Gate<R> = Mutex<Option<(mpsc::Sender<String>, mpsc::Receiver<R>)>>;
 
 pub struct HarnessDriver {
     pub apps: Mutex<Vec<AppInfo>>,
@@ -98,6 +99,9 @@ pub struct HarnessDriver {
     pub dispatched_points: Mutex<Vec<(Point, Point)>>,
     /// `fence.foreground_id()` of every dispatched action.
     pub dispatched_fence_fgs: Mutex<Vec<Option<String>>>,
+    pub dispatched_modes: Mutex<Vec<DeliveryMode>>,
+    pub enter_gate: Gate<Result<(), DriverError>>,
+    pub activate_gate: Gate<Result<(), &'static str>>,
     /// Slow native foreground engage, in milliseconds.
     pub enter_delay_ms: AtomicU64,
     /// Bundle IDs passed to `launch_app_background`.
@@ -128,103 +132,50 @@ pub struct HarnessDriver {
 impl HarnessDriver {
     pub fn new() -> Arc<Self> {
         let bounds = Rect { x: 100.0, y: 100.0, width: 800.0, height: 600.0 };
+        let node = |id, parent_id, depth, role: &str, label: &str, value: Option<&str>, bounds, flags, children| AxNode {
+            id,
+            parent_id,
+            depth,
+            role: role.to_string(),
+            label: label.to_string(),
+            value: value.map(ToString::to_string),
+            value_total_chars: value.map(|v| v.chars().count()),
+            bounds: Some(bounds),
+            flags,
+            shortcut: None,
+            secondary_actions: Vec::new(),
+            children,
+        };
         let tree = AxTree {
             root_kind: RootKind::Window,
             window_id: 42,
             title: "Sample Notes".to_string(),
             bounds,
             nodes: vec![
-                AxNode {
-                    id: 1,
-                    parent_id: None,
-                    depth: 0,
-                    role: "AXWindow".to_string(),
-                    label: "Sample Notes".to_string(),
-                    value: None,
-                    value_total_chars: None,
-                    bounds: Some(bounds),
-                    flags: AxFlags { enabled: true, ..AxFlags::default() },
-                    shortcut: None,
-                    secondary_actions: Vec::new(),
-                    children: vec![2, 3, 4],
-                },
-                AxNode {
-                    id: 2,
-                    parent_id: Some(1),
-                    depth: 1,
-                    role: "AXTextField".to_string(),
-                    label: "Note Title".to_string(),
-                    value: Some("Draft".to_string()),
-                    value_total_chars: Some(5),
-                    bounds: Some(Rect { x: 140.0, y: 180.0, width: 240.0, height: 30.0 }),
-                    flags: AxFlags { enabled: true, settable: true, ..AxFlags::default() },
-                    shortcut: None,
-                    secondary_actions: Vec::new(),
-                    children: Vec::new(),
-                },
-                AxNode {
-                    id: 3,
-                    parent_id: Some(1),
-                    depth: 1,
-                    role: "AXSecureTextField".to_string(),
-                    label: "Master Password".to_string(),
-                    value: None,
-                    value_total_chars: None,
-                    bounds: Some(Rect { x: 140.0, y: 230.0, width: 240.0, height: 30.0 }),
-                    flags: AxFlags { enabled: true, secure: true, ..AxFlags::default() },
-                    shortcut: None,
-                    secondary_actions: Vec::new(),
-                    children: Vec::new(),
-                },
-                AxNode {
-                    id: 4,
-                    parent_id: Some(1),
-                    depth: 1,
-                    role: "AXTextField".to_string(),
-                    label: "Card CVV".to_string(),
-                    value: None,
-                    value_total_chars: None,
-                    bounds: Some(Rect { x: 140.0, y: 280.0, width: 120.0, height: 30.0 }),
-                    flags: AxFlags { enabled: true, settable: true, ..AxFlags::default() },
-                    shortcut: None,
-                    secondary_actions: Vec::new(),
-                    children: Vec::new(),
-                },
+                node(1, None, 0, "AXWindow", "Sample Notes", None, bounds, AxFlags { enabled: true, ..Default::default() }, vec![2, 3, 4]),
+                node(2, Some(1), 1, "AXTextField", "Note Title", Some("Draft"), Rect { x: 140.0, y: 180.0, width: 240.0, height: 30.0 }, AxFlags { enabled: true, settable: true, ..Default::default() }, vec![]),
+                node(3, Some(1), 1, "AXSecureTextField", "Master Password", None, Rect { x: 140.0, y: 230.0, width: 240.0, height: 30.0 }, AxFlags { enabled: true, secure: true, ..Default::default() }, vec![]),
+                node(4, Some(1), 1, "AXTextField", "Card CVV", None, Rect { x: 140.0, y: 280.0, width: 120.0, height: 30.0 }, AxFlags { enabled: true, settable: true, ..Default::default() }, vec![]),
             ],
             focused_id: Some(2),
             traversal_complete: true,
             incomplete_reason: None,
         };
+        let app = |app_id: &str, name: &str, pid, bundle_path: Option<&str>, code_identity: Option<&str>, active| AppInfo {
+            app_id: app_id.to_string(),
+            name: name.to_string(),
+            pid,
+            bundle_path: bundle_path.map(ToString::to_string),
+            code_identity: code_identity.map(ToString::to_string),
+            active,
+            hidden: false,
+        };
 
         Arc::new(Self {
             apps: Mutex::new(vec![
-                AppInfo {
-                    app_id: "com.example.notes".to_string(),
-                    name: "Notes".to_string(),
-                    pid: 5001,
-                    bundle_path: Some("/Applications/Notes.app".to_string()),
-                    code_identity: Some("TEAM1:com.example.notes:deadbeef".to_string()),
-                    active: false,
-                    hidden: false,
-                },
-                AppInfo {
-                    app_id: "com.1password.1password".to_string(),
-                    name: "1Password".to_string(),
-                    pid: 5002,
-                    bundle_path: None,
-                    code_identity: None,
-                    active: false,
-                    hidden: false,
-                },
-                AppInfo {
-                    app_id: "com.apple.keychainaccess".to_string(),
-                    name: "Keychain Access".to_string(),
-                    pid: 5003,
-                    bundle_path: None,
-                    code_identity: None,
-                    active: true,
-                    hidden: false,
-                },
+                app("com.example.notes", "Notes", 5001, Some("/Applications/Notes.app"), Some("TEAM1:com.example.notes:deadbeef"), false),
+                app("com.1password.1password", "1Password", 5002, None, None, false),
+                app("com.apple.keychainaccess", "Keychain Access", 5003, None, None, true),
             ]),
             window_bounds: Mutex::new(bounds),
             tree: Mutex::new(tree),
@@ -249,6 +200,9 @@ impl HarnessDriver {
             released_snapshots: Mutex::new(Vec::new()),
             dispatched_points: Mutex::new(Vec::new()),
             dispatched_fence_fgs: Mutex::new(Vec::new()),
+            dispatched_modes: Mutex::new(Vec::new()),
+            enter_gate: Mutex::new(None),
+            activate_gate: Mutex::new(None),
             enter_delay_ms: AtomicU64::new(0),
             launched: Mutex::new(Vec::new()),
             closed_app: Mutex::new(None),
@@ -281,6 +235,29 @@ impl HarnessDriver {
 
     pub fn list(m: &Mutex<Vec<String>>) -> Vec<String> {
         m.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn arm_gate<R>(slot: &Gate<R>) -> (mpsc::Receiver<String>, mpsc::Sender<R>) {
+        let (etx, erx) = mpsc::channel();
+        let (gtx, grx) = mpsc::channel();
+        Self::set_opt(slot, (etx, grx));
+        (erx, gtx)
+    }
+
+    fn push<T>(m: &Mutex<Vec<T>>, val: T) {
+        if let Ok(mut g) = m.lock() {
+            g.push(val);
+        }
+    }
+
+    fn set_opt<T>(m: &Mutex<Option<T>>, val: T) {
+        if let Ok(mut g) = m.lock() {
+            *g = Some(val);
+        }
+    }
+
+    fn take_opt<T>(m: &Mutex<Option<T>>) -> Option<T> {
+        m.lock().ok().and_then(|mut g| g.take())
     }
 
     /// Deliver Escape as the native lock for `foreground_id` would.
@@ -385,11 +362,8 @@ impl SurfaceDriver for HarnessDriver {
         Ok(t)
     }
     fn capture_window(&self, _pid: u32, window_id: u64, _max_side: u32) -> Result<CapturedImage, DriverError> {
-        if let Some(lease_id) = self.stop_sharing_during_capture.lock().ok().and_then(|mut g| g.take()) {
-            let cb = self.sharing_cb.lock().ok().and_then(|g| g.clone());
-            if let Some(cb) = cb {
-                cb(lease_id, "sharing_stopped".to_string());
-            }
+        if let Some(lease_id) = Self::take_opt(&self.stop_sharing_during_capture) {
+            self.fire_sharing_stopped(lease_id);
         }
         let bounds = self.window_bounds.lock().map(|g| *g).unwrap_or_default();
         Ok(CapturedImage {
@@ -407,10 +381,10 @@ impl SurfaceDriver for HarnessDriver {
     }
     fn perform_action(&self, ctx: &ActionContext<'_>) -> ActionEffect {
         assert!(!ctx.fence.is_revoked(), "fence must be live when dispatch starts");
-        if let Some(lease_id) = self.revoke_during_action.lock().ok().and_then(|mut g| g.take()) {
+        if let Some(lease_id) = Self::take_opt(&self.revoke_during_action) {
             self.fire_sharing_stopped(lease_id);
         }
-        if let Some(fg_id) = self.escape_during_action.lock().ok().and_then(|mut g| g.take()) {
+        if let Some(fg_id) = Self::take_opt(&self.escape_during_action) {
             self.fire_escape(&fg_id);
         }
         self.fence_seen_revoked.store(ctx.fence.is_revoked(), Ordering::SeqCst);
@@ -418,12 +392,9 @@ impl SurfaceDriver for HarnessDriver {
             *id = ctx.action_id.to_string();
         }
         self.dispatched_actions.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut points) = self.dispatched_points.lock() {
-            points.push((ctx.resolved_point, ctx.secondary_point));
-        }
-        if let Ok(mut fgs) = self.dispatched_fence_fgs.lock() {
-            fgs.push(ctx.fence.foreground_id().map(ToString::to_string));
-        }
+        Self::push(&self.dispatched_points, (ctx.resolved_point, ctx.secondary_point));
+        Self::push(&self.dispatched_fence_fgs, ctx.fence.foreground_id().map(ToString::to_string));
+        Self::push(&self.dispatched_modes, ctx.delivery_mode);
         match ctx.kind {
             ActionKind::SetValue { target, value } => ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
                 element_id: target.element_id,
@@ -434,55 +405,45 @@ impl SurfaceDriver for HarnessDriver {
         }
     }
     fn enter_foreground(&self, foreground_id: &str, _reason: &str) -> Result<(), DriverError> {
-        if let Ok(mut g) = self.entered_ids.lock() {
-            g.push(foreground_id.to_string());
+        Self::push(&self.entered_ids, foreground_id.to_string());
+        if let Some((tx, rx)) = Self::take_opt(&self.enter_gate) {
+            drop(tx.send(foreground_id.to_string()));
+            rx.recv_timeout(Duration::from_secs(5)).map_err(|_| DriverError::new("enter gate timed out"))??;
         }
-        if let Some(lease_id) = self.revoke_during_enter.lock().ok().and_then(|mut g| g.take()) {
+        if let Some(lease_id) = Self::take_opt(&self.revoke_during_enter) {
             self.fire_sharing_stopped(lease_id);
         }
         thread::sleep(Duration::from_millis(self.enter_delay_ms.load(Ordering::SeqCst)));
         self.foreground_entries.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut last) = self.last_foreground.lock() {
-            *last = Some(foreground_id.to_string());
-        }
+        Self::set_opt(&self.last_foreground, foreground_id.to_string());
         Ok(())
     }
-    fn activate_foreground_app(&self, _foreground_id: &str, pid: u32, window_id: Option<u64>) -> Result<(), &'static str> {
-        if let Ok(mut g) = self.foreground_activations.lock() {
-            g.push((pid, window_id));
+    fn activate_foreground_app(&self, foreground_id: &str, pid: u32, window_id: Option<u64>) -> Result<(), &'static str> {
+        if let Some((tx, rx)) = Self::take_opt(&self.activate_gate) {
+            drop(tx.send(foreground_id.to_string()));
+            rx.recv_timeout(Duration::from_secs(5)).map_err(|_| "activate gate timed out")??;
         }
+        Self::push(&self.foreground_activations, (pid, window_id));
         if self.activation_fails.load(Ordering::SeqCst) { Err("another window kept the foreground") } else { Ok(()) }
     }
     fn leave_foreground(&self, foreground_id: &str) {
         self.foreground_exits.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut g) = self.left_ids.lock() {
-            g.push(foreground_id.to_string());
-        }
+        Self::push(&self.left_ids, foreground_id.to_string());
     }
     fn on_lease_stopped(&self, lease_id: &str) {
-        if let Ok(mut g) = self.stopped_leases.lock() {
-            g.push(lease_id.to_string());
-        }
+        Self::push(&self.stopped_leases, lease_id.to_string());
     }
     fn inherit_snapshot_handles(&self, from_slot: &str, to_slot: &str) {
-        if let Ok(mut g) = self.inherited_snapshots.lock() {
-            g.push((from_slot.to_string(), to_slot.to_string()));
-        }
+        Self::push(&self.inherited_snapshots, (from_slot.to_string(), to_slot.to_string()));
     }
     fn release_snapshot(&self, snapshot_slot: &str) {
-        if let Ok(mut g) = self.released_snapshots.lock() {
-            g.push(snapshot_slot.to_string());
-        }
+        Self::push(&self.released_snapshots, snapshot_slot.to_string());
     }
     fn set_escape_callback(&self, callback: EscapeHook) {
-        if let Ok(mut g) = self.escape_cb.lock() {
-            *g = Some(callback);
-        }
+        Self::set_opt(&self.escape_cb, callback);
     }
     fn set_sharing_stopped_callback(&self, callback: SharingHook) {
-        if let Ok(mut g) = self.sharing_cb.lock() {
-            *g = Some(callback);
-        }
+        Self::set_opt(&self.sharing_cb, callback);
     }
     fn take_focus_notices(&self, _session_id: &str) -> Vec<(String, String)> {
         let last = self.last_action_id.lock().map(|g| g.clone()).unwrap_or_default();
@@ -497,19 +458,22 @@ impl SurfaceDriver for HarnessDriver {
     }
 }
 
+pub fn start_req(session_id: &str, app_id: &str, window_id: Option<u64>, permission_fingerprint: &str) -> StartRequest {
+    StartRequest {
+        session_id: session_id.to_string(),
+        app_id: Some(app_id.to_string()),
+        pid: None,
+        window_id,
+        permission_fingerprint: permission_fingerprint.to_string(),
+        delivery_mode: DeliveryMode::Background,
+        reset_user_stop: false,
+        launch_if_closed: false,
+        open_paths: Vec::new(),
+    }
+}
+
 pub fn start_and_observe(engine: &ComputerEngine) -> Result<(String, u64, String, ElementTarget), String> {
-    let st = engine
-        .start(&StartRequest {
-            session_id: "sess-1".to_string(),
-            app_id: Some("com.example.notes".to_string()),
-            pid: None,
-            window_id: Some(42),
-            permission_fingerprint: "fp-v1".to_string(),
-            delivery_mode: DeliveryMode::Background,
-            reset_user_stop: false,
-            launch_if_closed: false,
-        })
-        .map_err(|e| e.message)?;
+    let st = engine.start(&start_req("sess-1", "com.example.notes", Some(42), "fp-v1")).map_err(|e| e.message)?;
     let obs = engine
         .observe(&ObserveRequest {
             lease_id: st.lease_id.clone(),

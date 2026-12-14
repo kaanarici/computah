@@ -174,7 +174,11 @@ pub enum RefusalCode {
 pub enum ActionEffect {
     Confirmed { evidence: NonEmptyEvidence },
     Partial { delivered_count: NonZeroU32, reason: String },
-    Unverifiable { reason: String },
+    Unverifiable {
+        reason: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        delivery_uncertain: bool,
+    },
     SuspectedNoop { reason: String },
     Refused { code: RefusalCode, reason: String },
 }
@@ -199,7 +203,7 @@ impl ActionEffect {
 
     #[must_use]
     pub fn unverifiable(reason: impl Into<String>) -> Self {
-        Self::Unverifiable { reason: reason.into() }
+        Self::Unverifiable { reason: reason.into(), delivery_uncertain: false }
     }
 
     #[must_use]
@@ -222,7 +226,7 @@ impl ActionEffect {
         match self {
             Self::Confirmed { .. } => false,
             Self::Partial { reason, .. }
-            | Self::Unverifiable { reason }
+            | Self::Unverifiable { reason, .. }
             | Self::SuspectedNoop { reason }
             | Self::Refused { reason, .. } => {
                 reason.push_str(&format!(" ({note})"));
@@ -324,7 +328,12 @@ impl TextWant<'_> {
 #[must_use]
 pub fn text_readback(element_id: u32, want: &TextWant<'_>, before: Option<&str>, observed: Option<String>) -> ActionEffect {
     let clip = |s: &str| s.chars().take(80).collect::<String>();
-    let Some(o) = observed else { return ActionEffect::unverifiable("text delivered; the field could not be read back") };
+    let Some(o) = observed else {
+        return ActionEffect::Unverifiable {
+            reason: "The field could not be read back after input".to_string(),
+            delivery_uncertain: before.is_some(),
+        };
+    };
     if want.holds(&o) {
         return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
             element_id,
@@ -339,5 +348,18 @@ pub fn text_readback(element_id: u32, want: &TextWant<'_>, before: Option<&str>,
         Some(delivered_count) => ActionEffect::Partial { delivered_count, reason: format!("only part of the text landed; {holds}") },
         None if want.reformatted(&o) => ActionEffect::unverifiable(format!("the app reformatted the text; {holds}")),
         None => ActionEffect::suspected_noop(format!("the text did not land as typed; {holds}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ActionEffect, TextWant, text_readback};
+
+    #[test]
+    fn losing_a_readable_field_pauses_input_but_unreadable_controls_stay_unverified() {
+        let clear = |before| text_readback(1, &TextWant::Exact(""), before, None);
+        assert!(matches!(clear(Some("7")), ActionEffect::Unverifiable { delivery_uncertain: true, .. }));
+        assert!(matches!(clear(None), ActionEffect::Unverifiable { delivery_uncertain: false, .. }));
+        assert!(text_readback(1, &TextWant::Exact(""), Some("7"), Some(String::new())).is_confirmed());
     }
 }
