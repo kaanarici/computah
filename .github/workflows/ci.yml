@@ -20,6 +20,7 @@ jobs:
   macos:
     if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     runs-on: ${{ github.event.repository.private && 'computah-macos' || 'macos-latest' }}
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -69,9 +70,19 @@ jobs:
         run: |
           node scenarios/repro.mjs run
           node scenarios/repro.mjs run --plant-steal
+      - name: Trust harness (PBT + randomized live MBT + planted faults)
+        run: |
+          (cd tests/trust && npm ci --no-audit --no-fund && npm run pbt)
+          COMPUTAH_BIN="$PWD/target/release/computah" node tests/trust/mbt-live.mjs --runs 3 --mode list
+          COMPUTAH_BIN="$PWD/target/release/computah" node tests/trust/mbt-live.mjs --runs 2 --mode form
+          COMPUTAH_BIN="$PWD/target/release/computah" node tests/trust/mbt-live.mjs --plant-fault=find-miss --expect-fail
+          COMPUTAH_BIN="$PWD/target/release/computah" node tests/trust/mbt-live.mjs --plant-fault=dangling --expect-fail
+          COMPUTAH_BIN="$PWD/target/release/computah" node tests/trust/mbt-live.mjs --plant-fault=hang --expect-fail
+          COMPUTAH_BIN="$PWD/target/release/computah" node tests/trust/mbt-live.mjs --plant-fault=steal --expect-fail
 
   linux:
     runs-on: ${{ github.event.repository.private && 'boat-large' || 'ubuntu-24.04' }}
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: LOC budget and removed-code locks
@@ -158,6 +169,10 @@ jobs:
           (cd tests/fixtures/electron && npm ci --no-audit --no-fund && node -e "require('electron')")
           scripts/linux-scenarios.sh run
           scripts/linux-scenarios.sh run --plant-steal
+      - name: Trust harness (PBT + randomized live MBT on Xvfb + planted faults)
+        run: |
+          (cd tests/trust && npm ci --no-audit --no-fund && npm run pbt)
+          COMPUTAH_BIN="$PWD/target/release/computah" scripts/linux-trust.sh --suite
 
   naming:
     runs-on: ${{ github.event.repository.private && 'boat' || 'ubuntu-24.04' }}
@@ -190,6 +205,7 @@ jobs:
   windows:
     if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     runs-on: ${{ github.event.repository.private && 'computah-windows' || 'windows-latest' }}
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -247,3 +263,15 @@ jobs:
           Push-Location tests/fixtures/electron; npm ci --no-audit --no-fund; node -e "require('electron')"; Pop-Location
           node scenarios/repro.mjs run
           node scenarios/repro.mjs run --plant-steal
+      - name: Trust harness (PBT + randomized live MBT + planted faults)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          Push-Location tests/trust; npm ci --no-audit --no-fund; npm run pbt; Pop-Location
+          $env:COMPUTAH_BIN = (Resolve-Path target\release\computah.exe).Path
+          node tests/trust/mbt-live.mjs --runs 3 --mode list
+          node tests/trust/mbt-live.mjs --plant-fault=find-miss --expect-fail
+          node tests/trust/mbt-live.mjs --plant-fault=dangling --expect-fail
+          node tests/trust/mbt-live.mjs --plant-fault=hang --expect-fail
+          node tests/trust/mbt-live.mjs --plant-fault=steal --expect-fail

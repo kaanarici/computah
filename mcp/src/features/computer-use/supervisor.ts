@@ -1156,6 +1156,14 @@ export class HelperSupervisor {
     try {
       if (this.running) {
         await this.#sendRaw('shutdown', {});
+        if (this.#child === child && child.exitCode === null && child.signalCode === null) {
+          child.stdin.end();
+          await new Promise<void>((resolve) => {
+            const done = () => { t.cancel(); child.off('exit', done); resolve(); };
+            const t = this.#timers.setTimeout(done, 300);
+            child.once('exit', done);
+          });
+        }
       }
     } catch {
       // Force kill below if graceful shutdown did not settle.

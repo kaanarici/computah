@@ -697,11 +697,28 @@ fn select_target_window(
                 && let Ok(Some(info)) = find_nonnegative_layer_window_by_id(pid, fwid)
                 && info.on_screen
                 && info.selectable
+                && (!info.title.trim().is_empty()
+                    || (info.bounds.width >= 120.0 && info.bounds.height >= 60.0)
+                    || copy_ax_bool_or_int(focused.as_ptr(), "AXModal") == Some(true)
+                    || matches!(
+                        copy_ax_string(focused.as_ptr(), "AXSubrole").as_deref(),
+                        Some("AXDialog" | "AXSystemDialog" | "AXSheet")
+                    ))
             {
                 return Ok((focused, fwid, Some(info)));
             }
         }
+        // When `!explicit_window`, never stay pinned on a hidden/off-space or non-selectable window
+        // (e.g. a LibreOffice hidden dialog or closed helper); fall through to `discover_default_window`.
+        let implicit_target_visible = explicit_window
+            || find_nonnegative_layer_window_by_id(pid, target_wid)
+                .ok()
+                .flatten()
+                .is_some_and(|info| info.on_screen && info.selectable);
         for attempt in 0..2 {
+            if !implicit_target_visible {
+                break;
+            }
             if attempt > 0 {
                 std::thread::sleep(Duration::from_millis(60));
                 if !apply_deadline_timeout(app_el, deadline) {
@@ -828,6 +845,9 @@ fn select_target_window(
             }
         }
         let (_, candidate, wid, info, is_focused) = best?;
+        if !info.on_screen {
+            return None;
+        }
         if is_focused
             && let Some(stacked) = prefer_stacked_window(pid, app_el, wid, deadline)
         {
@@ -1315,7 +1335,6 @@ impl AxWalker<'_> {
         let (mut child_elements, children_complete) = if role == "AXWebArea" {
             self.saw_web_area = true;
             let limit = if self.nodes.len() < self.max_nodes { MAX_WEB_PREDICATE_RESULTS } else { 0 };
-            let query_mode = self.query.is_some();
             let mut via_predicate = if limit > 0 {
                 if let Some(q) = self.query {
                     let hits = web_area_search_predicate(el.as_ptr(), 250, false, Some(q));
@@ -1339,8 +1358,15 @@ impl AxWalker<'_> {
             } else {
                 Vec::new()
             };
-            let mut fallback_children = if via_predicate.is_empty() && !query_mode {
-                extract_batch_children(el.as_ptr(), &batch, &role)
+            let query_mode = self.query.is_some();
+            let mut fallback_children = if via_predicate.is_empty() {
+                if query_mode {
+                    let paged = copy_ax_element_array_paged(el.as_ptr(), "AXChildren", 64);
+                    let complete = !paged.is_empty() && paged.len() < 64;
+                    (paged, complete)
+                } else {
+                    extract_batch_children(el.as_ptr(), &batch, &role)
+                }
             } else {
                 (Vec::new(), true)
             };
@@ -1364,8 +1390,10 @@ impl AxWalker<'_> {
                         web_area_search_predicate(el.as_ptr(), limit, false, None)
                     };
                 }
-                if via_predicate.is_empty() && !query_mode {
-                    fallback_children = (copy_ax_element_array_paged(el.as_ptr(), "AXChildren", 64), true);
+                if via_predicate.is_empty() {
+                    let paged = copy_ax_element_array_paged(el.as_ptr(), "AXChildren", 64);
+                    let complete = !paged.is_empty() && paged.len() < 64;
+                    fallback_children = (paged, complete);
                 }
             }
             if !via_predicate.is_empty() || !fallback_children.0.is_empty() {

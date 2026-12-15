@@ -58,20 +58,21 @@ fn main() -> ExitCode {
     }
 
     #[cfg(unix)]
-    let serve_socket_path: Option<String> = {
-        let mut found = None;
+    let (serve_socket_path, watch_pid): (Option<String>, Option<u32>) = {
+        let (mut sock, mut pid) = (None, None);
         let mut iter = filtered.iter();
         while let Some(&arg) = iter.next() {
             if arg == "--serve-socket" {
-                found = iter.next().map(|s| (*s).to_string());
-                break;
-            }
-            if let Some(val) = arg.strip_prefix("--serve-socket=") {
-                found = Some(val.to_string());
-                break;
+                sock = iter.next().map(|s| (*s).to_string());
+            } else if let Some(val) = arg.strip_prefix("--serve-socket=") {
+                sock = Some(val.to_string());
+            } else if arg == "--watch-pid" {
+                pid = iter.next().and_then(|s| s.parse().ok());
+            } else if let Some(val) = arg.strip_prefix("--watch-pid=") {
+                pid = val.parse().ok();
             }
         }
-        found
+        (sock, pid)
     };
     #[cfg(target_os = "macos")]
     let no_shared_daemon = filtered.contains(&"--no-shared-daemon");
@@ -83,11 +84,11 @@ fn main() -> ExitCode {
                 skip_next = false;
                 continue;
             }
-            if arg == "--serve-socket" {
+            if arg == "--serve-socket" || arg == "--watch-pid" {
                 skip_next = true;
                 continue;
             }
-            if arg.starts_with("--serve-socket=") || arg == "--no-shared-daemon" {
+            if arg.starts_with("--serve-socket=") || arg.starts_with("--watch-pid=") || arg == "--no-shared-daemon" {
                 continue;
             }
             out.push(arg);
@@ -145,7 +146,20 @@ fn main() -> ExitCode {
         }
     }
 
-    let idle_secs = env.idle_exit_secs.unwrap_or(DEFAULT_IDLE_EXIT_SECS);
+    #[cfg(unix)]
+    let default_idle = if serve_socket_path.is_some() && watch_pid.is_some() { 2 } else { DEFAULT_IDLE_EXIT_SECS };
+    #[cfg(not(unix))]
+    let default_idle = DEFAULT_IDLE_EXIT_SECS;
+    let idle_secs = env.idle_exit_secs.unwrap_or(default_idle);
+    #[cfg(unix)]
+    let server = {
+        let s = NdjsonServer::new(engine).with_idle_exit_secs(idle_secs);
+        match watch_pid {
+            Some(pid) => s.with_watch_pid(pid),
+            None => s,
+        }
+    };
+    #[cfg(not(unix))]
     let server = NdjsonServer::new(engine).with_idle_exit_secs(idle_secs);
 
     #[cfg(unix)]
@@ -239,20 +253,25 @@ fn connect_or_spawn_macos_shared_daemon() -> Option<std::os::unix::net::UnixStre
     let mut cmd = Command::new(&exe);
     cmd.arg("--serve-socket")
         .arg(&sock_path)
+        .arg("--watch-pid")
+        .arg(resp_pid.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if cmd.spawn().is_err() {
-        return None;
-    }
+    let mut child = cmd.spawn().ok()?;
 
     let deadline = Instant::now() + Duration::from_millis(2_500);
     while Instant::now() < deadline {
         if let Ok(stream) = UnixStream::connect(&sock_path) {
             return Some(stream);
         }
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return None;
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
+    drop(child.kill());
+    drop(child.wait());
     None
 }
 

@@ -79,9 +79,10 @@ export function renderTree(
       return;
     }
     let count = 0;
+    const maxShown = Math.min(t.shownNodes ?? nodes.size, t.totalNodes ?? nodes.size);
     for (const [e, n] of nodes) {
-      if (count >= (t.shownNodes ?? nodes.size)) {
-        partial = true;
+      if (count >= maxShown) {
+        if (t.shownNodes !== undefined && t.shownNodes < (t.totalNodes ?? nodes.size)) partial = true;
         break;
       }
       yield formatReadNodeLine(id, e, n, scrub);
@@ -108,9 +109,13 @@ export function renderTree(
   const focusedFooter = !reason ? formatFocusedFooter(id, nodes, scrub) : undefined;
   if (focusedFooter && !body.includes('Focused UI element:')) body += `\n${focusedFooter}`;
 
-  if (partial && t.totalNodes !== undefined && (t.outputMode === 'full' || t.outputMode === 'full_fallback')) {
-    const observed = Math.min(nodes.size, t.totalNodes, 2048);
-    for (let index = displayed.size + 1; index <= observed; index++) displayed.add(`e${index}`);
+  if (t.outputMode === undefined || t.outputMode === 'full' || t.outputMode === 'full_fallback') {
+    const limit = t.totalNodes !== undefined ? Math.min(nodes.size, t.totalNodes) : nodes.size;
+    let seen = 0;
+    for (const key of nodes.keys()) {
+      if (seen++ >= limit) break;
+      displayed.add(key);
+    }
   }
   const structuredNodes: Json[] = [...displayed].map((e) => {
     const n = nodes.get(e)!;

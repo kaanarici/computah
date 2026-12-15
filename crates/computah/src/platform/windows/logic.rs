@@ -794,7 +794,8 @@ pub(crate) fn select_observe_window(
         return candidates.iter().find(|c| c.window_id == id).map(|c| c.window_id);
     }
     if let Some(id) = requested
-        && let Some(cand) = candidates.iter().find(|c| c.window_id == id && c.selectable)
+        && let Some(cand) =
+            candidates.iter().find(|c| c.window_id == id && c.selectable && (!c.is_noise_strip || c.owner_disabled))
     {
         let blocked_by_modal = surface != ObserveSurface::Menubar
             && !cand.enabled

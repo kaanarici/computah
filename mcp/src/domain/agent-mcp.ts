@@ -628,8 +628,12 @@ export async function serveStdio(target: Target, opts: StdioOptions = {}): Promi
   } finally {
     closing = true;
     try {
-      await Promise.allSettled(inFlight);
-      await writeChain;
+      const drain = Promise.allSettled(inFlight).then(() => writeChain);
+      if (disconnected) {
+        await Promise.race([drain, new Promise<void>((r) => setTimeout(r, 250).unref())]);
+      } else {
+        await drain;
+      }
     } finally {
       opts.signal?.removeEventListener('abort', disconnect);
       output.off('error', disconnect);

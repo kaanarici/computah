@@ -919,6 +919,8 @@ pub fn run_overlay_process() {
             }
             reader_state.eof.store(true, Ordering::Release);
             wake_main();
+            thread::sleep(Duration::from_millis(1500));
+            std::process::exit(0);
         }));
 
         msg!(app, "run");

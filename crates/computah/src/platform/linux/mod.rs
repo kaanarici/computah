@@ -120,8 +120,10 @@ pub fn pick_observe_window_index(
         let area = (c.bounds.width.max(0.0) * c.bounds.height.max(0.0)).round() as u64;
         (chain_depth, c.is_modal, c.focused, c.compositor_window_id.is_some(), c.has_atspi, c.has_title, area)
     };
+    let mut base_fallback = None;
     if let Some(id) = window_id {
         let base_idx = candidates.iter().position(|c| c.window_id == id);
+        base_fallback = base_idx;
         let base_xid = base_idx.and_then(|i| candidates[i].compositor_window_id).unwrap_or(id);
         let surfaced = candidates
             .iter()
@@ -140,8 +142,11 @@ pub fn pick_observe_window_index(
         if surfaced.is_some() {
             return surfaced;
         }
-        if base_idx.is_some() {
-            return base_idx;
+        if let Some(idx) = base_idx
+            && candidates[idx].viewable
+            && !candidates[idx].minimized
+        {
+            return Some(idx);
         }
     }
     candidates
@@ -161,6 +166,7 @@ pub fn pick_observe_window_index(
             )
         })
         .map(|(i, _)| i)
+        .or(base_fallback)
         .or(Some(0))
 }
 
