@@ -1,7 +1,7 @@
 [package]
 name = "computah"
 version = "0.1.5"
-description = "The native computer use driver. Fast. Cross-platform. Built in Rust."
+description = "Native computer use driver for macOS, Windows and Linux (X11) desktop apps."
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
