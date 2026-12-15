@@ -17,7 +17,7 @@
 
 ---
 
-> **Alpha software (`0.1.4`):** `computah` is an early alpha release (not `1.0`). APIs, wire schemas, and defaults may change, and macOS binaries are currently unsigned/un-notarized. macOS `arm64` is the primary tested platform; Windows and Linux (X11) are under active development.
+> **Alpha software (`0.1.5`):** `computah` is an early alpha release (not `1.0`). APIs, wire schemas, and defaults may change, and macOS binaries are currently unsigned/un-notarized. macOS `arm64` is the primary tested platform; Windows and Linux (X11) are under active development.
 
 `computah` (MCP package & CLI: **`computah-driver`**) lets AI agents read accessibility trees, click, type, scroll, select text, arrange windows across monitors, and capture window screenshots even when other windows cover them. Most actions run in the background without moving your mouse or changing your active window. Some apps and controls still need focus: see [Background limits](#background-limits).
 
@@ -30,7 +30,7 @@
 
 ## Quickstart
 
-Requires **Node.js 22.19+**. macOS binaries are unsigned in `v0.1.4`; downloading with `curl` as below avoids the Gatekeeper prompt a browser download gets.
+Requires **Node.js 22.19+**. macOS binaries are unsigned in `v0.1.5`; downloading with `curl` as below avoids the Gatekeeper prompt a browser download gets.
 
 ### 1. Install the native driver
 
@@ -40,21 +40,21 @@ Requires **Node.js 22.19+**. macOS binaries are unsigned in `v0.1.4`; downloadin
 
 ```bash
 mkdir -p ~/.computah/runtime
-curl -fsSL https://github.com/kaanarici/computah/releases/download/v0.1.4/computah-darwin-arm64.tar.gz | tar -xz -C ~/.computah/runtime
+curl -fsSL https://github.com/kaanarici/computah/releases/download/v0.1.5/computah-darwin-arm64.tar.gz | tar -xz -C ~/.computah/runtime
 ```
 
 **Linux** (x64, X11 session; on arm64 use `computah-linux-arm64`). Wayland is not supported yet: on Ubuntu pick "Ubuntu on Xorg" at the login screen.
 
 ```bash
 mkdir -p ~/.computah/runtime
-curl -fsSL https://github.com/kaanarici/computah/releases/download/v0.1.4/computah-linux-x64.tar.gz | tar -xz -C ~/.computah/runtime
+curl -fsSL https://github.com/kaanarici/computah/releases/download/v0.1.5/computah-linux-x64.tar.gz | tar -xz -C ~/.computah/runtime
 ```
 
 **Windows** (x64, PowerShell; on arm64 use `computah-win32-arm64`):
 
 ```powershell
 New-Item -ItemType Directory -Force "$HOME\.computah\runtime" | Out-Null
-Invoke-WebRequest -UseBasicParsing https://github.com/kaanarici/computah/releases/download/v0.1.4/computah-win32-x64.zip -OutFile "$env:TEMP\computah.zip"
+Invoke-WebRequest -UseBasicParsing https://github.com/kaanarici/computah/releases/download/v0.1.5/computah-win32-x64.zip -OutFile "$env:TEMP\computah.zip"
 Expand-Archive -Force "$env:TEMP\computah.zip" "$HOME\.computah\runtime"
 ```
 
@@ -203,6 +203,7 @@ Self-run [CUA Driver Bench v2](https://github.com/earakely-scale/agentenv-cua-dr
 
 | OS | Driver | Passed / 90 (`FG / BG`) | Graded / Infra | User undisturbed (BG) | Wall time (med / mean) | Med turns | Cost (total / med) | Source |
 |---|---|---:|---:|---:|---:|---:|---:|---|
+| macOS | **Computah** (`633a12b`, `v0.1.5` code, built-in app guidance) | **80 / 90** (`47 / 33`) | 89 / 1 | 36 / 39 | 16.7 s / 49.8 s | 8.0 | $9.22 / $0.039 | Self-run ([receipt](bench/receipts/cua-driver-bench/macos-633a12b-app-guidance.json)) |
 | macOS | **Computah** (`fe5b959`, zero quirks) | **74 / 90** (`43 / 31`) | 90 / 0 | 37 / 40 | 11.9 s / 47.9 s | 7.5 | $11.37 / $0.034 | Self-run ([receipt](bench/receipts/cua-driver-bench/macos-fe5b959.json)) |
 | macOS | Aside (`1.26.1111.1046`) | 87 / 90 (`50 / 37`) | 90 / 0 | 37 / 40 | 15.1 s / 43.8 s | 9.0 | $16.49 / $0.080 | [Published](https://huggingface.co/datasets/earakely-scale/CuaDriverBench-AgentEnv) |
 | macOS | Cua Driver (`0.47.10`) | 66 / 90 (`43 / 23`) | 90 / 0 | 36 / 40 | 21.3 s / 69.4 s | 14.0 | $42.70 / $0.190 | [Published](https://huggingface.co/datasets/earakely-scale/CuaDriverBench-AgentEnv) |
@@ -211,9 +212,9 @@ Self-run [CUA Driver Bench v2](https://github.com/earakely-scale/agentenv-cua-dr
 | Linux | **Computah** (`5f957ba`, zero quirks) | **61 / 90** (`44 / 17`) | 89 / 1 | 36 / 40 | 12.2 s / 41.0 s | 9.0 | $7.66 / $0.034 | Self-run ([receipt](bench/receipts/cua-driver-bench/linux-5f957ba.json)) |
 | Linux | Cua Driver (`0.38.0`) | 47 / 90 (`42 / 5`) | 90 / 0 | 17 / 40 | 31.4 s / 66.5 s | 19.0 | $50.17 / $0.305 | [Published](https://huggingface.co/datasets/earakely-scale/CuaDriverBench-AgentEnv) |
 
-- **Scope:** `claude-sonnet-5-5` only (Opus 5.5 not run yet); unmodified upstream 90-slot schedule (`evals/bench-v2-trials.txt`, `max_turns=45`, `timeout_seconds=360`); `computah` `repl` only (`tools=driver`), scoped per trial to stock `allowed_apps`, with zero custom benchmark skills and zero app-specific UI quirks. Aside's published macOS score includes Aside's built-in per-app guidance table.
-- **Tested commits:** Linux `5f957ba0a3a2` is the exact `v0.1.4` runtime code before version bump (also ran on Windows `5f957ba0a3a2`: 62 / 90 across 84 graded slots with 3 / 5 zero-quirks GnuCash FG passes); macOS and Windows baseline rows are on `fe5b9592f12b`. Additional runs (`f5a7ac40ffcc` and an experimental macOS general app-guidance A/B at `c69d56c56472`) are recorded in [docs/benchmarks.md](docs/benchmarks.md).
-- **Current weak spots:** GnuCash (`cdb-g03`) remains 0 / 10 on macOS and Linux without app-specific UI guidance (canvas exposes only chrome/menus, and the agent spends turns editing the register `R` column instead of running `Actions → Reconcile`). Background real-app tasks on Windows and Linux remain 0 / 15 because system drags, Chromium coordinate clicks, and untargeted Calc input require `foreground()`.
+- **Scope:** `claude-sonnet-5-5` only (Opus 5.5 not run yet); unmodified upstream 90-slot schedule (`evals/bench-v2-trials.txt`, `max_turns=45`, `timeout_seconds=360`); `computah` `repl` only (`tools=driver`), scoped per trial to stock `allowed_apps`, with zero custom benchmark skills. Starting in `v0.1.5` (`633a12b`), Computah includes a general built-in per-app UI guidance layer (disable with `--no-app-guidance` or `COMPUTAH_APP_GUIDANCE=0`); both the default (`80 / 90`) and zero-quirks (`74 / 90`) macOS runs are reported side by side above, alongside Aside's published macOS run (which also includes Aside's built-in per-app guidance table).
+- **Tested commits:** macOS `633a12bbf430` is the exact `v0.1.5` runtime code before version bump; Linux `5f957ba0a3a2` is `v0.1.4` runtime code before version bump (also ran on Windows `5f957ba0a3a2`: 62 / 90 across 84 graded slots with 3 / 5 zero-quirks GnuCash FG passes); macOS and Windows zero-quirks baselines are on `fe5b9592f12b`. Additional runs (`f5a7ac40ffcc`, `c69d56c56472`) are recorded in [docs/benchmarks.md](docs/benchmarks.md).
+- **Current weak spots:** GnuCash (`cdb-g03`) reaches 4 / 5 FG and 1 / 5 BG (1 infra) on macOS with built-in app guidance (0 / 10 without guidance on macOS/Linux; 3 / 5 FG on Windows without guidance). Background real-app tasks on Windows and Linux remain 0 / 15 because system drags, Chromium coordinate clicks, and untargeted Calc input require `foreground()`.
 
 ---
 

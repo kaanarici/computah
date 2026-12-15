@@ -107,6 +107,7 @@ function createReplRunner(engine: ComputerEngine) {
   const replStore = new Map<string, Json>();
   let sandboxPromise: ReturnType<typeof createCodeModeSandbox> | undefined;
   let collectImage: ((image: ToolImage, source?: string) => void) | undefined;
+  let collectGuidance: ((note: string) => void) | undefined;
   let implicitOutput: string | undefined;
   let replChain = Promise.resolve();
   let callSeq = 0;
@@ -121,6 +122,9 @@ function createReplRunner(engine: ComputerEngine) {
     if (emit && res.images?.length && collectImage) {
       const source = res.imageSource;
       for (const image of res.images) collectImage(image, source);
+    }
+    if (emit && res.guidance && collectGuidance) {
+      collectGuidance(res.guidance);
     }
     if (emit && typeof args.action === 'string' && !QUIET_ACTIONS.has(args.action)) {
       implicitOutput = res.text;
@@ -165,6 +169,7 @@ function createReplRunner(engine: ComputerEngine) {
       const sandbox = await getSandbox();
       if (closed) return { text: 'Session closed.', isError: true };
       const collectedImages: CollectedImage[] = [];
+      const collectedGuidance: string[] = [];
       let omittedImages = 0;
       const pushImage = (image: ToolImage, source?: string) => {
         if (collectedImages.length >= MAX_REPL_IMAGES) {
@@ -174,6 +179,9 @@ function createReplRunner(engine: ComputerEngine) {
         collectedImages.push({ image, source });
       };
       collectImage = pushImage;
+      collectGuidance = (note: string) => {
+        if (!collectedGuidance.includes(note)) collectedGuidance.push(note);
+      };
       implicitOutput = undefined;
       const sentinel = `__computah_repl_${randomBytes(8).toString('hex')}`;
       const wrapped = [
@@ -195,6 +203,7 @@ function createReplRunner(engine: ComputerEngine) {
         fallback = implicitOutput;
         implicitOutput = undefined;
         collectImage = undefined;
+        collectGuidance = undefined;
       }
 
       const textParts: string[] = [];
@@ -205,6 +214,12 @@ function createReplRunner(engine: ComputerEngine) {
       const finish = (isError: boolean): ToolResult => {
         if (omittedImages > 0) {
           textParts.push(`[${omittedImages} earlier screenshot${omittedImages === 1 ? '' : 's'} omitted; showing the last ${MAX_REPL_IMAGES}]`);
+        }
+        if (collectedGuidance.length > 0) {
+          const joined = textParts.join('\n');
+          for (const note of collectedGuidance) {
+            if (!joined.includes(note)) textParts.push(note);
+          }
         }
         const text = capReplText(textParts.join('\n') || (isError ? '' : 'ok'));
         const imageNotice =

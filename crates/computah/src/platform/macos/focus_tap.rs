@@ -647,7 +647,7 @@ impl MutationTap {
                     signal(true);
 
                     while !stop_bg.load(Ordering::Acquire) {
-                        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, 0);
+                        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.008, 0);
                         if stop_bg.load(Ordering::Acquire) || should_idle_stop() {
                             break;
                         }

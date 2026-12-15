@@ -6,6 +6,7 @@ This document records self-run [CUA Driver Bench v2](https://github.com/earakely
 
 | OS | Driver | Passed / 90 | FG / 50 | BG / 40 | Graded / Infra | User undisturbed (BG) | Wall time med / mean | Med turns | Cost total / med | Source |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| macOS | **Computah** (`633a12b`, `v0.1.5` code, built-in app guidance) | **80 / 90** | 47 / 50 | 33 / 40 | 89 / 1 | 36 / 39 | 16.7 s / 49.8 s | 8.0 | $9.22 / $0.039 | Self-run ([receipt](../bench/receipts/cua-driver-bench/macos-633a12b-app-guidance.json)) |
 | macOS | **Computah** (`fe5b959`, zero quirks) | **74 / 90** | 43 / 50 | 31 / 40 | 90 / 0 | 37 / 40 | 11.9 s / 47.9 s | 7.5 | $11.37 / $0.034 | Self-run ([receipt](../bench/receipts/cua-driver-bench/macos-fe5b959.json)) |
 | macOS | **Computah** (`f5a7ac4`, zero quirks) | **73 / 90** | 44 / 50 | 29 / 40 | 90 / 0 | 36 / 40 | 14.5 s / 49.9 s | 8.0 | $11.30 / $0.036 | Self-run ([receipt](../bench/receipts/cua-driver-bench/macos-f5a7ac4.json)) |
 | macOS | **Computah** (`c69d56c`, experimental general app guidance) | **74 / 90** | 45 / 50 | 29 / 40 | 89 / 1 | 34 / 40 | 15.4 s / 55.3 s | 8.0 | $10.35 / $0.034 | Self-run ([receipt](../bench/receipts/cua-driver-bench/macos-c69d56c-app-guidance.json)) |
@@ -26,30 +27,30 @@ This document records self-run [CUA Driver Bench v2](https://github.com/earakely
 - **Model:** All rows above use `claude-sonnet-5-5`. Opus 5.5 has not been run yet.
 - **Schedule and limits:** Every Computah run executes the unmodified upstream 90-slot schedule (`evals/bench-v2-trials.txt`, `max_turns=45`, `timeout_seconds=360`) — 10 foreground families × 5 repeats (50 slots) and 8 background families × 5 repeats (40 slots). Linux and Windows runs were split into 2 and 3 non-overlapping shards of the same 90 slots, with all infra errors and unrun slots retained and counted against the 90-slot denominator.
 - **Tooling and scoping:** Every Computah trial ran with `tools=driver` (`repl` only), scoped per trial to the benchmark's stock `allowed_apps`, with zero custom benchmark skills.
-- **App quirks:** All shipped Computah rows (`fe5b959`, `f5a7ac4`, `5f957ba`, and released `v0.1.4`) use zero app-specific UI guidance. The `c69d56c` row is a separate experimental branch testing broad general multi-app UI guidance (not shipped in `v0.1.4`), recorded separately for comparison against Aside's published macOS run (which includes Aside's built-in per-app guidance table).
-- **Commit vs release tag:** `5f957ba0a3a2` is the exact `v0.1.4` runtime code immediately preceding the `v0.1.4` version bump (`6d7a3ccdcb93` / public `a5c5ebb59532`); `fe5b9592f12b` and `f5a7ac40ffcc` immediately preceded `v0.1.3`.
+- **App quirks:** Earlier shipped Computah rows (`fe5b959`, `f5a7ac4`, `5f957ba`, and `v0.1.4`) use zero app-specific UI guidance. Starting in `v0.1.5` (`633a12b`), Computah includes a general built-in per-app UI guidance layer (disable with `--no-app-guidance` or `COMPUTAH_APP_GUIDANCE=0`). Both default (`80 / 90`) and zero-quirks (`74 / 90`) macOS runs are reported side by side alongside Aside's published macOS run (which also includes Aside's built-in per-app guidance table).
+- **Commit vs release tag:** `633a12bbf430` is the exact `v0.1.5` runtime code immediately preceding the `v0.1.5` version bump; `5f957ba0a3a2` is the exact `v0.1.4` runtime code immediately preceding the `v0.1.4` version bump; `fe5b9592f12b` and `f5a7ac40ffcc` immediately preceded `v0.1.3`.
 - **Host caveat:** Published Aside and Cua Driver runs come from November 2026 cloud hosts in `earakely-scale/CuaDriverBench-AgentEnv`. Computah macOS ran locally in a macOS 26 Lume VM on Apple Silicon; Computah Linux and Windows ran on Boat Ubuntu 24.04 `large` VMs (Windows 11 under QEMU/KVM).
 
 ## Per-family breakdown (passed / 5)
 
 ### macOS
 
-| Family | Mode | Computah `fe5b959` | Computah `f5a7ac4` | Computah `c69d56c` (guidance) | Aside `1.26` | Cua `0.47.10` |
+| Family | Mode | Computah `633a12b` (`v0.1.5`) | Computah `fe5b959` (zero quirks) | Computah `c69d56c` (A/B) | Aside `1.26` | Cua `0.47.10` |
 |---|---|---:|---:|---:|---:|---:|
-| `cdb-g02` (Mail + Chat + Calendar + Calc) | FG | 4 / 5 | 4 / 5 | 4 / 5 (1 infra) | 5 / 5 | 3 / 5 |
-| `cdb-g02` (Mail + Chat + Calendar + Calc) | BG | 4 / 5 | 4 / 5 | 3 / 5 | 5 / 5 | 2 / 5 |
-| `cdb-g03` (Mail + Calc + GnuCash) | FG | 0 / 5 | 0 / 5 | 1 / 5 | 5 / 5 | 0 / 5 |
-| `cdb-g03` (Mail + Calc + GnuCash) | BG | 0 / 5 | 0 / 5 | 2 / 5 | 4 / 5 | 0 / 5 |
+| `cdb-g02` (Mail + Chat + Calendar + Calc) | FG | 3 / 5 | 4 / 5 | 4 / 5 (1 infra) | 5 / 5 | 3 / 5 |
+| `cdb-g02` (Mail + Chat + Calendar + Calc) | BG | 5 / 5 | 4 / 5 | 3 / 5 | 5 / 5 | 2 / 5 |
+| `cdb-g03` (Mail + Calc + GnuCash) | FG | 4 / 5 | 0 / 5 | 1 / 5 | 5 / 5 | 0 / 5 |
+| `cdb-g03` (Mail + Calc + GnuCash) | BG | 1 / 5 (1 infra) | 0 / 5 | 2 / 5 | 4 / 5 | 0 / 5 |
 | `cdb-g04` (Cases + Manual + Chrome) | FG | 5 / 5 | 5 / 5 | 5 / 5 | 5 / 5 | 5 / 5 |
-| `cdb-g04` (Cases + Manual + Chrome) | BG | 2 / 5 | 4 / 5 | 3 / 5 | 3 / 5 | 4 / 5 |
+| `cdb-g04` (Cases + Manual + Chrome) | BG | 5 / 5 | 2 / 5 | 3 / 5 | 3 / 5 | 4 / 5 |
 | BenchLab `mb-09` (list drag reorder) | FG | 5 / 5 | 5 / 5 | 5 / 5 | 5 / 5 | 5 / 5 |
-| BenchLab `mb-09` (list drag reorder) | BG | 5 / 5 | 4 / 5 | 5 / 5 | 5 / 5 | 0 / 5 |
+| BenchLab `mb-09` (list drag reorder) | BG | 5 / 5 | 5 / 5 | 5 / 5 | 5 / 5 | 0 / 5 |
 | BenchLab `mb-10` | FG | 5 / 5 | 5 / 5 | 5 / 5 | 5 / 5 | 5 / 5 |
 | BenchLab `mb-11` | FG | 5 / 5 | 5 / 5 | 5 / 5 | 5 / 5 | 5 / 5 |
-| BenchLab `ir-01` | FG / BG | 5 / 5 · 5 / 5 | 5 / 5 · 4 / 5 | 5 / 5 · 3 / 5 | 5 / 5 · 5 / 5 | 5 / 5 · 4 / 5 |
-| BenchLab `ir-02` | FG / BG | 5 / 5 · 5 / 5 | 5 / 5 · 4 / 5 | 5 / 5 · 5 / 5 | 5 / 5 · 5 / 5 | 5 / 5 · 3 / 5 |
+| BenchLab `ir-01` | FG / BG | 5 / 5 · 4 / 5 | 5 / 5 · 5 / 5 | 5 / 5 · 3 / 5 | 5 / 5 · 5 / 5 | 5 / 5 · 4 / 5 |
+| BenchLab `ir-02` | FG / BG | 5 / 5 · 3 / 5 | 5 / 5 · 5 / 5 | 5 / 5 · 5 / 5 | 5 / 5 · 5 / 5 | 5 / 5 · 3 / 5 |
 | BenchLab `ir-03` | FG / BG | 5 / 5 · 5 / 5 | 5 / 5 · 5 / 5 | 5 / 5 · 3 / 5 | 5 / 5 · 5 / 5 | 5 / 5 · 5 / 5 |
-| BenchLab `ir-04` | FG / BG | 4 / 5 · 5 / 5 | 5 / 5 · 4 / 5 | 5 / 5 · 5 / 5 | 5 / 5 · 5 / 5 | 5 / 5 · 5 / 5 |
+| BenchLab `ir-04` | FG / BG | 5 / 5 · 5 / 5 | 4 / 5 · 5 / 5 | 5 / 5 · 5 / 5 | 5 / 5 · 5 / 5 | 5 / 5 · 5 / 5 |
 
 ### Windows & Linux
 
@@ -70,7 +71,7 @@ This document records self-run [CUA Driver Bench v2](https://github.com/earakely
 
 ## Current failure modes
 
-- **GnuCash (`cdb-g03`):** Without app-specific UI guidance, GnuCash is 0 / 10 on macOS and Linux (though `5f957ba` reached 3 / 5 on Windows FG). On macOS, the experimental `c69d56c` general app-guidance branch lifted `cdb-g03` to 3 / 10 (1 / 5 FG, 2 / 5 BG) and overall task completion to 80 / 89 graded slots, while 6 background runs completed the task but tripped `user_undisturbed` (4 on BenchLab `NSAlert` / `NSPopUpButton` Z-order slips).
+- **GnuCash (`cdb-g03`):** Without app-specific UI guidance, GnuCash is 0 / 10 on macOS and Linux (`5f957ba` reached 3 / 5 on Windows FG). In `v0.1.5` (`633a12b`), general app guidance plus the macOS post-scope Z-order guard lifted macOS to **80 / 90** (`cdb-g03` FG 4 / 5, `cdb-g02` BG 5 / 5, `cdb-g04` BG 5 / 5, 83 / 89 graded task completion); remaining misses are `cdb-g03` BG (3 task misses, 1 infra) and 3 BenchLab BG focus-order slips.
 - **Windows and Linux background real apps (`0 / 15`):** Windows background mode refuses system drags (`mb-09` BG), Chromium coordinate clicks, and untargeted LibreOffice Calc typing/shortcuts to avoid stealing foreground; Linux shared Xvfb similarly requires `foreground()` for Chromium pointer/keyboard actions.
 
 ## Exact pins & raw artifacts
@@ -79,6 +80,7 @@ Full trajectories, per-trial grader verdicts, metadata, and screen recordings ar
 
 | Run | OS | Commit | `computah` binary SHA-256 | Bench commit | `evals/bench-v2-trials.txt` SHA-256 | `agent-env` | VM |
 |---|---|---|---|---|---|---|---|
+| `macos-633a12b-app-guidance` | macOS | `633a12bbf430f415c776737debb8941111b92f3c` | `e6aed80704ba79d4…` | `f6bf21798c76` | `8834e0c4285580d3` | `0.9.1684` | Apple Silicon macOS 26 Lume VM (4 vCPU, 8 GB) |
 | `macos-fe5b959` | macOS | `fe5b9592f12b5c8c3445a34002022ee59592f51b` | `9e2e6786064a59dd…` | `f6bf21798c76` | `8834e0c4285580d3` | `0.9.1684` | Apple Silicon macOS 26 Lume VM (4 vCPU, 8 GB) |
 | `macos-f5a7ac4` | macOS | `f5a7ac40ffcc4cc10e5f4191385bb9fc7e2f5b55` | `1bbb6d121d5e8894…` | `f6bf21798c76` | `8834e0c4285580d3` | `0.9.1684` | Apple Silicon macOS 26 Lume VM (4 vCPU, 8 GB) |
 | `macos-c69d56c-app-guidance` | macOS | `c69d56c56472b48dace9503490ed9aedb85cc930` | `1f5260f4efb758bf…` | `f6bf21798c76` | `8834e0c4285580d3` | `0.9.1684` | Apple Silicon macOS 26 Lume VM (4 vCPU, 8 GB) |

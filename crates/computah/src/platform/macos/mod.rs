@@ -80,28 +80,37 @@ pub fn is_self_responsible() -> bool {
 }
 
 /// `open -g` does not stop an app from activating itself once it finishes launching (TextEdit
-/// does). For a few seconds, put the user's app back in front whenever the launched app takes it,
-/// unless the user touched input since the launch or an agent holds a foreground reservation.
+/// does) or raising a layer-0 window above the user when opening a document (Chrome does). For a
+/// few seconds, put the user's app back in front whenever the launched app takes frontmost or jumps
+/// above `user_pid` at layer 0, unless the user touched input or an agent holds a foreground lease.
 fn return_focus_after_launch(user_pid: u32, bundle_id: String, since_ms: u64) {
     let watch = move || {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let start = Instant::now();
+        let fast_until = start + Duration::from_millis(600);
+        let deadline = start + Duration::from_secs(3);
+        let pid_matches_bundle = |pid: u32| {
+            process_path(pid)
+                .as_deref()
+                .and_then(bundle_root_from_exec)
+                .and_then(|root| bundle_identifier_for_path(&root))
+                .is_some_and(|id| id.eq_ignore_ascii_case(&bundle_id))
+        };
         while Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(50));
+            let step = if Instant::now() < fast_until { Duration::from_millis(10) } else { Duration::from_millis(50) };
+            thread::sleep(step);
+            if FOREGROUND_HELD.load(Ordering::Acquire) || foreground::hid_interacted_since(since_ms, None) {
+                return;
+            }
             let Some(front) = frontmost_application_pid() else {
                 continue;
             };
             if front == user_pid {
+                if let Some(jumped_pid) = focus::layer0_pid_above_user(user_pid, pid_matches_bundle) {
+                    focus::restore_user_z_order_if_jumped(user_pid, jumped_pid, 0);
+                }
                 continue;
             }
-            let launched_is_front = process_path(front)
-                .as_deref()
-                .and_then(bundle_root_from_exec)
-                .and_then(|root| bundle_identifier_for_path(&root))
-                .is_some_and(|id| id.eq_ignore_ascii_case(&bundle_id));
-            if !launched_is_front
-                || FOREGROUND_HELD.load(Ordering::Acquire)
-                || foreground::hid_interacted_since(since_ms, None)
-            {
+            if !pid_matches_bundle(front) {
                 return;
             }
             focus::restore_user_z_order_if_jumped(user_pid, front, 0);
@@ -160,12 +169,12 @@ fn run_open_background(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|err| DriverError::new(format!("failed to run /usr/bin/open: {err}")))?;
+    if let Some(user_pid) = user_pid {
+        return_focus_after_launch(user_pid, focus_bundle_id.to_string(), since_ms);
+    }
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => {
-                if let Some(user_pid) = user_pid {
-                    return_focus_after_launch(user_pid, focus_bundle_id.to_string(), since_ms);
-                }
                 return Ok(());
             }
             Ok(Some(status)) => {

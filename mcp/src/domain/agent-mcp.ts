@@ -23,6 +23,7 @@ export type ToolImage = { readonly data: string; readonly mimeType: string };
 export type ToolResult = {
   readonly text: string;
   readonly notice?: string;
+  readonly guidance?: string;
   readonly imageSource?: string;
   readonly isError?: boolean;
   readonly details?: Json;

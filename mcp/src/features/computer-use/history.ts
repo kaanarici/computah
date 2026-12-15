@@ -1,4 +1,6 @@
 import type { AppInfo, Node, Rect, SnapshotPin, Step, Surface, Tree } from './driver.ts';
+import { lookupAppGuidance } from './app-guidance.ts';
+import { stripPidSuffix } from './apps.ts';
 import { normalizeAppId } from './policy.ts';
 import { readWindowId, type WindowId } from './protocol.ts';
 import { renderTree } from './render.ts';
@@ -104,6 +106,7 @@ function geometry(tree: Tree, previous?: Read) {
 export class ObservationHistory {
   readonly #reads = new Map<string, Read>();
   readonly #emittedBaselines = new Set<string>();
+  readonly #guidedApps = new Set<string>();
   #seq = 0;
   readonly #scrub: (value: string) => string;
 
@@ -216,11 +219,21 @@ export class ObservationHistory {
     this.#emittedBaselines.add(this.#baselineKey(appId, windowId));
   }
 
+  claimGuidance(app: AppInfo): string {
+    const key = normalizeAppId(stripPidSuffix(app.id));
+    if (this.#guidedApps.has(key)) return '';
+    const found = lookupAppGuidance(app);
+    if (!found) return '';
+    this.#guidedApps.add(key);
+    return `\n[App guidance — ${found.app}]\n${found.guidance}`;
+  }
+
   forget(matches: (app: AppInfo) => boolean, windowId?: WindowId) {
     for (const [id, read] of this.#reads) {
       if (matches(read.app) && (windowId === undefined || sameWindowId(windowId, read.windowId))) {
         this.#reads.delete(id);
         this.#emittedBaselines.delete(this.#baselineKey(read.app.id, read.windowId));
+        if (windowId === undefined) this.#guidedApps.delete(normalizeAppId(stripPidSuffix(read.app.id)));
       }
     }
   }

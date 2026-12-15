@@ -483,17 +483,30 @@ impl ActiveFocusSession {
                 state_idle.store(SESSION_STATE_STOPPING, Ordering::Release);
                 return true;
             }
+            let wid = shared_idle.last_window_id.load(Ordering::Acquire);
             if shared_idle.active_scopes.load(Ordering::Acquire) > 0 {
+                // While an action is in flight, only raise the user's window if target jumped above
+                // it at layer 0 (never touch AXFrontmost mid-action, which can abort native popups).
+                raise_user_window_if_target_jumped(user_pid, target_pid, wid);
                 return false;
             }
-            // If the user switched apps while idle (Spotlight, hotkey, gesture, etc.), immediately
-            // mark takeover so teardown never pulls focus back.
-            if frontmost_application_pid() != Some(user_pid) {
+            let elapsed = monotonic_ms().saturating_sub(last_idle.load(Ordering::Acquire));
+            let front = frontmost_application_pid();
+            if front != Some(user_pid) {
+                // During the post-scope settle tail, target_pid briefly stealing frontmost (e.g.
+                // AppKit dismissing an NSAlert sheet or popup) is an app quirk, not human takeover.
+                if front == Some(target_pid) && elapsed < SESSION_IDLE_TIMEOUT_MS {
+                    restore_user_z_order_if_jumped(user_pid, target_pid, wid);
+                    return false;
+                }
+                // User switched to another app while idle (Spotlight, hotkey, gesture): yield immediately.
                 shared_idle.user_took_over.store(true, Ordering::Release);
                 state_idle.store(SESSION_STATE_STOPPING, Ordering::Release);
                 return true;
             }
-            if monotonic_ms().saturating_sub(last_idle.load(Ordering::Acquire)) < SESSION_IDLE_TIMEOUT_MS {
+            // Catch delayed AppKit sheet/popup dismissal layer-0 Z-order jumps during the post-scope tail.
+            restore_user_z_order_if_jumped(user_pid, target_pid, wid);
+            if elapsed < SESSION_IDLE_TIMEOUT_MS {
                 return false;
             }
             let Ok(_map) = focus_sessions().lock() else {
@@ -675,47 +688,7 @@ impl Drop for PopupZOrderGuard {
 }
 
 fn target_jumped_above_user_l0(user_pid: u32, target_pid: u32, _target_window_id: u64) -> bool {
-    let options = K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS;
-    // SAFETY: Returns owned (+1) front-to-back window list.
-    let Some(arr) = CfRef::from_owned(unsafe { CGWindowListCopyWindowInfo(options, 0) }) else {
-        return false;
-    };
-    let mut target_idx: Option<isize> = None;
-    let mut user_idx: Option<isize> = None;
-    // SAFETY: Iterates owned CFArrayRef of CFDictionaryRef window records.
-    unsafe {
-        if CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID() {
-            return false;
-        }
-        let count = CFArrayGetCount(arr.as_ptr());
-        for i in 0..count {
-            let dict = CFArrayGetValueAtIndex(arr.as_ptr(), i);
-            if dict.is_null() {
-                continue;
-            }
-            let layer = cf_number_i64(cf_dict_get(dict, "kCGWindowLayer")).unwrap_or(0);
-            if layer != 0 {
-                continue;
-            }
-            let Some(pid) = cf_number_i64(cf_dict_get(dict, "kCGWindowOwnerPID")).and_then(|v| u32::try_from(v).ok())
-            else {
-                continue;
-            };
-            // Check ANY layer-0 window of `target_pid` (not only `target_window_id`), because
-            // dismissing a floating panel (`layer > 0`) or clicking a background control can order
-            // the target app's main layer-0 window forward above the user's window.
-            if target_idx.is_none() && pid == target_pid {
-                target_idx = Some(i);
-            }
-            if user_idx.is_none() && pid == user_pid {
-                user_idx = Some(i);
-            }
-            if target_idx.is_some() && user_idx.is_some() {
-                break;
-            }
-        }
-    }
-    matches!((target_idx, user_idx), (Some(t), Some(u)) if t < u)
+    layer0_pid_above_user(user_pid, |pid| pid == target_pid).is_some()
 }
 
 impl Drop for BackgroundFocusScope {
@@ -765,6 +738,58 @@ fn release_target_key_focus(target_pid: u32) {
     }
 }
 
+fn create_timed_ax_app(pid: i32) -> Option<CfRef> {
+    // SAFETY: Creates an owned AX application handle and sets a short messaging timeout on it.
+    let app_el = CfRef::from_owned(unsafe { AXUIElementCreateApplication(pid) })?;
+    // SAFETY: `app_el` is a live owned AXUIElementRef.
+    unsafe { let _ = AXUIElementSetMessagingTimeout(app_el.as_ptr(), Z_ORDER_AX_TIMEOUT_SECS); }
+    Some(app_el)
+}
+
+/// Raise `user_pid`'s focused/main window via `AXRaise` only (never `AXFrontmost`) if any layer-0
+/// window of `target_pid` rose above `user_pid`. Safe while a background action is still in flight.
+fn raise_user_window_if_target_jumped(user_pid: u32, target_pid: u32, target_window_id: u64) {
+    if target_jumped_above_user_l0(user_pid, target_pid, target_window_id)
+        && let Ok(user_i32) = i32::try_from(user_pid)
+        && let Some(app_el) = create_timed_ax_app(user_i32)
+    {
+        raise_app_main_window(app_el.as_ptr());
+    }
+}
+
+fn raise_app_main_window(app_el: *const c_void) {
+    let user_win = copy_ax_element(app_el, "AXFocusedWindow").or_else(|| copy_ax_element(app_el, "AXMainWindow"));
+    if let Some(win) = user_win && let Some(raise) = cf_string("AXRaise") {
+        // SAFETY: `win` and `raise` are live owned CF objects.
+        unsafe {
+            let _ = AXUIElementSetMessagingTimeout(win.as_ptr(), Z_ORDER_AX_TIMEOUT_SECS);
+            let _ = AXUIElementPerformAction(win.as_ptr(), raise.as_ptr());
+        }
+    }
+}
+
+/// Return any layer-0 PID ordered above `user_pid` on screen whose bundle matches `matches_pid`.
+pub(super) fn layer0_pid_above_user<F>(user_pid: u32, mut matches_pid: F) -> Option<u32>
+where
+    F: FnMut(u32) -> bool,
+{
+    let options = K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS;
+    // SAFETY: Returns owned (+1) front-to-back window list.
+    let arr = CfRef::from_owned(unsafe { CGWindowListCopyWindowInfo(options, 0) })?;
+    // SAFETY: Iterates owned CFArrayRef of CFDictionaryRef window records.
+    unsafe {
+        if CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID() { return None; }
+        for i in 0..CFArrayGetCount(arr.as_ptr()) {
+            let dict = CFArrayGetValueAtIndex(arr.as_ptr(), i);
+            if dict.is_null() || cf_number_i64(cf_dict_get(dict, "kCGWindowLayer")).unwrap_or(0) != 0 { continue; }
+            let Some(pid) = cf_number_i64(cf_dict_get(dict, "kCGWindowOwnerPID")).and_then(|v| u32::try_from(v).ok()) else { continue; };
+            if pid == user_pid { return None; }
+            if matches_pid(pid) { return Some(pid); }
+        }
+    }
+    None
+}
+
 /// Strictly bounded focus & Z-order check: if `target_pid` stole frontmost application focus OR
 /// any layer-0 window of `target_pid` rose above `user_pid`'s topmost layer-0 window during a
 /// background mutation (e.g. dismissing a floating panel or sheet), restore `user_pid`'s focus.
@@ -772,36 +797,16 @@ pub(super) fn restore_user_z_order_if_jumped(user_pid: u32, target_pid: u32, tar
     let stole_frontmost = frontmost_application_pid() == Some(target_pid);
     if (stole_frontmost || target_jumped_above_user_l0(user_pid, target_pid, target_window_id))
         && let Ok(user_i32) = i32::try_from(user_pid)
+        && let Some(app_el) = create_timed_ax_app(user_i32)
     {
-        // SAFETY: Short-timeout AXFrontmost + AXRaise on the user's window.
-        if let Some(app_el) = CfRef::from_owned(unsafe { AXUIElementCreateApplication(user_i32) }) {
-            // SAFETY: `app_el` is a live AXUIElementRef.
-            unsafe {
-                let _ = AXUIElementSetMessagingTimeout(app_el.as_ptr(), Z_ORDER_AX_TIMEOUT_SECS);
-            }
-            if let Some(attr) = cf_string("AXFrontmost") {
-                // SAFETY: `app_el`, `attr`, and `kCFBooleanTrue` are live CF objects.
-                unsafe {
-                    let _ = AXUIElementSetAttributeValue(app_el.as_ptr(), attr.as_ptr(), kCFBooleanTrue);
-                }
-            }
-            // AXFrontmost reports success but does nothing for an app with no windows (Finder on
-            // the desktop); AppKit activation, without raising every window, does.
-            if stole_frontmost && !frontmost_within(user_pid, Duration::from_millis(150)) {
-                super::verify::activate_running_application(user_i32, 0);
-            }
-            let user_win = copy_ax_element(app_el.as_ptr(), "AXFocusedWindow")
-                .or_else(|| copy_ax_element(app_el.as_ptr(), "AXMainWindow"));
-            if let Some(win) = user_win
-                && let Some(raise) = cf_string("AXRaise")
-            {
-                // SAFETY: `win` and `raise` are live CF objects.
-                unsafe {
-                    let _ = AXUIElementSetMessagingTimeout(win.as_ptr(), Z_ORDER_AX_TIMEOUT_SECS);
-                    let _ = AXUIElementPerformAction(win.as_ptr(), raise.as_ptr());
-                }
-            }
+        if let Some(attr) = cf_string("AXFrontmost") {
+            // SAFETY: `app_el`, `attr`, and `kCFBooleanTrue` are live CF objects.
+            unsafe { let _ = AXUIElementSetAttributeValue(app_el.as_ptr(), attr.as_ptr(), kCFBooleanTrue); }
         }
+        if stole_frontmost && !frontmost_within(user_pid, Duration::from_millis(150)) {
+            super::verify::activate_running_application(user_i32, 0);
+        }
+        raise_app_main_window(app_el.as_ptr());
     }
 }
 
