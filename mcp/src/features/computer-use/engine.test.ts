@@ -601,3 +601,38 @@ test('wait(ms) never reads a closed bound window; diff-by-default respects emit:
   await repl('await computer.getApp("Editor", { windowId: 10 }).wait(10);');
   assert.equal(readCalls, beforeCalls);
 });
+
+test('general app guidance emits once per app on first emitted read, skips emit:false, and honors COMPUTAH_APP_GUIDANCE=0', async t => {
+  const { lookupAppGuidance } = await import('./app-guidance.ts');
+  assert.match(lookupAppGuidance({ id: 'org.libreoffice.script', name: 'LibreOffice' }, 'darwin')?.guidance ?? '', /Meta\+Shift\+t/);
+  assert.match(lookupAppGuidance({ id: 'soffice.bin', name: 'LibreOffice' }, 'win32')?.guidance ?? '', /Control\+Shift\+t/);
+  assert.match(lookupAppGuidance({ id: 'org.gnucash.Gnucash', name: 'Gnucash' }, 'darwin')?.guidance ?? '', /Reconcile/);
+  assert.equal(lookupAppGuidance({ id: 'com.unknown.customapp', name: 'Custom' }, 'darwin'), undefined);
+
+  const calcApp = { id: 'org.libreoffice.script', name: 'LibreOffice', signer: 'test', running: true };
+  const server = await createComputerMcpServer({
+    driver: Layer.succeed(Driver, {
+      kind: 'memory',
+      permissions: () => Effect.succeed({ accessibility: 'granted', screen: 'granted' }),
+      apps: () => Effect.succeed([calcApp]),
+      windows: () => Effect.succeed([{ id: 7, title: 'Sheet', focused: true, minimized: false }]),
+      open: () => Effect.void,
+      read: () => Effect.succeed({ title: 'Sheet', windowId: 7, traversalComplete: true, nodes: [button('1', 'OK')] }),
+      screenshot: () => Effect.succeed({ data: 'AA==', mimeType: 'image/png', width: 10, height: 10 }),
+      act: () => Effect.succeed({ effect: 'unverifiable' }),
+    }),
+  });
+  t.after(() => server.close());
+  let reqId = 0;
+  await Effect.runPromise(handle(server.target, 'guide', 'initialize', {}, ++reqId));
+  const repl = async (code: string) =>
+    ((await Effect.runPromise(handle(server.target, 'guide', 'tools/call', { name: 'repl', arguments: { code } }, ++reqId))) as { content?: { text?: string }[] }).content?.[0]?.text ?? '';
+
+  assert.equal(await repl('await computer.getApp("org.libreoffice.script").read({ emit: false }); return "ok";'), 'ok');
+  assert.match(await repl('return await computer.getApp("org.libreoffice.script").read();'), /\[App guidance — LibreOffice\]/);
+  assert.doesNotMatch(await repl('return await computer.getApp("org.libreoffice.script").read();'), /\[App guidance — LibreOffice\]/);
+  const prevEnv = process.env.COMPUTAH_APP_GUIDANCE;
+  process.env.COMPUTAH_APP_GUIDANCE = '0';
+  try { assert.equal(lookupAppGuidance({ id: 'org.gnucash.Gnucash', name: 'Gnucash' }, 'darwin'), undefined); }
+  finally { if (prevEnv === undefined) delete process.env.COMPUTAH_APP_GUIDANCE; else process.env.COMPUTAH_APP_GUIDANCE = prevEnv; }
+});

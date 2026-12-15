@@ -342,12 +342,14 @@ function formatWindowRead(
   app: AppInfo,
   tree: Tree,
   prefix = '',
+  emit = true,
 ): ToolResult {
   rememberWindows(rt, app.id, [tree.windowId]);
   const recorded = rt.reads.record(app, tree, 'window');
   const hint = tree.rootKind !== 'menu' && isBareWindowTree(tree) ? BARE_WINDOW_HINT : '';
-  const body = prefix ? `${prefix}\n${recorded.text}${hint}` : `${recorded.text}${hint}`;
-  return { text: body, details: recorded.details };
+  const guide = emit ? rt.reads.claimGuidance(app) : '';
+  const body = prefix ? `${prefix}\n${recorded.text}${hint}${guide}` : `${recorded.text}${hint}${guide}`;
+  return guide ? { text: body, details: recorded.details, guidance: guide.trim() } : { text: body, details: recorded.details };
 }
 
 function readTree(rt: EngineRuntime, app: AppInfo, surface: Surface, meta: CallMeta, allowed: Effect.Effect<boolean>) {
@@ -539,7 +541,7 @@ function runSteps(
         s.step.mode === undefined &&
         s.node?.role === 'AXTextField' &&
         typeof s.step.value === 'string' &&
-        s.step.value.includes('\t');
+        /[\t\r\n]/.test(s.step.value);
       const effectiveStep: Step =
         (s.step.verb === 'type' &&
           s.step.mode === undefined &&
@@ -1033,7 +1035,8 @@ export function createComputerEngine(
           if (ocrResult.paused || rt.scrubber.isScreenshotPaused()) return yield* fail('sensitive-screen', { app: app.name });
           const formatted = formatShotResult(rt, app, shot, windowId, observed, ocrResult, shot.region ?? p.region);
           if (rt.scrubber.isScreenshotPaused()) return yield* fail('sensitive-screen', { app: app.name });
-          return formatted;
+          const guide = p.emit !== false ? rt.reads.claimGuidance(app) : '';
+          return guide ? { ...formatted, text: `${formatted.text}${guide}`, guidance: guide.trim() } : formatted;
         }
 
         if (p.action === 'ocr') {
@@ -1110,7 +1113,7 @@ export function createComputerEngine(
               message: opened.last?.message ?? `${app.name} showed no window within ${Math.round(waitMs / 1000)} s`,
             });
           }
-          const formatted = formatWindowRead(rt, app, opened.tree, `Opened ${app.name}.`);
+          const formatted = formatWindowRead(rt, app, opened.tree, `Opened ${app.name}.`, p.emit !== false);
           if (p.emit !== false && isWorthDiffing(opened.tree, formatted.text)) {
             rt.reads.markEmittedBaseline(app.id, opened.tree.windowId);
           }
@@ -1179,7 +1182,7 @@ export function createComputerEngine(
             if (settled.tree) tree = settled.tree;
           }
           if (surface === 'window' && !p.query) {
-            const formatted = formatWindowRead(rt, app, tree);
+            const formatted = formatWindowRead(rt, app, tree, '', !quiet);
             if (!quiet && tree.rootKind !== 'menu' && isWorthDiffing(tree, formatted.text)) {
               rt.reads.markEmittedBaseline(app.id, tree.windowId);
             }

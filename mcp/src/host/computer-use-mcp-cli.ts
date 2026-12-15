@@ -193,6 +193,8 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
       allowHostApp = true;
     } else if (arg === '--scrub-cards') {
       scrubCards = true;
+    } else if (arg === '--no-app-guidance') {
+      process.env.COMPUTAH_APP_GUIDANCE = '0';
     } else if (arg === '--all-apps') {
       allApps = true;
     } else if (arg === '--helper') {
@@ -235,6 +237,7 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
           '  --all-apps              Allow all non-blocked apps (still auto-denies own host app)',
           '  --allow-host-app        Opt out of auto-denying the agent host / launching terminal',
           '  --scrub-cards           Redact Luhn payment card numbers and pause screenshots',
+          '  --no-app-guidance       Disable built-in per-app UI guidance notes (or set COMPUTAH_APP_GUIDANCE=0)',
           '  --transport stdio|http  MCP transport (default: stdio)',
           '  --port <1..65535>       Loopback port for --http (127.0.0.1 only; pair with tailscale serve or ssh -L)',
           '  --token-file <path>     Read Bearer token for --http from a file instead of generating a random one',
