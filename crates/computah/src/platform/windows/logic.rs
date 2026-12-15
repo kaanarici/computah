@@ -659,9 +659,11 @@ pub(crate) fn classify_window_style(info: WindowStyleInfo<'_>) -> (bool, bool) {
         return (false, tiny_untitled);
     }
 
-    // Owned window (`layer != 0`): filter out tiny helpers, non-activating HUDs, and tool strips
-    // unless the window is an active modal disabling its owner.
-    if info.bounds.width < 120.0 || info.bounds.height < 80.0 {
+    // Owned window (`layer != 0`): active modals disabling their owner remain eligible unless
+    // degenerate sub-minimum strips; other tiny helpers, non-activating HUDs, and tool strips
+    // are filtered out as noise.
+    let (min_w, min_h) = if info.owner_disabled { (48.0, 32.0) } else { (120.0, 80.0) };
+    if info.bounds.width < min_w || info.bounds.height < min_h {
         return (false, true);
     }
     if is_noactivate && !info.owner_disabled {

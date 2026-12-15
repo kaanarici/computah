@@ -256,4 +256,35 @@ mod unix_daemon_watch_pid {
         assert!(!sock_path.exists(), "socket file leaked after watched-pid exit");
         Ok(())
     }
+
+    #[test]
+    fn retiring_daemon_does_not_unlink_replacement_socket() -> Result<(), String> {
+        use std::io::Write;
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let sock_path = std::env::temp_dir().join(format!("c-ret-{}.sock", std::process::id()));
+        drop(std::fs::remove_file(&sock_path));
+        let daemon_sock = sock_path.clone();
+        let server = NdjsonServer::new(ComputerEngine::new(common::HarnessDriver::new())).with_idle_exit_secs(1);
+        let handle = std::thread::spawn(move || server.run_unix_socket_daemon(&daemon_sock, None));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !sock_path.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        // Trigger fast retirement by sending `shutdown`, wait for unlink, bind a replacement listener
+        // at the exact same pathname, and verify the retiring daemon's exit leaves it intact.
+        {
+            let mut client = UnixStream::connect(&sock_path).map_err(|e| e.to_string())?;
+            writeln!(client, r#"{{"request_id":"s1","method":"shutdown","params":{{}}}}"#).map_err(|e| e.to_string())?;
+        }
+        let wait_unlink = Instant::now() + Duration::from_secs(3);
+        while sock_path.exists() && Instant::now() < wait_unlink {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _replacement = UnixListener::bind(&sock_path).map_err(|e| e.to_string())?;
+        handle.join().map_err(|_| "daemon panicked".to_string())?.map_err(|e| e.to_string())?;
+        assert!(sock_path.exists(), "retiring daemon unlinked replacement socket on drop");
+        drop(std::fs::remove_file(&sock_path));
+        Ok(())
+    }
 }

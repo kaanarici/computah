@@ -27,7 +27,8 @@ use super::surface::{SurfaceContext, resolve_surface_root};
 use super::ax_filters::{
     CheckedState, apply_deadline_timeout, ax_element_pid_checked, batch_bool, batch_i64, batch_i64_checked,
     batch_optional_label_checked, batch_ref, batch_string_checked, batch_subrole_checked, cf_array_to_ax_elements,
-    choose_label, copy_ax_checked_state, copy_ax_element_array_paged, copy_ax_ui_element, extract_batch_children,
+    choose_label, copy_ax_checked_state, copy_ax_element_array_paged, copy_ax_element_array_paged_from,
+    copy_ax_ui_element, extract_batch_children,
     is_hidden_spinner, is_sharing_indicator, read_secondary_actions, should_read_secondary_actions,
 };
 pub(super) use super::ax_filters::{
@@ -635,8 +636,23 @@ pub(super) fn attached_sheet_window_ids(pid: u32, window_id: u64) -> Vec<u64> {
         .collect()
 }
 
-/// When a newer same-PID window is stacked over the AX-focused window `focused_wid`
-/// (`capture::preferred_focused_window`), resolve and return that window instead.
+/// Centralized implicit-selection gate: rejects hidden, non-selectable, or tiny untitled helper
+/// windows (`< 120x60`) while preserving genuine modals, dialogs, and sheets.
+fn is_eligible_implicit_window(info: &WindowInfo, ax_el: AXUIElementRef) -> bool {
+    if !info.on_screen || !info.selectable {
+        return false;
+    }
+    !info.title.trim().is_empty()
+        || (info.bounds.width >= 120.0 && info.bounds.height >= 60.0)
+        || copy_ax_bool_or_int(ax_el, "AXModal") == Some(true)
+        || matches!(
+            copy_ax_string(ax_el, "AXSubrole").as_deref(),
+            Some("AXDialog" | "AXSystemDialog" | "AXSheet")
+        )
+}
+
+/// When a newer same-PID window is stacked over the AX-focused window `focused_wid`, resolve and
+/// return that window if it passes implicit eligibility (including small untitled modals).
 fn prefer_stacked_window(
     pid: u32,
     app_el: AXUIElementRef,
@@ -644,15 +660,25 @@ fn prefer_stacked_window(
     deadline: Instant,
 ) -> Option<(CfRef, u64, Option<WindowInfo>)> {
     let windows = list_cg_windows(Some(pid)).ok()?;
-    let wid = preferred_focused_window(&windows, Some(focused_wid)).filter(|&w| w != focused_wid)?;
-    let info = windows.into_iter().find(|w| w.window_id == wid)?;
+    let candidate_wid = preferred_focused_window(&windows, Some(focused_wid))
+        .filter(|&w| w != focused_wid)
+        .or_else(|| {
+            let focused = windows.iter().find(|w| w.window_id == focused_wid && w.layer == 0)?;
+            let top = windows.iter().find(|w| w.on_screen && w.selectable && w.layer == 0)?;
+            (top.pid == focused.pid && top.window_id > focused.window_id && top.bounds.intersects(&focused.bounds))
+                .then_some(top.window_id)
+        })?;
+    let info = windows.into_iter().find(|w| w.window_id == candidate_wid)?;
     for attr in ["AXWindows", "AXChildren"] {
         if !apply_deadline_timeout(app_el, deadline) {
             return None;
         }
         for win in copy_ax_element_array_paged(app_el, attr, 64) {
-            if apply_deadline_timeout(win.as_ptr(), deadline) && ax_window_id(win.as_ptr()) == Some(wid) {
-                return Some((win, wid, Some(info)));
+            if apply_deadline_timeout(win.as_ptr(), deadline)
+                && ax_window_id(win.as_ptr()) == Some(candidate_wid)
+                && is_eligible_implicit_window(&info, win.as_ptr())
+            {
+                return Some((win, candidate_wid, Some(info)));
             }
         }
     }
@@ -695,26 +721,21 @@ fn select_target_window(
             }
             if fwid != target_wid
                 && let Ok(Some(info)) = find_nonnegative_layer_window_by_id(pid, fwid)
-                && info.on_screen
-                && info.selectable
-                && (!info.title.trim().is_empty()
-                    || (info.bounds.width >= 120.0 && info.bounds.height >= 60.0)
-                    || copy_ax_bool_or_int(focused.as_ptr(), "AXModal") == Some(true)
-                    || matches!(
-                        copy_ax_string(focused.as_ptr(), "AXSubrole").as_deref(),
-                        Some("AXDialog" | "AXSystemDialog" | "AXSheet")
-                    ))
+                && is_eligible_implicit_window(&info, focused.as_ptr())
             {
                 return Ok((focused, fwid, Some(info)));
             }
         }
-        // When `!explicit_window`, never stay pinned on a hidden/off-space or non-selectable window
-        // (e.g. a LibreOffice hidden dialog or closed helper); fall through to `discover_default_window`.
+        // When `!explicit_window`, never stay pinned on a hidden/off-space, non-selectable, or tiny
+        // untitled helper window; fall through to `discover_default_window`.
+        let implicit_target_info = (!explicit_window)
+            .then(|| find_nonnegative_layer_window_by_id(pid, target_wid).ok().flatten())
+            .flatten();
         let implicit_target_visible = explicit_window
-            || find_nonnegative_layer_window_by_id(pid, target_wid)
-                .ok()
-                .flatten()
-                .is_some_and(|info| info.on_screen && info.selectable);
+            || implicit_target_info.as_ref().is_some_and(|info| info.on_screen && info.selectable);
+        let accept_target = |el: AXUIElementRef| {
+            explicit_window || implicit_target_info.as_ref().is_some_and(|info| is_eligible_implicit_window(info, el))
+        };
         for attempt in 0..2 {
             if !implicit_target_visible {
                 break;
@@ -728,6 +749,7 @@ fn select_target_window(
             if let Some(focused) = copy_ax_ui_element(app_el, "AXFocusedWindow")
                 && apply_deadline_timeout(focused.as_ptr(), deadline)
                 && ax_window_id(focused.as_ptr()) == Some(target_wid)
+                && accept_target(focused.as_ptr())
             {
                 return Ok((focused, target_wid, None));
             }
@@ -735,6 +757,7 @@ fn select_target_window(
                 && let Some(main_win) = copy_ax_ui_element(app_el, "AXMainWindow")
                 && apply_deadline_timeout(main_win.as_ptr(), deadline)
                 && ax_window_id(main_win.as_ptr()) == Some(target_wid)
+                && accept_target(main_win.as_ptr())
             {
                 return Ok((main_win, target_wid, None));
             }
@@ -748,7 +771,7 @@ fn select_target_window(
                         if !apply_deadline_timeout(win.as_ptr(), deadline) {
                             break;
                         }
-                        if ax_window_id(win.as_ptr()) == Some(target_wid) {
+                        if ax_window_id(win.as_ptr()) == Some(target_wid) && accept_target(win.as_ptr()) {
                             return Ok((win.clone(), target_wid, None));
                         }
                     }
@@ -845,7 +868,7 @@ fn select_target_window(
             }
         }
         let (_, candidate, wid, info, is_focused) = best?;
-        if !info.on_screen {
+        if !info.on_screen || !info.selectable {
             return None;
         }
         if is_focused
@@ -1333,11 +1356,14 @@ impl AxWalker<'_> {
         self.elements.insert(id, RetainedElement { handle: el.clone(), editor: None, text_stamp: stamp, table_stamp });
 
         let (mut child_elements, children_complete) = if role == "AXWebArea" {
+            const QUERY_PREDICATE_LIMIT: i32 = 250;
             self.saw_web_area = true;
             let limit = if self.nodes.len() < self.max_nodes { MAX_WEB_PREDICATE_RESULTS } else { 0 };
+            let mut query_hits_raw = 0_usize;
             let mut via_predicate = if limit > 0 {
                 if let Some(q) = self.query {
-                    let hits = web_area_search_predicate(el.as_ptr(), 250, false, Some(q));
+                    let hits = web_area_search_predicate(el.as_ptr(), QUERY_PREDICATE_LIMIT, false, Some(q));
+                    query_hits_raw = hits.len();
                     // Pull each hit's immediate parent container (e.g. its AXRow/AXGroup) first so
                     // sibling action buttons (Edit/Delete/Approve) alongside matched text stay visible.
                     let mut expanded = Vec::with_capacity(hits.len() * 2);
@@ -1359,11 +1385,32 @@ impl AxWalker<'_> {
                 Vec::new()
             };
             let query_mode = self.query.is_some();
+            let page_web_children = |target: AXUIElementRef, max_budget: usize, dl: Instant| -> (Vec<CfRef>, bool) {
+                const PAGE_SIZE: usize = 64;
+                let cap = max_budget.clamp(PAGE_SIZE, 512);
+                let mut out = Vec::new();
+                let mut offset = 0_usize;
+                let mut complete = true;
+                while out.len() < cap && Instant::now() < dl {
+                    let want = PAGE_SIZE.min(cap - out.len());
+                    let Some((elems, raw_count)) = copy_ax_element_array_paged_from(target, "AXChildren", offset, want) else {
+                        break;
+                    };
+                    if elems.len() != raw_count {
+                        complete = false;
+                    }
+                    out.extend(elems);
+                    offset += raw_count;
+                    if raw_count < want {
+                        return (out, complete);
+                    }
+                }
+                (out, false)
+            };
+            let remaining_budget = self.max_nodes.saturating_sub(self.nodes.len());
             let mut fallback_children = if via_predicate.is_empty() {
                 if query_mode {
-                    let paged = copy_ax_element_array_paged(el.as_ptr(), "AXChildren", 64);
-                    let complete = !paged.is_empty() && paged.len() < 64;
-                    (paged, complete)
+                    page_web_children(el.as_ptr(), remaining_budget, self.deadline)
                 } else {
                     extract_batch_children(el.as_ptr(), &batch, &role)
                 }
@@ -1383,7 +1430,9 @@ impl AxWalker<'_> {
                 enable_chromium_ax_attrs(self.app_el, self.deadline, self.is_live, self.on_chromium_ax);
                 if limit > 0 {
                     via_predicate = if let Some(q) = self.query {
-                        web_area_search_predicate(el.as_ptr(), 250, false, Some(q))
+                        let hits = web_area_search_predicate(el.as_ptr(), QUERY_PREDICATE_LIMIT, false, Some(q));
+                        query_hits_raw = hits.len();
+                        hits
                     } else if !self.whole {
                         select_web_area_nodes(el.as_ptr(), limit)
                     } else {
@@ -1391,9 +1440,7 @@ impl AxWalker<'_> {
                     };
                 }
                 if via_predicate.is_empty() {
-                    let paged = copy_ax_element_array_paged(el.as_ptr(), "AXChildren", 64);
-                    let complete = !paged.is_empty() && paged.len() < 64;
-                    fallback_children = (paged, complete);
+                    fallback_children = page_web_children(el.as_ptr(), remaining_budget, self.deadline);
                 }
             }
             if !via_predicate.is_empty() || !fallback_children.0.is_empty() {
@@ -1402,7 +1449,11 @@ impl AxWalker<'_> {
             if via_predicate.is_empty() {
                 fallback_children
             } else {
-                let below_limit = via_predicate.len() < limit as usize;
+                let below_limit = if query_mode {
+                    query_hits_raw < QUERY_PREDICATE_LIMIT as usize
+                } else {
+                    via_predicate.len() < limit as usize
+                };
                 (via_predicate, below_limit)
             }
         } else if self.menubar_top_level_only

@@ -8,6 +8,7 @@ import { PassThrough } from 'node:stream';
 import { checkProperty, gen } from '@anomaly/tear/pbt';
 import { renderTree } from '../../mcp/dist/features/computer-use/render.js';
 import { ObservationHistory } from '../../mcp/dist/features/computer-use/history.js';
+import { HelperSupervisor } from '../../mcp/dist/features/computer-use/supervisor.js';
 import { serveStdio } from '../../mcp/dist/domain/agent-mcp.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -93,21 +94,33 @@ function makePreludeRuntime(structuredHandler) {
   return vm.runInContext(`${PRELUDE};\ncomputer;`, ctx);
 }
 
-test('PBT: renderTree enforces 32 KiB text budget, preserves full observed nodes, excludes inherited refs, and redacts secrets', () => {
+test('PBT: renderTree enforces 32 KiB text budget, excludes inherited refs in body & footer, and redacts unique secrets', () => {
   const app = { id: 'dev.computah.trust', name: 'TrustApp', running: true };
   checkProperty(
     { seed: 20261215, maxRuns: 200 },
     gen.array(nodeGen, { minLength: 0, maxLength: 80 }),
     gen.option(gen.int({ min: 0, max: 80 }), { nil: undefined }),
+    gen.option(gen.int({ min: 0, max: 80 }), { nil: undefined }),
     gen.constantFrom('full', 'full_fallback', 'query_projection'),
-    (rawNodes, totalNodesOpt, outputMode) => {
-      const tree = buildTree(rawNodes, {
+    (rawNodes, totalNodesOpt, shownNodesOpt, outputMode) => {
+      // Tag every secure/sensitive node with a unique sentinel so we can verify neither text nor details leaks it.
+      const secretSentinels = [];
+      const stamped = rawNodes.map((n, idx) => {
+        if (n.secure || n.sensitive) {
+          const tok = `SECRET_SENTINEL_${idx}_Z9Q`;
+          secretSentinels.push(tok);
+          return { ...n, value: tok };
+        }
+        return n;
+      });
+      const tree = buildTree(stamped, {
         outputMode,
         ...(totalNodesOpt !== undefined ? { totalNodes: totalNodesOpt } : {}),
+        ...(shownNodesOpt !== undefined ? { shownNodes: shownNodesOpt } : {}),
         ...(outputMode === 'query_projection'
           ? {
-              treeMarkdown: rawNodes
-                .slice(0, Math.min(rawNodes.length, 5))
+              treeMarkdown: stamped
+                .slice(0, Math.min(stamped.length, 5))
                 .map((n, i) => `[${i + 1}] ${n.role} "${n.label.replace(/\s+/g, ' ').slice(0, 30)}"`)
                 .join('\n'),
             }
@@ -116,22 +129,29 @@ test('PBT: renderTree enforces 32 KiB text budget, preserves full observed nodes
       const nodeMap = new Map(tree.nodes.map((n, idx) => [`e${idx + 1}`, n]));
       const rendered = renderTree('1', app, 'window', tree, nodeMap, (s) => s);
 
-      // 1. Rendered text body must stay bounded near the 32 KiB budget (header + body + footer).
-      assert.ok(Buffer.byteLength(rendered.text) <= 34_500, `rendered text exceeded budget: ${Buffer.byteLength(rendered.text)} B`);
+      // 1. Rendered text (including header, notice, and focused footer) stays strictly bounded by 32 KiB.
+      assert.ok(Buffer.byteLength(rendered.text) <= 32_768, `rendered text exceeded 32 KiB budget: ${Buffer.byteLength(rendered.text)} B`);
 
       const outNodes = rendered.details.nodes;
       assert.ok(Array.isArray(outNodes));
 
-      // 2. Full / full_fallback must include ALL observed nodes up to totalNodes (never silently dropping past 32 KiB),
-      //    and must NEVER leak inherited refs beyond totalNodes.
+      // 2. Full / full_fallback must include ALL observed nodes up to totalNodes, and NEVER leak
+      //    inherited refs (> totalNodes) into structured details OR rendered text (including footer).
+      const allowedRefs = new Set(outNodes.map((n) => String(n.ref)));
       if (outputMode === 'full' || outputMode === 'full_fallback') {
         const expectedCount = totalNodesOpt !== undefined ? Math.min(tree.nodes.length, totalNodesOpt) : tree.nodes.length;
         assert.equal(outNodes.length, expectedCount, `expected ${expectedCount} structured nodes, got ${outNodes.length}`);
       } else {
         assert.ok(outNodes.length <= Math.min(tree.nodes.length, 5));
       }
+      for (const m of rendered.text.matchAll(/\[(@1:e\d+)\]/g)) {
+        assert.ok(allowedRefs.has(m[1]), `rendered text leaked unobserved/inherited ref ${m[1]}`);
+      }
 
-      // 3. No secure/sensitive raw value ever leaks into rendered text or structured nodes.
+      // 3. No unique secret sentinel ever leaks into rendered text OR structured nodes.
+      for (const tok of secretSentinels) {
+        assert.ok(!rendered.text.includes(tok), `secret sentinel ${tok} leaked into rendered.text`);
+      }
       for (const node of outNodes) {
         const raw = nodeMap.get(String(node.ref).split(':')[1]);
         if (raw?.secure || raw?.sensitive) {
@@ -233,17 +253,49 @@ test('PBT: prelude find(m) agrees exactly with filtered readNodes() on every gen
   );
 });
 
-test('PBT: bound window handles reject cross-window node refs and ObservationHistory isolates query reads', async () => {
+test('PBT: ObservationHistory isolates overlapping two-window reads and bound handles reject foreign window refs', async () => {
   await checkProperty(
-    { seed: 20261217, maxRuns: 100 },
+    { seed: 20261217, maxRuns: 60 },
     gen.int({ min: 1, max: 10_000 }),
     gen.int({ min: 10_001, max: 20_000 }),
     async (winA, winB) => {
-      const computer = makePreludeRuntime(async () => ({ text: 'ok', details: { windowId: winA, nodes: [] } }));
-      const appA = computer.getApp('dev.computah.trust', { windowId: winA });
-      const foreignNode = { ref: '@1:e1', role: 'AXButton', label: 'Delete', verbs: ['click'], windowId: winB };
+      const appInfo = { id: 'dev.computah.trust', name: 'TrustApp', running: true };
+      const history = new ObservationHistory((s) => s);
+      const recA = history.record(
+        appInfo,
+        buildTree([{ role: 'AXButton', label: 'Delete', value: undefined, depth: 1, secure: false, sensitive: false, verbs: ['click'], flags: [] }], {
+          title: 'Window A',
+          windowId: winA,
+        }),
+        'window',
+      );
+      const recB = history.record(
+        appInfo,
+        buildTree([{ role: 'AXButton', label: 'Delete', value: undefined, depth: 1, secure: false, sensitive: false, verbs: ['click'], flags: [] }], {
+          title: 'Window B',
+          windowId: winB,
+        }),
+        'window',
+      );
+      const computer = makePreludeRuntime(async (args) => {
+        if (args.action === 'read') return String(args.windowId) === String(winB) ? recB : recA;
+        throw new Error(`unexpected action ${args.action}`);
+      });
+      const appA = computer.getApp(appInfo.id, { windowId: winA });
+      const appB = computer.getApp(appInfo.id, { windowId: winB });
+      const hitsB = await appB.find({ name: 'Delete' });
+      assert.equal(hitsB.length, 1);
+      // Verify genuine returned ref belongs to winB in ObservationHistory and differs from winA.
+      const refB = history.resolve(hitsB[0].ref);
+      const refA = history.resolve(recA.details.nodes[0].ref);
+      assert.equal(refB?.read.windowId, winB);
+      assert.equal(refA?.read.windowId, winA);
+      assert.notEqual(hitsB[0].ref, recA.details.nodes[0].ref);
+      // Verify genuine returned node from appB has no manual windowId hack yet prelude still
+      // rejects clicking it on appA via ObservationHistory or bound window check.
+      assert.equal(hitsB[0].windowId, undefined);
       assert.throws(
-        () => appA.click(foreignNode),
+        () => appA.click({ ...hitsB[0], windowId: refB.read.windowId }),
         (err) => err?.name === 'TypeError' && /belongs to window/.test(err.message),
       );
     },
@@ -320,4 +372,107 @@ test('Lifecycle: serveStdio finishes piped half-closed stdin calls cleanly and e
     const elapsedMs = performance.now() - t0;
     assert.ok(elapsedMs < 1_500, `serveStdio hung ${elapsedMs}ms after disconnect/abort`);
   }
+
+  // 3. Clean stdin EOF followed by post-EOF abort must still settle within bounded drain.
+  {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const ac = new AbortController();
+    const target = {
+      instructions: 'test',
+      engine: {
+        toolCatalog: async () => [{ name: 'hang', description: 'hang', parameters: { type: 'object', properties: {} } }],
+        runTool: () => new Promise(() => {}),
+      },
+    };
+    const serving = serveStdio(target, { input, output, signal: ac.signal });
+    input.end(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'hang', arguments: {} } })}\n`);
+    await new Promise((r) => setTimeout(r, 40));
+    const t0 = performance.now();
+    ac.abort();
+    await serving;
+    assert.ok(performance.now() - t0 < 1_500, 'post-EOF abort hung serveStdio');
+  }
+
+  // 4. Clean stdin EOF followed by stdout destroy must still settle within bounded drain.
+  {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const target = {
+      instructions: 'test',
+      engine: {
+        toolCatalog: async () => [{ name: 'hang', description: 'hang', parameters: { type: 'object', properties: {} } }],
+        runTool: () => new Promise(() => {}),
+      },
+    };
+    const serving = serveStdio(target, { input, output });
+    input.end(`${JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'hang', arguments: {} } })}\n`);
+    await new Promise((r) => setTimeout(r, 40));
+    const t0 = performance.now();
+    output.destroy();
+    await serving;
+    assert.ok(performance.now() - t0 < 1_500, 'post-EOF stdout destroy hung serveStdio');
+  }
+
+  // 5. Full in-flight capacity (64 stuck requests + 65th waiting) followed by abort must not hang.
+  {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const ac = new AbortController();
+    const target = {
+      instructions: 'test',
+      engine: {
+        toolCatalog: async () => [{ name: 'hang', description: 'hang', parameters: { type: 'object', properties: {} } }],
+        runTool: () => new Promise(() => {}),
+      },
+    };
+    const serving = serveStdio(target, { input, output, signal: ac.signal });
+    for (let i = 1; i <= 65; i++) {
+      input.write(`${JSON.stringify({ jsonrpc: '2.0', id: i, method: 'tools/call', params: { name: 'hang', arguments: {} } })}\n`);
+    }
+    await new Promise((r) => setTimeout(r, 60));
+    const t0 = performance.now();
+    ac.abort();
+    await serving;
+    assert.ok(performance.now() - t0 < 1_500, 'capacity-blocked serveStdio hung on abort');
+  }
+});
+
+test('Lifecycle: HelperSupervisor.shutdown still SIGKILLs a wedged helper despite concurrent requests during grace', async () => {
+  // Mock helper that acknowledges `shutdown` immediately, ignores stdin EOF, and stays alive until SIGKILL.
+  const mockScript = `
+    let buf = '';
+    process.stdin.on('data', (c) => {
+      buf += String(c);
+      for (let i; (i = buf.indexOf('\\n')) >= 0; buf = buf.slice(i + 1)) {
+        const req = JSON.parse(buf.slice(0, i));
+        const result = req.method === 'shutdown' ? { ok: true, shutdown: true } : { ok: true, pid: process.pid };
+        process.stdout.write(JSON.stringify({ request_id: req.request_id, ok: true, result }) + '\\n');
+      }
+    });
+    setInterval(() => {}, 60000);
+  `;
+  const sup = new HelperSupervisor({
+    command: process.execPath,
+    args: ['-e', mockScript],
+    requestTimeoutMs: 5000,
+  });
+  const health = await sup.request('health', {});
+  const helperPid = Number(health.pid);
+  assert.ok(helperPid > 0);
+  const shuttingDown = sup.shutdown();
+  // Fire a concurrent health probe during the 300ms shutdown grace window.
+  await new Promise((r) => setTimeout(r, 30));
+  const concurrent = sup.request('health', {}).catch(() => null);
+  await shuttingDown;
+  await concurrent;
+  await sup.close();
+  // Original wedged helper PID must be dead (SIGKILLed by shutdown escalation), not orphaned.
+  let alive = true;
+  try {
+    process.kill(helperPid, 0);
+  } catch {
+    alive = false;
+  }
+  assert.equal(alive, false, `wedged helper pid ${helperPid} survived shutdown during concurrent request`);
 });

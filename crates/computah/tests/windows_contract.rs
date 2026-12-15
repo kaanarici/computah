@@ -1146,3 +1146,23 @@ fn windows_open_documents_command_quotes_args_and_resolves_running_targets() {
         ]
     );
 }
+
+#[test]
+fn small_owner_disabled_modal_dialog_wins_over_disabled_parent() {
+    let parent = candidate_from_style(
+        100,
+        style_info(0, "Parent", "AppClass", WIN_WS_CAPTION, 0, rect(0.0, 0.0, 900.0, 600.0), false, false),
+        false,
+        1,
+    );
+    let small_modal = candidate_from_style(
+        200,
+        style_info(1, "Confirm", "#32770", WIN_WS_DLGFRAME, 0, rect(200.0, 200.0, 110.0, 70.0), false, true),
+        true,
+        0,
+    );
+    assert!(small_modal.is_dialog_like && !small_modal.is_noise_strip);
+    let cands = vec![small_modal, parent];
+    assert_eq!(select_default_window(&cands, ObserveSurface::Window), Some(200));
+    assert_eq!(select_observe_window(&cands, Some(100), false, ObserveSurface::Window), Some(200));
+}

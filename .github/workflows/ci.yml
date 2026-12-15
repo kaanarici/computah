@@ -75,10 +75,12 @@ jobs:
           (cd tests/trust && npm ci --no-audit --no-fund && npm run pbt)
           COMPUTAH_BIN="$PWD/target/release/computah" node tests/trust/mbt-live.mjs --runs 3 --mode list
           COMPUTAH_BIN="$PWD/target/release/computah" node tests/trust/mbt-live.mjs --runs 2 --mode form
+          COMPUTAH_BIN="$PWD/target/release/computah" node tests/trust/mbt-live.mjs --runs 2 --mode dropdown
           COMPUTAH_BIN="$PWD/target/release/computah" node tests/trust/mbt-live.mjs --plant-fault=find-miss --expect-fail
           COMPUTAH_BIN="$PWD/target/release/computah" node tests/trust/mbt-live.mjs --plant-fault=dangling --expect-fail
           COMPUTAH_BIN="$PWD/target/release/computah" node tests/trust/mbt-live.mjs --plant-fault=hang --expect-fail
           COMPUTAH_BIN="$PWD/target/release/computah" node tests/trust/mbt-live.mjs --plant-fault=steal --expect-fail
+          COMPUTAH_BIN="$PWD/target/release/computah" node tests/trust/mbt-live.mjs --plant-fault=raise --expect-fail
 
   linux:
     runs-on: ${{ github.event.repository.private && 'boat-large' || 'ubuntu-24.04' }}

@@ -1154,22 +1154,35 @@ export class HelperSupervisor {
       await this.endForeground().catch(() => undefined);
     }
     try {
-      if (this.running) {
+      if (this.running && this.#child === child) {
         await this.#sendRaw('shutdown', {});
-        if (this.#child === child && child.exitCode === null && child.signalCode === null) {
-          child.stdin.end();
-          await new Promise<void>((resolve) => {
-            const done = () => { t.cancel(); child.off('exit', done); resolve(); };
-            const t = this.#timers.setTimeout(done, 300);
-            child.once('exit', done);
-          });
-        }
       }
     } catch {
       // Force kill below if graceful shutdown did not settle.
     }
+    // Detach ownership before closing stdin so concurrent requests cannot borrow the retiring
+    // child and clear `#child` via `#handleChildDeath` while skipping escalation below.
     if (this.#child === child) {
-      this.#killHelper(child, 'Helper shut down.');
+      this.#handleChildDeath(child, 'Helper shut down.');
+    }
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        child.stdin.end();
+      } catch {
+        // Stdin already closed.
+      }
+      await new Promise<void>((resolve) => {
+        const done = () => { t.cancel(); child.off('exit', done); resolve(); };
+        const t = this.#timers.setTimeout(done, 300);
+        child.once('exit', done);
+      });
+    }
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Child already exited.
+      }
     }
   }
 

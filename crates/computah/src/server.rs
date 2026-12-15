@@ -465,7 +465,7 @@ impl NdjsonServer {
     ) -> io::Result<()> {
         use std::collections::{HashMap, HashSet};
         use std::net::Shutdown;
-        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
         use std::os::unix::net::{UnixListener, UnixStream};
 
         if let Ok(meta) = std::fs::symlink_metadata(socket_path) {
@@ -487,13 +487,34 @@ impl NdjsonServer {
         drop(std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600)));
         listener.set_nonblocking(true)?;
 
-        struct SocketCleanup<'a>(&'a std::path::Path);
-        impl Drop for SocketCleanup<'_> {
-            fn drop(&mut self) {
-                drop(std::fs::remove_file(self.0));
+        struct SocketCleanup<'a> {
+            path: &'a std::path::Path,
+            identity: Option<(u64, u64)>,
+            armed: bool,
+        }
+        impl SocketCleanup<'_> {
+            fn unlink_if_owned(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                self.armed = false;
+                let same = match (self.identity, std::fs::symlink_metadata(self.path).ok()) {
+                    (Some((dev, ino)), Some(m)) => m.dev() == dev && m.ino() == ino,
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+                if same {
+                    drop(std::fs::remove_file(self.path));
+                }
             }
         }
-        let _socket_guard = SocketCleanup(socket_path);
+        impl Drop for SocketCleanup<'_> {
+            fn drop(&mut self) {
+                self.unlink_if_owned();
+            }
+        }
+        let socket_identity = std::fs::symlink_metadata(socket_path).ok().map(|m| (m.dev(), m.ino()));
+        let mut socket_guard = SocketCleanup { path: socket_path, identity: socket_identity, armed: true };
 
         let server = Arc::new(self);
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -561,7 +582,7 @@ impl NdjsonServer {
                     }
                 }
                 let _count_guard = ClientCountGuard { clients, streams: streams_map, conn_id };
-                let owned_leases = Arc::new(Mutex::new(HashSet::<String>::new()));
+                let owned_leases = Arc::new(Mutex::new((HashSet::<String>::new(), false)));
                 let owned_displays = Arc::new(Mutex::new(HashSet::<u32>::new()));
                 let Ok(writer_stream) = stream.try_clone() else {
                     return;
@@ -573,7 +594,7 @@ impl NdjsonServer {
                 let sink_id = srv.engine.add_event_sink(Arc::new(move |event| {
                     let relevant = match &event {
                         AsyncEvent::ForegroundEnded { lease_id, .. } | AsyncEvent::LeaseStopped { lease_id, .. } => {
-                            sink_leases.lock().ok().is_some_and(|g| g.contains(lease_id))
+                            sink_leases.lock().ok().is_some_and(|g| g.0.contains(lease_id))
                         }
                         AsyncEvent::ShutdownAck => true,
                     };
@@ -603,7 +624,7 @@ impl NdjsonServer {
                     }
                     let _done = DoneSignal(worker_done_tx);
                     while let Ok(env) = data_rx.recv() {
-                        if worker_stop.load(Ordering::Acquire) {
+                        if worker_stop.load(Ordering::Acquire) || worker_leases.lock().ok().is_some_and(|g| g.1) {
                             break;
                         }
                         let method = canonical_command_name(&env.method);
@@ -623,9 +644,23 @@ impl NdjsonServer {
                                 .get("result")
                                 .and_then(|r| r.get("lease_id"))
                                 .and_then(Value::as_str)
-                            && let Ok(mut g) = worker_leases.lock()
                         {
-                            g.insert(lid.to_string());
+                            let late_after_close = worker_leases.lock().ok().is_none_or(|mut g| {
+                                if g.1 {
+                                    true
+                                } else {
+                                    g.0.insert(lid.to_string());
+                                    false
+                                }
+                            });
+                            if late_after_close {
+                                drop(worker_srv.engine.stop(&StopRequest {
+                                    lease_id: lid.to_string(),
+                                    user_initiated: false,
+                                    reason: Some("client_disconnected".to_string()),
+                                }));
+                                break;
+                            }
                         }
                         if worker_writer.lock().ok().is_none_or(|mut w| write_encoded_line(&mut *w, &frame).is_err()) {
                             break;
@@ -688,7 +723,7 @@ impl NdjsonServer {
                     }
                     if method == "shutdown" {
                         shut_req.store(true, Ordering::Release);
-                        release_owned_leases(&srv.engine, &owned_leases);
+                        close_and_release_owned_leases(&srv.engine, &owned_leases);
                         release_owned_displays(&srv.engine, &owned_displays);
                         shutdown_req_id = Some(env.request_id);
                         break;
@@ -750,7 +785,7 @@ impl NdjsonServer {
                     if let Some(lid) = track_stop_id
                         && let Ok(mut g) = owned_leases.lock()
                     {
-                        g.remove(&lid);
+                        g.0.remove(&lid);
                     } else if track_create_display
                         && let Ok(parsed) = serde_json::from_slice::<Value>(&frame)
                         && parsed.get("ok").and_then(Value::as_bool) == Some(true)
@@ -777,10 +812,10 @@ impl NdjsonServer {
                     }
                 }
 
-                // Release this client's leases & displays first, then give its worker a bounded
-                // drain without disturbing healthy sibling clients on the shared daemon.
+                // Mark connection closed and release this client's leases & displays first, then
+                // give its worker a bounded drain without disturbing healthy sibling clients.
                 srv.engine.remove_event_sink(sink_id);
-                release_owned_leases(&srv.engine, &owned_leases);
+                close_and_release_owned_leases(&srv.engine, &owned_leases);
                 release_owned_displays(&srv.engine, &owned_displays);
                 drop(data_tx);
                 if let Ok(handle) = worker_handle
@@ -794,7 +829,10 @@ impl NdjsonServer {
                         drop(write_encoded_line(&mut *w, &frame));
                     }
                 }
-                release_owned_leases(&srv.engine, &owned_leases);
+                if let Ok(w) = write_lock.lock() {
+                    drop(w.shutdown(Shutdown::Both));
+                }
+                close_and_release_owned_leases(&srv.engine, &owned_leases);
                 release_owned_displays(&srv.engine, &owned_displays);
             });
             if spawned.is_err() {
@@ -835,9 +873,9 @@ impl NdjsonServer {
                                 && elapsed >= SHUTDOWN_IDLE_GRACE;
                             let idle_expired = idle_limit.is_some_and(|limit| elapsed >= limit);
                             if parent_gone || fast_shutdown || idle_expired {
-                                // Unlink socket first so no new clients connect, then drain any
-                                // already-queued kernel backlog connections before exiting.
-                                drop(std::fs::remove_file(socket_path));
+                                // Unlink socket first (and disarm drop guard) so no new clients
+                                // connect and a replacement daemon's socket is never deleted later.
+                                socket_guard.unlink_if_owned();
                                 retiring = true;
                                 while let Ok((stream, _)) = listener.accept() {
                                     if verify_peer_uid(&stream) {
@@ -916,11 +954,11 @@ fn verify_peer_uid(stream: &std::os::unix::net::UnixStream) -> bool {
 fn check_socket_lease_ownership(
     method: &str,
     params: &Value,
-    owned_leases: &Mutex<std::collections::HashSet<String>>,
+    owned_leases: &Mutex<(std::collections::HashSet<String>, bool)>,
 ) -> Result<(), ProtocolError> {
     if method == "end_foreground" {
         let req_lid = params.get("lease_id").and_then(Value::as_str).unwrap_or("");
-        if req_lid.is_empty() || !owned_leases.lock().ok().is_some_and(|g| g.contains(req_lid)) {
+        if req_lid.is_empty() || !owned_leases.lock().ok().is_some_and(|g| g.0.contains(req_lid)) {
             let message = if req_lid.is_empty() {
                 "end_foreground requires an owned lease_id in shared daemon mode".to_string()
             } else {
@@ -938,7 +976,7 @@ fn check_socket_lease_ownership(
         method,
         "observe" | "act" | "preview" | "foreground" | "windows" | "keepalive" | "stop" | "read_text"
     ) && let Some(req_lid) = params.get("lease_id").and_then(Value::as_str)
-        && !owned_leases.lock().ok().is_some_and(|g| g.contains(req_lid))
+        && !owned_leases.lock().ok().is_some_and(|g| g.0.contains(req_lid))
     {
         return Err(ProtocolError {
             code: "lease_not_owned".to_string(),
@@ -950,8 +988,15 @@ fn check_socket_lease_ownership(
 }
 
 #[cfg(unix)]
-fn release_owned_leases(engine: &ComputerEngine, owned: &Mutex<std::collections::HashSet<String>>) {
-    let ids: Vec<String> = owned.lock().ok().map(|mut g| g.drain().collect()).unwrap_or_default();
+fn close_and_release_owned_leases(engine: &ComputerEngine, owned: &Mutex<(std::collections::HashSet<String>, bool)>) {
+    let ids: Vec<String> = owned
+        .lock()
+        .ok()
+        .map(|mut g| {
+            g.1 = true;
+            g.0.drain().collect()
+        })
+        .unwrap_or_default();
     for lease_id in ids {
         drop(engine.stop(&StopRequest {
             lease_id,

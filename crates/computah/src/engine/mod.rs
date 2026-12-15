@@ -328,8 +328,16 @@ impl ComputerEngine {
             self.inner.reconcile_unleased_pid(pid);
         }
         let lease = started.lease;
-        if already_running && !req.open_paths.is_empty() {
-            self.open_paths_in_running_app(req, &lease.app)?;
+        if already_running
+            && !req.open_paths.is_empty()
+            && let Err(err) = self.open_paths_in_running_app(req, &lease.app)
+        {
+            drop(self.stop(&StopRequest {
+                lease_id: lease.lease_id.clone(),
+                reason: Some("start_open_paths_failed".to_string()),
+                user_initiated: false,
+            }));
+            return Err(err);
         }
         self.bind_indicator(&lease, lease.window_id);
         Ok(StartResponse {

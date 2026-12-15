@@ -649,18 +649,21 @@ impl BackgroundFocusScope {
         }
         let user_wid = ax_window_id(user_win.as_ptr()).and_then(|id| u32::try_from(id).ok()).unwrap_or(0);
         let user_psn = resolve_psn(user_pid);
-        let mut target_wids: Vec<u32> = super::capture::list_windows(Some(self.target_pid))
+        let mut user_wids: Vec<u32> = super::capture::list_windows(Some(user_pid))
             .unwrap_or_default()
             .into_iter()
             .filter(|w| w.on_screen && w.layer == 0)
             .filter_map(|w| u32::try_from(w.window_id).ok())
             .collect();
-        if let Ok(primary) = u32::try_from(self.target_window_id)
-            && primary > 0
-            && !target_wids.contains(&primary)
-        {
-            target_wids.push(primary);
+        if user_wid > 0 && !user_wids.contains(&user_wid) && user_wids.is_empty() {
+            user_wids.push(user_wid);
         }
+        let target_wids: Vec<u32> = super::capture::list_windows(Some(self.target_pid))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|w| w.on_screen && w.layer == 0)
+            .filter_map(|w| u32::try_from(w.window_id).ok())
+            .collect();
         let stop = Arc::new(AtomicBool::new(false));
         let (stop_bg, shared_bg, target_pid, wid) =
             (Arc::clone(&stop), Arc::clone(&session.shared), self.target_pid, self.target_window_id);
@@ -672,11 +675,12 @@ impl BackgroundFocusScope {
                     let jumped = if tick.is_multiple_of(20) {
                         target_jumped_above_user_l0(user_pid, target_pid, wid)
                     } else {
-                        fast_target_above_user(user_wid, &target_wids)
+                        fast_target_above_user(&user_wids, &target_wids)
                             .unwrap_or_else(|| target_jumped_above_user_l0(user_pid, target_pid, wid))
                     };
                     tick = tick.wrapping_add(1);
                     if jumped
+                        && !shared_bg.user_took_over.load(Ordering::Acquire)
                         && matches!(frontmost_application_pid(), Some(front) if front == user_pid || front == target_pid)
                         && !user_psn.is_some_and(|psn| slps_raise_psn_window(&psn, user_wid))
                         && let Some(raise) = cf_string("AXRaise")
@@ -708,8 +712,8 @@ impl Drop for PopupZOrderGuard {
     }
 }
 
-fn fast_target_above_user(user_wid: u32, target_wids: &[u32]) -> Option<bool> {
-    if user_wid == 0 || target_wids.is_empty() {
+fn fast_target_above_user(user_wids: &[u32], target_wids: &[u32]) -> Option<bool> {
+    if user_wids.is_empty() || target_wids.is_empty() {
         return None;
     }
     let spis = optional_spis();
@@ -723,15 +727,17 @@ fn fast_target_above_user(user_wid: u32, target_wids: &[u32]) -> Option<bool> {
         return None;
     }
     let len = usize::try_from(count).unwrap_or(0).min(ids.len());
+    let mut saw_target = false;
     for &id in &ids[..len] {
-        if id == user_wid {
-            return Some(false);
+        if user_wids.contains(&id) {
+            return Some(saw_target);
         }
         if target_wids.contains(&id) {
-            return Some(true);
+            saw_target = true;
         }
     }
-    (len < ids.len()).then_some(false)
+    // User window not present in this slice (off-space, closed, or list truncated): defer to slow path.
+    None
 }
 
 fn resolve_psn(pid: u32) -> Option<ProcessSerialNumber> {
@@ -826,15 +832,21 @@ fn raise_user_window_if_target_jumped(user_pid: u32, target_pid: u32, target_win
         && let Ok(user_i32) = i32::try_from(user_pid)
         && let Some(app_el) = create_timed_ax_app(user_i32)
     {
-        raise_app_main_window(user_pid, app_el.as_ptr());
+        raise_app_main_window(user_pid, target_pid, app_el.as_ptr());
     }
 }
 
-fn raise_app_main_window(user_pid: u32, app_el: *const c_void) {
+fn raise_app_main_window(user_pid: u32, target_pid: u32, app_el: *const c_void) {
     let user_win = copy_ax_element(app_el, "AXFocusedWindow").or_else(|| copy_ax_element(app_el, "AXMainWindow"));
     if let Some(win) = user_win {
         let wid = ax_window_id(win.as_ptr()).and_then(|id| u32::try_from(id).ok()).unwrap_or(0);
+        if !matches!(frontmost_application_pid(), Some(front) if front == user_pid || front == target_pid) {
+            return;
+        }
         if slps_raise_user_window(user_pid, wid) {
+            return;
+        }
+        if !matches!(frontmost_application_pid(), Some(front) if front == user_pid || front == target_pid) {
             return;
         }
         if let Some(raise) = cf_string("AXRaise") {
@@ -882,25 +894,47 @@ pub(super) fn restore_user_z_order_if_jumped(user_pid: u32, target_pid: u32, tar
         && let Ok(user_i32) = i32::try_from(user_pid)
         && let Some(app_el) = create_timed_ax_app(user_i32)
     {
+        if !matches!(frontmost_application_pid(), Some(f) if f == user_pid || f == target_pid) {
+            return;
+        }
         if let Some(attr) = cf_string("AXFrontmost") {
             // SAFETY: `app_el`, `attr`, and `kCFBooleanTrue` are live CF objects.
             unsafe { let _ = AXUIElementSetAttributeValue(app_el.as_ptr(), attr.as_ptr(), kCFBooleanTrue); }
         }
-        if stole_frontmost && !frontmost_within(user_pid, Duration::from_millis(150)) {
-            super::verify::activate_running_application(user_i32, 0);
+        if stole_frontmost {
+            match wait_for_user_frontmost(user_pid, target_pid, Duration::from_millis(150)) {
+                FrontmostWait::ThirdApp => return,
+                FrontmostWait::UserFront => {}
+                FrontmostWait::TimedOut => {
+                    if matches!(frontmost_application_pid(), Some(f) if f == user_pid || f == target_pid) {
+                        super::verify::activate_running_application(user_i32, 0);
+                    } else {
+                        return;
+                    }
+                }
+            }
         }
-        raise_app_main_window(user_pid, app_el.as_ptr());
+        raise_app_main_window(user_pid, target_pid, app_el.as_ptr());
     }
 }
 
-fn frontmost_within(pid: u32, wait: Duration) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrontmostWait {
+    UserFront,
+    ThirdApp,
+    TimedOut,
+}
+
+fn wait_for_user_frontmost(user_pid: u32, target_pid: u32, wait: Duration) -> FrontmostWait {
     let deadline = Instant::now() + wait;
     loop {
-        if frontmost_application_pid() == Some(pid) {
-            return true;
+        match frontmost_application_pid() {
+            Some(front) if front == user_pid => return FrontmostWait::UserFront,
+            Some(front) if front != target_pid => return FrontmostWait::ThirdApp,
+            _ => {}
         }
         if Instant::now() >= deadline {
-            return false;
+            return FrontmostWait::TimedOut;
         }
         std::thread::sleep(Duration::from_millis(15));
     }

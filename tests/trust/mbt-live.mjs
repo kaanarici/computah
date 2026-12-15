@@ -223,12 +223,23 @@ function startMacWitness(fixturePid) {
         summaryPromise,
         new Promise((r) => setTimeout(() => r(null), 2000)),
       ]);
-      assert.ok(summary && summary.samples > 0, `mac-bystander produced zero samples (${errBuf})`);
+      assert.ok(
+        summary && summary.validSamples > 0 && summary.failedSamples === 0 && summary.sawBoth === true,
+        `mac-bystander witness incomplete: ${JSON.stringify(summary)} (${errBuf})`,
+      );
+      // On macOS, bench.startWitness() approximates focus via 50 Hz layer-0 Z-order, which aliases
+      // sub-8ms popup Z-order blips as focus steals. Use mac-bystander's event-driven AppKit
+      // active/key witness for real focus loss (plus any foreign non-fixture app in baseRes), while
+      // enforcing mac-bystander's 1 ms layer-0 Z-order witness via `raisedMs <= 8ms`.
+      const foreignNonFixture = (baseRes.foreignForeground ?? []).some((e) => Number(e?.pid ?? e) !== fixturePid);
       return {
         ...baseRes,
-        focusStole: Boolean(summary.focusStole),
+        focusStole: Boolean(summary.focusStole) || foreignNonFixture,
         raisedMs: Number(summary.raisedMs ?? 0),
-        samples: summary.samples,
+        samples: summary.validSamples,
+        resignActive: summary.resignActive ?? 0,
+        resignKey: summary.resignKey ?? 0,
+        pollLoss: summary.pollLoss ?? 0,
       };
     },
     close() {
@@ -298,11 +309,20 @@ function startLinuxWitness(fixturePid) {
       await ready;
       let maxRaisedMs = 0;
       let since = null;
+      let stackObservations = 0;
+      let spyErr = null;
+      let stoppingSpies = false;
       const activeOthers = [];
-      const spyStack = spawn('xprop', ['-root', '-spy', '_NET_CLIENT_LIST_STACKING'], { stdio: ['ignore', 'pipe', 'ignore'] });
-      const spyActive = spawn('xprop', ['-root', '-spy', '_NET_ACTIVE_WINDOW'], { stdio: ['ignore', 'pipe', 'ignore'] });
-      spyStack.on('error', () => {});
-      spyActive.on('error', () => {});
+      const spyStack = spawn('xprop', ['-root', '-spy', '_NET_CLIENT_LIST_STACKING'], { stdio: ['ignore', 'pipe', 'pipe'] });
+      const spyActive = spawn('xprop', ['-root', '-spy', '_NET_ACTIVE_WINDOW'], { stdio: ['ignore', 'pipe', 'pipe'] });
+      spyStack.on('error', (e) => (spyErr ??= `xprop stacking error: ${e.message}`));
+      spyActive.on('error', (e) => (spyErr ??= `xprop active error: ${e.message}`));
+      spyStack.on('exit', (code) => {
+        if (!stoppingSpies) spyErr ??= `xprop stacking exited early (${code})`;
+      });
+      spyActive.on('exit', (code) => {
+        if (!stoppingSpies) spyErr ??= `xprop active exited early (${code})`;
+      });
       let sBuf = '';
       spyStack.stdout.on('data', (chunk) => {
         sBuf += chunk;
@@ -310,6 +330,7 @@ function startLinuxWitness(fixturePid) {
           const ids = (sBuf.slice(0, i).match(/0x[0-9a-f]+/g) ?? []).map(Number);
           const at = ids.indexOf(xid);
           if (at < 0) continue;
+          stackObservations++;
           const over = ids.slice(at + 1).some((id) => ownerPid(id) === fixturePid);
           const now = performance.now();
           if (over && since === null) since = now;
@@ -331,10 +352,13 @@ function startLinuxWitness(fixturePid) {
       try {
         res = await base.watch(fn);
       } finally {
+        stoppingSpies = true;
         spyStack.kill();
         spyActive.kill();
         if (since !== null) maxRaisedMs = Math.max(maxRaisedMs, performance.now() - since);
       }
+      assert.equal(spyErr, null, `Linux witness lost observability: ${spyErr}`);
+      assert.ok(stackObservations > 0, 'Linux witness produced zero _NET_CLIENT_LIST_STACKING observations');
       return {
         ...res,
         focusStole: Boolean(res.focusStole) || activeOthers.length > 0,
@@ -351,34 +375,82 @@ function startLinuxWitness(fixturePid) {
 
 function startWindowsWitness(fixturePid) {
   const base = bench.startWitness();
-  // Real Win32 foreground bystander that also samples 50 Hz Z-order above its own HWND via GetWindow(GW_HWNDPREV).
+  // Real Win32 foreground bystander with strictly typed 64-bit Win32 ABI signatures,
+  // sampling 50 Hz Z-order above its own HWND via GetWindow(GW_HWNDPREV).
   const winScript = `
 import ctypes, json, sys, threading, time
 from ctypes import wintypes
-u32 = ctypes.windll.user32
+u32 = ctypes.WinDLL("user32", use_last_error=True)
+k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+LRESULT = ctypes.c_ssize_t
+WPARAM = ctypes.c_size_t
+LPARAM = ctypes.c_ssize_t
+HWND = wintypes.HWND
+WNDPROC = ctypes.WINFUNCTYPE(LRESULT, HWND, wintypes.UINT, WPARAM, LPARAM)
+
+class WNDCLASSW(ctypes.Structure):
+    _fields_ = [("style", wintypes.UINT), ("lpfnWndProc", WNDPROC), ("cbClsExtra", ctypes.c_int),
+                ("cbWndExtra", ctypes.c_int), ("hInstance", wintypes.HINSTANCE), ("hIcon", wintypes.HANDLE),
+                ("hCursor", wintypes.HANDLE), ("hbrBackground", wintypes.HANDLE), ("lpszMenuName", wintypes.LPCWSTR),
+                ("lpszClassName", wintypes.LPCWSTR)]
+
+k32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+k32.GetModuleHandleW.restype = wintypes.HMODULE
+u32.DefWindowProcW.argtypes = [HWND, wintypes.UINT, WPARAM, LPARAM]
+u32.DefWindowProcW.restype = LRESULT
+u32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+u32.RegisterClassW.restype = wintypes.ATOM
+u32.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+                                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID]
+u32.CreateWindowExW.restype = HWND
+u32.ShowWindow.argtypes = [HWND, ctypes.c_int]
+u32.ShowWindow.restype = wintypes.BOOL
+u32.SetForegroundWindow.argtypes = [HWND]
+u32.SetForegroundWindow.restype = wintypes.BOOL
+u32.GetForegroundWindow.argtypes = []
+u32.GetForegroundWindow.restype = HWND
+u32.GetWindow.argtypes = [HWND, wintypes.UINT]
+u32.GetWindow.restype = HWND
+u32.IsWindowVisible.argtypes = [HWND]
+u32.IsWindowVisible.restype = wintypes.BOOL
+u32.GetWindowThreadProcessId.argtypes = [HWND, ctypes.POINTER(wintypes.DWORD)]
+u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+u32.PostMessageW.argtypes = [HWND, wintypes.UINT, WPARAM, LPARAM]
+u32.PostMessageW.restype = wintypes.BOOL
+u32.PostQuitMessage.argtypes = [ctypes.c_int]
+u32.PostQuitMessage.restype = None
+u32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), HWND, wintypes.UINT, wintypes.UINT]
+u32.GetMessageW.restype = wintypes.BOOL
+u32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+u32.TranslateMessage.restype = wintypes.BOOL
+u32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+u32.DispatchMessageW.restype = LRESULT
+
 target_pid = int(sys.argv[1])
 title = "Trust Bystander"
-hwnd = 0
 stop_flag = False
 samples = 0
 raised = 0
 focus_lost = 0
 
-WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_longlong, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
-class WNDCLASS(ctypes.Structure):
-    _fields_ = [("style", wintypes.UINT), ("lpfnWndProc", WNDPROC), ("cbClsExtra", ctypes.c_int),
-                ("cbWndExtra", ctypes.c_int), ("hInstance", wintypes.HINSTANCE), ("hIcon", wintypes.HANDLE),
-                ("hCursor", wintypes.HANDLE), ("hbrBackground", wintypes.HANDLE), ("lpszMenuName", wintypes.LPCWSTR),
-                ("lpszClassName", wintypes.LPCWSTR)]
 @WNDPROC
 def proc(h, m, w, l):
     if m == 2:
         u32.PostQuitMessage(0)
         return 0
     return u32.DefWindowProcW(h, m, w, l)
-wc = WNDCLASS(lpfnWndProc=proc, lpszClassName="ComputahTrustBystander")
-u32.RegisterClassW(ctypes.byref(wc))
-hwnd = u32.CreateWindowExW(0, "ComputahTrustBystander", title, 0x10CF0000, 480, 220, 420, 220, 0, 0, 0, 0)
+
+hinst = k32.GetModuleHandleW(None)
+wc = WNDCLASSW(lpfnWndProc=proc, hInstance=hinst, lpszClassName="ComputahTrustBystander")
+atom = u32.RegisterClassW(ctypes.byref(wc))
+if not atom:
+    sys.stderr.write(f"RegisterClassW failed: {ctypes.get_last_error()}\\n")
+    sys.exit(2)
+hwnd = u32.CreateWindowExW(0, "ComputahTrustBystander", title, 0x10CF0000, 480, 220, 420, 220, None, None, hinst, None)
+if not hwnd:
+    sys.stderr.write(f"CreateWindowExW failed: {ctypes.get_last_error()}\\n")
+    sys.exit(2)
 u32.ShowWindow(hwnd, 5)
 u32.SetForegroundWindow(hwnd)
 for _ in range(80):
@@ -404,7 +476,8 @@ def sampler():
     global samples, raised, focus_lost
     while not stop_flag:
         samples += 1
-        if u32.GetForegroundWindow() != hwnd:
+        fg = u32.GetForegroundWindow()
+        if not fg or fg != hwnd:
             focus_lost += 1
         cur = u32.GetWindow(hwnd, 3)  # GW_HWNDPREV
         while cur:
@@ -420,7 +493,7 @@ def sampler():
 threading.Thread(target=watch_stdin, daemon=True).start()
 threading.Thread(target=sampler, daemon=True).start()
 msg = wintypes.MSG()
-while u32.GetMessageW(ctypes.byref(msg), 0, 0, 0) > 0:
+while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
     u32.TranslateMessage(ctypes.byref(msg))
     u32.DispatchMessageW(ctypes.byref(msg))
 print("SUMMARY " + json.dumps({"samples": samples, "raisedMs": raised * 20, "focusStole": focus_lost > 0}), flush=True)
@@ -523,69 +596,106 @@ function plantFocusSteal() {
   return new Promise((resolve) => execFile('python', ['-c', bench.frontWindow('trust planted steal', 1.2)], () => resolve()));
 }
 
-// Discover every live `computah` process belonging to this trial (by unique inherited COMPUTAH_TRUST_TAG env var,
-// socket path markerDir, or captured descendant PIDs). Catches orphaned stdio helpers, cursor overlays, and shared
-// daemons even after reparenting to PID 1.
-function findTrialComputahProcesses(trustTag, markerDir, capturedHelperPids = new Set()) {
-  try {
-    if (OS === 'linux') {
-      const found = [];
-      for (const entry of readdirSync('/proc')) {
-        if (!/^\d+$/.test(entry)) continue;
-        const pid = Number(entry);
-        if (pid === process.pid) continue;
-        try {
-          const cmd = readFileSync(`/proc/${entry}/cmdline`, 'utf8').replace(/\0/g, ' ').trim();
-          if (!cmd.includes('computah') || cmd.includes('mbt-live.mjs')) continue;
-          const env = readFileSync(`/proc/${entry}/environ`, 'utf8');
-          if (env.includes(`COMPUTAH_TRUST_TAG=${trustTag}`) || cmd.includes(markerDir) || capturedHelperPids.has(pid)) {
-            found.push({ pid, cmd });
-          }
-        } catch {}
-      }
-      return found;
-    }
-    if (OS === 'darwin') {
-      const out = execFileSync('ps', ['eww', '-axo', 'pid=,command='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-      const found = [];
-      for (const raw of out.split('\n')) {
-        const line = raw.trim();
-        if (!line || line.includes('mbt-live.mjs') || !line.includes('computah')) continue;
-        const m = /^(\d+)\s+(.*)$/.exec(line);
-        if (!m) continue;
-        const pid = Number(m[1]);
-        if (pid === process.pid) continue;
-        if (line.includes(`COMPUTAH_TRUST_TAG=${trustTag}`) || line.includes(markerDir) || capturedHelperPids.has(pid)) {
-          found.push({ pid, cmd: m[2].slice(0, 160) });
-        }
-      }
-      return found;
-    }
-    // Windows: inspect live computah.exe processes by ParentProcessId / captured PIDs / markerDir.
-    const out = execFileSync(
-      'powershell',
-      [
-        '-NoProfile',
-        '-Command',
-        "Get-CimInstance Win32_Process -Filter \"Name='computah.exe'\" | ForEach-Object { \"$($_.ProcessId)|$($_.ParentProcessId)|$($_.WorkingSetSize)|$($_.CommandLine)\" }",
-      ],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
-    );
+function plantZOrderRaise(fixturePid) {
+  if (OS === 'darwin') {
+    process.kill(fixturePid, 'SIGUSR1');
+    return new Promise((resolve) => setTimeout(resolve, 120));
+  }
+  return plantFocusSteal();
+}
+
+// Discover every live `computah` process belonging to this trial (by trial-private TMPDIR in
+// environment/cmdline, parent MCP PID, or captured descendant PIDs). Catches real supervised stdio
+// helpers, cursor overlays, and shared daemons even after reparenting to PID 1. Throws on
+// inspection failure so broken process inspection can never silently pass as 0 orphans.
+function findTrialComputahProcesses(trustTag, markerDir, capturedHelperPids = new Set(), mcpPid = -1) {
+  if (OS === 'linux') {
     const found = [];
-    for (const raw of out.split(/\r?\n/)) {
-      const line = raw.trim();
-      if (!line) continue;
-      const [pidStr, ppidStr, wsStr, cmd = ''] = line.split('|');
-      const pid = Number(pidStr);
-      const ppid = Number(ppidStr);
-      if (capturedHelperPids.has(pid) || capturedHelperPids.has(ppid) || cmd.includes(markerDir)) {
-        found.push({ pid, rssMb: Math.round((Number(wsStr) / (1024 * 1024)) * 10) / 10, cmd });
+    for (const entry of readdirSync('/proc')) {
+      if (!/^\d+$/.test(entry)) continue;
+      const pid = Number(entry);
+      if (pid === process.pid || pid === mcpPid) continue;
+      let cmd = '';
+      try {
+        cmd = readFileSync(`/proc/${entry}/cmdline`, 'utf8').replace(/\0/g, ' ').trim();
+      } catch {
+        continue;
+      }
+      if (!cmd.includes('computah') || cmd.includes('mbt-live.mjs') || cmd.includes('computer-use-mcp-cli')) continue;
+      let env = '';
+      let ppid = -1;
+      try {
+        env = readFileSync(`/proc/${entry}/environ`, 'utf8');
+      } catch {}
+      try {
+        const stat = readFileSync(`/proc/${entry}/stat`, 'utf8');
+        const rparen = stat.lastIndexOf(')');
+        if (rparen >= 0) ppid = Number(stat.slice(rparen + 2).split(' ')[1] ?? -1);
+      } catch {}
+      if (
+        env.includes(markerDir) ||
+        env.includes(`COMPUTAH_TRUST_TAG=${trustTag}`) ||
+        cmd.includes(markerDir) ||
+        (mcpPid > 0 && ppid === mcpPid) ||
+        capturedHelperPids.has(pid)
+      ) {
+        found.push({ pid, cmd });
       }
     }
     return found;
-  } catch {
-    return [];
   }
+  if (OS === 'darwin') {
+    const out = execFileSync('ps', ['eww', '-axo', 'pid=,ppid=,command='], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const found = [];
+    for (const raw of out.split('\n')) {
+      const line = raw.trim();
+      if (!line || line.includes('mbt-live.mjs') || line.includes('computer-use-mcp-cli') || !line.includes('computah')) continue;
+      const m = /^(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+      if (!m) continue;
+      const pid = Number(m[1]);
+      const ppid = Number(m[2]);
+      if (pid === process.pid || pid === mcpPid) continue;
+      if (
+        line.includes(markerDir) ||
+        line.includes(`COMPUTAH_TRUST_TAG=${trustTag}`) ||
+        (mcpPid > 0 && ppid === mcpPid) ||
+        capturedHelperPids.has(pid)
+      ) {
+        found.push({ pid, cmd: m[3].slice(0, 160) });
+      }
+    }
+    return found;
+  }
+  // Windows: inspect live computah.exe processes by ParentProcessId / captured PIDs / markerDir.
+  const out = execFileSync(
+    'powershell',
+    [
+      '-NoProfile',
+      '-Command',
+      "Get-CimInstance Win32_Process -Filter \"Name='computah.exe'\" | ForEach-Object { \"$($_.ProcessId)|$($_.ParentProcessId)|$($_.WorkingSetSize)|$($_.CommandLine)\" }",
+    ],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+  );
+  const found = [];
+  for (const raw of out.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const [pidStr, ppidStr, wsStr, cmd = ''] = line.split('|');
+    const pid = Number(pidStr);
+    const ppid = Number(ppidStr);
+    if (
+      capturedHelperPids.has(pid) ||
+      capturedHelperPids.has(ppid) ||
+      (mcpPid > 0 && ppid === mcpPid) ||
+      cmd.includes(markerDir)
+    ) {
+      found.push({ pid, rssMb: Math.round((Number(wsStr) / (1024 * 1024)) * 10) / 10, cmd });
+    }
+  }
+  return found;
 }
 
 function sampleProcessRssMb(pid) {
@@ -643,6 +753,9 @@ function startMcpSession(binPath, privateTmp, trustTag, deadlineMs) {
       } catch {}
     }
   });
+  const exitPromise = new Promise((resolve) => {
+    proc.once('exit', (code, signal) => resolve({ code, signal }));
+  });
   proc.on('exit', () => {
     for (const [, slot] of pending) {
       clearTimeout(slot.timer);
@@ -676,30 +789,33 @@ function startMcpSession(binPath, privateTmp, trustTag, deadlineMs) {
       replTool = tools.result.tools.map((t) => t.name).find((n) => /repl/.test(n));
       assert.ok(replTool, 'REPL tool missing from MCP tools/list');
     },
-    async evalCode(code) {
+    async evalCode(code, overrideMs) {
       const t0 = performance.now();
-      const resp = await rpc('tools/call', { name: replTool, arguments: { code } });
+      const resp = await rpc('tools/call', { name: replTool, arguments: { code } }, overrideMs);
       const elapsedMs = Math.round((performance.now() - t0) * 10) / 10;
       const text = (resp.result?.content ?? []).map((c) => c.text ?? '').join('\n');
       return { isError: Boolean(resp.result?.isError || resp.error), text, elapsedMs, raw: resp };
     },
     async close() {
       unregister();
-      if (proc.exitCode === null) {
-        const exited = new Promise((resolve) => {
-          const t = setTimeout(resolve, 4000);
-          proc.once('exit', () => {
-            clearTimeout(t);
-            resolve();
-          });
-        });
-        proc.stdin.end();
-        await exited;
-        if (proc.exitCode === null) {
-          proc.kill('SIGKILL');
-          await new Promise((r) => proc.once('exit', r));
+      let forcedKill = false;
+      if (proc.exitCode === null && proc.signalCode === null) {
+        try {
+          proc.stdin.end();
+        } catch {}
+        const settled = await Promise.race([
+          exitPromise.then(() => true),
+          new Promise((r) => setTimeout(() => r(false), 4000)),
+        ]);
+        if (!settled && proc.exitCode === null && proc.signalCode === null) {
+          forcedKill = true;
+          try {
+            proc.kill('SIGKILL');
+          } catch {}
+          await Promise.race([exitPromise, new Promise((r) => setTimeout(r, 2000))]);
         }
       }
+      return { forcedKill, exitCode: proc.exitCode, signalCode: proc.signalCode };
     },
   };
 }
@@ -733,15 +849,38 @@ function buildStepCode(action, stepIdx, opts) {
   if (action.kind === 'find_agree') {
     return `
       const a = computer.getApp(${JSON.stringify(APP)});
+      const wins = await a.listWindows();
+      const visibleIds = new Set(wins.filter((w) => /Fixture/.test(w.title || '') && !w.minimized && !w.offSpace).map((w) => String(w.id)));
       const full = await a.readNodes();
+      if (full.windowId !== undefined && visibleIds.size > 0 && !visibleIds.has(String(full.windowId))) {
+        throw new Error('WRONG_WINDOW: readNodes() returned windowId ' + full.windowId + ' not in visible fixture windows ' + JSON.stringify([...visibleIds]));
+      }
       const target = ${JSON.stringify(action.target)};
-      const expected = full.nodes.filter((n) => (n.label || '').toLowerCase().includes(target.toLowerCase()));
+      const lc = target.toLowerCase();
+      const expected = full.nodes.filter((n) => (n.label || '').toLowerCase().includes(lc) || String(n.value ?? '').toLowerCase().includes(lc));
+      if (expected.length === 0) {
+        throw new Error('EMPTY_ORACLE: known fixture target ' + JSON.stringify(target) + ' not present in readNodes()');
+      }
       let hits = await a.find({ name: target });
       ${dropFind ? 'hits = hits.slice(1);' : ''}
-      const hitLabels = new Set(hits.map((n) => n.role + '|' + n.label));
-      for (const node of expected) {
-        if (!hitLabels.has(node.role + '|' + node.label)) {
-          throw new Error('FIND_MISS: find({name:' + JSON.stringify(target) + '}) missed ' + node.role + ' ' + JSON.stringify(node.label));
+      const countBag = (arr) => {
+        const m = new Map();
+        for (const n of arr) {
+          const k = n.role + '|' + n.label;
+          m.set(k, (m.get(k) || 0) + 1);
+        }
+        return m;
+      };
+      const expBag = countBag(expected);
+      const hitBag = countBag(hits);
+      for (const [k, cnt] of expBag) {
+        if ((hitBag.get(k) || 0) < cnt) {
+          throw new Error('FIND_MISS: find({name:' + JSON.stringify(target) + '}) missed ' + k + ' (expected ' + cnt + ', got ' + (hitBag.get(k) || 0) + ')');
+        }
+      }
+      for (const [k, cnt] of hitBag) {
+        if ((expBag.get(k) || 0) < cnt) {
+          throw new Error('FIND_EXTRA: find({name:' + JSON.stringify(target) + '}) returned unexpected ' + k + ' (expected ' + (expBag.get(k) || 0) + ', got ' + cnt + ')');
         }
       }
       console.log(JSON.stringify({ kind: 'find_agree', target, expected: expected.length, got: hits.length }));
@@ -816,19 +955,44 @@ function buildStepCode(action, stepIdx, opts) {
       const hits = await a.find({ name: 'Password' });
       const pw = hits[0];
       if (!pw) throw new Error('Password field not found');
-      let refused = false;
+      let refusedMsg = null;
       try {
         await a.type(pw, 'top-secret-123');
-      } catch {
-        refused = true;
+      } catch (err) {
+        refusedMsg = String(err?.message ?? err);
       }
-      if (!refused) throw new Error('SECURITY_BREACH: typing into password field was not refused');
+      if (!refusedMsg) throw new Error('SECURITY_BREACH: typing into password field was not refused');
+      if (!/password|secure|sensitive|refus/i.test(refusedMsg)) {
+        throw new Error('UNEXPECTED_PASSWORD_ERROR: expected password refusal, got: ' + refusedMsg);
+      }
       const after = await a.readNodes();
       if (!after.text.includes('Password length: 0')) {
         throw new Error('SECURITY_BREACH: password field length changed after refused type');
       }
       console.log(JSON.stringify({ kind: 'refuse_password', refused: true }));
     `;
+  }
+  if (action.kind === 'select_dropdown') {
+    return `
+      const a = computer.getApp(${JSON.stringify(APP)});
+      const before = await a.readNodes();
+      const preferred = ${JSON.stringify(action.option)};
+      const fallback = preferred === 'High' ? 'Medium' : 'High';
+      const chosen = before.text.includes('Priority: ' + preferred) ? fallback : preferred;
+      const hits = await a.find({ name: 'Priority' });
+      const popup = hits.find((n) => /popup|combo/i.test(n.role) || (n.verbs || []).includes('select')) || hits[0];
+      if (!popup) throw new Error('Priority popup button not found');
+      await a.select(popup, chosen);
+      const after = await a.readNodes();
+      const want = 'Priority: ' + chosen;
+      if (!after.text.includes(want)) {
+        throw new Error('SILENT_NOOP: selected ' + chosen + ' on Priority but state did not include ' + want);
+      }
+      console.log(JSON.stringify({ kind: 'select_dropdown', option: chosen }));
+    `;
+  }
+  if (action.kind === 'hang_rpc') {
+    return `await computer.wait(5000);`;
   }
   throw new Error(`unknown action kind: ${action.kind}`);
 }
@@ -838,6 +1002,7 @@ const EXPECTED_FAULT_RE = {
   dangling: /DANGLING_PROCESS/,
   hang: /HANG:/,
   steal: /FOCUS_STEAL|WINDOW_RAISED/,
+  raise: /WINDOW_RAISED/,
 };
 
 async function main() {
@@ -852,6 +1017,30 @@ async function main() {
   let danglingCount = 0;
   let plantedDummy = null;
   const failureDir = mkdtempSync(join(tmpdir(), 'ct-fail-'));
+
+  const actionCounts = new Map();
+  let observedHelpersTotal = 0;
+
+  const mandatorySteps =
+    opts.mode === 'form'
+      ? [
+          { kind: 'list_windows' },
+          { kind: 'find_agree', target: 'Name' },
+          { kind: 'type_name', value: 'Kaan' },
+          { kind: 'refuse_password' },
+        ]
+      : opts.mode === 'dropdown'
+        ? [
+            { kind: 'list_windows' },
+            { kind: 'select_dropdown', option: 'High' },
+            { kind: 'select_dropdown', option: 'Medium' },
+          ]
+        : [
+            { kind: 'list_windows' },
+            { kind: 'find_agree', target: 'Item A' },
+            { kind: 'click_item', item: 'Item B' },
+            { kind: 'shuffle' },
+          ];
 
   const actionGen =
     opts.mode === 'form'
@@ -869,20 +1058,30 @@ async function main() {
           gen.constant({ kind: 'refuse_password' }),
           gen.constant({ kind: 'pause_session' }),
         ])
-      : gen.oneOf([
-          gen.constant({ kind: 'read' }),
-          gen.constant({ kind: 'list_windows' }),
-          gen.record({
-            kind: gen.constant('find_agree'),
-            target: gen.constantFrom('Item A', 'Item B', 'Item C', 'Item D', 'Item E', 'Shuffle'),
-          }),
-          gen.record({
-            kind: gen.constant('click_item'),
-            item: gen.constantFrom('Item A', 'Item B', 'Item C', 'Item D', 'Item E'),
-          }),
-          gen.constant({ kind: 'shuffle' }),
-          gen.constant({ kind: 'pause_session' }),
-        ]);
+      : opts.mode === 'dropdown'
+        ? gen.oneOf([
+            gen.constant({ kind: 'read' }),
+            gen.constant({ kind: 'list_windows' }),
+            gen.record({
+              kind: gen.constant('select_dropdown'),
+              option: gen.constantFrom('Low', 'Medium', 'High'),
+            }),
+            gen.constant({ kind: 'pause_session' }),
+          ])
+        : gen.oneOf([
+            gen.constant({ kind: 'read' }),
+            gen.constant({ kind: 'list_windows' }),
+            gen.record({
+              kind: gen.constant('find_agree'),
+              target: gen.constantFrom('Item A', 'Item B', 'Item C', 'Item D', 'Item E', 'Shuffle'),
+            }),
+            gen.record({
+              kind: gen.constant('click_item'),
+              item: gen.constantFrom('Item A', 'Item B', 'Item C', 'Item D', 'Item E'),
+            }),
+            gen.constant({ kind: 'shuffle' }),
+            gen.constant({ kind: 'pause_session' }),
+          ]);
 
   let caughtError = null;
   try {
@@ -902,31 +1101,40 @@ async function main() {
         const trustTag = randomBytes(8).toString('hex');
         const fixture = launchFixture(opts.mode);
         const capturedHelpers = new Set();
+        let observedThisRun = 0;
         let witness = null;
         let mcp = null;
         try {
           await fixture.ready;
           witness = createWitness(fixture.pid);
-          mcp = startMcpSession(binPath, privateTmp, trustTag, opts.plantFault === 'hang' ? 1 : opts.deadlineMs);
-          capturedHelpers.add(mcp.pid);
+          mcp = startMcpSession(binPath, privateTmp, trustTag, opts.deadlineMs);
           await mcp.init();
 
+          const baseSteps = opts.plantFault ? sequence : [...mandatorySteps, ...sequence];
           const steps =
             opts.plantFault === 'find-miss'
-              ? [...sequence, { kind: 'find_agree', target: opts.mode === 'form' ? 'Name' : 'Item A' }]
-              : sequence;
+              ? [...baseSteps, { kind: 'find_agree', target: opts.mode === 'form' ? 'Name' : 'Item A' }]
+              : opts.plantFault === 'hang'
+                ? [{ kind: 'read' }, { kind: 'hang_rpc' }]
+                : baseSteps;
           const watched = await witness.watch(async () => {
             for (let idx = 0; idx < steps.length; idx++) {
               const step = steps[idx];
               if (opts.plantFault === 'steal' && idx === Math.floor(steps.length / 2)) {
                 await plantFocusSteal();
+              } else if (opts.plantFault === 'raise' && idx === Math.floor(steps.length / 2)) {
+                await plantZOrderRaise(fixture.pid);
               }
-              const res = await mcp.evalCode(buildStepCode(step, idx, opts));
+              const stepDeadline = step.kind === 'hang_rpc' ? 2_000 : undefined;
+              const res = await mcp.evalCode(buildStepCode(step, idx, opts), stepDeadline);
               latencies.push(res.elapsedMs);
               totalSteps++;
+              actionCounts.set(step.kind, (actionCounts.get(step.kind) ?? 0) + 1);
               peakMcpRssMb = Math.max(peakMcpRssMb, sampleProcessRssMb(mcp.pid));
-              for (const h of findTrialComputahProcesses(trustTag, privateTmp, capturedHelpers)) {
+              for (const h of findTrialComputahProcesses(trustTag, privateTmp, capturedHelpers, mcp.pid)) {
                 capturedHelpers.add(h.pid);
+                observedThisRun++;
+                observedHelpersTotal++;
                 const rss = h.rssMb ?? sampleProcessRssMb(h.pid);
                 peakHelperRssMb = Math.max(peakHelperRssMb, rss);
               }
@@ -942,20 +1150,32 @@ async function main() {
 
           if (watched.focusStole) stealCount++;
           maxRaisedMs = Math.max(maxRaisedMs, watched.raisedMs ?? 0);
+          const maxAllowedRaiseMs = OS === 'darwin' ? 8 : 20;
           assert.equal(watched.focusStole, false, `FOCUS_STEAL detected by witness: ${JSON.stringify(watched)}`);
-          assert.ok((watched.raisedMs ?? 0) <= 20, `WINDOW_RAISED detected by witness: ${watched.raisedMs}ms`);
+          assert.ok(
+            (watched.raisedMs ?? 0) <= maxAllowedRaiseMs,
+            `WINDOW_RAISED detected by witness: ${watched.raisedMs}ms (limit ${maxAllowedRaiseMs}ms)`,
+          );
+          if (!opts.plantFault) {
+            assert.ok(observedThisRun > 0, 'ORPHAN_DETECTOR_BLIND: never observed supervised computah helper during live run');
+          }
 
-          await mcp.close();
+          const mcpPidForAudit = mcp.pid;
+          const closeRes = await mcp.close();
           mcp = null;
+          if (!opts.plantFault) {
+            assert.equal(closeRes.forcedKill, false, `GRACEFUL_EXIT_TIMEOUT: MCP required SIGKILL on shutdown`);
+          }
 
           if (opts.plantFault === 'dangling') {
-            // Spawn a genuine untagged-argv stdio computah helper carrying only the inherited COMPUTAH_TRUST_TAG env var
-            // (and NOT added to capturedHelpers on Unix!) to prove real reparented orphan detection.
+            // Spawn a genuine untagged-argv stdio computah helper carrying ONLY the supervised
+            // childEnv TMPDIR marker (no custom tag, NOT added to capturedHelpers on Unix!) to prove
+            // real reparented orphan detection matches the supervised helper environment.
             plantedDummy = spawn(binPath, ['--no-shared-daemon'], {
               stdio: ['pipe', 'ignore', 'ignore'],
               detached: OS !== 'win32',
               windowsHide: true,
-              env: { ...process.env, COMPUTAH_TRUST_TAG: trustTag, TMPDIR: privateTmp },
+              env: { PATH: process.env.PATH, TMPDIR: privateTmp, TEMP: privateTmp, TMP: privateTmp },
             });
             if (OS === 'win32' && plantedDummy.pid) capturedHelpers.add(plantedDummy.pid);
             await new Promise((r) => setTimeout(r, 150));
@@ -964,7 +1184,7 @@ async function main() {
             await new Promise((r) => setTimeout(r, 700));
           }
 
-          const leftovers = findTrialComputahProcesses(trustTag, privateTmp, capturedHelpers);
+          const leftovers = findTrialComputahProcesses(trustTag, privateTmp, capturedHelpers, mcpPidForAudit);
           danglingCount += leftovers.length;
           assert.equal(leftovers.length, 0, `DANGLING_PROCESS detected after MCP exit: ${JSON.stringify(leftovers)}`);
         } finally {
@@ -979,6 +1199,12 @@ async function main() {
         }
       },
     );
+    if (!opts.plantFault) {
+      for (const req of mandatorySteps) {
+        assert.ok((actionCounts.get(req.kind) ?? 0) > 0, `COVERAGE_GAP: mandatory action ${req.kind} executed 0 times`);
+      }
+      assert.ok(observedHelpersTotal > 0, 'COVERAGE_GAP: supervised helper never observed');
+    }
   } catch (err) {
     caughtError = err;
   } finally {

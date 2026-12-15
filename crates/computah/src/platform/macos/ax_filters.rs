@@ -538,27 +538,34 @@ pub(super) fn copy_ax_ui_element_checked(
     }
 }
 
-/// Page up to `max_items` `AXUIElementRef` items from an AX array attribute without bulk-copying.
-pub(super) fn copy_ax_element_array_paged(el: AXUIElementRef, attr: &str, max_items: usize) -> Vec<CfRef> {
+/// Page up to `max_items` `AXUIElementRef` items starting at `start`, returning `(elements, raw_count)`.
+pub(super) fn copy_ax_element_array_paged_from(
+    el: AXUIElementRef,
+    attr: &str,
+    start: usize,
+    max_items: usize,
+) -> Option<(Vec<CfRef>, usize)> {
     if max_items == 0 {
-        return Vec::new();
+        return Some((Vec::new(), 0));
     }
-    let Some(cf_attr) = cf_string(attr) else {
-        return Vec::new();
-    };
-    let Ok(limit) = isize::try_from(max_items) else {
-        return Vec::new();
-    };
+    let cf_attr = cf_string(attr)?;
+    let offset = isize::try_from(start).ok()?;
+    let limit = isize::try_from(max_items).ok()?;
     let mut out: CFTypeRef = ptr::null();
     // SAFETY: `el` and `cf_attr` are valid live CF objects; `out` receives an owned CFArrayRef.
-    let rc = unsafe { AXUIElementCopyAttributeValues(el, cf_attr.as_ptr(), 0, limit, &mut out) };
+    let rc = unsafe { AXUIElementCopyAttributeValues(el, cf_attr.as_ptr(), offset, limit, &mut out) };
     if rc != K_AX_ERROR_SUCCESS {
-        return Vec::new();
+        return None;
     }
-    let Some(arr) = CfRef::from_owned(out) else {
-        return Vec::new();
-    };
-    cf_array_to_ax_elements(arr.as_ptr())
+    let arr = CfRef::from_owned(out)?;
+    // SAFETY: `arr` is an owned CFArrayRef returned by `AXUIElementCopyAttributeValues`.
+    let raw_count = usize::try_from(unsafe { CFArrayGetCount(arr.as_ptr()) }).unwrap_or(0);
+    Some((cf_array_to_ax_elements(arr.as_ptr()), raw_count))
+}
+
+/// Page up to `max_items` `AXUIElementRef` items from an AX array attribute without bulk-copying.
+pub(super) fn copy_ax_element_array_paged(el: AXUIElementRef, attr: &str, max_items: usize) -> Vec<CfRef> {
+    copy_ax_element_array_paged_from(el, attr, 0, max_items).map_or_else(Vec::new, |(elems, _)| elems)
 }
 
 pub(super) fn read_element_bounds(el: AXUIElementRef) -> Option<Rect> {
