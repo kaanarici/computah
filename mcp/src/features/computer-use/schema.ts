@@ -3,8 +3,20 @@ import { normalizeToolSchema, type JsonSchema } from '../../contracts/json.ts';
 import { readWindowId } from './protocol.ts';
 
 export const VERBS = [
-  'click', 'hover', 'drag', 'type', 'paste', 'press', 'select', 'select_text',
-  'check', 'scroll', 'secondary_action', 'expand', 'collapse', 'set_frame',
+  'click',
+  'hover',
+  'drag',
+  'type',
+  'paste',
+  'press',
+  'select',
+  'select_text',
+  'check',
+  'scroll',
+  'secondary_action',
+  'expand',
+  'collapse',
+  'set_frame',
 ] as const;
 
 const PointSchema = Schema.Struct({ x: Schema.Finite, y: Schema.Finite });
@@ -68,8 +80,22 @@ export const StepArgs = Schema.Struct({
 
 export const Params = Schema.Struct({
   action: Schema.Literals([
-    'displays', 'create_display', 'remove_display', 'apps', 'open', 'windows', 'read', 'read_text',
-    ...VERBS, 'batch', 'wait', 'screenshot', 'ocr', 'foreground', 'end_foreground', 'stop',
+    'displays',
+    'create_display',
+    'remove_display',
+    'apps',
+    'open',
+    'windows',
+    'read',
+    'read_text',
+    ...VERBS,
+    'batch',
+    'wait',
+    'screenshot',
+    'ocr',
+    'foreground',
+    'end_foreground',
+    'stop',
   ]),
   app: Schema.optionalKey(Schema.String),
   surface: Schema.optionalKey(Schema.Literals(['window', 'focused', 'menubar', 'menu', 'sheet', 'popover', 'alert'])),

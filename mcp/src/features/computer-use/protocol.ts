@@ -9,8 +9,23 @@ export type ForegroundState = {
 
 /** Exact NDJSON stdio RPC methods spoken by the `computah` helper. */
 export const HELPER_METHODS = [
-  'status', 'displays', 'create_display', 'remove_display', 'apps', 'windows', 'start', 'stop',
-  'keepalive', 'observe', 'read_text', 'act', 'preview', 'foreground', 'end_foreground', 'health', 'shutdown',
+  'status',
+  'displays',
+  'create_display',
+  'remove_display',
+  'apps',
+  'windows',
+  'start',
+  'stop',
+  'keepalive',
+  'observe',
+  'read_text',
+  'act',
+  'preview',
+  'foreground',
+  'end_foreground',
+  'health',
+  'shutdown',
 ] as const;
 
 export type HelperMethod = (typeof HELPER_METHODS)[number];
@@ -31,8 +46,17 @@ export function readWindowId(value: Json | undefined): WindowId | undefined {
 export type Permission = 'granted' | 'missing' | 'not-checked' | 'unsupported';
 
 const EVIDENCE_KINDS = [
-  'value_readback', 'checked_flipped', 'focus_changed', 'window_opened', 'window_state_changed',
-  'menu_opened', 'tree_mutated', 'selection_changed', 'scroll_changed', 'url_changed', 'tree_diff',
+  'value_readback',
+  'checked_flipped',
+  'focus_changed',
+  'window_opened',
+  'window_state_changed',
+  'menu_opened',
+  'tree_mutated',
+  'selection_changed',
+  'scroll_changed',
+  'url_changed',
+  'tree_diff',
 ] as const;
 
 type EvidenceKind = (typeof EVIDENCE_KINDS)[number];
@@ -44,12 +68,30 @@ type ReceiptEvidence = {
 };
 
 const REFUSAL_CODES = [
-  'stale_snapshot', 'stale_element', 'window_moved', 'user_active', 'human_activity_yield',
-  'background_unavailable', 'surface_identity_unproven', 'blocked_app', 'secure_input',
-  'secure_input_active', 'password_field', 'lease_revoked', 'screen_locked', 'blocked_key_chord',
-  'sensitive_field', 'title_bar_click', 'covered_target', 'app_identity_changed',
-  'permission_denied', 'unsupported_platform', 'foreground_busy', 'invalid_coordinate',
-  'invalid_action', 'blocked',
+  'stale_snapshot',
+  'stale_element',
+  'window_moved',
+  'user_active',
+  'human_activity_yield',
+  'background_unavailable',
+  'surface_identity_unproven',
+  'blocked_app',
+  'secure_input',
+  'secure_input_active',
+  'password_field',
+  'lease_revoked',
+  'screen_locked',
+  'blocked_key_chord',
+  'sensitive_field',
+  'title_bar_click',
+  'covered_target',
+  'app_identity_changed',
+  'permission_denied',
+  'unsupported_platform',
+  'foreground_busy',
+  'invalid_coordinate',
+  'invalid_action',
+  'blocked',
 ] as const;
 
 type RefusalCode = (typeof REFUSAL_CODES)[number];
