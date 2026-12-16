@@ -708,19 +708,20 @@ function findTrialComputahProcesses(trustTag, markerDir, capturedHelperPids = ne
     const found = [];
     for (const raw of out.split('\n')) {
       const line = raw.trim();
-      if (!line || line.includes('mbt-live.mjs') || line.includes('computer-use-mcp-cli') || !line.includes('computah')) continue;
-      const m = /^(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+      const m = /^(\d+)\s+(\d+)\s+(\S+)(.*)$/.exec(line);
       if (!m) continue;
       const pid = Number(m[1]);
       const ppid = Number(m[2]);
+      const exe = m[3];
       if (pid === process.pid || pid === mcpPid) continue;
+      if (!/(?:^|\/)computah$/.test(exe)) continue;
       if (
         line.includes(markerDir) ||
         line.includes(`COMPUTAH_TRUST_TAG=${trustTag}`) ||
         (mcpPid > 0 && ppid === mcpPid) ||
         capturedHelperPids.has(pid)
       ) {
-        found.push({ pid, cmd: m[3].slice(0, 160) });
+        found.push({ pid, cmd: `${exe}${m[4]}`.slice(0, 160) });
       }
     }
     return found;

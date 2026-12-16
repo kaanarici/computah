@@ -946,9 +946,10 @@ fn default_window_priority(
     )
 }
 
-/// Distinguish truly minimized windows (`AXMinimized == true`) from windows that live on another
-/// macOS Space (`!on_screen` in CGWindowList and omitted from `AXWindows` on the current Space).
-pub(super) fn classify_offscreen_windows(pid: u32, windows: &mut [WindowInfo]) {
+/// Distinguish truly minimized windows (`AXMinimized == true`), genuinely off-space windows on
+/// inactive macOS Spaces, and closed/ordered-out windows that macOS 27 keeps tagged with the
+/// active Space while removing them from `AXWindows` and `on_screen` (dropping the closed ghosts).
+pub(super) fn classify_offscreen_windows(pid: u32, windows: &mut Vec<WindowInfo>) {
     if !windows.iter().any(|w| w.selectable && !w.on_screen) {
         return;
     }
@@ -970,6 +971,11 @@ pub(super) fn classify_offscreen_windows(pid: u32, windows: &mut [WindowInfo]) {
         }
     }
     apply_offscreen_classification(windows, &ax_minimized_by_id);
+    if windows.iter().any(|w| w.off_space)
+        && let Some(active) = super::cf_helpers::active_space_ids()
+    {
+        windows.retain(|w| !w.off_space || super::cf_helpers::window_is_on_inactive_space(w.window_id, &active) != Some(false));
+    }
 }
 
 fn apply_offscreen_classification(windows: &mut [WindowInfo], ax_minimized_by_id: &HashMap<u64, bool>) {
