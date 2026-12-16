@@ -30,7 +30,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -48,6 +48,8 @@ const RAISE_KEY: u64 = 1 << 63;
 const QUIET: Duration = Duration::from_millis(100);
 /// How long a give-back or restack has to take before its notice says it did not.
 const SETTLE: Duration = Duration::from_millis(200);
+/// How long after a background action an existing window of the armed app is prevented from stealing focus.
+const DELAYED_STEAL_WINDOW: Duration = Duration::from_millis(250);
 
 /// The background action that armed the fence for an app.
 #[derive(Clone)]
@@ -55,6 +57,7 @@ pub(super) struct Arm {
     session: String,
     action: String,
     until: Instant,
+    recheck: Option<(u64, u32, Instant, u64)>,
 }
 
 /// Focus notices waiting for their session's next receipt, each naming the action that caused it.
@@ -126,6 +129,7 @@ impl NewWindow {
 pub(super) struct FocusFence {
     shared: Arc<Mutex<Shared>>,
     alive: Arc<AtomicBool>,
+    inputs: Arc<AtomicU64>,
     wake: OwnedFd,
     thread: Option<JoinHandle<()>>,
 }
@@ -136,7 +140,9 @@ impl FocusFence {
         let (wake_read, wake) = new_wake_pipe()?;
         let shared = Arc::new(Mutex::new(Shared::default()));
         let alive = Arc::new(AtomicBool::new(true));
-        let (state, running, display) = (Arc::clone(&shared), Arc::clone(&alive), display.to_string());
+        let inputs = Arc::new(AtomicU64::new(0));
+        let (state, running, shared_inputs, display) =
+            (Arc::clone(&shared), Arc::clone(&alive), Arc::clone(&inputs), display.to_string());
         let (opened, open_result) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("computah-focus-fence".to_string())
@@ -144,12 +150,12 @@ impl FocusFence {
                 let conn = XConn::open(&display, true).ok();
                 opened.send(conn.is_some()).ok();
                 if let Some(conn) = conn {
-                    run(&conn, &wake_read, &state, &notices);
+                    run(&conn, &wake_read, &state, &shared_inputs, &notices);
                 }
                 running.store(false, Ordering::Release);
             })
             .ok()?;
-        let fence = Self { shared, alive, wake, thread: Some(thread) };
+        let fence = Self { shared, alive, inputs, wake, thread: Some(thread) };
         open_result.recv_timeout(Duration::from_secs(5)).unwrap_or(false).then_some(fence)
     }
 
@@ -159,8 +165,14 @@ impl FocusFence {
 
     /// Keep the windows `pid` opens from taking the focus for the next `ARMED_FOR`, on behalf of `action` in
     /// `session`. Returns the arm this replaces, for `restore`.
-    pub(super) fn arm(&self, pid: u32, session: &str, action: &str) -> Option<Arm> {
-        let arm = Arm { session: session.to_string(), action: action.to_string(), until: Instant::now() + ARMED_FOR };
+    pub(super) fn arm(&self, pid: u32, session: &str, action: &str, prior_active: Option<(u64, u32)>) -> Option<Arm> {
+        let now = Instant::now();
+        let recheck = prior_active
+            .filter(|&(_, prior_pid)| prior_pid != pid)
+            .map(|(prior_xid, prior_pid)| {
+                (prior_xid, prior_pid, now + DELAYED_STEAL_WINDOW, self.inputs.load(Ordering::Acquire))
+            });
+        let arm = Arm { session: session.to_string(), action: action.to_string(), until: now + ARMED_FOR, recheck };
         self.shared.lock().ok()?.insert(pid, arm)
     }
 
@@ -171,6 +183,13 @@ impl FocusFence {
                 Some(arm) => drop(s.insert(pid, arm)),
                 None => drop(s.remove(&pid)),
             }
+        }
+    }
+
+    /// Disarm `pid` when foreground control intentionally activates it.
+    pub(super) fn disarm(&self, pid: u32) {
+        if let Ok(mut s) = self.shared.lock() {
+            s.remove(&pid);
         }
     }
 }
@@ -184,7 +203,7 @@ impl Drop for FocusFence {
     }
 }
 
-fn run(conn: &XConn, wake: &OwnedFd, shared: &Mutex<Shared>, notices: &Mutex<Notices>) {
+fn run(conn: &XConn, wake: &OwnedFd, shared: &Mutex<Shared>, shared_inputs: &AtomicU64, notices: &Mutex<Notices>) {
     let sees_input = conn.select_raw_user_input();
     conn.select_input(conn.root(), SUBSTRUCTURE_NOTIFY_MASK | PROPERTY_CHANGE_MASK | FOCUS_CHANGE_MASK);
     conn.flush();
@@ -195,7 +214,11 @@ fn run(conn: &XConn, wake: &OwnedFd, shared: &Mutex<Shared>, notices: &Mutex<Not
         while let Some(event) = conn.next_fence_event() {
             let quiet = last_input.is_none_or(|t| t.elapsed() > QUIET);
             match event {
-                FenceEvent::UserInput => (inputs, last_input) = (inputs + 1, Some(Instant::now())),
+                FenceEvent::UserInput => {
+                    inputs += 1;
+                    shared_inputs.store(inputs, Ordering::Release);
+                    last_input = Some(Instant::now());
+                }
                 FenceEvent::Created(w) => {
                     if shared.lock().map_or(true, |arms| arms.is_empty()) {
                         continue;
@@ -237,15 +260,29 @@ fn run(conn: &XConn, wake: &OwnedFd, shared: &Mutex<Shared>, notices: &Mutex<Not
                         settle(conn, w, &mut f, notices, true);
                     }
                 }
-                FenceEvent::ActiveChanged if sees_input && !fresh.is_empty() => {
-                    if let Some((w, pid)) = conn.active_client_window()
-                        && let Some(f) = fresh.get_mut(&w).filter(|f| f.pid == pid && !f.handled && f.inputs == inputs)
-                    {
-                        f.handled = true;
-                        give_back(conn, w, f, notices);
-                        // A window manager that focused it may also have raised it after the map (fluxbox).
-                        if !f.stacked {
-                            lower_raised(conn, f);
+                FenceEvent::ActiveChanged if sees_input => {
+                    if let Some((w, pid)) = conn.active_client_window() {
+                        if let Some(f) = fresh.get_mut(&w).filter(|f| f.pid == pid && !f.handled && f.inputs == inputs) {
+                            f.handled = true;
+                            give_back(conn, w, f, notices);
+                            // A window manager that focused it may also have raised it after the map (fluxbox).
+                            if !f.stacked {
+                                lower_raised(conn, f);
+                            }
+                        } else if quiet {
+                            let stolen = shared.lock().ok().and_then(|mut arms| {
+                                let arm = arms.get_mut(&pid)?;
+                                let (prior_xid, prior_pid, until, armed_inputs) = arm.recheck?;
+                                if Instant::now() <= until && armed_inputs == inputs {
+                                    arm.recheck = None;
+                                    Some((arm.session.clone(), arm.action.clone(), prior_xid, prior_pid))
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some((session, action, prior_xid, prior_pid)) = stolen {
+                                restore_delayed_steal(conn, w, prior_xid, prior_pid, &session, &action, notices);
+                            }
                         }
                     }
                 }
@@ -266,6 +303,31 @@ fn run(conn: &XConn, wake: &OwnedFd, shared: &Mutex<Shared>, notices: &Mutex<Not
 fn notify(notices: &Mutex<Notices>, f: &NewWindow, key: u64, text: String) {
     if let Ok(mut n) = notices.lock() {
         n.add(&f.arm.session, &f.arm.action, key, text);
+    }
+}
+
+fn restore_delayed_steal(
+    conn: &XConn,
+    thief: u64,
+    prior_xid: u64,
+    prior_pid: u32,
+    session: &str,
+    action: &str,
+    notices: &Mutex<Notices>,
+) {
+    let took = "the app took the keyboard focus right after this background action";
+    let text = if conn.window_pid(prior_xid) != Some(prior_pid) || !conn.geometry(prior_xid).is_some_and(|g| g.viewable) {
+        format!("{took}; window {prior_xid}, which had it, is gone")
+    } else {
+        conn.request_active(prior_xid);
+        if !conn.has_wm() {
+            conn.set_focus(prior_xid);
+        }
+        conn.flush();
+        format!("{took}; computah gave it back to window {prior_xid}")
+    };
+    if let Ok(mut n) = notices.lock() {
+        n.add(session, action, thief, text);
     }
 }
 

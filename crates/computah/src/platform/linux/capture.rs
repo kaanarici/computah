@@ -252,7 +252,7 @@ fn grab_x11_pixels_once(
         if ow == 0 || oh == 0 {
             continue;
         }
-        if let Ok(ov_pixels) = grab_overlay_rgb(conn, ov_xid, ow, oh) {
+        if let Ok(ov_pixels) = grab_overlay_rgb(conn, ov_xid, ow, oh, verified_xvfb) {
             blit_rgb_overlay(
                 &mut rgb,
                 (w as usize, h as usize),
@@ -272,20 +272,32 @@ fn grab_x11_pixels_once(
 
 /// Grab RGB8 pixels of a same-PID overlay window, temporarily calling `XCompositeRedirectWindow`
 /// (`RedirectAutomatic`) before `NameWindowPixmap` when running without a compositor (e.g.
-/// `xfwm4 --compositor=off`) so tooltips/popovers composite cleanly instead of returning `BadMatch`.
-fn grab_overlay_rgb(conn: &XConn, ov_xid: u64, ow: u32, oh: u32) -> Result<Vec<u8>, String> {
-    let border = conn.geometry(ov_xid).map_or(0, |g| g.border.max(0));
+/// `xfwm4 --compositor=off`) so unoccluded tooltips/popovers composite cleanly instead of returning
+/// `BadMatch`. Direct `XGetImage` fallback requires `verified_xvfb` and `direct_pixels_guard` so
+/// foreign pixels stacked above the overlay can never leak into the capture.
+fn grab_overlay_rgb(conn: &XConn, ov_xid: u64, ow: u32, oh: u32, verified_xvfb: bool) -> Result<Vec<u8>, String> {
+    let Some(ov_geo) = conn.geometry(ov_xid) else {
+        return Err("overlay window geometry unavailable".to_string());
+    };
+    let border = ov_geo.border.max(0);
     if conn.has_composite() {
         if let Some(pixmap) = conn.window_pixmap(ov_xid) {
             return conn.read_rgb(pixmap.pixmap, border, border, ow, oh, ov_xid);
         }
-        if let Some(_temp_redirect) = conn.redirect_overlay_temp(ov_xid)
+        if conn.occluders(ov_xid, ov_geo.bounds).is_some_and(|o| o.is_empty())
+            && let Some(_temp_redirect) = conn.redirect_overlay_temp(ov_xid)
             && let Some(pixmap) = conn.window_pixmap(ov_xid)
         {
             return conn.read_rgb(pixmap.pixmap, border, border, ow, oh, ov_xid);
         }
     }
-    conn.read_rgb(ov_xid, 0, 0, ow, oh, ov_xid)
+    if !verified_xvfb {
+        return Err("direct overlay read requires verified Xvfb".to_string());
+    }
+    direct_pixels_guard(conn, ov_xid, &ov_geo).map_err(|e| e.message)?;
+    let rgb = conn.read_rgb(ov_xid, 0, 0, ow, oh, ov_xid)?;
+    direct_pixels_guard(conn, ov_xid, &ov_geo).map_err(|e| e.message)?;
+    Ok(rgb)
 }
 
 /// Fail closed unless the window is topmost, unoccluded, and fully inside the root window.
@@ -408,4 +420,28 @@ pub(super) fn wayland_screencast_refusal(session: Option<&Connection>) -> Driver
         RefusalCode::SurfaceIdentityUnproven,
         format!("Wayland window capture refused: {detail}; computah never substitutes a cropped desktop grab"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::grab_overlay_rgb;
+    use crate::platform::linux::x11::{XConn, test_xvfb::EphemeralXvfb};
+
+    #[test]
+    fn grab_overlay_rgb_refuses_occluded_uncomposited_overlay_instead_of_reading_foreign_pixels() -> Result<(), String> {
+        let Some(xvfb) = EphemeralXvfb::start(false) else { return Ok(()) };
+        let conn = XConn::open(&xvfb.display, true)?;
+        assert!(!conn.has_composite());
+        let overlay = conn.create_colored_window(40, 40, 80, 80, 0x0000_ff00);
+        let foreign = conn.create_colored_window(40, 40, 80, 80, 0x00ff_0000);
+        let occluded = grab_overlay_rgb(&conn, overlay, 80, 80, true);
+        conn.destroy_test_window(foreign);
+        let unverified = grab_overlay_rgb(&conn, overlay, 80, 80, false);
+        let ok = grab_overlay_rgb(&conn, overlay, 80, 80, true);
+        conn.destroy_test_window(overlay);
+        assert!(occluded.is_err(), "leaked pixels from occluding window on uncomposited Xvfb");
+        assert!(unverified.is_err(), "direct overlay read must refuse when verified_xvfb is false");
+        assert_eq!(&ok?[..3], &[0, 255, 0]);
+        Ok(())
+    }
 }
