@@ -1,18 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { type Layer, Schema } from 'effect';
 import { isJsonObject, type Json, type JsonSchema } from '../contracts/json.ts';
-import {
-  McpToolError,
-  PreviewHttpError,
-  serveHttp,
-  serveStdio,
-  type HttpOptions,
-  type StdioOptions,
-  type Target,
-  type ToolImage,
-  type ToolResult,
-  type ToolSpec,
-} from '../domain/agent-mcp.ts';
+import { McpToolError, PreviewHttpError, serveHttp, serveStdio, type HttpOptions, type StdioOptions, type Target, type ToolImage, type ToolResult, type ToolSpec } from '../domain/agent-mcp.ts';
 import { CardScrubber } from '../domain/card-scrub.ts';
 import { type Driver, NoDriver, type AppInfo } from '../features/computer-use/driver.ts';
 import { createComputerEngine, type ComputerEngine } from '../features/computer-use/engine.ts';
@@ -20,12 +9,9 @@ import { findInstalledApp, listInstalledApps, type FindInstalledApp, type ListIn
 import { makeHelperDriver } from '../features/computer-use/helper-driver.ts';
 import { matchesAllowedApp, isAppPermitted } from '../features/computer-use/apps.ts';
 import { parseHelperApps } from '../features/computer-use/helper-wire.ts';
-import {
-  HelperSupervisor,
-  resolveInstalledHelperPathSync,
-} from '../features/computer-use/supervisor.ts';
+import { HelperSupervisor, resolveInstalledHelperPathSync } from '../features/computer-use/supervisor.ts';
 import { createCodeModeSandbox } from '../runtime/codemode-standalone.ts';
-import { detectHostAppDenyList } from './host-app-deny.ts';
+import { detectHostAppDenyList, type HostAppDenyResult } from './host-app-deny.ts';
 
 const REPL_TOOL_NAME = 'repl';
 export const MAX_REPL_RESULT_CHARS = 128 * 1024;
@@ -320,7 +306,7 @@ export type ComputerMcpServer = {
   readonly target: Target;
   readonly allowedApps: readonly string[] | undefined;
   readonly deniedApps: readonly string[] | undefined;
-  readonly hostDenySource: 'parent-chain' | 'fallback' | 'disabled';
+  readonly hostDenySource: 'parent-chain' | 'fallback' | 'disabled' | 'deferred';
   readonly manifest: () => Promise<{
     readonly instructions: string;
     readonly tools: readonly {
@@ -341,12 +327,18 @@ export async function createComputerMcpServer(options: ComputerMcpOptions = {}):
   const trimList = (items: readonly string[]) => items.map((s) => s.trim()).filter(Boolean);
   const allowedApps = options.allowedApps !== undefined ? trimList(options.allowedApps) : undefined;
   const helperBinary = options.helperPath ?? resolveInstalledHelperPathSync();
-  const hostDeny = detectHostAppDenyList({
-    allowHostApp: options.allowHostApp === true,
-    ...(helperBinary ? { helperPath: helperBinary } : {}),
-  });
-  const mergedDenied = [...(options.deniedApps ? trimList(options.deniedApps) : []), ...hostDeny.apps];
-  const deniedApps = mergedDenied.length > 0 ? [...new Set(mergedDenied)] : undefined;
+  const explicitDenied = options.deniedApps ? trimList(options.deniedApps) : [];
+  let resolvedHostDeny: HostAppDenyResult | undefined =
+    options.allowHostApp === true ? { apps: [], source: 'disabled' } : undefined;
+  const hostDenyPromise = resolvedHostDeny
+    ? Promise.resolve(resolvedHostDeny)
+    : detectHostAppDenyList({ allowHostApp: false, ...(helperBinary ? { helperPath: helperBinary } : {}) }).then(
+        (result) => (resolvedHostDeny = result),
+      );
+  const currentDeniedApps = (): readonly string[] | undefined => {
+    const merged = [...explicitDenied, ...(resolvedHostDeny?.apps ?? [])];
+    return merged.length > 0 ? [...new Set(merged)] : undefined;
+  };
   const now = options.now ?? Date.now;
   let previewAppsCache: { readonly at: number; readonly list: readonly AppInfo[] } | undefined;
 
@@ -367,7 +359,9 @@ export async function createComputerMcpServer(options: ComputerMcpOptions = {}):
   let closing: Promise<void> | undefined;
   const createWorkspace = (): Workspace => {
     const engine = createComputerEngine(baseDriver, {
-      allowedApps, deniedApps,
+      allowedApps,
+      deniedApps: currentDeniedApps(),
+      ...(resolvedHostDeny ? {} : { resolveDeniedApps: async () => (await hostDenyPromise).apps }),
       ...(ownedSupervisor ? { supervisor: ownedSupervisor } : {}),
       ...(options.now ? { now: options.now } : {}),
       scrubCards: scrubber,
@@ -409,11 +403,12 @@ export async function createComputerMcpServer(options: ComputerMcpOptions = {}):
         if (scrubber?.isScreenshotPaused()) {
           throw new PreviewHttpError(403, 'Screenshots are paused because a payment card number was recently observed.');
         }
+        await hostDenyPromise;
         if (!previewAppsCache || now() - previewAppsCache.at >= PREVIEW_APPS_CACHE_TTL_MS) {
           previewAppsCache = { at: now(), list: parseHelperApps(await ownedSupervisor.request('apps')) };
         }
         const resolved = previewAppsCache.list.find(app => matchesAllowedApp(app, [req.app])) ?? { id: req.app, name: req.app };
-        if (!isAppPermitted(resolved, allowedApps, deniedApps)) {
+        if (!isAppPermitted(resolved, allowedApps, currentDeniedApps())) {
           throw new PreviewHttpError(403, `App "${req.app}" is not allowed for preview.`);
         }
         return ownedSupervisor.previewFrame(`preview:${resolved.id}`, resolved.id, {
@@ -427,8 +422,8 @@ export async function createComputerMcpServer(options: ComputerMcpOptions = {}):
   return {
     target: defaultWorkspace.target,
     allowedApps,
-    deniedApps,
-    hostDenySource: hostDeny.source,
+    get deniedApps() { return currentDeniedApps(); },
+    get hostDenySource() { return resolvedHostDeny?.source ?? 'deferred'; },
     manifest: async () => ({
       instructions: COMPUTER_MCP_INSTRUCTIONS,
       tools: toolSpecs.map((t) => ({ name: t.name, description: t.description, inputSchema: t.parameters })),

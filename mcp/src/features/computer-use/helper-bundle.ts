@@ -11,42 +11,19 @@ const DEFAULT_HELPER_BINARY_NAME = 'computah';
 const NON_NATIVE_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.json']);
 
 const LINUX_DESKTOP_ENV_VARS = [
-  'DISPLAY',
-  'XAUTHORITY',
-  'WAYLAND_DISPLAY',
-  'DBUS_SESSION_BUS_ADDRESS',
-  'AT_SPI_BUS_ADDRESS',
-  'XDG_RUNTIME_DIR',
-  'XDG_SESSION_TYPE',
-  'XDG_CURRENT_DESKTOP',
+  'DISPLAY', 'XAUTHORITY', 'WAYLAND_DISPLAY', 'DBUS_SESSION_BUS_ADDRESS',
+  'AT_SPI_BUS_ADDRESS', 'XDG_RUNTIME_DIR', 'XDG_SESSION_TYPE', 'XDG_CURRENT_DESKTOP',
 ] as const;
 
 const WINDOWS_DESKTOP_ENV_VARS = [
-  'SystemRoot',
-  'SystemDrive',
-  'windir',
-  'ComSpec',
-  'APPDATA',
-  'LOCALAPPDATA',
-  'USERPROFILE',
-  'HOMEDRIVE',
-  'HOMEPATH',
-  'TEMP',
-  'TMP',
-  'ProgramData',
-  'ProgramFiles',
-  'ProgramFiles(x86)',
+  'SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'APPDATA', 'LOCALAPPDATA', 'USERPROFILE',
+  'HOMEDRIVE', 'HOMEPATH', 'TEMP', 'TMP', 'ProgramData', 'ProgramFiles', 'ProgramFiles(x86)',
 ] as const;
 
 const COMMON_HELPER_ENV_VARS = [
-  'COMPUTAH_FOREGROUND_LOCK',
-  'COMPUTAH_FOREGROUND_WAIT_MS',
-  'COMPUTAH_IDLE_EXIT_SECS',
-  'COMPUTAH_AGENT_CURSOR',
-  'COMPUTAH_AGENT_NAME',
-  'COMPUTAH_SHARED_DAEMON',
-  'COMPUTAH_XVFB_PRIVATE',
-  'COMPUTAH_LINUX_SCREEN_READER',
+  'COMPUTAH_FOREGROUND_LOCK', 'COMPUTAH_FOREGROUND_WAIT_MS', 'COMPUTAH_IDLE_EXIT_SECS',
+  'COMPUTAH_AGENT_CURSOR', 'COMPUTAH_AGENT_NAME', 'COMPUTAH_SHARED_DAEMON',
+  'COMPUTAH_XVFB_PRIVATE', 'COMPUTAH_LINUX_SCREEN_READER',
 ] as const;
 
 /** Minimal clean environment for the native helper, preserving OS display/accessibility vars without leaking secrets. */
@@ -86,6 +63,8 @@ export type HelperDiscoveryOptions = {
   readonly pathEnv?: string;
 };
 
+const PKG_ROOT_URL = new URL('../../..', import.meta.url);
+
 export function resolveHelperBinaryCandidates(options: HelperDiscoveryOptions = {}): readonly string[] {
   const platform = options.platform ?? process.platform;
   const binName = platform === 'win32' ? `${DEFAULT_HELPER_BINARY_NAME}.exe` : DEFAULT_HELPER_BINARY_NAME;
@@ -96,8 +75,8 @@ export function resolveHelperBinaryCandidates(options: HelperDiscoveryOptions = 
     : process.argv[1]
       ? dirname(process.argv[1])
       : undefined;
-  const repoRoot = options.repoRoot ?? fileURLToPath(new URL('../../../..', import.meta.url));
-  const pkgRoot = fileURLToPath(new URL('../../..', import.meta.url));
+  const pkgRoot = fileURLToPath(PKG_ROOT_URL);
+  const repoRoot = options.repoRoot ?? dirname(pkgRoot);
 
   const candidates: string[] = [];
   const pushUnique = (candidate: string) => {
@@ -181,12 +160,13 @@ function isUsableNativeHelper(candidate: string, selfRealpaths: ReadonlySet<stri
 
 /** Synchronously resolves the first existing native `computah` binary on disk, skipping any Node CLI shim. */
 export function resolveInstalledHelperPathSync(options: HelperDiscoveryOptions = {}): string | undefined {
+  const pkgRoot = fileURLToPath(PKG_ROOT_URL);
   const selfRealpaths = new Set<string>();
   for (const p of [
     options.scriptPath,
     process.argv[1],
-    fileURLToPath(new URL('../../host/computer-use-mcp-cli.js', import.meta.url)),
-    fileURLToPath(new URL('../../host/computer-use-mcp-cli.ts', import.meta.url)),
+    join(pkgRoot, 'dist', 'host', 'computer-use-mcp-cli.js'),
+    join(pkgRoot, 'src', 'host', 'computer-use-mcp-cli.ts'),
   ]) {
     const rp = safeRealpath(p);
     if (rp) selfRealpaths.add(rp);

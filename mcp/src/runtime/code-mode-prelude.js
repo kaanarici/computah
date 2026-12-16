@@ -294,6 +294,13 @@ const { computer } = (function (__tools) {
     return args;
   }
 
+  const NODE_PROTO = Object.freeze(
+    Object.create(Object.prototype, {
+      name: { get() { return this.label; }, configurable: true },
+      title: { get() { return this.label; }, configurable: true },
+    }),
+  );
+
   async function readStructured(args) {
     const quietArgs = args?.action === "read" && args.emit === undefined ? { ...args, emit: false } : args;
     const out = typeof __computerStructured === "function"
@@ -303,12 +310,7 @@ const { computer } = (function (__tools) {
     const details = out?.details;
     const result = { text, ...details, nodes: Array.isArray(details?.nodes) ? details.nodes : parseNodes(text) };
     for (const node of result.nodes) {
-      if (typeof node?.label !== "string") continue;
-      for (const alias of ["name", "title"]) {
-        if (!hasOwn.call(node, alias)) {
-          Object.defineProperty(node, alias, { get() { return this.label; }, configurable: true });
-        }
-      }
+      if (typeof node?.label === "string") Object.setPrototypeOf(node, NODE_PROTO);
     }
     return Object.defineProperty(result, Symbol.iterator, {
       value() { return this.nodes[Symbol.iterator](); },

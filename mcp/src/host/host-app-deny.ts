@@ -1,6 +1,9 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readlinkSync } from 'node:fs';
 import { basename, join } from 'node:path';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 export type ProcessEntry = {
   readonly pid: number;
@@ -16,100 +19,21 @@ export type HostAppDenyResult = {
 };
 
 export const KNOWN_HOST_APPS_MACOS: readonly string[] = [
-  'com.anthropic.claudefordesktop',
-  'Claude',
-  'com.openai.chat',
-  'com.openai.codex',
-  'ChatGPT',
-  'Codex',
-  'com.todesktop.230313mzl4w4u92',
-  'Cursor',
-  'Antigravity',
-  'T3 Code',
-  'com.t3tools.t3code',
+  'com.anthropic.claudefordesktop', 'Claude', 'com.openai.chat', 'com.openai.codex',
+  'ChatGPT', 'Codex', 'com.todesktop.230313mzl4w4u92', 'Cursor', 'Antigravity', 'T3 Code', 'com.t3tools.t3code',
 ];
 
 export const KNOWN_HOST_APPS_LINUX: readonly string[] = [
-  'claude',
-  'claude-desktop',
-  'codex',
-  'chatgpt',
-  'cursor',
-  'antigravity',
-  't3-code',
-  't3code',
+  'claude', 'claude-desktop', 'codex', 'chatgpt', 'cursor', 'antigravity', 't3-code', 't3code',
 ];
 
 export const KNOWN_HOST_APPS_WINDOWS: readonly string[] = [
-  'Claude',
-  'Codex',
-  'ChatGPT',
-  'Cursor',
-  'Antigravity',
-  'T3 Code',
-  'T3Code',
-  'WindowsTerminal',
+  'Claude', 'Codex', 'ChatGPT', 'Cursor', 'Antigravity', 'T3 Code', 'T3Code', 'WindowsTerminal',
 ];
 
-const NEUTRAL_ANCESTORS = new Set([
-  'node',
-  'nodejs',
-  'npm',
-  'npx',
-  'pnpm',
-  'yarn',
-  'bun',
-  'deno',
-  'sh',
-  'bash',
-  'zsh',
-  'fish',
-  'dash',
-  'ash',
-  'ksh',
-  'csh',
-  'tcsh',
-  'env',
-  'sudo',
-  'su',
-  'doas',
-  'systemd',
-  'init',
-  'launchd',
-  'sshd',
-  'ssh',
-  'tmux',
-  'screen',
-  'login',
-  'python',
-  'python3',
-  'uv',
-  'dbus-run-session',
-  'xvfb-run',
-  'computah',
-  'computah-driver',
-  'docker-init',
-  'tini',
-  'dumb-init',
-  'catatonit',
-  'cmd',
-  'powershell',
-  'pwsh',
-  'conhost',
-  'openconsole',
-  'explorer',
-  'sihost',
-  'svchost',
-  'services',
-  'wininit',
-  'winlogon',
-  'csrss',
-  'smss',
-  'system',
-  'idle',
-  'runtimebroker',
-  'applicationframehost',
-]);
+const NEUTRAL_ANCESTORS = new Set(
+  'node nodejs npm npx pnpm yarn bun deno sh bash zsh fish dash ash ksh csh tcsh env sudo su doas systemd init launchd sshd ssh tmux screen login python python3 uv dbus-run-session xvfb-run computah computah-driver docker-init tini dumb-init catatonit cmd powershell pwsh conhost openconsole explorer sihost svchost services wininit winlogon csrss smss system idle runtimebroker applicationframehost'.split(' '),
+);
 
 const KNOWN_CLI_HOST_ALIASES: Readonly<Record<string, readonly string[]>> = {
   t3: ['T3 Code', 'com.t3tools.t3code', 't3-code', 't3code'],
@@ -122,41 +46,9 @@ const KNOWN_CLI_HOST_ALIASES: Readonly<Record<string, readonly string[]>> = {
   cursor: ['Cursor', 'com.todesktop.230313mzl4w4u92', 'cursor'],
 };
 
-const KNOWN_LINUX_GUI_HOSTS = new Set([
-  'claude',
-  'claude-desktop',
-  'codex',
-  'chatgpt',
-  'cursor',
-  'code',
-  'code-insiders',
-  'codium',
-  'antigravity',
-  't3-code',
-  't3code',
-  'opencode',
-  'windsurf',
-  'zed',
-  'gnome-terminal-server',
-  'gnome-terminal',
-  'konsole',
-  'alacritty',
-  'kitty',
-  'wezterm-gui',
-  'wezterm',
-  'ghostty',
-  'foot',
-  'xfce4-terminal',
-  'mate-terminal',
-  'tilix',
-  'terminator',
-  'xterm',
-  'urxvt',
-  'rxvt',
-  'st',
-  'ptyxis',
-  'kgx',
-]);
+const KNOWN_LINUX_GUI_HOSTS = new Set(
+  'claude claude-desktop codex chatgpt cursor code code-insiders codium antigravity t3-code t3code opencode windsurf zed gnome-terminal-server gnome-terminal konsole alacritty kitty wezterm-gui wezterm ghostty foot xfce4-terminal mate-terminal tilix terminator xterm urxvt rxvt st ptyxis kgx'.split(' '),
+);
 
 /** Extract the outermost `.app` bundle path from a macOS executable path (skipping nested Helper.app sub-bundles). */
 export function extractOuterMacAppBundle(execPath: string): string | undefined {
@@ -286,22 +178,19 @@ export function resolveHostAppsFromChain(
   return { apps: knownHostFallback(platform), source: 'fallback' };
 }
 
-function readMacProcessTable(): Map<number, ProcessEntry> {
+async function readMacProcessTable(): Promise<Map<number, ProcessEntry>> {
   const table = new Map<number, ProcessEntry>();
   try {
-    const out = execFileSync('/bin/ps', ['-axo', 'pid=,ppid=,comm='], {
+    const { stdout } = await execFileAsync('/bin/ps', ['-axo', 'pid=,ppid=,comm='], {
       encoding: 'utf8',
       timeout: 2_000,
       maxBuffer: 4 * 1024 * 1024,
-      stdio: ['ignore', 'pipe', 'ignore'],
     });
-    for (const line of out.split('\n')) {
+    for (const line of stdout.split('\n')) {
       const m = /^\s*(\d+)\s+(\d+)\s+(.+)$/.exec(line);
       if (!m) continue;
-      const pid = Number(m[1]);
-      const ppid = Number(m[2]);
       const comm = m[3]!.trim();
-      table.set(pid, { pid, ppid, name: basename(comm), exe: comm });
+      table.set(Number(m[1]), { pid: Number(m[1]), ppid: Number(m[2]), name: basename(comm), exe: comm });
     }
   } catch {
     // Fall back to known-host list below.
@@ -362,16 +251,19 @@ function readLinuxAncestorChain(startPid: number, maxHops = 24): readonly Proces
 }
 
 /** Windows has no fast process table in Node, so the native helper prints the chain from one process snapshot. */
-function readWindowsAncestorChain(startPid: number, helperPath: string | undefined): readonly ProcessEntry[] {
+async function readWindowsAncestorChain(
+  startPid: number,
+  helperPath: string | undefined,
+): Promise<readonly ProcessEntry[]> {
   if (!helperPath) return [];
   try {
-    const raw = execFileSync(helperPath, ['--process-ancestors', String(Math.trunc(startPid))], {
+    const { stdout } = await execFileAsync(helperPath, ['--process-ancestors', String(Math.trunc(startPid))], {
       encoding: 'utf8',
       timeout: 4_000,
       maxBuffer: 1024 * 1024,
-      stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true,
-    }).trim();
+    });
+    const raw = stdout.trim();
     if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
     const items = Array.isArray(parsed) ? parsed : [parsed];
@@ -390,12 +282,13 @@ function readWindowsAncestorChain(startPid: number, helperPath: string | undefin
 }
 
 let cachedLiveDetection: HostAppDenyResult | undefined;
+let cachedLivePromise: Promise<HostAppDenyResult> | undefined;
 
 /**
  * Detect the agent's own host application (Claude, Codex, Cursor, T3 Code, Antigravity,
  * or launching terminal) by walking the parent process chain from `process.ppid`.
  */
-export function detectHostAppDenyList(
+export async function detectHostAppDenyList(
   options: {
     readonly allowHostApp?: boolean;
     readonly platform?: NodeJS.Platform;
@@ -403,29 +296,25 @@ export function detectHostAppDenyList(
     /** The native `computah` binary; on Windows it reads the parent chain. */
     readonly helperPath?: string;
   } = {},
-): HostAppDenyResult {
-  if (options.allowHostApp) {
-    return { apps: [], source: 'disabled' };
-  }
+): Promise<HostAppDenyResult> {
+  if (options.allowHostApp) return { apps: [], source: 'disabled' };
   const isDefaultLiveCall = options.platform === undefined && options.parentPid === undefined;
-  if (isDefaultLiveCall && cachedLiveDetection) {
-    return cachedLiveDetection;
-  }
+  if (isDefaultLiveCall && cachedLiveDetection) return cachedLiveDetection;
+  if (isDefaultLiveCall && cachedLivePromise) return cachedLivePromise;
 
-  const platform = options.platform ?? process.platform;
-  const parentPid = options.parentPid ?? process.ppid;
-  let chain: readonly ProcessEntry[] = [];
-  if (platform === 'darwin') {
-    chain = walkProcessTable(readMacProcessTable(), parentPid);
-  } else if (platform === 'linux') {
-    chain = readLinuxAncestorChain(parentPid);
-  } else if (platform === 'win32') {
-    chain = readWindowsAncestorChain(parentPid, options.helperPath);
-  }
-
-  const result = resolveHostAppsFromChain(chain, platform);
-  if (isDefaultLiveCall) {
-    cachedLiveDetection = result;
-  }
-  return result;
+  const run = async (): Promise<HostAppDenyResult> => {
+    const platform = options.platform ?? process.platform;
+    const parentPid = options.parentPid ?? process.ppid;
+    let chain: readonly ProcessEntry[] = [];
+    if (platform === 'darwin') chain = walkProcessTable(await readMacProcessTable(), parentPid);
+    else if (platform === 'linux') chain = readLinuxAncestorChain(parentPid);
+    else if (platform === 'win32') chain = await readWindowsAncestorChain(parentPid, options.helperPath);
+    const result = resolveHostAppsFromChain(chain, platform);
+    if (isDefaultLiveCall) cachedLiveDetection = result;
+    return result;
+  };
+  if (!isDefaultLiveCall) return run();
+  return (cachedLivePromise = run().finally(() => {
+    cachedLivePromise = undefined;
+  }));
 }
