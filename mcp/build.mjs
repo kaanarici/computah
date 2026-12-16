@@ -5,10 +5,9 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
 const root = dirname(fileURLToPath(import.meta.url));
-const tscBin = resolve(root, 'node_modules', '.bin', process.platform === 'win32' ? 'tsc.cmd' : 'tsc');
 
 rmSync(resolve(root, 'dist'), { recursive: true, force: true });
-execFileSync(tscBin, ['-p', 'tsconfig.build.json'], { cwd: root, stdio: 'inherit' });
+execFileSync(process.execPath, [resolve(root, 'node_modules/typescript/bin/tsc'), '-p', 'tsconfig.build.json'], { cwd: root, stdio: 'inherit' });
 
 mkdirSync(resolve(root, 'dist/runtime'), { recursive: true });
 copyFileSync(resolve(root, 'src/runtime/code-mode-prelude.js'), resolve(root, 'dist/runtime/code-mode-prelude.js'));
