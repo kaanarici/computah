@@ -1359,22 +1359,27 @@ impl AxWalker<'_> {
             const QUERY_PREDICATE_LIMIT: i32 = 250;
             self.saw_web_area = true;
             let limit = if self.nodes.len() < self.max_nodes { MAX_WEB_PREDICATE_RESULTS } else { 0 };
+            let run_web_query = |target: AXUIElementRef, q: &str| -> (Vec<CfRef>, usize) {
+                let hits = web_area_search_predicate(target, QUERY_PREDICATE_LIMIT, false, Some(q));
+                let raw_hits = hits.len();
+                // Pull each hit's immediate parent container (e.g. its AXRow/AXGroup) first so
+                // sibling action buttons (Edit/Delete/Approve) alongside matched text stay visible.
+                let mut expanded = Vec::with_capacity(raw_hits * 2);
+                for hit in hits {
+                    if let Some(parent) = copy_ax_ui_element(hit.as_ptr(), "AXParent")
+                        && copy_ax_string(parent.as_ptr(), "AXRole").as_deref() != Some("AXWebArea")
+                    {
+                        expanded.push(parent);
+                    }
+                    expanded.push(hit);
+                }
+                (expanded, raw_hits)
+            };
             let mut query_hits_raw = 0_usize;
             let mut via_predicate = if limit > 0 {
                 if let Some(q) = self.query {
-                    let hits = web_area_search_predicate(el.as_ptr(), QUERY_PREDICATE_LIMIT, false, Some(q));
-                    query_hits_raw = hits.len();
-                    // Pull each hit's immediate parent container (e.g. its AXRow/AXGroup) first so
-                    // sibling action buttons (Edit/Delete/Approve) alongside matched text stay visible.
-                    let mut expanded = Vec::with_capacity(hits.len() * 2);
-                    for hit in hits {
-                        if let Some(parent) = copy_ax_ui_element(hit.as_ptr(), "AXParent")
-                            && copy_ax_string(parent.as_ptr(), "AXRole").as_deref() != Some("AXWebArea")
-                        {
-                            expanded.push(parent);
-                        }
-                        expanded.push(hit);
-                    }
+                    let (expanded, raw_hits) = run_web_query(el.as_ptr(), q);
+                    query_hits_raw = raw_hits;
                     expanded
                 } else if !self.whole {
                     select_web_area_nodes(el.as_ptr(), limit)
@@ -1387,14 +1392,17 @@ impl AxWalker<'_> {
             let query_mode = self.query.is_some();
             let page_web_children = |target: AXUIElementRef, max_budget: usize, dl: Instant| -> (Vec<CfRef>, bool) {
                 const PAGE_SIZE: usize = 64;
-                let cap = max_budget.clamp(PAGE_SIZE, 512);
+                if max_budget == 0 {
+                    return (Vec::new(), false);
+                }
+                let cap = max_budget.min(512);
                 let mut out = Vec::new();
                 let mut offset = 0_usize;
                 let mut complete = true;
                 while out.len() < cap && Instant::now() < dl {
                     let want = PAGE_SIZE.min(cap - out.len());
                     let Some((elems, raw_count)) = copy_ax_element_array_paged_from(target, "AXChildren", offset, want) else {
-                        break;
+                        return (out, false);
                     };
                     if elems.len() != raw_count {
                         complete = false;
@@ -1404,6 +1412,11 @@ impl AxWalker<'_> {
                     if raw_count < want {
                         return (out, complete);
                     }
+                }
+                if out.len() >= cap {
+                    let more = copy_ax_element_array_paged_from(target, "AXChildren", offset, 1)
+                        .is_some_and(|(_, raw_count)| raw_count > 0);
+                    return (out, complete && !more);
                 }
                 (out, false)
             };
@@ -1430,9 +1443,9 @@ impl AxWalker<'_> {
                 enable_chromium_ax_attrs(self.app_el, self.deadline, self.is_live, self.on_chromium_ax);
                 if limit > 0 {
                     via_predicate = if let Some(q) = self.query {
-                        let hits = web_area_search_predicate(el.as_ptr(), QUERY_PREDICATE_LIMIT, false, Some(q));
-                        query_hits_raw = hits.len();
-                        hits
+                        let (expanded, raw_hits) = run_web_query(el.as_ptr(), q);
+                        query_hits_raw = raw_hits;
+                        expanded
                     } else if !self.whole {
                         select_web_area_nodes(el.as_ptr(), limit)
                     } else {

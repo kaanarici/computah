@@ -672,11 +672,12 @@ impl BackgroundFocusScope {
             .spawn(move || {
                 let mut tick: u32 = 0;
                 while !stop_bg.load(Ordering::Acquire) && !shared_bg.user_took_over.load(Ordering::Acquire) {
-                    let jumped = if tick.is_multiple_of(20) {
-                        target_jumped_above_user_l0(user_pid, target_pid, wid)
+                    let (jumped, used_slow) = if tick.is_multiple_of(20) {
+                        (target_jumped_above_user_l0(user_pid, target_pid, wid), true)
+                    } else if let Some(fast) = fast_target_above_user(&user_wids, &target_wids) {
+                        (fast, false)
                     } else {
-                        fast_target_above_user(&user_wids, &target_wids)
-                            .unwrap_or_else(|| target_jumped_above_user_l0(user_pid, target_pid, wid))
+                        (target_jumped_above_user_l0(user_pid, target_pid, wid), true)
                     };
                     tick = tick.wrapping_add(1);
                     if jumped
@@ -690,7 +691,7 @@ impl BackgroundFocusScope {
                             let _ = AXUIElementPerformAction(user_win.as_ptr(), raise.as_ptr());
                         }
                     }
-                    thread::sleep(Duration::from_micros(150));
+                    thread::sleep(Duration::from_micros(if used_slow { 1_000 } else { 150 }));
                 }
             })
             .ok()?;
@@ -755,8 +756,9 @@ fn slps_raise_psn_window(psn: &ProcessSerialNumber, user_wid: u32) -> bool {
     let Some(set_front) = optional_spis().slps_set_front_process_with_options else {
         return false;
     };
-    // SAFETY: `psn` is a live ProcessSerialNumber; `set_front` (`kCPSAllWindows`) reorders
-    // `user_wid`'s app windows directly in WindowServer without waiting on its RunLoop.
+    // SAFETY: `psn` is a live ProcessSerialNumber; `0x100` (`kCPSAllWindows`) is the mode
+    // WindowServer honors to reorder an already-frontmost `user_pid` above `target_pid` without
+    // waiting on its RunLoop (`0x200` returns 0 as a no-op when `user_pid` is already frontmost).
     unsafe { set_front(psn, user_wid, SLPS_MODE_ALL_WINDOWS) == 0 }
 }
 

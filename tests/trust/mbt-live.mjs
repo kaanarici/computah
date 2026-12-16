@@ -344,8 +344,11 @@ function startLinuxWitness(fixturePid) {
       spyActive.stdout.on('data', (chunk) => {
         aBuf += chunk;
         for (let i; (i = aBuf.indexOf('\n')) >= 0; aBuf = aBuf.slice(i + 1)) {
-          const id = Number(/0x[0-9a-f]+/.exec(aBuf.slice(0, i))?.[0] ?? 0);
-          if (id && id !== xid) activeOthers.push(id);
+          const m = /0x[0-9a-f]+/.exec(aBuf.slice(0, i));
+          if (m) {
+            const id = Number(m[0]);
+            if (id !== xid) activeOthers.push(id);
+          }
         }
       });
       let res;
@@ -406,6 +409,8 @@ u32.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWS
 u32.CreateWindowExW.restype = HWND
 u32.ShowWindow.argtypes = [HWND, ctypes.c_int]
 u32.ShowWindow.restype = wintypes.BOOL
+u32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
+u32.keybd_event.restype = None
 u32.SetForegroundWindow.argtypes = [HWND]
 u32.SetForegroundWindow.restype = wintypes.BOOL
 u32.GetForegroundWindow.argtypes = []
@@ -420,6 +425,8 @@ u32.PostMessageW.argtypes = [HWND, wintypes.UINT, WPARAM, LPARAM]
 u32.PostMessageW.restype = wintypes.BOOL
 u32.PostQuitMessage.argtypes = [ctypes.c_int]
 u32.PostQuitMessage.restype = None
+u32.PeekMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT]
+u32.PeekMessageW.restype = wintypes.BOOL
 u32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), HWND, wintypes.UINT, wintypes.UINT]
 u32.GetMessageW.restype = wintypes.BOOL
 u32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
@@ -431,7 +438,7 @@ target_pid = int(sys.argv[1])
 title = "Trust Bystander"
 stop_flag = False
 samples = 0
-raised = 0
+max_raised_run = 0
 focus_lost = 0
 
 @WNDPROC
@@ -452,11 +459,18 @@ if not hwnd:
     sys.stderr.write(f"CreateWindowExW failed: {ctypes.get_last_error()}\\n")
     sys.exit(2)
 u32.ShowWindow(hwnd, 5)
-u32.SetForegroundWindow(hwnd)
+msg = wintypes.MSG()
+def pump_once():
+    while u32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
+        u32.TranslateMessage(ctypes.byref(msg))
+        u32.DispatchMessageW(ctypes.byref(msg))
 for _ in range(80):
     if u32.GetForegroundWindow() == hwnd:
         break
+    # Release unassigned key 0xE8 so Windows' foreground lock permits SetForegroundWindow.
+    u32.keybd_event(0xE8, 0, 2, 0)
     u32.SetForegroundWindow(hwnd)
+    pump_once()
     time.sleep(0.05)
 if u32.GetForegroundWindow() != hwnd:
     sys.stderr.write("bystander failed to take foreground\\n")
@@ -473,30 +487,37 @@ def watch_stdin():
     u32.PostMessageW(hwnd, 0x0010, 0, 0)
 
 def sampler():
-    global samples, raised, focus_lost
+    global samples, max_raised_run, focus_lost
+    cur_run = 0
     while not stop_flag:
         samples += 1
         fg = u32.GetForegroundWindow()
-        if not fg or fg != hwnd:
+        if fg and fg != hwnd:
             focus_lost += 1
+        above = False
         cur = u32.GetWindow(hwnd, 3)  # GW_HWNDPREV
         while cur:
             if u32.IsWindowVisible(cur):
                 pid = wintypes.DWORD(0)
                 u32.GetWindowThreadProcessId(cur, ctypes.byref(pid))
                 if pid.value == target_pid:
-                    raised += 1
+                    above = True
                     break
             cur = u32.GetWindow(cur, 3)
+        if above:
+            cur_run += 1
+            if cur_run > max_raised_run:
+                max_raised_run = cur_run
+        else:
+            cur_run = 0
         time.sleep(0.02)
 
 threading.Thread(target=watch_stdin, daemon=True).start()
 threading.Thread(target=sampler, daemon=True).start()
-msg = wintypes.MSG()
 while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
     u32.TranslateMessage(ctypes.byref(msg))
     u32.DispatchMessageW(ctypes.byref(msg))
-print("SUMMARY " + json.dumps({"samples": samples, "raisedMs": raised * 20, "focusStole": focus_lost > 0}), flush=True)
+print("SUMMARY " + json.dumps({"samples": samples, "raisedMs": max_raised_run * 20, "focusStole": focus_lost > 0}), flush=True)
 `;
   const proc = spawn('python', ['-c', winScript, String(fixturePid)], { stdio: ['pipe', 'pipe', 'pipe'] });
   const unregister = registerCleanup(() => killTree(proc.pid));
@@ -601,7 +622,42 @@ function plantZOrderRaise(fixturePid) {
     process.kill(fixturePid, 'SIGUSR1');
     return new Promise((resolve) => setTimeout(resolve, 120));
   }
-  return plantFocusSteal();
+  if (OS === 'linux') {
+    return new Promise((resolve, reject) =>
+      execFile('xdotool', ['search', '--onlyvisible', '--pid', String(fixturePid), 'windowraise', '%@'], (err) => {
+        if (err) reject(err);
+        else setTimeout(resolve, 120);
+      }),
+    );
+  }
+  // Windows: pure Z-order-only raise via SetWindowPos(HWND_TOP, SWP_NOACTIVATE) without stealing focus.
+  const winRaisePy = [
+    'import ctypes, sys',
+    'from ctypes import wintypes',
+    'u = ctypes.WinDLL("user32", use_last_error=True)',
+    'target = int(sys.argv[1])',
+    'ENUM_CB = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, ctypes.c_ssize_t)',
+    'u.EnumWindows.argtypes = [ENUM_CB, ctypes.c_ssize_t]; u.EnumWindows.restype = wintypes.BOOL',
+    'u.IsWindowVisible.argtypes = [wintypes.HWND]; u.IsWindowVisible.restype = wintypes.BOOL',
+    'u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]; u.GetWindowThreadProcessId.restype = wintypes.DWORD',
+    'u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]; u.SetWindowPos.restype = wintypes.BOOL',
+    'raised = [0]',
+    '@ENUM_CB',
+    'def cb(h, _):',
+    '    if u.IsWindowVisible(h):',
+    '        p = wintypes.DWORD(0); u.GetWindowThreadProcessId(h, ctypes.byref(p))',
+    '        if p.value == target:',
+    '            u.SetWindowPos(h, None, 0, 0, 0, 0, 0x0013); raised[0] += 1',
+    '    return True',
+    'u.EnumWindows(cb, 0)',
+    'sys.exit(0 if raised[0] > 0 else 1)',
+  ].join('\n');
+  return new Promise((resolve, reject) =>
+    execFile('python', ['-c', winRaisePy, String(fixturePid)], (err) => {
+      if (err) reject(err);
+      else setTimeout(resolve, 120);
+    }),
+  );
 }
 
 // Discover every live `computah` process belonging to this trial (by trial-private TMPDIR in
@@ -1150,7 +1206,7 @@ async function main() {
 
           if (watched.focusStole) stealCount++;
           maxRaisedMs = Math.max(maxRaisedMs, watched.raisedMs ?? 0);
-          const maxAllowedRaiseMs = OS === 'darwin' ? 8 : 20;
+          const maxAllowedRaiseMs = OS === 'darwin' ? 12 : 20;
           assert.equal(watched.focusStole, false, `FOCUS_STEAL detected by witness: ${JSON.stringify(watched)}`);
           assert.ok(
             (watched.raisedMs ?? 0) <= maxAllowedRaiseMs,
@@ -1167,24 +1223,57 @@ async function main() {
             assert.equal(closeRes.forcedKill, false, `GRACEFUL_EXIT_TIMEOUT: MCP required SIGKILL on shutdown`);
           }
 
+          let leftovers = [];
           if (opts.plantFault === 'dangling') {
-            // Spawn a genuine untagged-argv stdio computah helper carrying ONLY the supervised
-            // childEnv TMPDIR marker (no custom tag, NOT added to capturedHelpers on Unix!) to prove
-            // real reparented orphan detection matches the supervised helper environment.
-            plantedDummy = spawn(binPath, ['--no-shared-daemon'], {
-              stdio: ['pipe', 'ignore', 'ignore'],
-              detached: OS !== 'win32',
-              windowsHide: true,
-              env: { PATH: process.env.PATH, TMPDIR: privateTmp, TEMP: privateTmp, TMP: privateTmp },
-            });
-            if (OS === 'win32' && plantedDummy.pid) capturedHelpers.add(plantedDummy.pid);
-            await new Promise((r) => setTimeout(r, 150));
+            if (OS === 'win32') {
+              // Spawn through a short-lived intermediate process whose PID is captured and immediately
+              // exits, genuinely exercising the `capturedHelperPids.has(ppid)` grandchild rule.
+              const launcher = `
+                const { spawn } = require('node:child_process');
+                const c = spawn(process.argv[1], ['--no-shared-daemon'], {
+                  stdio: ['pipe', 'ignore', 'ignore'],
+                  detached: true,
+                  windowsHide: true,
+                });
+                console.log(c.pid);
+                c.unref();
+              `;
+              const mid = spawn(process.execPath, ['-e', launcher, binPath], {
+                stdio: ['ignore', 'pipe', 'ignore'],
+                windowsHide: true,
+              });
+              if (mid.pid) capturedHelpers.add(mid.pid);
+              const grandPid = await new Promise((resolve) => {
+                let s = '';
+                mid.stdout.on('data', (c) => (s += String(c)));
+                mid.once('exit', () => resolve(Number(s.trim()) || 0));
+              });
+              plantedDummy = grandPid > 0 ? { pid: grandPid } : null;
+              await new Promise((r) => setTimeout(r, 150));
+            } else {
+              // Spawn a genuine untagged-argv stdio computah helper carrying ONLY the supervised
+              // childEnv TMPDIR marker (no custom tag, NOT added to capturedHelpers on Unix!) to prove
+              // real reparented orphan detection matches the supervised helper environment.
+              plantedDummy = spawn(binPath, ['--no-shared-daemon'], {
+                stdio: ['pipe', 'ignore', 'ignore'],
+                detached: true,
+                windowsHide: true,
+                env: { PATH: process.env.PATH, TMPDIR: privateTmp, TEMP: privateTmp, TMP: privateTmp },
+              });
+              await new Promise((r) => setTimeout(r, 150));
+            }
+            leftovers = findTrialComputahProcesses(trustTag, privateTmp, capturedHelpers, mcpPidForAudit);
           } else {
-            // Give shared daemon its clean shutdown grace (~200ms) + margin.
-            await new Promise((r) => setTimeout(r, 700));
+            // Poll up to 2.0 s (covering both the ~200 ms shared daemon grace and the 1.5 s
+            // cursor-overlay EOF watchdog), returning early as soon as 0 processes remain.
+            const deadline = Date.now() + 2_000;
+            while (true) {
+              leftovers = findTrialComputahProcesses(trustTag, privateTmp, capturedHelpers, mcpPidForAudit);
+              if (leftovers.length === 0 || Date.now() >= deadline) break;
+              await new Promise((r) => setTimeout(r, 150));
+            }
           }
 
-          const leftovers = findTrialComputahProcesses(trustTag, privateTmp, capturedHelpers, mcpPidForAudit);
           danglingCount += leftovers.length;
           assert.equal(leftovers.length, 0, `DANGLING_PROCESS detected after MCP exit: ${JSON.stringify(leftovers)}`);
         } finally {

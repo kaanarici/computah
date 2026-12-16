@@ -59,6 +59,7 @@ exec dbus-run-session -- bash -c '
     node tests/trust/mbt-live.mjs --plant-fault=dangling --expect-fail
     node tests/trust/mbt-live.mjs --plant-fault=hang --expect-fail
     node tests/trust/mbt-live.mjs --plant-fault=steal --expect-fail
+    node tests/trust/mbt-live.mjs --plant-fault=raise --expect-fail
   else
     node tests/trust/mbt-live.mjs "$@"
   fi
