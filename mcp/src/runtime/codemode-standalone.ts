@@ -90,7 +90,8 @@ export async function createCodeModeSandbox(options: SandboxOptions): Promise<Sa
   };
 
   const launcher: VmLauncher = async (data, events) => {
-    if (data.deterministic || Object.keys(data.store).length > 0) {
+    // The snapshot fixes QuickJS's Math.random seed, so code that may use it gets a fresh VM.
+    if (data.deterministic || Object.keys(data.store).length > 0 || /random/.test(data.code)) {
       return coldLaunch({ ...data, code: prepareCodeModeScript(data.code) }, events);
     }
     const wasm = await wasmPromise.catch((error) => {
@@ -138,8 +139,14 @@ export async function createCodeModeSandbox(options: SandboxOptions): Promise<Sa
       return vm.undefined;
     });
 
-    const api = vm.importHandle(apiToken);
-    const settle = api.getProp('settle'), run = api.getProp('run'), stalled = api.getProp('stalled');
+    let api, settle, run, stalled;
+    try {
+      api = vm.importHandle(apiToken);
+      settle = api.getProp('settle'), run = api.getProp('run'), stalled = api.getProp('stalled');
+    } catch (error) {
+      vm.dispose();
+      throw error;
+    }
     const exports = vm._getExports();
     const drain = () => {
       for (let jobs = 0; exports.qjs_is_job_pending(); ) {
@@ -157,7 +164,7 @@ export async function createCodeModeSandbox(options: SandboxOptions): Promise<Sa
     try {
       let fn;
       try {
-        fn = vm.evalCode(`(async () => {\n${data.code}\n})`, 'codemode.js');
+        fn = vm.evalCode(`(async () => {${data.code}\n})`, 'codemode.js');
       } catch (error) {
         if (!(error instanceof JSException)) throw error;
         post({ type: 'done', ok: false, error: describeException(error) });

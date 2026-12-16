@@ -26,8 +26,8 @@ gone() { # pattern paths... — code a cut removed must not come back
 
 budget crates/computah/src 58840
 budget crates/computah/tests 10011
-budget mcp/src 14740
-budget mcp/src 9445 ':!*.test.ts'
+budget mcp/src 14750
+budget mcp/src 9450 ':!*.test.ts'
 
 gone 'cachedTargetFor|lastSnapshotId|PAUSED_ALLOWED_ACTIONS|OPENED_WINDOW_POLL_MS|groupGridFields|spreadsheetCell' mcp/src
 gone 'AtomicFileJournal|NonReplayableJournal|COMPUTAH_JOURNAL_DIR|non_replayable_write_failed' crates mcp/src sdk ':!*.md'

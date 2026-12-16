@@ -737,7 +737,7 @@ export type ComputerEngineOptions = {
   readonly scrubCards?: boolean | CardScrubber;
 };
 
-const NON_APP_SCOPED_ACTIONS = new Set(['displays', 'create_display', 'remove_display', 'wait']);
+const NON_APP_SCOPED_ACTIONS = new Set(['displays', 'create_display', 'remove_display']);
 
 export type ComputerEngine = {
   readonly parameters: typeof COMPUTER_TOOL_PARAMETERS;

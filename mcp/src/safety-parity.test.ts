@@ -291,6 +291,10 @@ test('safety: background host auto-deny is enforced before first app-scoped acti
   };
   const server = await createComputerMcpServer({ driver: Layer.succeed(Driver, fakeDriver), allowHostApp: false });
   try {
+    const waited = await server.target.engine.runTool(1, 'repl', {
+      code: `return await computer.getApp(${JSON.stringify(hostId)}).waitFor('W', { timeoutMs: 50 });`,
+    });
+    assert.equal(waited.isError, true, `waiting on a denied host app as the first action must fail: ${waited.text}`);
     const listed = await server.target.engine.runTool(1, 'repl', { code: 'return (await computer.listApps()).map((a) => a.id);' });
     assert.equal(listed.isError, false, listed.text);
     const ids = JSON.parse(listed.text) as string[];
