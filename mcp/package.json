@@ -42,7 +42,7 @@
     "README.md"
   ],
   "scripts": {
-    "build": "node -e \"const fs=require('fs');fs.rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json && node -e \"const fs=require('fs');fs.mkdirSync('dist/runtime',{recursive:true});fs.copyFileSync('src/runtime/code-mode-prelude.js','dist/runtime/code-mode-prelude.js');fs.mkdirSync('dist/features/computer-use/prompts/tools',{recursive:true});fs.copyFileSync('src/features/computer-use/prompts/tools/computer.md','dist/features/computer-use/prompts/tools/computer.md');if(process.platform!=='win32')fs.chmodSync('dist/host/computer-use-mcp-cli.js',0o755)\"",
+    "build": "node build.mjs",
     "prepack": "node -e \"const fs=require('fs');if(fs.existsSync('../README.md'))fs.copyFileSync('../README.md','README.md')\"",
     "postpack": "node -e \"const fs=require('fs');fs.rmSync('README.md',{force:true})\"",
     "start": "node dist/host/computer-use-mcp-cli.js",
@@ -52,10 +52,12 @@
   },
   "dependencies": {
     "@earendil-works/pi-codemode": "1.8.0",
-    "effect": "4.1.5"
+    "effect": "4.1.5",
+    "quickjs-wasi": "3.6.2"
   },
   "devDependencies": {
     "@types/node": "^24.10.0",
+    "esbuild": "^0.28.2",
     "typescript": "^5.9.3"
   }
 }

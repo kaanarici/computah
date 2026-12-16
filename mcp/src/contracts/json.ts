@@ -1,12 +1,4 @@
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
-/** A value an op takes or an event carries: JSON as it crosses the wire, read-only, with absent fields allowed. */
-export type WireValue =
-  | null
-  | boolean
-  | number
-  | string
-  | readonly WireValue[]
-  | { readonly [key: string]: WireValue | undefined };
 export interface JsonSchema {
   readonly [key: string]: Json;
 }

@@ -379,6 +379,7 @@ function readUntil(
   return Effect.gen(function* () {
     let last: DriverError | undefined;
     const found = yield* Effect.gen(function* () {
+      let pollDelay = 25;
       for (;;) {
         const r = yield* Effect.result(
           useDriver(rt, (d) => d.read(app.id, surface, { ...meta, disableDiffing: true, recordBaseline: false }), allowed),
@@ -390,7 +391,8 @@ function readUntil(
           const windows = yield* Effect.result(useDriver(rt, (driver) => driver.windows(app.id, meta), allowed));
           if (windows._tag === 'Success' && windows.success.length === 0) return undefined;
         }
-        yield* Effect.sleep(200);
+        yield* Effect.sleep(pollDelay);
+        pollDelay = Math.min(200, pollDelay * 2);
       }
     }).pipe(Effect.timeoutOrElse({ duration: ms, orElse: () => Effect.succeed(undefined) }));
     if (!(yield* allowed)) return yield* new Revoked();
@@ -456,8 +458,10 @@ function readPostcondition(
     const budget = expect.timeoutMs ?? 750;
     if (latest && latest.status !== 'met' && budget > 0) {
       yield* Effect.gen(function* () {
+        let pollDelay = 25;
         for (;;) {
-          yield* Effect.sleep(200);
+          yield* Effect.sleep(pollDelay);
+          pollDelay = Math.min(200, pollDelay * 2);
           latest = undefined;
           latest = yield* sample;
           if (!latest || latest.status === 'met') return;
@@ -728,9 +732,12 @@ export type ComputerEngineOptions = {
   readonly listInstalled?: ListInstalledApps;
   readonly allowedApps?: readonly string[];
   readonly deniedApps?: readonly string[];
+  readonly resolveDeniedApps?: () => Promise<readonly string[] | undefined>;
   readonly now?: () => number;
   readonly scrubCards?: boolean | CardScrubber;
 };
+
+const NON_APP_SCOPED_ACTIONS = new Set(['displays', 'create_display', 'remove_display']);
 
 export type ComputerEngine = {
   readonly parameters: typeof COMPUTER_TOOL_PARAMETERS;
@@ -764,6 +771,18 @@ export function createComputerEngine(
     },
   };
 
+  let deniedAppsResolved = !options.resolveDeniedApps;
+  let deniedAppsInFlight: Promise<void> | undefined;
+  const ensureDeniedApps = (): Promise<void> =>
+    deniedAppsResolved
+      ? Promise.resolve()
+      : (deniedAppsInFlight ??= options.resolveDeniedApps!().then((extra) => {
+          rt.catalog.addDeniedApps(extra);
+          deniedAppsResolved = true;
+        }).finally(() => {
+          deniedAppsInFlight = undefined;
+        }));
+
   const sessionKeyFor = (appId: string) => `${rt.sessionPrefix}:${normalizeAppId(appId)}`;
 
   const ok = (r: ToolResult): ToolResult => r;
@@ -777,6 +796,9 @@ export function createComputerEngine(
     return Effect.runPromise(
       Effect.gen(function* () {
         const p = yield* decodeParams(input);
+        if (!deniedAppsResolved && !NON_APP_SCOPED_ACTIONS.has(p.action)) {
+          yield* Effect.promise(() => ensureDeniedApps());
+        }
         const targets = isJsonObject(input) && p.action === 'batch' && Array.isArray(input.steps) ? input.steps : [input];
         if (targets.some(target => isJsonObject(target) && ['type', 'paste', 'press'].includes(String(target.action)) &&
             ['name', 'role', 'label', 'title', 'selector', 'target', 'node', 'matcher', 'element', 'query', 'id'].some(key => key in target))) {

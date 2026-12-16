@@ -125,12 +125,21 @@ export function matchRunningApp(
 export class AppCatalog {
   readonly #known = new Map<string, AppInfo>();
   readonly #allow?: readonly string[];
-  readonly #deny?: readonly string[];
+  #deny?: readonly string[];
   #current?: { at: number; apps: readonly AppInfo[] };
 
   constructor(allow?: readonly string[], deny?: readonly string[]) {
     this.#allow = allow;
     this.#deny = deny;
+  }
+
+  addDeniedApps(apps: readonly string[] | undefined) {
+    if (!apps || apps.length === 0) return;
+    const merged = [...new Set([...(this.#deny ?? []), ...apps])];
+    if (merged.length !== (this.#deny?.length ?? 0)) {
+      this.#deny = merged;
+      this.#current = undefined;
+    }
   }
 
   private permits(app: AppInfo) {
