@@ -634,8 +634,28 @@ pub(super) fn prop<R: TryFrom<OwnedValue>>(conn: &Connection, o: &Obj, iface: &s
 
 /// Unix PID owning a D-Bus connection (identity is the bus daemon's word, not the app's).
 pub(super) fn bus_pid(conn: &Connection, bus: &str) -> Option<u32> {
-    let daemon = Obj::new("org.freedesktop.DBus", "/org/freedesktop/DBus");
-    call(conn, &daemon, "org.freedesktop.DBus", "GetConnectionUnixProcessID", &(bus,))
+    type BusPidMap = HashMap<(String, String), (u32, Instant)>;
+    static CACHE: OnceLock<Mutex<BusPidMap>> = OnceLock::new();
+    let key = bus.starts_with(':').then(|| {
+        (conn.unique_name().map_or_else(String::new, |n| n.as_str().to_string()), bus.to_string())
+    });
+    if let Some(ref k) = key
+        && let Ok(c) = CACHE.get_or_init(Mutex::default).lock()
+        && let Some(&(pid, at)) = c.get(k)
+        && at.elapsed() < Duration::from_millis(500)
+    {
+        return Some(pid);
+    }
+    let pid: Option<u32> = call(conn, &Obj::new("org.freedesktop.DBus", "/org/freedesktop/DBus"), "org.freedesktop.DBus", "GetConnectionUnixProcessID", &(bus,));
+    if let (Some(k), Some(p)) = (key, pid)
+        && let Ok(mut c) = CACHE.get_or_init(Mutex::default).lock()
+    {
+        if c.len() >= 256 {
+            c.clear();
+        }
+        c.insert(k, (p, Instant::now()));
+    }
+    pid
 }
 
 pub(super) fn read_proc_exe(pid: u32) -> Option<String> {

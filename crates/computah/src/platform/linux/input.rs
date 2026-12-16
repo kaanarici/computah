@@ -13,7 +13,7 @@ use zbus::blocking::Connection;
 use zbus::zvariant::OwnedObjectPath;
 
 use super::atspi::{self, AtSpiRef, Obj, StateSet, call, state};
-use super::x11::{SelectionEvent, XConn, new_wake_pipe, signal_wake_pipe};
+use super::x11::{DoneSignal, SelectionEvent, XConn, new_wake_pipe, stop_wake_thread};
 use crate::driver::RevocationFence;
 use crate::platform::planner::{drag_duration_secs, smootherstep};
 use crate::policy::{is_password_node, is_sensitive_field_label, normalize_key_chord, plain_label};
@@ -2938,15 +2938,6 @@ impl ClipboardRestoreHolder {
         let handle = thread::Builder::new()
             .name("computah-clip-restore".to_string())
             .spawn(move || {
-                struct DoneSignal(Arc<(Mutex<bool>, Condvar)>);
-                impl Drop for DoneSignal {
-                    fn drop(&mut self) {
-                        if let Ok(mut g) = self.0.0.lock() {
-                            *g = true;
-                            self.0.1.notify_all();
-                        }
-                    }
-                }
                 let _done_signal = DoneSignal(done_clone);
                 let signal = |ok: bool| {
                     if let Ok(mut guard) = ready_clone.0.lock() {
@@ -2954,37 +2945,20 @@ impl ClipboardRestoreHolder {
                         ready_clone.1.notify_all();
                     }
                 };
-                let Ok(mut conn) = XConn::open(&disp, false) else {
-                    signal(false);
-                    return;
-                };
-                if require_xvfb && !conn.peer_is_xvfb() {
-                    signal(false);
-                    return;
-                }
-                let Some(win_id) = conn.create_helper_window_raw() else {
-                    signal(false);
-                    return;
-                };
+                let Ok(mut conn) = XConn::open(&disp, false) else { signal(false); return; };
+                if require_xvfb && !conn.peer_is_xvfb() { signal(false); return; }
+                let Some(win_id) = conn.create_helper_window_raw() else { signal(false); return; };
                 let helper = MutHelperWindow { conn: &mut conn, window: win_id };
                 let atoms = ClipboardAtoms::intern(helper.conn);
-                if atoms.clipboard == 0 {
-                    signal(false);
+                // Verify CLIPBOARD is STILL owned by our live `temp_win` before claiming restore ownership.
+                let claimed = atoms.clipboard != 0
+                    && helper.conn.selection_owner(atoms.clipboard) == expected_prev_owner
+                    && helper.conn.set_selection_owner(atoms.clipboard, helper.window)
+                    && helper.conn.selection_owner(atoms.clipboard) == helper.window;
+                signal(claimed);
+                if !claimed {
                     return;
                 }
-                // Verify CLIPBOARD is STILL owned by our live `temp_win` right before claiming restore
-                // ownership; if the user or another app copied something, abort without overwriting.
-                if helper.conn.selection_owner(atoms.clipboard) != expected_prev_owner {
-                    signal(false);
-                    return;
-                }
-                if !helper.conn.set_selection_owner(atoms.clipboard, helper.window)
-                    || helper.conn.selection_owner(atoms.clipboard) != helper.window
-                {
-                    signal(false);
-                    return;
-                }
-                signal(true);
                 // If a clipboard manager exists, offer SAVE_TARGETS first so it can take over.
                 if atoms.clipboard_manager != 0
                     && atoms.save_targets != 0
@@ -3049,25 +3023,7 @@ impl ClipboardRestoreHolder {
     }
 
     pub(super) fn stop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(fd) = self.wake_write.take() {
-            signal_wake_pipe(&fd);
-        }
-        if let Some(handle) = self.thread.take()
-            && handle.thread().id() != thread::current().id()
-        {
-            let (lock, cvar) = &*self.done;
-            let finished = lock
-                .lock()
-                .ok()
-                .and_then(|guard| {
-                    cvar.wait_timeout_while(guard, SHUTDOWN_JOIN_TIMEOUT, |done| !*done).ok().map(|(g, _)| *g)
-                })
-                .unwrap_or(false);
-            if finished {
-                drop(handle.join());
-            }
-        }
+        stop_wake_thread(&self.stop, &mut self.wake_write, &self.done, &mut self.thread, SHUTDOWN_JOIN_TIMEOUT);
     }
 }
 
@@ -3136,31 +3092,17 @@ struct SelectionReq {
 
 fn serve_text_request(conn: &XConn, atoms: &ClipboardAtoms, req: SelectionReq, text_bytes: &[u8]) -> bool {
     let dest_prop = if req.property != 0 { req.property } else { req.target };
-    if req.target == atoms.targets {
-        let supported = atoms.supported_targets();
-        let wrote = conn.set_property_atoms(req.requestor, dest_prop, &supported);
-        let _ = conn.send_selection_notify(
-            req.requestor,
-            req.selection,
-            req.target,
-            if wrote { dest_prop } else { 0 },
-            req.time,
-        );
-        return false;
-    }
-    if atoms.is_text_target(req.target) {
+    let (prop, served_text) = if req.target == atoms.targets {
+        let wrote = conn.set_property_atoms(req.requestor, dest_prop, &atoms.supported_targets());
+        (if wrote { dest_prop } else { 0 }, false)
+    } else if atoms.is_text_target(req.target) {
         let wrote = conn.set_property_bytes(req.requestor, dest_prop, req.target, text_bytes);
-        let _ = conn.send_selection_notify(
-            req.requestor,
-            req.selection,
-            req.target,
-            if wrote { dest_prop } else { 0 },
-            req.time,
-        );
-        return wrote;
-    }
-    let _ = conn.send_selection_notify(req.requestor, req.selection, req.target, 0, req.time);
-    false
+        (if wrote { dest_prop } else { 0 }, wrote)
+    } else {
+        (0, false)
+    };
+    let _ = conn.send_selection_notify(req.requestor, req.selection, req.target, prop, req.time);
+    served_text
 }
 
 fn read_selection_property(

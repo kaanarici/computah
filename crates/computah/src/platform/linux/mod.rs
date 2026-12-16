@@ -37,7 +37,7 @@ use self::identity::{
     probe_desktop_portals, resolve_launch_command,
 };
 use self::input::{ClipboardRestoreHolder, SelfEscapeGate, Stateful, XTarget};
-use self::x11::{WaitOutcome, XConn, new_wake_pipe, signal_wake_pipe};
+use self::x11::{DoneSignal, WaitOutcome, XConn, new_wake_pipe, stop_wake_thread};
 use crate::driver::{ActionContext, DriverError, FOREGROUND_KEPT, RevocationFence, SurfaceDriver};
 use crate::platform::StartupEnv;
 use crate::platform::foreground_lease::{CrossAgentForegroundLease, ForegroundLeaseConfig, ForegroundNow, foreground_held};
@@ -263,15 +263,6 @@ impl LinuxForegroundGuard {
         let handle = thread::Builder::new()
             .name("computah-x11-esc".to_string())
             .spawn(move || {
-                struct DoneSignal(Arc<(Mutex<bool>, Condvar)>);
-                impl Drop for DoneSignal {
-                    fn drop(&mut self) {
-                        if let Ok(mut g) = self.0.0.lock() {
-                            *g = true;
-                            self.0.1.notify_all();
-                        }
-                    }
-                }
                 let _done_signal = DoneSignal(done_clone);
                 let signal_ready = |res: Result<(), String>| {
                     if let Ok(mut g) = ready_clone.0.lock() {
@@ -384,23 +375,7 @@ impl LinuxForegroundGuard {
     }
 
     fn release(&mut self) {
-        self.stop_flag.store(true, Ordering::Release);
-        if let Some(fd) = self.wake_write.take() {
-            signal_wake_pipe(&fd);
-        }
-        if let Some(handle) = self.thread.take()
-            && handle.thread().id() != thread::current().id()
-        {
-            let (lock, cvar) = &*self.done;
-            let finished = lock
-                .lock()
-                .ok()
-                .and_then(|g| cvar.wait_timeout_while(g, MONITOR_STOP_TIMEOUT, |d| !*d).ok().map(|(g, _)| *g))
-                .unwrap_or(false);
-            if finished {
-                drop(handle.join());
-            }
-        }
+        stop_wake_thread(&self.stop_flag, &mut self.wake_write, &self.done, &mut self.thread, MONITOR_STOP_TIMEOUT);
         self.cross_agent = None;
     }
 }
@@ -642,16 +617,12 @@ impl LinuxDriver {
     /// X11 clients and AT-SPI2 windows merged into one identity-proven list.
     /// Returns `Err` if X11 is configured but disconnected and AT-SPI2 is also unavailable.
     fn collect_windows_checked(&self, filter_pid: Option<u32>) -> Result<Vec<WindowRecord>, DriverError> {
-        let x_clients = self.with_x(XConn::clients);
+        let x_clients = self.with_x(|c| c.clients(filter_pid));
         let a11y_conn = self.connect_a11y().ok();
         if self.x_display.is_some() && x_clients.is_none() && a11y_conn.is_none() {
             return Err(DriverError::new("X11 display connection unavailable"));
         }
-        let clients: Vec<x11::ClientWindow> = x_clients
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|c| c.pid.is_some_and(|p| filter_pid.is_none_or(|want| want == p)))
-            .collect();
+        let clients: Vec<x11::ClientWindow> = x_clients.unwrap_or_default();
         let mut used = HashSet::new();
         let mut out = Vec::new();
         if let Some(conn) = a11y_conn.as_ref() {
@@ -1189,7 +1160,7 @@ impl LinuxDriver {
 
     /// Arm the focus fence for this action's app, starting it on first use and restarting it if its thread died.
     /// Returns the arm it replaced, or None when there is no fence to arm.
-    fn arm_focus_fence(&self, ctx: &ActionContext<'_>) -> Option<Option<Arm>> {
+    fn arm_focus_fence(&self, ctx: &ActionContext<'_>, prior_active: Option<(u64, u32)>) -> Option<Option<Arm>> {
         let display = self.x_display.as_deref()?;
         let mut slot = self.focus_fence.lock().ok()?;
         let died = slot.as_ref().is_some_and(|f| !f.alive());
@@ -1209,7 +1180,7 @@ impl LinuxDriver {
         if let Ok(mut told) = self.focus_fence_failed.lock() {
             told.clear();
         }
-        Some(fence.arm(ctx.lease.app.pid, &ctx.lease.session_id, ctx.action_id))
+        Some(fence.arm(ctx.lease.app.pid, &ctx.lease.session_id, ctx.action_id, prior_active))
     }
 
     fn restore_x11_focus_if_stolen(&self, ctx: &ActionContext<'_>, prior_active: Option<(u64, u32)>, check_delayed: bool) {
@@ -1254,7 +1225,9 @@ impl LinuxDriver {
             }
         };
         restore_once();
-        if check_delayed {
+        let fence_live =
+            self.focus_fence.lock().ok().is_some_and(|slot| slot.as_ref().is_some_and(FocusFence::alive));
+        if check_delayed && !fence_live {
             thread::sleep(Duration::from_millis(25));
             restore_once();
         }
@@ -1927,6 +1900,12 @@ impl SurfaceDriver for LinuxDriver {
 
     fn perform_action(&self, ctx: &ActionContext<'_>) -> ActionEffect {
         let pid = ctx.lease.app.pid;
+        if ctx.delivery_mode == DeliveryMode::Foreground
+            && let Ok(slot) = self.focus_fence.lock()
+            && let Some(fence) = slot.as_ref()
+        {
+            fence.disarm(pid);
+        }
         let prior_active = (ctx.delivery_mode == DeliveryMode::Background)
             .then(|| self.with_x(|c| c.active_client_window()).flatten())
             .flatten()
@@ -1934,7 +1913,7 @@ impl SurfaceDriver for LinuxDriver {
         // Arm before the action, for windows the app opens while it runs; after it, re-arm for ones it opens later,
         // or put back the previous arm if the action was refused.
         let guarded = prior_active.is_some() && !self.is_owned_virtual_display();
-        let previous_arm = guarded.then(|| self.arm_focus_fence(ctx)).flatten();
+        let previous_arm = guarded.then(|| self.arm_focus_fence(ctx, prior_active)).flatten();
         let eff = (|| -> ActionEffect {
         self.attach_foreground_fence(ctx.fence);
         if let Err(eff) = ctx.fence.check() {
@@ -1944,8 +1923,7 @@ impl SurfaceDriver for LinuxDriver {
         // An app-modal dialog blocks the app's other windows, but AT-SPI actions there still run.
         if !matches!(ctx.kind, ActionKind::WindowOp { .. })
             && let Some(target) = self.proven_xid(self.surface(ctx.snapshot.window_id).as_ref(), pid)
-            && let Some((modal, title)) = self.with_x(|c| c.app_modal_window(pid)).flatten()
-            && modal != target
+            && let Some((modal, title)) = self.with_x(|c| c.app_modal_window(pid, target)).flatten()
         {
             return ActionEffect::refused(
                 RefusalCode::CoveredTarget,
@@ -2221,7 +2199,7 @@ impl SurfaceDriver for LinuxDriver {
             if eff.refusal_code().is_some() {
                 fence.restore(pid, previous);
             } else {
-                fence.arm(pid, &ctx.lease.session_id, ctx.action_id);
+                fence.arm(pid, &ctx.lease.session_id, ctx.action_id, prior_active);
             }
         }
         eff
@@ -2292,6 +2270,11 @@ impl SurfaceDriver for LinuxDriver {
         };
         if !is_live() {
             return Ok(());
+        }
+        if let Ok(slot) = self.focus_fence.lock()
+            && let Some(fence) = slot.as_ref()
+        {
+            fence.disarm(pid);
         }
         if self.x_display.is_none() {
             return Ok(());
@@ -2515,5 +2498,50 @@ mod tests {
             (0x20, "Mail - Sent".to_string(), r),
         ];
         assert_eq!(super::match_x11_window_by_title_prefix(&tie, "Mail"), None);
+    }
+
+    fn with_dummy_bg_ctx(pid: u32, f: impl FnOnce(&crate::driver::ActionContext<'_>)) {
+        use crate::driver::{ActionContext, RevocationFence};
+        use crate::lease::{LeaseRecord, SnapshotRecord};
+        use crate::protocol::{ActionKind, ActionTarget, AppInfo, DeliveryMode, ElementTarget, MouseButton, ObserveSurface, RootKind};
+        use crate::tree::RenderedTree;
+        use std::collections::HashMap;
+        let app = AppInfo { app_id: "t".into(), name: "T".into(), pid, bundle_path: None, code_identity: None, active: false, hidden: false };
+        let lease = LeaseRecord { lease_id: "l1".into(), generation: 1, session_id: "s1".into(), app, window_id: Some(1), permission_fingerprint: String::new(), stop_generation: 0, delivery_mode: DeliveryMode::Background, created_at_ms: 0, last_keepalive_ms: 0 };
+        let rendered = RenderedTree { markdown: String::new(), lines: Vec::new(), line_by_id: HashMap::new(), root_children: Vec::new(), focused_id: None, total_nodes: 0, shown_nodes: 0, truncated: false, traversal_complete: true };
+        let snapshot = SnapshotRecord { snapshot_id: "s".into(), lease_id: "l1".into(), generation: 1, surface: ObserveSurface::Window, root_kind: RootKind::Window, window_id: 1, window_bounds: Rect { x: 0.0, y: 0.0, width: 100.0, height: 100.0 }, scale_x: 1.0, scale_y: 1.0, image_width: None, image_height: None, resized_after_capture: false, observed_at_ms: 0, elements: HashMap::new(), rendered };
+        let (fence, kind) = (RevocationFence::new(), ActionKind::Click { target: ActionTarget::Element(ElementTarget { element_id: 1, element_token: String::new() }), button: MouseButton::Left, click_count: 1, modifiers: Vec::new() });
+        let ctx = ActionContext { lease: &lease, snapshot: &snapshot, delivery_mode: DeliveryMode::Background, kind: &kind, resolved_element: None, resolved_point: None, secondary_element: None, secondary_point: None, fence: &fence, action_id: "a1" };
+        f(&ctx);
+    }
+
+    #[test]
+    fn restore_x11_focus_if_stolen_does_not_sleep_25ms_when_focus_fence_is_active() -> Result<(), String> {
+        use crate::platform::StartupEnv;
+        use crate::platform::linux::x11::{XConn, test_xvfb::EphemeralXvfb};
+        use std::time::{Duration, Instant};
+
+        let Some(xvfb) = EphemeralXvfb::start(true) else { return Ok(()) };
+        let mut env = StartupEnv::default();
+        env.linux.display = Some(xvfb.display.clone());
+        env.linux.wayland_display = None;
+        env.linux.xdg_session_type = Some("x11".to_string());
+        let driver = super::LinuxDriver::new(&env);
+        let setup_conn = XConn::open(&xvfb.display, true)?;
+        let prior_w = setup_conn.create_colored_window(10, 10, 80, 80, 0x0011_2233);
+        let prior_pid = std::process::id();
+        setup_conn.set_active_window_prop(prior_w);
+        let mut elapsed = Duration::ZERO;
+        with_dummy_bg_ctx(prior_pid.wrapping_add(9999), |ctx| {
+            let _prev = driver.arm_focus_fence(ctx, Some((prior_w, prior_pid)));
+            let started = Instant::now();
+            for _ in 0..5 {
+                driver.restore_x11_focus_if_stolen(ctx, Some((prior_w, prior_pid)), true);
+            }
+            elapsed = started.elapsed();
+        });
+        setup_conn.destroy_test_window(prior_w);
+        assert!(elapsed < Duration::from_millis(100), "restore_x11_focus_if_stolen took {elapsed:?} over 5 calls (expected no 25ms sleep while FocusFence is active)");
+        Ok(())
     }
 }

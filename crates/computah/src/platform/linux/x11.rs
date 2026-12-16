@@ -7,12 +7,16 @@
 
 #![allow(unsafe_code, reason = "isolated Xlib FFI boundary; every unsafe block documents its invariant")]
 
+#[cfg(test)]
+use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_short, c_uchar, c_uint, c_ulong, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr::{self, NonNull};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::capture::{PixelFormat, decode_zpixmap_rgb};
@@ -20,6 +24,8 @@ use super::xlib::*;
 use crate::protocol::Rect;
 
 const MAX_REDIRECTED_WINDOWS: usize = 256;
+const PID_CACHE_TTL: Duration = Duration::from_millis(500);
+const MAX_PID_CACHE_ENTRIES: usize = 256;
 
 /// Create a non-blocking, close-on-exec `(read_end, write_end)` wake pipe for bounded thread shutdown.
 pub(crate) fn new_wake_pipe() -> Option<(OwnedFd, OwnedFd)> {
@@ -37,6 +43,43 @@ pub(crate) fn signal_wake_pipe(write_fd: &OwnedFd) {
     let byte: u8 = 1;
     // SAFETY: `write_fd` is a valid non-blocking pipe write end and `byte` is 1 readable byte.
     let _ = unsafe { libc::write(write_fd.as_raw_fd(), (&raw const byte).cast(), 1) };
+}
+
+pub(crate) struct DoneSignal(pub Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for DoneSignal {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.0.0.lock() {
+            *g = true;
+            self.0.1.notify_all();
+        }
+    }
+}
+
+pub(crate) fn stop_wake_thread(
+    stop: &AtomicBool,
+    wake_write: &mut Option<OwnedFd>,
+    done: &(Mutex<bool>, Condvar),
+    thread: &mut Option<JoinHandle<()>>,
+    timeout: Duration,
+) {
+    stop.store(true, Ordering::Release);
+    if let Some(fd) = wake_write.take() {
+        signal_wake_pipe(&fd);
+    }
+    if let Some(handle) = thread.take()
+        && handle.thread().id() != thread::current().id()
+    {
+        let finished = done
+            .0
+            .lock()
+            .ok()
+            .and_then(|g| done.1.wait_timeout_while(g, timeout, |d| !*d).ok().map(|(g, _)| *g))
+            .unwrap_or(false);
+        if finished {
+            drop(handle.join());
+        }
+    }
 }
 
 /// What the focus fence needs from one X event.
@@ -142,6 +185,9 @@ pub(crate) struct XConn {
     redirected: HashMap<Window, Redirect>,
     /// Clients this connection hid; WMs drop withdrawn windows from `_NET_CLIENT_LIST`.
     hidden: HashMap<Window, Rect>,
+    pid_cache: RefCell<HashMap<Window, (u32, Instant)>>,
+    #[cfg(test)]
+    pid_queries: Cell<u64>,
 }
 
 // SAFETY: the Display is only used through borrows taken under the driver's `Mutex<XConn>` (or owned by
@@ -158,6 +204,7 @@ impl Drop for XConn {
             // performs blocking I/O on teardown that can hang or NULL-deref on libX11 < 1.8.14 / exit pre-1.7.
             unsafe { (self.libs.x.close_display)(self.dpy.as_ptr()) };
         }
+        unregister_display_errors(self.dpy.as_ptr());
         if !self.io_exit_user_data.is_null() {
             // SAFETY: `io_exit_user_data` was created by `Arc::into_raw` in `XConn::open` and `dpy`
             // will never be touched again (either closed above or abandoned after latching dead).
@@ -239,6 +286,7 @@ impl XConn {
         // SAFETY: `name` is a valid C string; `XOpenDisplay` returns null on failure.
         let raw = unsafe { (libs.x.open_display)(name.as_ptr()) };
         let dpy = NonNull::new(raw).ok_or_else(|| format!("XOpenDisplay({display}) failed"))?;
+        register_display_errors(raw);
         let io_failed = Arc::new(AtomicBool::new(false));
         let io_exit_user_data = if let Some(set_exit) = libs.set_io_error_exit_handler {
             let ptr = Arc::into_raw(Arc::clone(&io_failed)).cast_mut().cast::<c_void>();
@@ -266,6 +314,9 @@ impl XConn {
             allow_wm_pid_fallback: false,
             redirected: HashMap::new(),
             hidden: HashMap::new(),
+            pid_cache: RefCell::new(HashMap::new()),
+            #[cfg(test)]
+            pid_queries: Cell::new(0),
         };
         // Verify the actual connected peer on this live X11 socket via kernel `SO_PEERCRED`.
         conn.peer_is_xvfb = super::identity::is_xvfb_fd(conn.fd());
@@ -295,64 +346,39 @@ impl XConn {
         if conn.is_dead() {
             return Err(format!("X11 display {display} disconnected during startup"));
         }
-        conn.xtest = libs.xtest.as_ref().is_some_and(|t| {
-            if conn.is_dead() {
-                return false;
-            }
+        conn.xtest = !conn.is_dead() && libs.xtest.as_ref().is_some_and(|t| {
             let (mut a, mut b, mut c, mut d) = (0, 0, 0, 0);
             // SAFETY: out-params are live locals; the Display is live.
             unsafe { (t.query_extension)(raw, &mut a, &mut b, &mut c, &mut d) != 0 }
         });
-        conn.composite = libs.composite.as_ref().is_some_and(|comp| {
-            if conn.is_dead() {
-                return false;
-            }
+        conn.composite = !conn.is_dead() && libs.composite.as_ref().is_some_and(|comp| {
             let (mut ev, mut err, mut major, mut minor) = (0, 0, 0, 4);
-            // SAFETY: out-params are live locals; the Display is live.
-            let present = unsafe { (comp.query_extension)(raw, &mut ev, &mut err) } != 0;
-            // SAFETY: as above; NameWindowPixmap needs Composite >= 0.2.
-            present
+            // SAFETY: out-params are live locals; NameWindowPixmap needs Composite >= 0.2.
+            (unsafe { (comp.query_extension)(raw, &mut ev, &mut err) } != 0)
                 && !conn.is_dead()
                 && unsafe { (comp.query_version)(raw, &mut major, &mut minor) } != 0
                 && (major, minor) >= (0, 2)
         });
-        conn.xres = libs.xres.as_ref().is_some_and(|res| {
-            if conn.is_dead() {
-                return false;
-            }
+        conn.xres = !conn.is_dead() && libs.xres.as_ref().is_some_and(|res| {
             let (mut ev, mut err, mut major, mut minor) = (0, 0, 0, 0);
-            // SAFETY: out-params are live locals; the Display is live.
-            let present = unsafe { (res.query_extension)(raw, &mut ev, &mut err) } != 0;
-            // SAFETY: XResQueryClientIds requires XRes >= 1.2.
-            present
+            // SAFETY: out-params are live locals; XResQueryClientIds requires XRes >= 1.2.
+            (unsafe { (res.query_extension)(raw, &mut ev, &mut err) } != 0)
                 && !conn.is_dead()
                 && unsafe { (res.query_version)(raw, &mut major, &mut minor) } != 0
                 && (major, minor) >= (1, 2)
         });
-        conn.xi_opcode = libs.xi2.as_ref().and_then(|xi| {
-            if conn.is_dead() {
-                return None;
-            }
-            let (mut opcode, mut ev, mut err) = (0, 0, 0);
+        conn.xi_opcode = (!conn.is_dead()).then_some(libs.xi2.as_ref()).flatten().and_then(|xi| {
+            let (mut opcode, mut ev, mut err, mut major, mut minor) = (0, 0, 0, 2, 0);
             // SAFETY: literal C string and live out-params; the Display is live.
-            let present =
-                unsafe { (libs.x.query_extension)(raw, c"XInputExtension".as_ptr(), &mut opcode, &mut ev, &mut err) }
-                    != 0;
-            if !present || conn.is_dead() {
-                return None;
-            }
-            let (mut major, mut minor) = (2, 0);
-            // SAFETY: out-params are live locals; XIQueryVersion returns 0 (`Success`) when XI2 is supported.
-            let ok = unsafe { (xi.query_version)(raw, &mut major, &mut minor) == 0 };
+            let present = unsafe { (libs.x.query_extension)(raw, c"XInputExtension".as_ptr(), &mut opcode, &mut ev, &mut err) != 0 };
+            // SAFETY: out-params are live locals; XIQueryVersion returns 0 (`Success`) for XI2.
+            let ok = present && !conn.is_dead() && unsafe { (xi.query_version)(raw, &mut major, &mut minor) == 0 };
             (ok && !conn.is_dead() && major >= 2).then_some(opcode)
         });
-        conn.damage_event_base = libs.damage.as_ref().and_then(|dmg| {
-            if conn.is_dead() {
-                return None;
-            }
+        conn.damage_event_base = (!conn.is_dead()).then_some(libs.damage.as_ref()).flatten().and_then(|dmg| {
             let (mut ev, mut err) = (0, 0);
             // SAFETY: out-params are live locals; the Display is live.
-            (unsafe { (dmg.query_extension)(raw, &mut ev, &mut err) } != 0).then_some(ev)
+            (unsafe { (dmg.query_extension)(raw, &mut ev, &mut err) != 0 }).then_some(ev)
         });
         if conn.is_dead() {
             return Err(format!("X11 display {display} disconnected during extension probe"));
@@ -538,10 +564,10 @@ impl XConn {
         if self.is_dead() {
             return false;
         }
-        let before = X_ERROR_SEQ.load(Ordering::SeqCst);
+        let before = display_error_seq(self.d());
         post();
         self.sync();
-        !self.io_failed() && X_ERROR_SEQ.load(Ordering::SeqCst) == before
+        !self.io_failed() && display_error_seq(self.d()) == before
     }
 
     /// Read a window property completely in chunks up to `max_bytes`, checking `bytes_after` on every
@@ -651,6 +677,10 @@ impl XConn {
         }
     }
 
+    fn evict_pid(&self, w: Window) {
+        self.pid_cache.borrow_mut().remove(&w);
+    }
+
     fn attributes(&self, w: Window) -> Option<XWindowAttributes> {
         if self.is_dead() {
             return None;
@@ -659,6 +689,9 @@ impl XConn {
         let mut attrs: XWindowAttributes = unsafe { std::mem::zeroed() };
         // SAFETY: `attrs` is a live out-param; BadWindow is trapped and reported as status 0.
         let ok = unsafe { (self.x().get_window_attributes)(self.d(), w, &mut attrs) } != 0;
+        if !ok {
+            self.evict_pid(w);
+        }
         (!self.io_failed() && ok).then_some(attrs)
     }
 
@@ -730,15 +763,36 @@ impl XConn {
         if self.is_dead() {
             return None;
         }
-        if self.xres
-            && let Some(pid) = self.libs.xres.as_ref().and_then(|res| query_xres_pid(self.d(), self.x(), res, w))
+        let now = Instant::now();
+        if let Some(&(pid, at)) = self.pid_cache.borrow().get(&w)
+            && now.duration_since(at) < PID_CACHE_TTL
         {
             return Some(pid);
         }
-        if !self.allow_wm_pid_fallback {
-            return None;
+        #[cfg(test)]
+        self.pid_queries.set(self.pid_queries.get() + 1);
+        let pid = if self.xres
+            && let Some(pid) = self.libs.xres.as_ref().and_then(|res| query_xres_pid(self.d(), self.x(), res, w))
+        {
+            Some(pid)
+        } else if self.allow_wm_pid_fallback {
+            self.longs(w, self.atoms.wm_pid, XA_CARDINAL).first().and_then(|p| u32::try_from(*p).ok()).filter(|p| *p > 0)
+        } else {
+            None
+        };
+        if let Some(pid) = pid {
+            let mut cache = self.pid_cache.borrow_mut();
+            if cache.len() >= MAX_PID_CACHE_ENTRIES && !cache.contains_key(&w) {
+                cache.retain(|_, (_, at)| now.duration_since(*at) < PID_CACHE_TTL);
+                if cache.len() >= MAX_PID_CACHE_ENTRIES {
+                    cache.clear();
+                }
+            }
+            cache.insert(w, (pid, now));
+        } else {
+            self.evict_pid(w);
         }
-        self.longs(w, self.atoms.wm_pid, XA_CARDINAL).first().and_then(|p| u32::try_from(*p).ok()).filter(|p| *p > 0)
+        pid
     }
 
     pub(crate) fn title(&self, w: u64) -> String {
@@ -782,12 +836,24 @@ impl XConn {
                 }))
     }
 
-    pub(crate) fn app_modal_window(&self, pid: u32) -> Option<(u64, String)> {
-        let (_, stack) = self.tree(self.root)?;
-        self.client_ids()
+    pub(crate) fn app_modal_window(&self, pid: u32, exclude: u64) -> Option<(u64, String)> {
+        let candidates: Vec<u64> = self
+            .client_ids()
             .into_iter()
-            .filter(|&w| self.blocks_app(w, pid) && !self.minimized(w) && self.window_pid(w) == Some(pid))
+            .filter(|&w| w != exclude && self.window_pid(w) == Some(pid))
+            .filter(|&w| self.blocks_app(w, pid) && !self.minimized(w))
             .filter(|&w| self.geometry(w).is_some_and(|g| g.viewable))
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        if candidates.len() == 1 {
+            let w = candidates[0];
+            return Some((w, self.title(w)));
+        }
+        let (_, stack) = self.tree(self.root)?;
+        candidates
+            .into_iter()
             .filter_map(|w| {
                 let top = self.top_level(w)?;
                 Some((stack.iter().position(|&s| s == top)?, w))
@@ -979,7 +1045,7 @@ impl XConn {
 
     /// Managed client windows (`_NET_CLIENT_LIST`, or root children carrying `WM_STATE`/`_NET_WM_PID`),
     /// pruning closed windows from the composite redirect cache along the way.
-    pub(crate) fn clients(&mut self) -> Vec<ClientWindow> {
+    pub(crate) fn clients(&mut self, filter_pid: Option<u32>) -> Vec<ClientWindow> {
         if self.is_dead() {
             return Vec::new();
         }
@@ -994,13 +1060,17 @@ impl XConn {
             .iter()
             .copied()
             .filter_map(|xid| {
+                let pid = self.window_pid(xid);
+                if filter_pid.is_some_and(|want| pid != Some(want)) {
+                    return None;
+                }
                 let geometry = self.geometry(xid)?;
                 if geometry.override_redirect || geometry.input_only {
                     return None;
                 }
                 Some(ClientWindow {
                     xid,
-                    pid: self.window_pid(xid),
+                    pid,
                     title: self.title(xid),
                     wm_class: self.wm_class(xid),
                     geometry,
@@ -1317,7 +1387,11 @@ impl XConn {
                 }
                 REPARENT_NOTIFY => FenceEvent::Touched((*words.cast::<XStructureEvent>()).window),
                 MAP_NOTIFY => FenceEvent::Mapped((*words.cast::<XStructureEvent>()).window),
-                DESTROY_NOTIFY => FenceEvent::Gone((*words.cast::<XStructureEvent>()).window),
+                DESTROY_NOTIFY => {
+                    let w = (*words.cast::<XStructureEvent>()).window;
+                    self.evict_pid(w);
+                    FenceEvent::Gone(w)
+                }
                 FOCUS_IN => {
                     let ev = &*words.cast::<XFocusChangeEvent>();
                     input(ev.send_event == 0 && ev.window == self.root && ev.mode == NOTIFY_GRAB)
@@ -1605,7 +1679,7 @@ impl XConn {
         if self.io_failed() {
             return false;
         }
-        let byte = keys[usize::from(keycode / 8)] as u8;
+        let byte = keys[usize::from(keycode / 8)].to_ne_bytes()[0];
         (byte & (1u8 << (keycode % 8))) != 0
     }
 
@@ -2305,8 +2379,77 @@ pub(crate) fn focus_is_owned_by_target(info: FocusOwnership, target_pid: u32) ->
 }
 
 #[cfg(test)]
+pub(super) mod test_xvfb {
+    use std::io::{BufRead, BufReader};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::process::{Child, Command, Stdio};
+
+    pub(in crate::platform::linux) struct EphemeralXvfb {
+        child: Child,
+        pub display: String,
+    }
+
+    impl EphemeralXvfb {
+        pub(in crate::platform::linux) fn start(composite: bool) -> Option<Self> {
+            let mut fds = [-1 as libc::c_int; 2];
+            // SAFETY: valid 2-element array for pipe().
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 { return None; }
+            // SAFETY: pipe() returned two valid owned fds.
+            let (read_end, write_end) = unsafe { (std::fs::File::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+            let ext = if composite { "+extension" } else { "-extension" };
+            let child = Command::new("Xvfb")
+                .args(["-displayfd", &write_end.as_raw_fd().to_string(), "-screen", "0", "640x480x24", "-ac", "-nolisten", "tcp", ext, "Composite"])
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                .spawn().ok()?;
+            drop(write_end);
+            let mut buf = String::new();
+            BufReader::new(read_end).read_line(&mut buf).ok()?;
+            let num = buf.trim();
+            (!num.is_empty()).then(|| Self { child, display: format!(":{num}") })
+        }
+    }
+
+    impl Drop for EphemeralXvfb {
+        fn drop(&mut self) {
+            drop(self.child.kill());
+            drop(self.child.wait());
+        }
+    }
+}
+
+#[cfg(test)]
+impl XConn {
+    pub(super) fn create_colored_window(&self, x: i32, y: i32, w: u32, h: u32, rgb: u32) -> Window {
+        // SAFETY: live Display and root window.
+        let win = unsafe { (self.x().create_simple_window)(self.d(), self.root, x, y, w, h, 0, 0, rgb as c_ulong) };
+        // SAFETY: live Display and valid window.
+        unsafe { (self.x().map_window)(self.d(), win) };
+        self.sync();
+        win
+    }
+
+    pub(super) fn destroy_test_window(&self, w: Window) {
+        // SAFETY: live Display.
+        unsafe { (self.x().destroy_window)(self.d(), w) };
+        self.sync();
+    }
+
+    pub(super) fn set_active_window_prop(&self, w: Window) {
+        let bytes = w.to_ne_bytes();
+        // SAFETY: live Display and valid 32-bit XA_WINDOW property value.
+        unsafe { (self.x().change_property)(self.d(), self.root, self.atoms.active, XA_WINDOW, 32, PROP_MODE_REPLACE, bytes.as_ptr(), 1) };
+        self.sync();
+    }
+
+    pub(super) fn pid_query_count(&self) -> u64 { self.pid_queries.get() }
+}
+
+#[cfg(test)]
 mod tests {
-    use super::{FocusOwnership, focus_is_owned_by_target};
+    use super::test_xvfb::EphemeralXvfb;
+    use super::{FocusOwnership, XConn, focus_is_owned_by_target};
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use std::thread;
 
     #[test]
     fn focus_ownership_allows_same_pid_and_pidless_popups_but_rejects_foreign_pids() {
@@ -2321,5 +2464,41 @@ mod tests {
         assert!(!focus_is_owned_by_target(FocusOwnership { focus_top_pid: Some(77), focus_top_override_redirect: true, ..active }, 42));
         assert!(!focus_is_owned_by_target(FocusOwnership { focus_pid: Some(77), focus_transient_owner_pid: Some(42), ..active }, 42));
         assert!(!focus_is_owned_by_target(FocusOwnership { focus_transient_owner_pid: Some(77), focus_top_override_redirect: true, ..active }, 42));
+    }
+
+    #[test]
+    fn concurrent_bad_window_errors_on_other_xconn_do_not_poison_trapped_calls() -> Result<(), String> {
+        let Some(xvfb) = EphemeralXvfb::start(true) else { return Ok(()) };
+        let (conn1, conn2) = (XConn::open(&xvfb.display, true)?, XConn::open(&xvfb.display, true)?);
+        let live_w = conn1.create_colored_window(10, 10, 60, 60, 0x00ff_0000);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::clone(&stop);
+        let flood = thread::spawn(move || {
+            while !stop2.load(Ordering::Relaxed) {
+                // SAFETY: intentionally sends an invalid window XID on conn2 to trigger BadWindow.
+                let _ = conn2.trapped(|| unsafe { (conn2.x().select_input)(conn2.d(), 0x7fff_ffff, 0); });
+            }
+        });
+        // SAFETY: valid live window on conn1.
+        let false_failures = (0..300).filter(|_| !conn1.trapped(|| unsafe { (conn1.x().select_input)(conn1.d(), live_w, 0); })).count();
+        stop.store(true, Ordering::Relaxed);
+        flood.join().map_err(|_| "flood thread panicked".to_string())?;
+        conn1.destroy_test_window(live_w);
+        assert_eq!(false_failures, 0, "conn2 BadWindow flood poisoned conn1.trapped() {false_failures} times");
+        Ok(())
+    }
+
+    #[test]
+    fn window_pid_caches_repeated_lookups_and_evicts_destroyed_windows() -> Result<(), String> {
+        let Some(xvfb) = EphemeralXvfb::start(true) else { return Ok(()) };
+        let conn = XConn::open(&xvfb.display, true)?;
+        let w = conn.create_colored_window(10, 10, 60, 60, 0x0000_ff00);
+        for _ in 0..25 { assert_eq!(conn.window_pid(w), Some(std::process::id())); }
+        assert_eq!(conn.pid_query_count(), 1, "expected cached window_pid to query X server once");
+        conn.destroy_test_window(w);
+        assert!(conn.geometry(w).is_none());
+        let _ = conn.window_pid(w);
+        assert!(conn.pid_query_count() >= 2, "expected window_pid to re-query after window eviction");
+        Ok(())
     }
 }

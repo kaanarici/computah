@@ -409,31 +409,6 @@ fn exe_is_chromium_bundle(exe_path: &str) -> bool {
 /// Generic runtimes use their specific `WM_CLASS`, AT-SPI2 app name, or immutable Electron `package.json`
 /// name as `app_id` so multiple hosted apps do not collide on one executable name, while `bundle_path`
 /// always remains pinned to kernel `/proc/<pid>/exe`.
-#[cfg(test)]
-pub(super) fn resolve_app_info(
-    pid: u32,
-    exe: Option<String>,
-    comm: Option<String>,
-    atspi_name: Option<String>,
-    wm_class: Option<String>,
-    active: bool,
-) -> AppInfo {
-    resolve_app_info_with_pkg(pid, exe, comm, atspi_name, wm_class, None, active)
-}
-
-#[cfg(test)]
-pub(super) fn resolve_app_info_with_pkg(
-    pid: u32,
-    exe: Option<String>,
-    comm: Option<String>,
-    atspi_name: Option<String>,
-    wm_class: Option<String>,
-    pkg_name: Option<String>,
-    active: bool,
-) -> AppInfo {
-    resolve_app_info_full(pid, exe, comm, atspi_name, wm_class, pkg_name, None, active)
-}
-
 #[allow(clippy::too_many_arguments, reason = "pure Linux app-identity resolver inputs")]
 pub(super) fn resolve_app_info_full(
     pid: u32,
@@ -625,77 +600,47 @@ pub(super) fn is_screen_locked(pool: &DbusPool, verified_xvfb: bool, display_rea
     if let Ok(session) = pool.session_within(rem()) {
         let mut all_checked = true;
         let mut any_owned = false;
-        for &(bus, path, iface) in SCREENSAVER_SERVICES {
+        let mut call_bool = |bus: &str, path: &str, iface: &str, method: &str, body: Option<&str>| -> Option<bool> {
             if Instant::now() >= deadline {
                 inputs.timed_out = true;
                 all_checked = false;
-                break;
+                return None;
             }
-            let owned = match session.call_method(
-                Some("org.freedesktop.DBus"),
-                "/org/freedesktop/DBus",
-                Some("org.freedesktop.DBus"),
-                "NameHasOwner",
-                &(bus,),
-            ) {
+            let res = match body {
+                Some(b) => session.call_method(Some(bus), path, Some(iface), method, &(b,)),
+                None => session.call_method(Some(bus), path, Some(iface), method, &()),
+            };
+            match res {
                 Ok(reply) => match reply.body().deserialize::<bool>() {
-                    Ok(v) => v,
-                    Err(_) => {
-                        inputs.any_owned_locker_failed = true;
-                        all_checked = false;
-                        break;
-                    }
+                    Ok(v) => return Some(v),
+                    Err(_) => inputs.any_owned_locker_failed = true,
                 },
                 Err(err) if is_transport_error(&err) => {
                     pool.invalidate_session();
                     inputs.any_owned_locker_failed = true;
-                    all_checked = false;
-                    break;
                 }
                 Err(err) => {
                     if is_timeout_error(&err) {
                         inputs.timed_out = true;
                     }
                     inputs.any_owned_locker_failed = true;
-                    all_checked = false;
-                    break;
                 }
+            }
+            all_checked = false;
+            None
+        };
+        for &(bus, path, iface) in SCREENSAVER_SERVICES {
+            let Some(owned) = call_bool("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner", Some(bus)) else {
+                break;
             };
             if !owned {
                 continue;
             }
             any_owned = true;
-            if Instant::now() >= deadline {
-                inputs.timed_out = true;
-                all_checked = false;
-                break;
-            }
-            match session.call_method(Some(bus), path, Some(iface), "GetActive", &()) {
-                Ok(reply) => match reply.body().deserialize::<bool>() {
-                    Ok(true) => return true,
-                    Ok(false) => {
-                        inputs.any_locker_unlocked = true;
-                    }
-                    Err(_) => {
-                        inputs.any_owned_locker_failed = true;
-                        all_checked = false;
-                        break;
-                    }
-                },
-                Err(err) if is_transport_error(&err) => {
-                    pool.invalidate_session();
-                    inputs.any_owned_locker_failed = true;
-                    all_checked = false;
-                    break;
-                }
-                Err(err) => {
-                    if is_timeout_error(&err) {
-                        inputs.timed_out = true;
-                    }
-                    inputs.any_owned_locker_failed = true;
-                    all_checked = false;
-                    break;
-                }
+            match call_bool(bus, path, iface, "GetActive", None) {
+                Some(true) => return true,
+                Some(false) => inputs.any_locker_unlocked = true,
+                None => break,
             }
         }
         inputs.session_probed_completely = all_checked;
@@ -706,67 +651,36 @@ pub(super) fn is_screen_locked(pool: &DbusPool, verified_xvfb: bool, display_rea
 
     // Even when a screensaver answered unlocked (or on Xvfb), check logind LockedHint as an
     // immediate lock veto within the remaining wall-clock budget.
-    if !inputs.timed_out
-        && let Some(left) = deadline.checked_duration_since(Instant::now())
-    {
+    if !inputs.timed_out && let Some(left) = deadline.checked_duration_since(Instant::now()) {
         match pool.system_within(left) {
-            Ok(system) => {
-                if Instant::now() >= deadline {
-                    inputs.timed_out = true;
-                } else {
-                    match system.call_method(
-                        Some("org.freedesktop.login1"),
-                        "/org/freedesktop/login1",
-                        Some("org.freedesktop.login1.Manager"),
-                        "GetSessionByPID",
-                        &(std::process::id(),),
-                    ) {
-                        Ok(reply) => {
-                            if Instant::now() >= deadline {
-                                inputs.timed_out = true;
-                            } else if let Ok(session_path) =
-                                reply.body().deserialize::<zbus::zvariant::OwnedObjectPath>()
-                            {
-                                match system.call_method(
-                                    Some("org.freedesktop.login1"),
-                                    session_path.as_str(),
-                                    Some("org.freedesktop.DBus.Properties"),
-                                    "Get",
-                                    &("org.freedesktop.login1.Session", "LockedHint"),
-                                ) {
-                                    Ok(prop_reply) => {
-                                        if let Ok(val) = prop_reply.body().deserialize::<zbus::zvariant::OwnedValue>()
-                                            && let Ok(locked) = bool::try_from(&val)
-                                        {
-                                            inputs.logind_locked_hint = Some(locked);
-                                        }
-                                    }
-                                    Err(err) if is_transport_error(&err) => {
-                                        pool.invalidate_system();
-                                        inputs.timed_out = true;
-                                    }
-                                    Err(err) if is_timeout_error(&err) => {
-                                        inputs.timed_out = true;
-                                    }
-                                    Err(_) => {}
-                                }
-                            }
+            Ok(system) if Instant::now() < deadline => {
+                let sess_res = system.call_method(
+                    Some("org.freedesktop.login1"), "/org/freedesktop/login1",
+                    Some("org.freedesktop.login1.Manager"), "GetSessionByPID", &(std::process::id(),),
+                );
+                match sess_res {
+                    Ok(_) if Instant::now() >= deadline => inputs.timed_out = true,
+                    Ok(reply) => if let Ok(path) = reply.body().deserialize::<zbus::zvariant::OwnedObjectPath>() {
+                        match system.call_method(
+                            Some("org.freedesktop.login1"), path.as_str(),
+                            Some("org.freedesktop.DBus.Properties"), "Get", &("org.freedesktop.login1.Session", "LockedHint"),
+                        ) {
+                            Ok(r) => if let Ok(v) = r.body().deserialize::<zbus::zvariant::OwnedValue>() && let Ok(b) = bool::try_from(&v) {
+                                inputs.logind_locked_hint = Some(b);
+                            },
+                            Err(err) if is_transport_error(&err) => { pool.invalidate_system(); inputs.timed_out = true; }
+                            Err(err) if is_timeout_error(&err) => inputs.timed_out = true,
+                            Err(_) => {}
                         }
-                        Err(err) if is_transport_error(&err) => {
-                            pool.invalidate_system();
-                        }
-                        Err(err) if is_timeout_error(&err) => {
-                            inputs.timed_out = true;
-                        }
-                        Err(_) => {}
-                    }
+                    },
+                    Err(err) if is_transport_error(&err) => pool.invalidate_system(),
+                    Err(err) if is_timeout_error(&err) => inputs.timed_out = true,
+                    Err(_) => {}
                 }
             }
-            Err(err) => {
-                if Instant::now() >= deadline || err.contains("timed out") {
-                    inputs.timed_out = true;
-                }
-            }
+            Ok(_) => inputs.timed_out = true,
+            Err(err) if Instant::now() >= deadline || err.contains("timed out") => inputs.timed_out = true,
+            Err(_) => {}
         }
     }
 
@@ -1569,77 +1483,35 @@ pub(super) fn resolve_launch_command(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_safe_linux_app_id, parse_desktop_entry, parse_desktop_exec, resolve_app_info};
+    use super::{is_safe_linux_app_id, parse_desktop_entry, parse_desktop_exec, resolve_app_info_full};
     use crate::policy::blocked_app_info_reason;
+
+    fn app(pid: u32, exe: &str, comm: Option<&str>, atspi: Option<&str>, wm: Option<&str>, active: bool) -> crate::protocol::AppInfo {
+        resolve_app_info_full(pid, Some(exe.into()), comm.map(Into::into), atspi.map(Into::into), wm.map(Into::into), None, None, active)
+    }
 
     #[test]
     fn generic_runtimes_use_distinct_wm_class_and_atspi_ids() {
-        let app_a = resolve_app_info(
-            101,
-            Some("/usr/bin/python3.12".into()),
-            Some("python3".into()),
-            Some("SampleApp".into()),
-            Some("SampleApp".into()),
-            true,
-        );
-        let app_b = resolve_app_info(
-            102,
-            Some("/usr/bin/python3.12".into()),
-            Some("python".into()),
-            None,
-            Some("WatcherApp".into()),
-            false,
-        );
-        assert_eq!(app_a.app_id, "SampleApp");
-        assert_eq!(app_a.name, "SampleApp");
-        assert_eq!(app_b.app_id, "WatcherApp");
-        assert_eq!(app_b.name, "WatcherApp");
+        let app_a = app(101, "/usr/bin/python3.12", Some("python3"), Some("SampleApp"), Some("SampleApp"), true);
+        let app_b = app(102, "/usr/bin/python3.12", Some("python"), None, Some("WatcherApp"), false);
+        assert_eq!((app_a.app_id.as_str(), app_a.name.as_str()), ("SampleApp", "SampleApp"));
+        assert_eq!((app_b.app_id.as_str(), app_b.name.as_str()), ("WatcherApp", "WatcherApp"));
         assert_ne!(app_a.app_id, app_b.app_id);
 
-        let mail = resolve_app_info(
-            201,
-            Some("/opt/electron/electron".into()),
-            Some("electron".into()),
-            Some("MailClient".into()),
-            Some("MailClient".into()),
-            false,
-        );
-        let chat = resolve_app_info(
-            202,
-            Some("/opt/electron/electron".into()),
-            Some("electron".into()),
-            Some("TeamChat".into()),
-            Some("TeamChat".into()),
-            false,
-        );
-        assert_eq!(mail.app_id, "MailClient");
-        assert_eq!(chat.app_id, "TeamChat");
+        let mail = app(201, "/opt/electron/electron", Some("electron"), Some("MailClient"), Some("MailClient"), false);
+        let chat = app(202, "/opt/electron/electron", Some("electron"), Some("TeamChat"), Some("TeamChat"), false);
+        assert_eq!((mail.app_id.as_str(), chat.app_id.as_str()), ("MailClient", "TeamChat"));
     }
 
     #[test]
     fn native_and_blocked_binaries_preserve_executable_identity() {
-        let kp = resolve_app_info(
-            301,
-            Some("/usr/bin/keepassxc".into()),
-            Some("keepassxc".into()),
-            Some("KeePassXC".into()),
-            Some("NotKeePass".into()),
-            false,
-        );
+        let kp = app(301, "/usr/bin/keepassxc", Some("keepassxc"), Some("KeePassXC"), Some("NotKeePass"), false);
         assert_eq!(kp.app_id, "keepassxc");
         assert!(blocked_app_info_reason(&kp).is_some());
 
         // Multi-component launcher whose AT-SPI echoes the raw `.bin` binary prefers WM_CLASS for display name.
-        let suite = resolve_app_info(
-            302,
-            Some("/usr/lib/office/program/suite.bin".into()),
-            Some("suite.bin".into()),
-            Some("suite.bin".into()),
-            Some("office-sheet".into()),
-            false,
-        );
-        assert_eq!(suite.app_id, "suite.bin");
-        assert_eq!(suite.name, "office-sheet");
+        let suite = app(302, "/usr/lib/office/program/suite.bin", Some("suite.bin"), Some("suite.bin"), Some("office-sheet"), false);
+        assert_eq!((suite.app_id.as_str(), suite.name.as_str()), ("suite.bin", "office-sheet"));
     }
 
     #[test]
@@ -1659,22 +1531,13 @@ mod tests {
         let joined = "/opt/electron/electron --no-sandbox My App/main.js --flag\0";
         assert_eq!(super::read_electron_package_name_from_cmdline(joined.as_bytes(), &dir).as_deref(), Some("My App"));
         assert_eq!(super::read_electron_package_name_from_cmdline(b"/opt/electron/electron .\0", &spaced).as_deref(), Some("My App"));
-        let info = super::resolve_app_info_with_pkg(
-            401,
-            Some("/opt/electron/electron".into()),
-            Some("electron".into()),
-            Some("electron".into()),
-            Some("Electron".into()),
-            parsed,
-            false,
-        );
-        assert_eq!(info.app_id, "Sample Desk");
-        assert_eq!(info.name, "Sample Desk");
+        let info = resolve_app_info_full(401, Some("/opt/electron/electron".into()), Some("electron".into()), Some("electron".into()), Some("Electron".into()), parsed, None, false);
+        assert_eq!((info.app_id.as_str(), info.name.as_str()), ("Sample Desk", "Sample Desk"));
 
         // Multi-instance shared package disambiguates sibling apps while single-instance stays immutable.
         let mut shared = vec![
-            super::resolve_app_info_with_pkg(501, Some("/opt/electron/electron".into()), Some("electron".into()), Some("Alpha Mail".into()), Some("AlphaMail".into()), Some("Shared Suite".into()), false),
-            super::resolve_app_info_with_pkg(502, Some("/opt/electron/electron".into()), Some("electron".into()), Some("Shared Suite".into()), Some("Shared Suite".into()), Some("Shared Suite".into()), false),
+            resolve_app_info_full(501, Some("/opt/electron/electron".into()), Some("electron".into()), Some("Alpha Mail".into()), Some("AlphaMail".into()), Some("Shared Suite".into()), None, false),
+            resolve_app_info_full(502, Some("/opt/electron/electron".into()), Some("electron".into()), Some("Shared Suite".into()), Some("Shared Suite".into()), Some("Shared Suite".into()), None, false),
             info.clone(),
         ];
         let titles = std::collections::HashMap::from([(501, "Inbox".into()), (502, "Beta Chat".into()), (401, "Same document".into())]);
@@ -1719,145 +1582,63 @@ mod tests {
 
     #[test]
     fn soffice_atspi_defers_to_specific_libreoffice_component_wm_class() {
-        let info = super::resolve_app_info(
-            501,
-            Some("/usr/lib/libreoffice/program/soffice.bin".into()),
-            Some("soffice.bin".into()),
-            Some("soffice".into()),
-            Some("libreoffice-calc".into()),
-            false,
-        );
-        assert_eq!(info.app_id, "libreoffice");
-        assert_eq!(info.name, "LibreOffice Calc");
-        assert_eq!(
-            super::super::x11::choose_wm_class_name(Some("libreoffice-calc".into()), Some("Soffice".into())),
-            Some("libreoffice-calc".into())
-        );
-        assert_eq!(
-            super::super::x11::choose_wm_class_name(Some("libreoffice-calc".into()), Some("libreoffice".into())),
-            Some("libreoffice-calc".into())
-        );
-        assert_eq!(
-            super::super::x11::choose_wm_class_name(Some("libreoffice-calc".into()), Some("libreoffice-startcenter".into())),
-            Some("libreoffice-calc".into())
-        );
-        assert_eq!(
-            super::super::x11::choose_wm_class_name(Some("libreoffice-startcenter".into()), Some("Soffice".into())),
-            Some("libreoffice-startcenter".into())
-        );
-        assert_eq!(
-            super::super::x11::choose_wm_class_name(Some("navigator".into()), Some("Firefox".into())),
-            Some("Firefox".into())
-        );
+        let info = app(501, "/usr/lib/libreoffice/program/soffice.bin", Some("soffice.bin"), Some("soffice"), Some("libreoffice-calc"), false);
+        assert_eq!((info.app_id.as_str(), info.name.as_str()), ("libreoffice", "LibreOffice Calc"));
+        for (a, b, want) in [
+            ("libreoffice-calc", "Soffice", "libreoffice-calc"),
+            ("libreoffice-calc", "libreoffice", "libreoffice-calc"),
+            ("libreoffice-calc", "libreoffice-startcenter", "libreoffice-calc"),
+            ("libreoffice-startcenter", "Soffice", "libreoffice-startcenter"),
+            ("navigator", "Firefox", "Firefox"),
+        ] {
+            assert_eq!(super::super::x11::choose_wm_class_name(Some(a.into()), Some(b.into())), Some(want.into()));
+        }
     }
 
     #[test]
     fn libreoffice_cmdline_upgrades_startcenter_wrapper_without_overriding_specific_wm_class() {
-        let calc_flag = b"/usr/lib/libreoffice/program/soffice.bin\0--calc\0/tmp/budget.xlsx\0";
-        assert_eq!(super::read_libreoffice_component_from_cmdline(calc_flag).as_deref(), Some("libreoffice-calc"));
-        let calc_file = b"/usr/lib/libreoffice/program/soffice.bin\0/tmp/sheet.ods\0";
-        assert_eq!(super::read_libreoffice_component_from_cmdline(calc_file).as_deref(), Some("libreoffice-calc"));
-        let writer_flag = b"/usr/lib/libreoffice/program/soffice.bin\0--writer\0";
-        assert_eq!(super::read_libreoffice_component_from_cmdline(writer_flag).as_deref(), Some("libreoffice-writer"));
-        let bare = b"/usr/lib/libreoffice/program/soffice.bin\0";
-        assert_eq!(super::read_libreoffice_component_from_cmdline(bare), None);
+        let lo = |pid, atspi: &str, wm: &str, cmd: Option<&str>| {
+            super::resolve_app_info_full(
+                pid,
+                Some("/usr/lib/libreoffice/program/soffice.bin".into()),
+                Some("soffice.bin".into()),
+                Some(atspi.into()),
+                Some(wm.into()),
+                None,
+                cmd.map(Into::into),
+                true,
+            )
+        };
+        assert_eq!(super::read_libreoffice_component_from_cmdline(b"/usr/lib/libreoffice/program/soffice.bin\0--calc\0/tmp/budget.xlsx\0").as_deref(), Some("libreoffice-calc"));
+        assert_eq!(super::read_libreoffice_component_from_cmdline(b"/usr/lib/libreoffice/program/soffice.bin\0/tmp/sheet.ods\0").as_deref(), Some("libreoffice-calc"));
+        assert_eq!(super::read_libreoffice_component_from_cmdline(b"/usr/lib/libreoffice/program/soffice.bin\0--writer\0").as_deref(), Some("libreoffice-writer"));
+        assert_eq!(super::read_libreoffice_component_from_cmdline(b"/usr/lib/libreoffice/program/soffice.bin\0"), None);
 
-        // Startcenter WM_CLASS gets upgraded by immutable cmdline component.
-        let upgraded = super::resolve_app_info_full(
-            502,
-            Some("/usr/lib/libreoffice/program/soffice.bin".into()),
-            Some("soffice.bin".into()),
-            Some("soffice.bin".into()),
-            Some("libreoffice-startcenter".into()),
-            None,
-            Some("libreoffice-calc".into()),
-            true,
-        );
-        assert_eq!(upgraded.app_id, "libreoffice");
-        assert_eq!(upgraded.name, "LibreOffice Calc");
+        let upgraded = lo(502, "soffice.bin", "libreoffice-startcenter", Some("libreoffice-calc"));
+        assert_eq!((upgraded.app_id.as_str(), upgraded.name.as_str()), ("libreoffice", "LibreOffice Calc"));
+        assert_eq!(lo(503, "soffice", "libreoffice-writer", Some("libreoffice-calc")).name, "LibreOffice Writer");
+        assert_eq!(super::super::x11::choose_wm_class_name(Some("libreoffice-calc".into()), Some("VCLSalFrame".into())), Some("libreoffice-calc".into()));
+        assert_eq!(lo(504, "LibreOffice", "libreoffice-calc", None).name, "LibreOffice Calc");
+        assert_eq!(super::infer_libreoffice_component_from_title("budget.ods — LibreOffice Calc"), Some("libreoffice-calc"));
 
-        // Specific visible WM_CLASS (e.g. Writer opened later) beats launch-time cmdline component.
-        let specific_wins = super::resolve_app_info_full(
-            503,
-            Some("/usr/lib/libreoffice/program/soffice.bin".into()),
-            Some("soffice.bin".into()),
-            Some("soffice".into()),
-            Some("libreoffice-writer".into()),
-            None,
-            Some("libreoffice-calc".into()),
-            true,
-        );
-        assert_eq!(specific_wins.name, "LibreOffice Writer");
-
-        // Generic "LibreOffice" AT-SPI2 app name and VCLSalFrame WM_CLASS defer to specific component.
-        assert_eq!(
-            super::super::x11::choose_wm_class_name(Some("libreoffice-calc".into()), Some("VCLSalFrame".into())),
-            Some("libreoffice-calc".into())
-        );
-        let generic_atspi = super::resolve_app_info_full(
-            504,
-            Some("/usr/lib/libreoffice/program/soffice.bin".into()),
-            Some("soffice.bin".into()),
-            Some("LibreOffice".into()),
-            Some("libreoffice-calc".into()),
-            None,
-            None,
-            true,
-        );
-        assert_eq!(generic_atspi.name, "LibreOffice Calc");
-
-        // StartCenter-launched soffice.bin upgraded from primary window title when WM_CLASS stayed generic.
-        assert_eq!(
-            super::infer_libreoffice_component_from_title("budget.ods — LibreOffice Calc"),
-            Some("libreoffice-calc")
-        );
-        let mut apps = vec![super::resolve_app_info_full(
-            505,
-            Some("/usr/lib/libreoffice/program/soffice.bin".into()),
-            Some("soffice.bin".into()),
-            Some("soffice".into()),
-            Some("libreoffice-startcenter".into()),
-            None,
-            None,
-            true,
-        )];
+        let mut apps = vec![lo(505, "soffice", "libreoffice-startcenter", None)];
         let titles = std::collections::HashMap::from([(505u32, "budget.ods — LibreOffice Calc".to_string())]);
         super::disambiguate_linux_apps(&mut apps, &titles);
-        assert_eq!(apps[0].app_id, "libreoffice");
-        assert_eq!(apps[0].name, "LibreOffice Calc");
+        assert_eq!((apps[0].app_id.as_str(), apps[0].name.as_str()), ("libreoffice", "LibreOffice Calc"));
     }
 
     #[test]
     fn libreoffice_suite_without_component_is_named_libreoffice_not_internal_classes() {
         let lo = |atspi: &str, class: Option<&str>, suite: Option<&str>| {
-            super::resolve_app_info_full(
-                600,
-                Some("/usr/lib/libreoffice/program/soffice.bin".into()),
-                Some("soffice.bin".into()),
-                Some(atspi.into()),
-                class.map(Into::into),
-                None,
-                suite.map(Into::into),
-                true,
-            )
+            super::resolve_app_info_full(600, Some("/usr/lib/libreoffice/program/soffice.bin".into()), Some("soffice.bin".into()), Some(atspi.into()), class.map(Into::into), None, suite.map(Into::into), true)
         };
-        // Start Center (`libreoffice-startcenter`) and suite dialogs (`Soffice`, e.g. Document Recovery).
         for class in [Some("libreoffice-startcenter"), Some("Soffice"), Some("VCLSalFrame"), None] {
             let info = lo("soffice", class, None);
             assert_eq!((info.app_id.as_str(), info.name.as_str()), ("libreoffice", "LibreOffice"), "{class:?}");
         }
-        // Snap / other prefixes keep the same identity; the exe stays pinned in bundle_path.
-        let snap = super::resolve_app_info(
-            601,
-            Some("/snap/libreoffice/350/lib/libreoffice/program/soffice.bin".into()),
-            None,
-            None,
-            Some("libreoffice-impress".into()),
-            false,
-        );
+        let snap = app(601, "/snap/libreoffice/350/lib/libreoffice/program/soffice.bin", None, None, Some("libreoffice-impress"), false);
         assert_eq!((snap.app_id.as_str(), snap.name.as_str()), ("libreoffice", "LibreOffice Impress"));
         assert_eq!(snap.bundle_path.as_deref(), Some("/snap/libreoffice/350/lib/libreoffice/program/soffice.bin"));
-        // A Start Center process whose document frame title names a component is upgraded.
         let mut apps = vec![lo("soffice", Some("libreoffice-startcenter"), None)];
         let titles = std::collections::HashMap::from([(600u32, "notes.odt — LibreOffice Writer".to_string())]);
         super::disambiguate_linux_apps(&mut apps, &titles);
@@ -1869,53 +1650,14 @@ mod tests {
 
     #[test]
     fn chromium_variants_and_snap_desktop_entries_resolve_cleanly() {
-        // Standard deb /usr/lib/chromium/chromium
-        let deb = resolve_app_info(
-            601,
-            Some("/usr/lib/chromium/chromium".into()),
-            Some("chromium".into()),
-            Some("chromium".into()),
-            Some("Chromium".into()),
-            true,
-        );
-        assert_eq!(deb.app_id, "chromium");
-        assert_eq!(deb.name, "Chromium");
-
-        // Snap /snap/chromium/.../chrome with Chromium-browser WM_CLASS
-        let snap = resolve_app_info(
-            602,
-            Some("/snap/chromium/2993/usr/lib/chromium-browser/chrome".into()),
-            Some("chrome".into()),
-            Some("chrome".into()),
-            Some("Chromium-browser".into()),
-            true,
-        );
-        assert_eq!(snap.app_id, "chrome");
-        assert_eq!(snap.name, "Chromium-browser");
-
-        // Snap/Playwright chrome binary inside chromium* dir when WM_CLASS is Chrome or absent
-        let raw_chrome = resolve_app_info(
-            603,
-            Some("/snap/chromium/2993/usr/lib/chromium-browser/chrome".into()),
-            Some("chrome".into()),
-            Some("chrome".into()),
-            Some("Chrome".into()),
-            false,
-        );
-        assert_eq!(raw_chrome.app_id, "chrome");
-        assert_eq!(raw_chrome.name, "Chromium");
-
-        // Google Chrome remains Google Chrome (must NOT be rewritten to Chromium)
-        let gchrome = resolve_app_info(
-            604,
-            Some("/opt/google/chrome/chrome".into()),
-            Some("chrome".into()),
-            Some("Google Chrome".into()),
-            Some("Google-chrome".into()),
-            true,
-        );
-        assert_eq!(gchrome.app_id, "chrome");
-        assert_eq!(gchrome.name, "Google Chrome");
+        let deb = app(601, "/usr/lib/chromium/chromium", Some("chromium"), Some("chromium"), Some("Chromium"), true);
+        assert_eq!((deb.app_id.as_str(), deb.name.as_str()), ("chromium", "Chromium"));
+        let snap = app(602, "/snap/chromium/2993/usr/lib/chromium-browser/chrome", Some("chrome"), Some("chrome"), Some("Chromium-browser"), true);
+        assert_eq!((snap.app_id.as_str(), snap.name.as_str()), ("chrome", "Chromium-browser"));
+        let raw_chrome = app(603, "/snap/chromium/2993/usr/lib/chromium-browser/chrome", Some("chrome"), Some("chrome"), Some("Chrome"), false);
+        assert_eq!((raw_chrome.app_id.as_str(), raw_chrome.name.as_str()), ("chrome", "Chromium"));
+        let gchrome = app(604, "/opt/google/chrome/chrome", Some("chrome"), Some("Google Chrome"), Some("Google-chrome"), true);
+        assert_eq!((gchrome.app_id.as_str(), gchrome.name.as_str()), ("chrome", "Google Chrome"));
     }
 
     #[test]

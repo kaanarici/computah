@@ -5,7 +5,7 @@
 
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uchar, c_uint, c_ulong, c_void};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 pub(crate) type Window = c_ulong;
 pub(crate) type KeySym = c_ulong;
@@ -568,41 +568,46 @@ pub(super) static X_ERROR_SEQ: AtomicU64 = AtomicU64::new(0);
 pub(super) static X_LAST_ERROR: AtomicU8 = AtomicU8::new(0);
 pub(super) static X_IO_ERROR_SEQ: AtomicU64 = AtomicU64::new(0);
 
+const DISPLAY_ERROR_SLOTS: usize = 32;
+static DISPLAY_ERRORS: [(AtomicUsize, AtomicU64); DISPLAY_ERROR_SLOTS] =
+    [const { (AtomicUsize::new(0), AtomicU64::new(0)) }; DISPLAY_ERROR_SLOTS];
+
+fn find_display_slot(addr: usize) -> Option<&'static (AtomicUsize, AtomicU64)> {
+    (addr != 0).then(|| DISPLAY_ERRORS.iter().find(|(d, _)| d.load(Ordering::Acquire) == addr)).flatten()
+}
+
+pub(super) fn register_display_errors(dpy: *mut XDisplay) {
+    let addr = dpy as usize;
+    if addr != 0 {
+        let _ = DISPLAY_ERRORS.iter().any(|(d, _)| d.compare_exchange(0, addr, Ordering::AcqRel, Ordering::Acquire).is_ok());
+    }
+}
+
+pub(super) fn unregister_display_errors(dpy: *mut XDisplay) {
+    if let Some((d, _)) = find_display_slot(dpy as usize) {
+        d.compare_exchange(dpy as usize, 0, Ordering::AcqRel, Ordering::Acquire).ok();
+    }
+}
+
+pub(super) fn display_error_seq(dpy: *mut XDisplay) -> u64 {
+    find_display_slot(dpy as usize).map_or_else(|| X_ERROR_SEQ.load(Ordering::SeqCst), |(_, s)| s.load(Ordering::SeqCst))
+}
+
 pub(super) fn libs() -> Result<&'static XLibs, String> {
     LIBS.get_or_init(|| {
         let lib_x11 = open_library("libX11.so.6")?;
         let x = XApi::load_from_handle(lib_x11)?;
-        let set_io_error_exit_handler =
-            symbol(lib_x11, "libX11.so.6", "XSetIOErrorExitHandler\0").ok().map(|sym| {
-                // SAFETY: `sym` is the non-null address of `XSetIOErrorExitHandler` from `libX11.so.6`
-                // (added in libX11 1.7.0), whose C signature is `void (*)(Display*, XIOErrorExitHandler, void*)`.
-                unsafe {
-                    std::mem::transmute::<
-                        *mut c_void,
-                        unsafe extern "C" fn(*mut XDisplay, IOErrorExitHandler, *mut c_void),
-                    >(sym)
-                }
-            });
-        let xkb_get_state =
-            symbol(lib_x11, "libX11.so.6", "XkbGetState\0").ok().map(|sym| {
-                // SAFETY: `sym` is `XkbGetState` from `libX11.so.6`: `Status (*)(Display*, unsigned int, XkbStatePtr)`.
-                unsafe {
-                    std::mem::transmute::<
-                        *mut c_void,
-                        unsafe extern "C" fn(*mut XDisplay, c_uint, *mut XkbStateRec) -> c_int,
-                    >(sym)
-                }
-            });
-        let xkb_keycode_to_keysym =
-            symbol(lib_x11, "libX11.so.6", "XkbKeycodeToKeysym\0").ok().map(|sym| {
-                // SAFETY: `sym` is `XkbKeycodeToKeysym` from `libX11.so.6`: `KeySym (*)(Display*, KeyCode, int, int)`.
-                unsafe {
-                    std::mem::transmute::<
-                        *mut c_void,
-                        unsafe extern "C" fn(*mut XDisplay, c_uchar, c_int, c_int) -> KeySym,
-                    >(sym)
-                }
-            });
+        macro_rules! opt_x11_sym {
+            ($name:literal, $ty:ty) => {
+                symbol(lib_x11, "libX11.so.6", concat!($name, "\0")).ok().map(|sym| {
+                    // SAFETY: `sym` is resolved from `libX11.so.6` with matching C signature `$ty`.
+                    unsafe { std::mem::transmute::<*mut c_void, $ty>(sym) }
+                })
+            };
+        }
+        let set_io_error_exit_handler = opt_x11_sym!("XSetIOErrorExitHandler", unsafe extern "C" fn(*mut XDisplay, IOErrorExitHandler, *mut c_void));
+        let xkb_get_state = opt_x11_sym!("XkbGetState", unsafe extern "C" fn(*mut XDisplay, c_uint, *mut XkbStateRec) -> c_int);
+        let xkb_keycode_to_keysym = opt_x11_sym!("XkbKeycodeToKeysym", unsafe extern "C" fn(*mut XDisplay, c_uchar, c_int, c_int) -> KeySym);
         // SAFETY: runs once, before this process opens any Display, as `XInitThreads` requires.
         unsafe { (x.init_threads)() };
         // SAFETY: `record_x_error` never calls back into Xlib and never unwinds across the FFI boundary.
@@ -628,11 +633,16 @@ pub(super) fn libs() -> Result<&'static XLibs, String> {
 }
 
 /// Records protocol errors (e.g. `BadWindow` for a window that closed mid-query) instead of exiting.
-unsafe extern "C" fn record_x_error(_display: *mut XDisplay, event: *mut XErrorEvent) -> c_int {
+unsafe extern "C" fn record_x_error(display: *mut XDisplay, event: *mut XErrorEvent) -> c_int {
     // SAFETY: Xlib passes a valid `XErrorEvent` for the duration of this callback; null is tolerated.
-    let code = unsafe { event.as_ref() }.map_or(0, |e| e.error_code);
-    X_LAST_ERROR.store(code, Ordering::SeqCst);
-    X_ERROR_SEQ.fetch_add(1, Ordering::SeqCst);
+    let ev = unsafe { event.as_ref() };
+    X_LAST_ERROR.store(ev.map_or(0, |e| e.error_code), Ordering::SeqCst);
+    let dpy = if !display.is_null() { display } else { ev.map_or(std::ptr::null_mut(), |e| e.display) };
+    if let Some((_, seq)) = find_display_slot(dpy as usize) {
+        seq.fetch_add(1, Ordering::SeqCst);
+    } else {
+        X_ERROR_SEQ.fetch_add(1, Ordering::SeqCst);
+    }
     0
 }
 
@@ -663,12 +673,12 @@ pub(super) fn query_xres_pid(dpy: *mut XDisplay, x: &XApi, res: &XResApi, w: Win
     let mut spec = XResClientIdSpec { client: w, mask: XRES_CLIENT_ID_PID_MASK };
     let mut num_ids: c_long = 0;
     let mut ids: *mut XResClientIdValue = std::ptr::null_mut();
-    let before = X_ERROR_SEQ.load(Ordering::SeqCst);
+    let before = display_error_seq(dpy);
     // SAFETY: `spec`, `num_ids`, and `ids` are valid stack locals; `dpy` is live.
     let status = unsafe { (res.query_client_ids)(dpy, 1, &mut spec, &mut num_ids, &mut ids) };
     // SAFETY: `dpy` is live.
     unsafe { (x.sync)(dpy, 0) };
-    let clean = X_ERROR_SEQ.load(Ordering::SeqCst) == before;
+    let clean = display_error_seq(dpy) == before;
     struct XResIdsGuard<'a>(&'a XResApi, c_long, *mut XResClientIdValue);
     impl Drop for XResIdsGuard<'_> {
         fn drop(&mut self) {
