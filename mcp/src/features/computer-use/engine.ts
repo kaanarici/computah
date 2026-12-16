@@ -676,7 +676,7 @@ function runSteps(
     if (readback === 'none' && !failure && !paused) {
       let openedNote = '';
       if (preShortcutIds && effect === 'unverifiable') {
-        for (const delay of [0, 30, 60, 90]) {
+        for (const delay of [0, 120, 160, 180]) {
           if (delay > 0) yield* Effect.sleep(`${delay} millis`);
           const afterWins = yield* Effect.result(useDriver(rt, (d) => d.windows(app.id, meta), allowed));
           if (afterWins._tag !== 'Success') break;
