@@ -626,7 +626,7 @@ function plantZOrderRaise(fixturePid) {
     process.kill(fixturePid, 'SIGUSR1');
     return new Promise((resolve) => setTimeout(resolve, 150));
   }
-  // Windows: pure Z-order-only raise via SetWindowPos(HWND_TOP, SWP_NOACTIVATE) without stealing focus.
+  // Windows: pure Z-order-only raise via SetWindowPos(HWND_TOPMOST, SWP_NOACTIVATE) without stealing focus.
   const winRaisePy = [
     'import ctypes, sys',
     'from ctypes import wintypes',
@@ -643,7 +643,7 @@ function plantZOrderRaise(fixturePid) {
     '    if u.IsWindowVisible(h):',
     '        p = wintypes.DWORD(0); u.GetWindowThreadProcessId(h, ctypes.byref(p))',
     '        if p.value == target:',
-    '            u.SetWindowPos(h, None, 0, 0, 0, 0, 0x0013); raised[0] += 1',
+    '            if u.SetWindowPos(h, wintypes.HWND(-1), 0, 0, 0, 0, 0x0013): raised[0] += 1',
     '    return True',
     'u.EnumWindows(cb, 0)',
     'sys.exit(0 if raised[0] > 0 else 1)',
@@ -651,7 +651,7 @@ function plantZOrderRaise(fixturePid) {
   return new Promise((resolve, reject) =>
     execFile('python', ['-c', winRaisePy, String(fixturePid)], (err) => {
       if (err) reject(err);
-      else setTimeout(resolve, 120);
+      else setTimeout(resolve, 150);
     }),
   );
 }
