@@ -83,7 +83,7 @@ jobs:
           COMPUTAH_BIN="$PWD/target/release/computah" node tests/trust/mbt-live.mjs --plant-fault=raise --expect-fail
 
   linux:
-    runs-on: ${{ github.event.repository.private && 'boat-large' || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -177,7 +177,7 @@ jobs:
           COMPUTAH_BIN="$PWD/target/release/computah" scripts/linux-trust.sh --suite
 
   naming:
-    runs-on: ${{ github.event.repository.private && 'boat' || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: No old product name anywhere
@@ -187,7 +187,7 @@ jobs:
 
   scenario-guard:
     if: github.event_name != 'workflow_dispatch'
-    runs-on: ${{ github.event.repository.private && 'boat' || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
