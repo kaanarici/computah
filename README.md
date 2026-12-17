@@ -17,11 +17,11 @@
 
 ---
 
-> **Alpha (`0.1.5`):** APIs, wire schemas and defaults may change. macOS binaries are unsigned and not notarized. macOS `arm64` is the primary tested platform.
+> **Alpha (`0.1.6`):** APIs, wire schemas and defaults may change. macOS binaries are unsigned and not notarized. macOS `arm64` is the primary tested platform.
 
 `computah` lets AI agents read accessibility trees, click, type, scroll, select text, arrange windows across monitors, and capture window screenshots even when other windows cover them. Most actions run in the background without moving your pointer or changing your active window; some apps and controls need focus (see [Background limits](#background-limits)).
 
-It has two parts: the native Rust driver `computah` (2.6 MB on macOS arm64, 2.2 MB on Windows x64, 4.7 MB on Linux x64 in `v0.1.5`) and `computah-driver`, a Node MCP server and CLI that runs agent scripts in a sandboxed QuickJS `repl` tool.
+It has two parts: the native Rust driver `computah` (2.6 MB on macOS arm64, 2.2 MB on Windows x64, 4.7 MB on Linux x64) and `computah-driver`, a bundled Node MCP server and CLI that runs agent scripts in a snapshot-restored QuickJS `repl` sandbox.
 
 ---
 
@@ -37,21 +37,21 @@ Requires **Node.js 22.19+**. Downloading with `curl` as below avoids the Gatekee
 
 ```bash
 mkdir -p ~/.computah/runtime
-curl -fsSL https://github.com/kaanarici/computah/releases/download/v0.1.5/computah-darwin-arm64.tar.gz | tar -xz -C ~/.computah/runtime
+curl -fsSL https://github.com/kaanarici/computah/releases/download/v0.1.6/computah-darwin-arm64.tar.gz | tar -xz -C ~/.computah/runtime
 ```
 
 **Linux** (x64, X11 session; on arm64 use `computah-linux-arm64`). Wayland is not supported yet: on Ubuntu pick "Ubuntu on Xorg" at the login screen.
 
 ```bash
 mkdir -p ~/.computah/runtime
-curl -fsSL https://github.com/kaanarici/computah/releases/download/v0.1.5/computah-linux-x64.tar.gz | tar -xz -C ~/.computah/runtime
+curl -fsSL https://github.com/kaanarici/computah/releases/download/v0.1.6/computah-linux-x64.tar.gz | tar -xz -C ~/.computah/runtime
 ```
 
 **Windows** (x64, PowerShell; on arm64 use `computah-win32-arm64`):
 
 ```powershell
 New-Item -ItemType Directory -Force "$HOME\.computah\runtime" | Out-Null
-Invoke-WebRequest -UseBasicParsing https://github.com/kaanarici/computah/releases/download/v0.1.5/computah-win32-x64.zip -OutFile "$env:TEMP\computah.zip"
+Invoke-WebRequest -UseBasicParsing https://github.com/kaanarici/computah/releases/download/v0.1.6/computah-win32-x64.zip -OutFile "$env:TEMP\computah.zip"
 Expand-Archive -Force "$env:TEMP\computah.zip" "$HOME\.computah\runtime"
 ```
 
@@ -191,7 +191,7 @@ When an app needs focus, the agent calls `app.foreground()`, which takes a cross
 - **Windows:** `observe`, `PrintWindow` and `SetFrame` leave focus and the cursor alone, but some WinUI 3, UWP and Chromium UIA providers activate their window on `Invoke` or `SetValue`. Drags need `foreground()`: a system drag can drop into whatever window is under the real cursor. Background drag works only inside one Win32 control that opts in with `SetPropW(hwnd, L"Computah.LocalDragOnly.v1", (HANDLE)1)`; set it only on a control that handles the whole gesture itself and never starts system drag-and-drop.
 - **Linux:** AT-SPI2 actions run in the background; pointer and keyboard input need `foreground()` unless `COMPUTAH_XVFB_PRIVATE=1` marks a private single-tenant Xvfb display. Wayland is not supported: capture and input refuse.
 
-CI runs on macOS, Windows and Linux (Xvfb + AT-SPI2): clippy, Rust, MCP and Python tests, live OS tests (including two-process foreground-lock crash takeover on Linux and Windows), and the [bug scenarios](scenarios/README.md) on fixture apps.
+CI runs on macOS, Windows and Linux (Xvfb + AT-SPI2): clippy, Rust, MCP and Python tests, live OS tests (including two-process foreground-lock crash takeover on Linux and Windows), the [bug scenarios](scenarios/README.md) on fixture apps, and a randomized 3-OS property and live model-based trust harness with planted-fault self-checks.
 
 ---
 
