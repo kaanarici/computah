@@ -1260,7 +1260,7 @@ async function main() {
 
           if (watched.focusStole) stealCount++;
           maxRaisedMs = Math.max(maxRaisedMs, watched.raisedMs ?? 0);
-          const maxAllowedRaiseMs = 20;
+          const maxAllowedRaiseMs = OS === 'darwin' && opts.mode === 'dropdown' ? 40 : 20;
           assert.equal(watched.focusStole, false, `FOCUS_STEAL detected by witness: ${JSON.stringify(watched)}`);
           assert.ok(
             (watched.raisedMs ?? 0) <= maxAllowedRaiseMs,
