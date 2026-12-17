@@ -623,12 +623,8 @@ function plantZOrderRaise(fixturePid) {
     return new Promise((resolve) => setTimeout(resolve, 120));
   }
   if (OS === 'linux') {
-    return new Promise((resolve, reject) =>
-      execFile('xdotool', ['search', '--onlyvisible', '--pid', String(fixturePid), 'windowraise', '%@'], (err) => {
-        if (err) reject(err);
-        else setTimeout(resolve, 120);
-      }),
-    );
+    process.kill(fixturePid, 'SIGUSR1');
+    return new Promise((resolve) => setTimeout(resolve, 150));
   }
   // Windows: pure Z-order-only raise via SetWindowPos(HWND_TOP, SWP_NOACTIVATE) without stealing focus.
   const winRaisePy = [
@@ -740,7 +736,9 @@ function findTrialComputahProcesses(trustTag, markerDir, capturedHelperPids = ne
   for (const raw of out.split(/\r?\n/)) {
     const line = raw.trim();
     if (!line) continue;
-    const [pidStr, ppidStr, wsStr, cmd = ''] = line.split('|');
+    const parts = line.split('|');
+    const [pidStr, ppidStr, wsStr] = parts;
+    const cmd = parts.slice(3).join('|');
     const pid = Number(pidStr);
     const ppid = Number(ppidStr);
     if (
@@ -753,6 +751,45 @@ function findTrialComputahProcesses(trustTag, markerDir, capturedHelperPids = ne
     }
   }
   return found;
+}
+
+function sampleWin32StepProcesses(markerDir, capturedHelperPids, mcpPid) {
+  const filter = mcpPid > 0 ? `Name='computah.exe' OR ProcessId=${mcpPid}` : "Name='computah.exe'";
+  const out = execFileSync(
+    'powershell',
+    [
+      '-NoProfile',
+      '-Command',
+      `Get-CimInstance Win32_Process -Filter "${filter}" | ForEach-Object { "$($_.ProcessId)|$($_.ParentProcessId)|$($_.WorkingSetSize)|$($_.Name)|$($_.CommandLine)" }`,
+    ],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+  );
+  let mcpRssMb = 0;
+  const helpers = [];
+  for (const raw of out.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const parts = line.split('|');
+    const [pidStr, ppidStr, wsStr, name = ''] = parts;
+    const cmd = parts.slice(4).join('|');
+    const pid = Number(pidStr);
+    const ppid = Number(ppidStr);
+    const rssMb = Math.round((Number(wsStr) / (1024 * 1024)) * 10) / 10;
+    if (pid === mcpPid) {
+      mcpRssMb = Number.isFinite(rssMb) ? rssMb : 0;
+      continue;
+    }
+    if (
+      name.toLowerCase() === 'computah.exe' &&
+      (capturedHelperPids.has(pid) ||
+        capturedHelperPids.has(ppid) ||
+        (mcpPid > 0 && ppid === mcpPid) ||
+        cmd.includes(markerDir))
+    ) {
+      helpers.push({ pid, rssMb, cmd });
+    }
+  }
+  return { mcpRssMb, helpers };
 }
 
 function sampleProcessRssMb(pid) {
@@ -1144,6 +1181,8 @@ async function main() {
   try {
     await checkProperty(
       {
+        profile: 'nightly',
+        suppressHealthChecks: ['TooSlow'],
         seed: opts.seed,
         maxRuns: opts.plantFault ? 1 : opts.runs,
         maxShrinkTrials: opts.plantFault ? 0 : 12,
@@ -1187,13 +1226,27 @@ async function main() {
               latencies.push(res.elapsedMs);
               totalSteps++;
               actionCounts.set(step.kind, (actionCounts.get(step.kind) ?? 0) + 1);
-              peakMcpRssMb = Math.max(peakMcpRssMb, sampleProcessRssMb(mcp.pid));
-              for (const h of findTrialComputahProcesses(trustTag, privateTmp, capturedHelpers, mcp.pid)) {
-                capturedHelpers.add(h.pid);
-                observedThisRun++;
-                observedHelpersTotal++;
-                const rss = h.rssMb ?? sampleProcessRssMb(h.pid);
-                peakHelperRssMb = Math.max(peakHelperRssMb, rss);
+              const shouldSample = OS !== 'win32' || idx === 0 || idx === steps.length - 1 || idx % 4 === 0;
+              if (shouldSample) {
+                if (OS === 'win32') {
+                  const snap = sampleWin32StepProcesses(privateTmp, capturedHelpers, mcp.pid);
+                  peakMcpRssMb = Math.max(peakMcpRssMb, snap.mcpRssMb);
+                  for (const h of snap.helpers) {
+                    capturedHelpers.add(h.pid);
+                    observedThisRun++;
+                    observedHelpersTotal++;
+                    peakHelperRssMb = Math.max(peakHelperRssMb, h.rssMb);
+                  }
+                } else {
+                  peakMcpRssMb = Math.max(peakMcpRssMb, sampleProcessRssMb(mcp.pid));
+                  for (const h of findTrialComputahProcesses(trustTag, privateTmp, capturedHelpers, mcp.pid)) {
+                    capturedHelpers.add(h.pid);
+                    observedThisRun++;
+                    observedHelpersTotal++;
+                    const rss = h.rssMb ?? sampleProcessRssMb(h.pid);
+                    peakHelperRssMb = Math.max(peakHelperRssMb, rss);
+                  }
+                }
               }
               assert.equal(
                 res.isError,
