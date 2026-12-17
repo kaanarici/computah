@@ -647,8 +647,7 @@ impl MutationTap {
                     signal(true);
 
                     while !stop_bg.load(Ordering::Acquire) {
-                        let slice = if shared_bg.active_scopes.load(Ordering::Acquire) > 0 { 0.003 } else { 0.008 };
-                        CFRunLoopRunInMode(kCFRunLoopDefaultMode, slice, 0);
+                        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.008, 0);
                         if stop_bg.load(Ordering::Acquire) || should_idle_stop() {
                             break;
                         }

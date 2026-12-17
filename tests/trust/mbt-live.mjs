@@ -1280,35 +1280,40 @@ async function main() {
           let leftovers = [];
           if (opts.plantFault === 'dangling') {
             if (OS === 'win32') {
-              // Spawn through a short-lived intermediate process that passes our open stdin pipe
-              // down to the detached computah.exe grandchild and exits immediately, keeping the
-              // grandchild alive (no stdin EOF) while genuinely exercising `capturedHelperPids.has(ppid)`.
+              // Spawn through an intermediate launcher whose PID (not the grandchild's) is in
+              // `capturedHelpers`, holding the grandchild's stdin pipe open so `computah.exe`
+              // stays alive and genuinely exercises `capturedHelperPids.has(ppid)`.
               const launcher = `
                 const { spawn } = require('node:child_process');
                 const c = spawn(process.argv[1], ['--no-shared-daemon'], {
-                  stdio: [0, 'ignore', 'ignore'],
-                  detached: true,
+                  stdio: ['pipe', 'ignore', 'ignore'],
                   windowsHide: true,
                 });
-                c.unref();
-                process.stdout.write(String(c.pid) + '\\n', () => process.exit(0));
+                process.stdout.write(String(c.pid) + '\\n');
+                setTimeout(() => process.exit(0), 10000);
               `;
               const mid = spawn(process.execPath, ['-e', launcher, binPath], {
-                stdio: ['pipe', 'pipe', 'ignore'],
+                stdio: ['ignore', 'pipe', 'ignore'],
                 windowsHide: true,
               });
               if (mid.pid) capturedHelpers.add(mid.pid);
               const grandPid = await new Promise((resolve) => {
                 let s = '';
-                mid.stdout.on('data', (c) => (s += String(c)));
-                mid.once('exit', () => resolve(Number(s.trim()) || 0));
+                const t = setTimeout(() => resolve(0), 5000);
+                mid.stdout.on('data', (c) => {
+                  s += String(c);
+                  if (s.includes('\n')) {
+                    clearTimeout(t);
+                    resolve(Number(s.trim()) || 0);
+                  }
+                });
+                mid.once('exit', () => {
+                  clearTimeout(t);
+                  resolve(Number(s.trim()) || 0);
+                });
               });
-              plantedDummy = grandPid > 0 ? { pid: grandPid, keepStdin: mid.stdin } : null;
-              if (!plantedDummy) {
-                try {
-                  mid.stdin.destroy();
-                } catch {}
-              }
+              plantedDummy = { pid: mid.pid, childPid: grandPid };
+              assert.ok(grandPid > 0, 'failed to spawn planted dangling computah.exe grandchild');
               await new Promise((r) => setTimeout(r, 150));
             } else {
               // Spawn a genuine untagged-argv stdio computah helper carrying ONLY the supervised
@@ -1338,9 +1343,7 @@ async function main() {
           assert.equal(leftovers.length, 0, `DANGLING_PROCESS detected after MCP exit: ${JSON.stringify(leftovers)}`);
         } finally {
           if (plantedDummy) {
-            try {
-              plantedDummy.keepStdin?.destroy();
-            } catch {}
+            if (plantedDummy.childPid) killTree(plantedDummy.childPid);
             killTree(plantedDummy.pid);
             plantedDummy = null;
           }
