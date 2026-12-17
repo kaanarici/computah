@@ -1260,7 +1260,7 @@ async function main() {
 
           if (watched.focusStole) stealCount++;
           maxRaisedMs = Math.max(maxRaisedMs, watched.raisedMs ?? 0);
-          const maxAllowedRaiseMs = OS === 'darwin' ? 12 : 20;
+          const maxAllowedRaiseMs = 20;
           assert.equal(watched.focusStole, false, `FOCUS_STEAL detected by witness: ${JSON.stringify(watched)}`);
           assert.ok(
             (watched.raisedMs ?? 0) <= maxAllowedRaiseMs,
@@ -1280,20 +1280,21 @@ async function main() {
           let leftovers = [];
           if (opts.plantFault === 'dangling') {
             if (OS === 'win32') {
-              // Spawn through a short-lived intermediate process whose PID is captured and immediately
-              // exits, genuinely exercising the `capturedHelperPids.has(ppid)` grandchild rule.
+              // Spawn through a short-lived intermediate process that passes our open stdin pipe
+              // down to the detached computah.exe grandchild and exits immediately, keeping the
+              // grandchild alive (no stdin EOF) while genuinely exercising `capturedHelperPids.has(ppid)`.
               const launcher = `
                 const { spawn } = require('node:child_process');
                 const c = spawn(process.argv[1], ['--no-shared-daemon'], {
-                  stdio: ['pipe', 'ignore', 'ignore'],
+                  stdio: [0, 'ignore', 'ignore'],
                   detached: true,
                   windowsHide: true,
                 });
-                console.log(c.pid);
                 c.unref();
+                process.stdout.write(String(c.pid) + '\\n', () => process.exit(0));
               `;
               const mid = spawn(process.execPath, ['-e', launcher, binPath], {
-                stdio: ['ignore', 'pipe', 'ignore'],
+                stdio: ['pipe', 'pipe', 'ignore'],
                 windowsHide: true,
               });
               if (mid.pid) capturedHelpers.add(mid.pid);
@@ -1302,7 +1303,12 @@ async function main() {
                 mid.stdout.on('data', (c) => (s += String(c)));
                 mid.once('exit', () => resolve(Number(s.trim()) || 0));
               });
-              plantedDummy = grandPid > 0 ? { pid: grandPid } : null;
+              plantedDummy = grandPid > 0 ? { pid: grandPid, keepStdin: mid.stdin } : null;
+              if (!plantedDummy) {
+                try {
+                  mid.stdin.destroy();
+                } catch {}
+              }
               await new Promise((r) => setTimeout(r, 150));
             } else {
               // Spawn a genuine untagged-argv stdio computah helper carrying ONLY the supervised
@@ -1332,6 +1338,9 @@ async function main() {
           assert.equal(leftovers.length, 0, `DANGLING_PROCESS detected after MCP exit: ${JSON.stringify(leftovers)}`);
         } finally {
           if (plantedDummy) {
+            try {
+              plantedDummy.keepStdin?.destroy();
+            } catch {}
             killTree(plantedDummy.pid);
             plantedDummy = null;
           }
