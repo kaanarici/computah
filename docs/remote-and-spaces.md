@@ -30,7 +30,7 @@ On macOS, `listWindows()` marks windows `minimized` or `offSpace` (on another Sp
 The driver speaks NDJSON over stdio, so it can run over SSH. A plain `ssh -T` shell lacks the desktop's `DISPLAY` and session D-Bus, so pass them in `--remote-bin`:
 
 ```bash
-node mcp/dist/host/computer-use-mcp-cli.js \
+npx computah-driver \
   --helper-ssh user@my-linux-vm \
   --remote-bin 'env DISPLAY=:0 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus /usr/local/bin/computah'
 ```
@@ -42,7 +42,7 @@ Adjust `:0` and UID `1000` to the target session.
 macOS and Windows input need the logged-in user's graphical session, not an SSH shell. Start the HTTP transport there; it binds `127.0.0.1`, requires the Bearer token, and rejects non-loopback `Origin` headers:
 
 ```bash
-node mcp/dist/host/computer-use-mcp-cli.js --http --port 4318 --token-file ~/.computah-token
+npx computah-driver --http --port 4318 --token-file ~/.computah-token
 ```
 
 Then reach it with `tailscale serve --https=443 http://127.0.0.1:4318` or `ssh -N -L 4318:127.0.0.1:4318 user@remote-mac`.

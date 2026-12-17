@@ -231,8 +231,6 @@ cd mcp && npm run typecheck && npm run build && npm test
 cd sdk/python && COMPUTAH_BIN=../../target/release/computah python3 -m unittest discover -v
 ```
 
-`scripts/ci-private.sh <ref>` runs every `ci.yml` job for a pushed commit on the maintainers' own Linux, Windows and macOS machines and exits 0 only when every job passes.
-
 ## License
 
 MIT — see [LICENSE](LICENSE).
