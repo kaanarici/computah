@@ -33,6 +33,8 @@ const WORKER_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITER_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(unix)]
+const SHUTDOWN_IDLE_GRACE: Duration = Duration::from_millis(200);
 const MAX_QUEUED_DATA_JOBS: usize = 16;
 const MAX_QUEUED_DATA_REPLIES: usize = 4;
 const MAX_QUEUED_CONTROL_REPLIES: usize = 256;
@@ -44,6 +46,8 @@ pub struct NdjsonServer {
     started_at: Instant,
     idle_exit_secs: u64,
     heartbeat_timeout_secs: u64,
+    #[cfg(unix)]
+    watch_pid: Option<u32>,
 }
 
 impl NdjsonServer {
@@ -54,7 +58,16 @@ impl NdjsonServer {
             started_at: Instant::now(),
             idle_exit_secs: DEFAULT_IDLE_EXIT_SECS,
             heartbeat_timeout_secs: HEARTBEAT_TIMEOUT_SECS,
+            #[cfg(unix)]
+            watch_pid: None,
         }
+    }
+
+    #[cfg(unix)]
+    #[must_use]
+    pub fn with_watch_pid(mut self, pid: u32) -> Self {
+        self.watch_pid = Some(pid);
+        self
     }
 
     #[must_use]
@@ -450,8 +463,9 @@ impl NdjsonServer {
         socket_path: &std::path::Path,
         wait_for_signal: Option<Box<dyn FnOnce() + Send>>,
     ) -> io::Result<()> {
-        use std::collections::HashSet;
-        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        use std::collections::{HashMap, HashSet};
+        use std::net::Shutdown;
+        use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
         use std::os::unix::net::{UnixListener, UnixStream};
 
         if let Ok(meta) = std::fs::symlink_metadata(socket_path) {
@@ -473,30 +487,361 @@ impl NdjsonServer {
         drop(std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600)));
         listener.set_nonblocking(true)?;
 
-        struct SocketCleanup<'a>(&'a std::path::Path);
-        impl Drop for SocketCleanup<'_> {
-            fn drop(&mut self) {
-                drop(std::fs::remove_file(self.0));
+        struct SocketCleanup<'a> {
+            path: &'a std::path::Path,
+            identity: Option<(u64, u64)>,
+            armed: bool,
+        }
+        impl SocketCleanup<'_> {
+            fn unlink_if_owned(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                self.armed = false;
+                let same = match (self.identity, std::fs::symlink_metadata(self.path).ok()) {
+                    (Some((dev, ino)), Some(m)) => m.dev() == dev && m.ino() == ino,
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+                if same {
+                    drop(std::fs::remove_file(self.path));
+                }
             }
         }
-        let _socket_guard = SocketCleanup(socket_path);
+        impl Drop for SocketCleanup<'_> {
+            fn drop(&mut self) {
+                self.unlink_if_owned();
+            }
+        }
+        let socket_identity = std::fs::symlink_metadata(socket_path).ok().map(|m| (m.dev(), m.ino()));
+        let mut socket_guard = SocketCleanup { path: socket_path, identity: socket_identity, armed: true };
 
         let server = Arc::new(self);
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let shutdown_requested = Arc::new(AtomicBool::new(false));
         let active_clients = Arc::new(AtomicUsize::new(0));
         let next_conn_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let client_streams: Arc<Mutex<HashMap<u64, UnixStream>>> = Arc::new(Mutex::new(HashMap::new()));
+        let shutdown_all_clients = |streams: &Mutex<HashMap<u64, UnixStream>>| {
+            if let Ok(guard) = streams.lock() {
+                for s in guard.values() {
+                    drop(s.shutdown(Shutdown::Both));
+                }
+            }
+        };
 
         if let Some(wait) = wait_for_signal {
             let stop = Arc::clone(&stop_flag);
+            let streams = Arc::clone(&client_streams);
             thread::Builder::new().name("computah-sock-signal".into()).spawn(move || {
                 wait();
                 stop.store(true, Ordering::Release);
+                if let Ok(guard) = streams.lock() {
+                    for s in guard.values() {
+                        drop(s.shutdown(Shutdown::Both));
+                    }
+                }
             })?;
         }
 
         let idle_limit = (server.idle_exit_secs > 0).then(|| Duration::from_secs(server.idle_exit_secs));
         let heartbeat = Duration::from_secs(server.heartbeat_timeout_secs.max(1));
         let mut last_heartbeat_check = Instant::now();
+        let mut last_idle_check = Instant::now();
+
+        let mut retiring = false;
+        let spawn_client = |stream: UnixStream| {
+            drop(stream.set_nonblocking(false));
+            server.engine.touch_activity();
+            shutdown_requested.store(false, Ordering::Release);
+            let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
+            let registered_stream = stream.try_clone().ok();
+            let srv = Arc::clone(&server);
+            let clients = Arc::clone(&active_clients);
+            let daemon_stop = Arc::clone(&stop_flag);
+            let shut_req = Arc::clone(&shutdown_requested);
+            let streams_map = Arc::clone(&client_streams);
+            active_clients.fetch_add(1, Ordering::AcqRel);
+            if let Some(s_clone) = registered_stream
+                && let Ok(mut g) = client_streams.lock()
+            {
+                g.insert(conn_id, s_clone);
+            }
+            let spawned = thread::Builder::new().name("computah-sock-client".into()).spawn(move || {
+                struct ClientCountGuard {
+                    clients: Arc<AtomicUsize>,
+                    streams: Arc<Mutex<HashMap<u64, UnixStream>>>,
+                    conn_id: u64,
+                }
+                impl Drop for ClientCountGuard {
+                    fn drop(&mut self) {
+                        if let Ok(mut g) = self.streams.lock() {
+                            g.remove(&self.conn_id);
+                        }
+                        self.clients.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                let _count_guard = ClientCountGuard { clients, streams: streams_map, conn_id };
+                let owned_leases = Arc::new(Mutex::new((HashSet::<String>::new(), false)));
+                let owned_displays = Arc::new(Mutex::new(HashSet::<u32>::new()));
+                let Ok(writer_stream) = stream.try_clone() else {
+                    return;
+                };
+                drop(writer_stream.set_write_timeout(Some(SOCKET_WRITE_TIMEOUT)));
+                let write_lock = Arc::new(Mutex::new(writer_stream));
+                let sink_leases = Arc::clone(&owned_leases);
+                let sink_writer = Arc::clone(&write_lock);
+                let sink_id = srv.engine.add_event_sink(Arc::new(move |event| {
+                    let relevant = match &event {
+                        AsyncEvent::ForegroundEnded { lease_id, .. } | AsyncEvent::LeaseStopped { lease_id, .. } => {
+                            sink_leases.lock().ok().is_some_and(|g| g.0.contains(lease_id))
+                        }
+                        AsyncEvent::ShutdownAck => true,
+                    };
+                    if !relevant {
+                        return;
+                    }
+                    let frame = encode_event_line(&event);
+                    if let Ok(mut w) = sink_writer.lock()
+                        && write_encoded_line(&mut *w, &frame).is_err()
+                    {
+                        drop(w.shutdown(std::net::Shutdown::Write));
+                    }
+                }));
+
+                let (data_tx, data_rx) = mpsc::sync_channel::<CommandEnvelope>(MAX_QUEUED_DATA_JOBS);
+                let (worker_done_tx, worker_done_rx) = mpsc::channel::<()>();
+                let worker_srv = Arc::clone(&srv);
+                let worker_leases = Arc::clone(&owned_leases);
+                let worker_writer = Arc::clone(&write_lock);
+                let worker_stop = Arc::clone(&daemon_stop);
+                let worker_handle = thread::Builder::new().name("computah-sock-worker".into()).spawn(move || {
+                    struct DoneSignal(mpsc::Sender<()>);
+                    impl Drop for DoneSignal {
+                        fn drop(&mut self) {
+                            let _ = self.0.send(()).ok();
+                        }
+                    }
+                    let _done = DoneSignal(worker_done_tx);
+                    while let Ok(env) = data_rx.recv() {
+                        if worker_stop.load(Ordering::Acquire) || worker_leases.lock().ok().is_some_and(|g| g.1) {
+                            break;
+                        }
+                        let method = canonical_command_name(&env.method);
+                        if let Err(err) = check_socket_lease_ownership(method, &env.params, &worker_leases) {
+                            let frame = encode_err_frame(&env.request_id, err);
+                            if worker_writer.lock().ok().is_none_or(|mut w| write_encoded_line(&mut *w, &frame).is_err()) {
+                                break;
+                            }
+                            continue;
+                        }
+                        let track_start = method == "start";
+                        let (frame, poisoned) = worker_srv.dispatch_guarded(env);
+                        if track_start
+                            && let Ok(parsed) = serde_json::from_slice::<Value>(&frame)
+                            && parsed.get("ok").and_then(Value::as_bool) == Some(true)
+                            && let Some(lid) = parsed
+                                .get("result")
+                                .and_then(|r| r.get("lease_id"))
+                                .and_then(Value::as_str)
+                        {
+                            let late_after_close = worker_leases.lock().ok().is_none_or(|mut g| {
+                                if g.1 {
+                                    true
+                                } else {
+                                    g.0.insert(lid.to_string());
+                                    false
+                                }
+                            });
+                            if late_after_close {
+                                drop(worker_srv.engine.stop(&StopRequest {
+                                    lease_id: lid.to_string(),
+                                    user_initiated: false,
+                                    reason: Some("client_disconnected".to_string()),
+                                }));
+                                break;
+                            }
+                        }
+                        if worker_writer.lock().ok().is_none_or(|mut w| write_encoded_line(&mut *w, &frame).is_err()) {
+                            break;
+                        }
+                        if poisoned {
+                            worker_stop.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                });
+
+                let mut reader = BufReader::new(stream);
+                let mut shutdown_req_id: Option<String> = None;
+                loop {
+                    if daemon_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let line = match read_bounded_line(&mut reader, MAX_NDJSON_LINE_BYTES) {
+                        Ok(BoundedLine::Eof) | Err(_) => break,
+                        Ok(BoundedLine::TooLong) => {
+                            let frame = encode_protocol_error_line(&format!(
+                                "NDJSON line exceeds {MAX_NDJSON_LINE_BYTES}-byte limit"
+                            ));
+                            if write_lock.lock().ok().is_none_or(|mut w| write_encoded_line(&mut *w, &frame).is_err()) {
+                                break;
+                            }
+                            continue;
+                        }
+                        Ok(BoundedLine::InvalidUtf8) => {
+                            let frame = encode_protocol_error_line("NDJSON line is not valid UTF-8");
+                            if write_lock.lock().ok().is_none_or(|mut w| write_encoded_line(&mut *w, &frame).is_err()) {
+                                break;
+                            }
+                            continue;
+                        }
+                        Ok(BoundedLine::Line(line)) if line.trim().is_empty() => continue,
+                        Ok(BoundedLine::Line(line)) => line,
+                    };
+                    let mut env = match parse_envelope(&line) {
+                        Ok(env) => env,
+                        Err(err) => {
+                            let frame = encode_protocol_error_line(&err);
+                            if write_lock.lock().ok().is_none_or(|mut w| write_encoded_line(&mut *w, &frame).is_err()) {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    srv.engine.touch_activity();
+                    let method = canonical_command_name(&env.method);
+                    if (method == "start" || method == "update_permissions")
+                        && let Some(obj) = env.params.as_object_mut()
+                    {
+                        let raw_sess = obj
+                            .get("session_id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("default");
+                        obj.insert("session_id".to_string(), Value::String(format!("conn-{conn_id}:{raw_sess}")));
+                    }
+                    if method == "shutdown" {
+                        shut_req.store(true, Ordering::Release);
+                        close_and_release_owned_leases(&srv.engine, &owned_leases);
+                        release_owned_displays(&srv.engine, &owned_displays);
+                        shutdown_req_id = Some(env.request_id);
+                        break;
+                    }
+                    if is_data_plane_method(method) {
+                        if let Err(err) = data_tx.try_send(env) {
+                            let (env, message) = match err {
+                                mpsc::TrySendError::Full(e) => (e, "data-plane worker queue full"),
+                                mpsc::TrySendError::Disconnected(e) => (e, "data-plane worker channel closed"),
+                            };
+                            let frame = encode_err_line(&env.request_id, DriverError::new(message));
+                            if write_lock.lock().ok().is_none_or(|mut w| write_encoded_line(&mut *w, &frame).is_err()) {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    if let Err(err) = check_socket_lease_ownership(method, &env.params, &owned_leases) {
+                        let frame = encode_err_frame(&env.request_id, err);
+                        if write_lock.lock().ok().is_none_or(|mut w| write_encoded_line(&mut *w, &frame).is_err()) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if method == "remove_display"
+                        && let Some(req_did) = env
+                            .params
+                            .get("display_id")
+                            .and_then(Value::as_u64)
+                            .and_then(|id| u32::try_from(id).ok())
+                        && !owned_displays.lock().ok().is_some_and(|g| g.contains(&req_did))
+                    {
+                        let frame = encode_err_frame(
+                            &env.request_id,
+                            ProtocolError {
+                                code: "display_not_owned".to_string(),
+                                message: format!("virtual display {req_did} does not belong to this daemon connection"),
+                                refusal: Some(crate::receipt::RefusalCode::InvalidAction),
+                            },
+                        );
+                        if write_lock.lock().ok().is_none_or(|mut w| write_encoded_line(&mut *w, &frame).is_err()) {
+                            break;
+                        }
+                        continue;
+                    }
+                    let track_create_display = method == "create_display";
+                    let track_stop_id = (method == "stop")
+                        .then(|| env.params.get("lease_id").and_then(Value::as_str).map(str::to_string))
+                        .flatten();
+                    let track_remove_display = (method == "remove_display")
+                        .then(|| {
+                            env.params
+                                .get("display_id")
+                                .and_then(Value::as_u64)
+                                .and_then(|id| u32::try_from(id).ok())
+                        })
+                        .flatten();
+                    let (frame, poisoned) = srv.dispatch_guarded(env);
+                    if let Some(lid) = track_stop_id
+                        && let Ok(mut g) = owned_leases.lock()
+                    {
+                        g.0.remove(&lid);
+                    } else if track_create_display
+                        && let Ok(parsed) = serde_json::from_slice::<Value>(&frame)
+                        && parsed.get("ok").and_then(Value::as_bool) == Some(true)
+                        && let Some(did) = parsed
+                            .get("result")
+                            .and_then(|r| r.get("display"))
+                            .and_then(|d| d.get("display_id"))
+                            .and_then(Value::as_u64)
+                            .and_then(|id| u32::try_from(id).ok())
+                        && let Ok(mut g) = owned_displays.lock()
+                    {
+                        g.insert(did);
+                    } else if let Some(did) = track_remove_display
+                        && let Ok(mut g) = owned_displays.lock()
+                    {
+                        g.remove(&did);
+                    }
+                    if write_lock.lock().ok().is_none_or(|mut w| write_encoded_line(&mut *w, &frame).is_err()) {
+                        break;
+                    }
+                    if poisoned {
+                        daemon_stop.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+
+                // Mark connection closed and release this client's leases & displays first, then
+                // give its worker a bounded drain without disturbing healthy sibling clients.
+                srv.engine.remove_event_sink(sink_id);
+                close_and_release_owned_leases(&srv.engine, &owned_leases);
+                release_owned_displays(&srv.engine, &owned_displays);
+                drop(data_tx);
+                if let Ok(handle) = worker_handle
+                    && worker_done_rx.recv_timeout(WORKER_JOIN_TIMEOUT).is_ok()
+                {
+                    drop(handle.join());
+                }
+                if let Some(req_id) = shutdown_req_id {
+                    let frame = encode_ok_line(&req_id, &ShutdownResponse { ok: true, shutdown: true });
+                    if let Ok(mut w) = write_lock.lock() {
+                        drop(write_encoded_line(&mut *w, &frame));
+                    }
+                }
+                if let Ok(w) = write_lock.lock() {
+                    drop(w.shutdown(Shutdown::Both));
+                }
+                close_and_release_owned_leases(&srv.engine, &owned_leases);
+                release_owned_displays(&srv.engine, &owned_displays);
+            });
+            if spawned.is_err() {
+                if let Ok(mut g) = client_streams.lock() {
+                    g.remove(&conn_id);
+                }
+                active_clients.fetch_sub(1, Ordering::AcqRel);
+            }
+        };
 
         while !stop_flag.load(Ordering::Acquire) {
             match listener.accept() {
@@ -505,263 +850,7 @@ impl NdjsonServer {
                         drop(stream);
                         continue;
                     }
-                    drop(stream.set_nonblocking(false));
-                    server.engine.touch_activity();
-                    active_clients.fetch_add(1, Ordering::AcqRel);
-                    let srv = Arc::clone(&server);
-                    let clients = Arc::clone(&active_clients);
-                    let daemon_stop = Arc::clone(&stop_flag);
-                    let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
-                    drop(thread::Builder::new().name("computah-sock-client".into()).spawn(move || {
-                        struct ClientCountGuard(Arc<AtomicUsize>);
-                        impl Drop for ClientCountGuard {
-                            fn drop(&mut self) {
-                                self.0.fetch_sub(1, Ordering::AcqRel);
-                            }
-                        }
-                        let _count_guard = ClientCountGuard(clients);
-                        let owned_leases = Arc::new(Mutex::new(HashSet::<String>::new()));
-                        let owned_displays = Arc::new(Mutex::new(HashSet::<u32>::new()));
-                        let Ok(writer_stream) = stream.try_clone() else {
-                            return;
-                        };
-                        // Bound socket writes (especially async event-sink pushes from the
-                        // foreground watchdog / Escape handler) so a non-reading client cannot
-                        // wedge shared daemon threads.
-                        drop(writer_stream.set_write_timeout(Some(SOCKET_WRITE_TIMEOUT)));
-                        let write_lock = Arc::new(Mutex::new(writer_stream));
-                        let sink_leases = Arc::clone(&owned_leases);
-                        let sink_writer = Arc::clone(&write_lock);
-                        let sink_id = srv.engine.add_event_sink(Arc::new(move |event| {
-                            let relevant = match &event {
-                                AsyncEvent::ForegroundEnded { lease_id, .. }
-                                | AsyncEvent::LeaseStopped { lease_id, .. } => {
-                                    sink_leases.lock().ok().is_some_and(|g| g.contains(lease_id))
-                                }
-                                AsyncEvent::ShutdownAck => true,
-                            };
-                            if !relevant {
-                                return;
-                            }
-                            let frame = encode_event_line(&event);
-                            if let Ok(mut w) = sink_writer.lock()
-                                && write_encoded_line(&mut *w, &frame).is_err()
-                            {
-                                drop(w.shutdown(std::net::Shutdown::Write));
-                            }
-                        }));
-
-                        // Dedicated per-client data-plane worker so control-plane commands (`stop`,
-                        // `end_foreground`, `health`, `status`, `keepalive`, `shutdown`) never queue
-                        // behind a slow `act` or `observe`.
-                        let (data_tx, data_rx) = mpsc::sync_channel::<CommandEnvelope>(MAX_QUEUED_DATA_JOBS);
-                        let worker_srv = Arc::clone(&srv);
-                        let worker_leases = Arc::clone(&owned_leases);
-                        let worker_writer = Arc::clone(&write_lock);
-                        let worker_stop = Arc::clone(&daemon_stop);
-                        let worker_handle =
-                            thread::Builder::new().name("computah-sock-worker".into()).spawn(move || {
-                                while let Ok(env) = data_rx.recv() {
-                                    if worker_stop.load(Ordering::Acquire) {
-                                        break;
-                                    }
-                                    let method = canonical_command_name(&env.method);
-                                    if let Err(err) = check_socket_lease_ownership(method, &env.params, &worker_leases) {
-                                        let frame = encode_err_frame(&env.request_id, err);
-                                        if worker_writer
-                                            .lock()
-                                            .ok()
-                                            .is_none_or(|mut w| write_encoded_line(&mut *w, &frame).is_err())
-                                        {
-                                            break;
-                                        }
-                                        continue;
-                                    }
-                                    let track_start = method == "start";
-                                    let (frame, poisoned) = worker_srv.dispatch_guarded(env);
-                                    if track_start
-                                        && let Ok(parsed) = serde_json::from_slice::<Value>(&frame)
-                                        && parsed.get("ok").and_then(Value::as_bool) == Some(true)
-                                        && let Some(lid) = parsed
-                                            .get("result")
-                                            .and_then(|r| r.get("lease_id"))
-                                            .and_then(Value::as_str)
-                                        && let Ok(mut g) = worker_leases.lock()
-                                    {
-                                        g.insert(lid.to_string());
-                                    }
-                                    if worker_writer
-                                        .lock()
-                                        .ok()
-                                        .is_none_or(|mut w| write_encoded_line(&mut *w, &frame).is_err())
-                                    {
-                                        break;
-                                    }
-                                    if poisoned {
-                                        worker_stop.store(true, Ordering::Release);
-                                        break;
-                                    }
-                                }
-                            });
-
-                        let mut reader = BufReader::new(stream);
-                        let mut shutdown_req_id: Option<String> = None;
-                        loop {
-                            if daemon_stop.load(Ordering::Acquire) {
-                                break;
-                            }
-                            let line = match read_bounded_line(&mut reader, MAX_NDJSON_LINE_BYTES) {
-                                Ok(BoundedLine::Eof) | Err(_) => break,
-                                Ok(BoundedLine::TooLong) => {
-                                    let frame = encode_protocol_error_line(&format!(
-                                        "NDJSON line exceeds {MAX_NDJSON_LINE_BYTES}-byte limit"
-                                    ));
-                                    if write_lock.lock().ok().is_none_or(|mut w| write_encoded_line(&mut *w, &frame).is_err()) {
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                Ok(BoundedLine::InvalidUtf8) => {
-                                    let frame = encode_protocol_error_line("NDJSON line is not valid UTF-8");
-                                    if write_lock.lock().ok().is_none_or(|mut w| write_encoded_line(&mut *w, &frame).is_err()) {
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                Ok(BoundedLine::Line(line)) if line.trim().is_empty() => continue,
-                                Ok(BoundedLine::Line(line)) => line,
-                            };
-                            let mut env = match parse_envelope(&line) {
-                                Ok(env) => env,
-                                Err(err) => {
-                                    let frame = encode_protocol_error_line(&err);
-                                    if write_lock.lock().ok().is_none_or(|mut w| write_encoded_line(&mut *w, &frame).is_err()) {
-                                        break;
-                                    }
-                                    continue;
-                                }
-                            };
-                            srv.engine.touch_activity();
-                            let method = canonical_command_name(&env.method);
-                            if (method == "start" || method == "update_permissions")
-                                && let Some(obj) = env.params.as_object_mut()
-                            {
-                                let raw_sess = obj
-                                    .get("session_id")
-                                    .and_then(Value::as_str)
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or("default");
-                                obj.insert("session_id".to_string(), Value::String(format!("conn-{conn_id}:{raw_sess}")));
-                            }
-                            if method == "shutdown" {
-                                release_owned_leases(&srv.engine, &owned_leases);
-                                release_owned_displays(&srv.engine, &owned_displays);
-                                shutdown_req_id = Some(env.request_id);
-                                break;
-                            }
-                            if is_data_plane_method(method) {
-                                if let Err(err) = data_tx.try_send(env) {
-                                    let (env, message) = match err {
-                                        mpsc::TrySendError::Full(e) => (e, "data-plane worker queue full"),
-                                        mpsc::TrySendError::Disconnected(e) => (e, "data-plane worker channel closed"),
-                                    };
-                                    let frame = encode_err_line(&env.request_id, DriverError::new(message));
-                                    if write_lock
-                                        .lock()
-                                        .ok()
-                                        .is_none_or(|mut w| write_encoded_line(&mut *w, &frame).is_err())
-                                    {
-                                        break;
-                                    }
-                                }
-                                continue;
-                            }
-                            // Control-plane path executes immediately on the reader thread.
-                            if let Err(err) = check_socket_lease_ownership(method, &env.params, &owned_leases) {
-                                let frame = encode_err_frame(&env.request_id, err);
-                                if write_lock.lock().ok().is_none_or(|mut w| write_encoded_line(&mut *w, &frame).is_err()) {
-                                    break;
-                                }
-                                continue;
-                            }
-                            if method == "remove_display"
-                                && let Some(req_did) = env
-                                    .params
-                                    .get("display_id")
-                                    .and_then(Value::as_u64)
-                                    .and_then(|id| u32::try_from(id).ok())
-                                && !owned_displays.lock().ok().is_some_and(|g| g.contains(&req_did))
-                            {
-                                let frame = encode_err_frame(
-                                    &env.request_id,
-                                    ProtocolError {
-                                        code: "display_not_owned".to_string(),
-                                        message: format!("virtual display {req_did} does not belong to this daemon connection"),
-                                        refusal: Some(crate::receipt::RefusalCode::InvalidAction),
-                                    },
-                                );
-                                if write_lock.lock().ok().is_none_or(|mut w| write_encoded_line(&mut *w, &frame).is_err()) {
-                                    break;
-                                }
-                                continue;
-                            }
-                            let track_create_display = method == "create_display";
-                            let track_stop_id = (method == "stop")
-                                .then(|| env.params.get("lease_id").and_then(Value::as_str).map(str::to_string))
-                                .flatten();
-                            let track_remove_display = (method == "remove_display")
-                                .then(|| {
-                                    env.params
-                                        .get("display_id")
-                                        .and_then(Value::as_u64)
-                                        .and_then(|id| u32::try_from(id).ok())
-                                })
-                                .flatten();
-                            let (frame, poisoned) = srv.dispatch_guarded(env);
-                            if let Some(lid) = track_stop_id
-                                && let Ok(mut g) = owned_leases.lock()
-                            {
-                                g.remove(&lid);
-                            } else if track_create_display
-                                && let Ok(parsed) = serde_json::from_slice::<Value>(&frame)
-                                && parsed.get("ok").and_then(Value::as_bool) == Some(true)
-                                && let Some(did) = parsed
-                                    .get("result")
-                                    .and_then(|r| r.get("display"))
-                                    .and_then(|d| d.get("display_id"))
-                                    .and_then(Value::as_u64)
-                                    .and_then(|id| u32::try_from(id).ok())
-                                && let Ok(mut g) = owned_displays.lock()
-                            {
-                                g.insert(did);
-                            } else if let Some(did) = track_remove_display
-                                && let Ok(mut g) = owned_displays.lock()
-                            {
-                                g.remove(&did);
-                            }
-                            if write_lock.lock().ok().is_none_or(|mut w| write_encoded_line(&mut *w, &frame).is_err()) {
-                                break;
-                            }
-                            if poisoned {
-                                daemon_stop.store(true, Ordering::Release);
-                                break;
-                            }
-                        }
-
-                        drop(data_tx);
-                        if let Ok(handle) = worker_handle {
-                            drop(handle.join());
-                        }
-                        if let Some(req_id) = shutdown_req_id {
-                            let frame = encode_ok_line(&req_id, &ShutdownResponse { ok: true, shutdown: true });
-                            if let Ok(mut w) = write_lock.lock() {
-                                drop(write_encoded_line(&mut *w, &frame));
-                            }
-                        }
-                        srv.engine.remove_event_sink(sink_id);
-                        release_owned_leases(&srv.engine, &owned_leases);
-                        release_owned_displays(&srv.engine, &owned_displays);
-                    }));
+                    spawn_client(stream);
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                     if last_heartbeat_check.elapsed() >= Duration::from_secs(1) {
@@ -769,13 +858,33 @@ impl NdjsonServer {
                         if server.engine.last_activity().elapsed() >= heartbeat {
                             let _ = server.engine.check_heartbeat_timeout(heartbeat);
                         }
-                        if let Some(limit) = idle_limit {
-                            let (active_leases, _) = server.engine.idle_state();
-                            if active_clients.load(Ordering::Acquire) == 0
-                                && active_leases == 0
-                                && server.engine.last_activity().elapsed() >= limit
-                            {
+                    }
+                    if last_idle_check.elapsed() >= Duration::from_millis(100) {
+                        last_idle_check = Instant::now();
+                        let (active_leases, _) = server.engine.idle_state();
+                        if active_clients.load(Ordering::Acquire) == 0 && active_leases == 0 {
+                            if retiring {
                                 break;
+                            }
+                            let parent_gone = server.watch_pid.is_some_and(watched_pid_gone);
+                            let elapsed = server.engine.last_activity().elapsed();
+                            let fast_shutdown = idle_limit.is_some()
+                                && shutdown_requested.load(Ordering::Acquire)
+                                && elapsed >= SHUTDOWN_IDLE_GRACE;
+                            let idle_expired = idle_limit.is_some_and(|limit| elapsed >= limit);
+                            if parent_gone || fast_shutdown || idle_expired {
+                                // Unlink socket first (and disarm drop guard) so no new clients
+                                // connect and a replacement daemon's socket is never deleted later.
+                                socket_guard.unlink_if_owned();
+                                retiring = true;
+                                while let Ok((stream, _)) = listener.accept() {
+                                    if verify_peer_uid(&stream) {
+                                        spawn_client(stream);
+                                    }
+                                }
+                                if active_clients.load(Ordering::Acquire) == 0 {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -785,9 +894,24 @@ impl NdjsonServer {
             }
         }
 
+        shutdown_all_clients(&client_streams);
         drop(catch_driver_panic(|| server.engine.shutdown_all()));
         Ok(())
     }
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn watched_pid_gone(pid: u32) -> bool {
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        return false;
+    };
+    if pid_i32 <= 1 {
+        return false;
+    }
+    // SAFETY: `kill(pid, 0)` checks process existence without delivering a signal.
+    let rc = unsafe { libc::kill(pid_i32, 0) };
+    rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 #[cfg(unix)]
@@ -830,11 +954,11 @@ fn verify_peer_uid(stream: &std::os::unix::net::UnixStream) -> bool {
 fn check_socket_lease_ownership(
     method: &str,
     params: &Value,
-    owned_leases: &Mutex<std::collections::HashSet<String>>,
+    owned_leases: &Mutex<(std::collections::HashSet<String>, bool)>,
 ) -> Result<(), ProtocolError> {
     if method == "end_foreground" {
         let req_lid = params.get("lease_id").and_then(Value::as_str).unwrap_or("");
-        if req_lid.is_empty() || !owned_leases.lock().ok().is_some_and(|g| g.contains(req_lid)) {
+        if req_lid.is_empty() || !owned_leases.lock().ok().is_some_and(|g| g.0.contains(req_lid)) {
             let message = if req_lid.is_empty() {
                 "end_foreground requires an owned lease_id in shared daemon mode".to_string()
             } else {
@@ -852,7 +976,7 @@ fn check_socket_lease_ownership(
         method,
         "observe" | "act" | "preview" | "foreground" | "windows" | "keepalive" | "stop" | "read_text"
     ) && let Some(req_lid) = params.get("lease_id").and_then(Value::as_str)
-        && !owned_leases.lock().ok().is_some_and(|g| g.contains(req_lid))
+        && !owned_leases.lock().ok().is_some_and(|g| g.0.contains(req_lid))
     {
         return Err(ProtocolError {
             code: "lease_not_owned".to_string(),
@@ -864,8 +988,15 @@ fn check_socket_lease_ownership(
 }
 
 #[cfg(unix)]
-fn release_owned_leases(engine: &ComputerEngine, owned: &Mutex<std::collections::HashSet<String>>) {
-    let ids: Vec<String> = owned.lock().ok().map(|mut g| g.drain().collect()).unwrap_or_default();
+fn close_and_release_owned_leases(engine: &ComputerEngine, owned: &Mutex<(std::collections::HashSet<String>, bool)>) {
+    let ids: Vec<String> = owned
+        .lock()
+        .ok()
+        .map(|mut g| {
+            g.1 = true;
+            g.0.drain().collect()
+        })
+        .unwrap_or_default();
     for lease_id in ids {
         drop(engine.stop(&StopRequest {
             lease_id,

@@ -19,7 +19,7 @@ use crate::receipt::{ActionEffect, RefusalCode};
 
 use super::ax::{copy_ax_element, find_ax_window};
 use super::ax_filters::read_activation_point;
-use super::cf_helpers::{ax_window_id, cf_dict_get, cf_number_i64, cf_string, frontmost_application_pid};
+use super::cf_helpers::{ax_window_id, cf_dict_get, cf_number_i64, cf_string, frontmost_application_pid, optional_spis};
 use super::fence::{active_fence, check_fence};
 use super::ffi::{
     AXUIElementCreateApplication, AXUIElementPerformAction, AXUIElementSetAttributeValue,
@@ -629,35 +629,61 @@ impl BackgroundFocusScope {
         session.shared.pending_loss.lock().is_ok_and(|g| g.contains_key(&user))
     }
 
-    /// Short-lived 1 ms Z-order guard strictly for native `NSPopUpButton` selection: pre-resolves
-    /// `user_pid`'s focused window once and issues `AXRaise` only (never `AXFrontmost`, which would
-    /// abort or flash the popup menu) whenever `target_pid` jumps above `user_pid` at layer 0.
+    /// Short-lived Z-order guard strictly for native `NSPopUpButton` selection: pre-resolves
+    /// `user_pid`'s focused window once, polls WindowServer's on-screen Z-order list, and
+    /// reorders `user_wid` directly in WindowServer via `_SLPSSetFrontProcessWithOptions` (`0x100`,
+    /// avoiding a round-trip through the user app's RunLoop) with `AXRaise` fallback whenever
+    /// `target_pid` jumps above `user_pid` at layer 0.
     pub(super) fn start_popup_z_order_guard(&self) -> Option<PopupZOrderGuard> {
         let (session, user_pid) = (self.session.as_ref()?, self.user_pid?);
         if session.shared.user_took_over.load(Ordering::Acquire) {
             return None;
         }
         let user_i32 = i32::try_from(user_pid).ok()?;
-        // SAFETY: Pre-resolves the user's focused/main window handle once before opening the popup.
-        let app_el = CfRef::from_owned(unsafe { AXUIElementCreateApplication(user_i32) })?;
-        // SAFETY: Short timeout prevents stalling the 1 ms guard thread.
-        unsafe {
-            let _ = AXUIElementSetMessagingTimeout(app_el.as_ptr(), Z_ORDER_AX_TIMEOUT_SECS);
-        }
+        let app_el = create_timed_ax_app(user_i32)?;
         let user_win = copy_ax_element(app_el.as_ptr(), "AXFocusedWindow")
             .or_else(|| copy_ax_element(app_el.as_ptr(), "AXMainWindow"))?;
         // SAFETY: `user_win` is a live owned AXUIElementRef.
         unsafe {
             let _ = AXUIElementSetMessagingTimeout(user_win.as_ptr(), Z_ORDER_AX_TIMEOUT_SECS);
         }
+        let user_wid = ax_window_id(user_win.as_ptr()).and_then(|id| u32::try_from(id).ok()).unwrap_or(0);
+        let user_psn = resolve_psn(user_pid);
+        let mut user_wids: Vec<u32> = super::capture::list_windows(Some(user_pid))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|w| w.on_screen && w.layer == 0)
+            .filter_map(|w| u32::try_from(w.window_id).ok())
+            .collect();
+        if user_wid > 0 && !user_wids.contains(&user_wid) && user_wids.is_empty() {
+            user_wids.push(user_wid);
+        }
+        let target_wids: Vec<u32> = super::capture::list_windows(Some(self.target_pid))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|w| w.on_screen && w.layer == 0)
+            .filter_map(|w| u32::try_from(w.window_id).ok())
+            .collect();
         let stop = Arc::new(AtomicBool::new(false));
         let (stop_bg, shared_bg, target_pid, wid) =
             (Arc::clone(&stop), Arc::clone(&session.shared), self.target_pid, self.target_window_id);
         let thread = thread::Builder::new()
             .name("computah-popup-zguard".to_string())
             .spawn(move || {
+                let mut tick: u32 = 0;
                 while !stop_bg.load(Ordering::Acquire) && !shared_bg.user_took_over.load(Ordering::Acquire) {
-                    if target_jumped_above_user_l0(user_pid, target_pid, wid)
+                    let (jumped, used_slow) = if tick.is_multiple_of(20) {
+                        (target_jumped_above_user_l0(user_pid, target_pid, wid), true)
+                    } else if let Some(fast) = fast_target_above_user(&user_wids, &target_wids) {
+                        (fast, false)
+                    } else {
+                        (target_jumped_above_user_l0(user_pid, target_pid, wid), true)
+                    };
+                    tick = tick.wrapping_add(1);
+                    if jumped
+                        && !shared_bg.user_took_over.load(Ordering::Acquire)
+                        && matches!(frontmost_application_pid(), Some(front) if front == user_pid || front == target_pid)
+                        && !user_psn.is_some_and(|psn| slps_raise_psn_window(&psn, user_wid))
                         && let Some(raise) = cf_string("AXRaise")
                     {
                         // SAFETY: `user_win` and `raise` are live owned CF objects.
@@ -665,7 +691,7 @@ impl BackgroundFocusScope {
                             let _ = AXUIElementPerformAction(user_win.as_ptr(), raise.as_ptr());
                         }
                     }
-                    thread::sleep(Duration::from_millis(1));
+                    thread::sleep(Duration::from_micros(if used_slow { 1_000 } else { 150 }));
                 }
             })
             .ok()?;
@@ -685,6 +711,59 @@ impl Drop for PopupZOrderGuard {
             drop(h.join());
         }
     }
+}
+
+fn fast_target_above_user(user_wids: &[u32], target_wids: &[u32]) -> Option<bool> {
+    if user_wids.is_empty() || target_wids.is_empty() {
+        return None;
+    }
+    let spis = optional_spis();
+    let (Some(main_conn), Some(get_list)) = (spis.sls_main_connection_id, spis.sls_get_on_screen_window_list) else {
+        return None;
+    };
+    let mut ids = [0_u32; 256];
+    let mut count: i32 = 0;
+    // SAFETY: Stack buffer of 256 u32s with valid out-count pointer.
+    if unsafe { get_list(main_conn(), 0, 256, ids.as_mut_ptr(), &raw mut count) } != 0 {
+        return None;
+    }
+    let len = usize::try_from(count).unwrap_or(0).min(ids.len());
+    let mut saw_target = false;
+    for &id in &ids[..len] {
+        if user_wids.contains(&id) {
+            return Some(saw_target);
+        }
+        if target_wids.contains(&id) {
+            saw_target = true;
+        }
+    }
+    // User window not present in this slice (off-space, closed, or list truncated): defer to slow path.
+    None
+}
+
+fn resolve_psn(pid: u32) -> Option<ProcessSerialNumber> {
+    let pid_i32 = i32::try_from(pid).ok()?;
+    let mut psn = ProcessSerialNumber::default();
+    // SAFETY: `psn` is initialized and writable for `GetProcessForPID`.
+    (unsafe { GetProcessForPID(pid_i32, &raw mut psn) } == 0).then_some(psn)
+}
+
+fn slps_raise_psn_window(psn: &ProcessSerialNumber, user_wid: u32) -> bool {
+    const SLPS_MODE_ALL_WINDOWS: u32 = 0x100;
+    if user_wid == 0 {
+        return false;
+    }
+    let Some(set_front) = optional_spis().slps_set_front_process_with_options else {
+        return false;
+    };
+    // SAFETY: `psn` is a live ProcessSerialNumber; `0x100` (`kCPSAllWindows`) is the mode
+    // WindowServer honors to reorder an already-frontmost `user_pid` above `target_pid` without
+    // waiting on its RunLoop (`0x200` returns 0 as a no-op when `user_pid` is already frontmost).
+    unsafe { set_front(psn, user_wid, SLPS_MODE_ALL_WINDOWS) == 0 }
+}
+
+fn slps_raise_user_window(user_pid: u32, user_wid: u32) -> bool {
+    resolve_psn(user_pid).is_some_and(|psn| slps_raise_psn_window(&psn, user_wid))
 }
 
 fn target_jumped_above_user_l0(user_pid: u32, target_pid: u32, _target_window_id: u64) -> bool {
@@ -746,24 +825,38 @@ fn create_timed_ax_app(pid: i32) -> Option<CfRef> {
     Some(app_el)
 }
 
-/// Raise `user_pid`'s focused/main window via `AXRaise` only (never `AXFrontmost`) if any layer-0
-/// window of `target_pid` rose above `user_pid`. Safe while a background action is still in flight.
+/// Raise `user_pid`'s focused/main window if any layer-0 window of `target_pid` rose above
+/// `user_pid`, strictly while `user_pid` or `target_pid` is still frontmost (never pulling
+/// `user_pid` over a third app the user switched to).
 fn raise_user_window_if_target_jumped(user_pid: u32, target_pid: u32, target_window_id: u64) {
-    if target_jumped_above_user_l0(user_pid, target_pid, target_window_id)
+    if matches!(frontmost_application_pid(), Some(front) if front == user_pid || front == target_pid)
+        && target_jumped_above_user_l0(user_pid, target_pid, target_window_id)
         && let Ok(user_i32) = i32::try_from(user_pid)
         && let Some(app_el) = create_timed_ax_app(user_i32)
     {
-        raise_app_main_window(app_el.as_ptr());
+        raise_app_main_window(user_pid, target_pid, app_el.as_ptr());
     }
 }
 
-fn raise_app_main_window(app_el: *const c_void) {
+fn raise_app_main_window(user_pid: u32, target_pid: u32, app_el: *const c_void) {
     let user_win = copy_ax_element(app_el, "AXFocusedWindow").or_else(|| copy_ax_element(app_el, "AXMainWindow"));
-    if let Some(win) = user_win && let Some(raise) = cf_string("AXRaise") {
-        // SAFETY: `win` and `raise` are live owned CF objects.
-        unsafe {
-            let _ = AXUIElementSetMessagingTimeout(win.as_ptr(), Z_ORDER_AX_TIMEOUT_SECS);
-            let _ = AXUIElementPerformAction(win.as_ptr(), raise.as_ptr());
+    if let Some(win) = user_win {
+        let wid = ax_window_id(win.as_ptr()).and_then(|id| u32::try_from(id).ok()).unwrap_or(0);
+        if !matches!(frontmost_application_pid(), Some(front) if front == user_pid || front == target_pid) {
+            return;
+        }
+        if slps_raise_user_window(user_pid, wid) {
+            return;
+        }
+        if !matches!(frontmost_application_pid(), Some(front) if front == user_pid || front == target_pid) {
+            return;
+        }
+        if let Some(raise) = cf_string("AXRaise") {
+            // SAFETY: `win` and `raise` are live owned CF objects.
+            unsafe {
+                let _ = AXUIElementSetMessagingTimeout(win.as_ptr(), Z_ORDER_AX_TIMEOUT_SECS);
+                let _ = AXUIElementPerformAction(win.as_ptr(), raise.as_ptr());
+            }
         }
     }
 }
@@ -794,30 +887,56 @@ where
 /// any layer-0 window of `target_pid` rose above `user_pid`'s topmost layer-0 window during a
 /// background mutation (e.g. dismissing a floating panel or sheet), restore `user_pid`'s focus.
 pub(super) fn restore_user_z_order_if_jumped(user_pid: u32, target_pid: u32, target_window_id: u64) {
-    let stole_frontmost = frontmost_application_pid() == Some(target_pid);
+    let front = frontmost_application_pid();
+    if front != Some(user_pid) && front != Some(target_pid) {
+        return;
+    }
+    let stole_frontmost = front == Some(target_pid);
     if (stole_frontmost || target_jumped_above_user_l0(user_pid, target_pid, target_window_id))
         && let Ok(user_i32) = i32::try_from(user_pid)
         && let Some(app_el) = create_timed_ax_app(user_i32)
     {
+        if !matches!(frontmost_application_pid(), Some(f) if f == user_pid || f == target_pid) {
+            return;
+        }
         if let Some(attr) = cf_string("AXFrontmost") {
             // SAFETY: `app_el`, `attr`, and `kCFBooleanTrue` are live CF objects.
             unsafe { let _ = AXUIElementSetAttributeValue(app_el.as_ptr(), attr.as_ptr(), kCFBooleanTrue); }
         }
-        if stole_frontmost && !frontmost_within(user_pid, Duration::from_millis(150)) {
-            super::verify::activate_running_application(user_i32, 0);
+        if stole_frontmost {
+            match wait_for_user_frontmost(user_pid, target_pid, Duration::from_millis(150)) {
+                FrontmostWait::ThirdApp => return,
+                FrontmostWait::UserFront => {}
+                FrontmostWait::TimedOut => {
+                    if matches!(frontmost_application_pid(), Some(f) if f == user_pid || f == target_pid) {
+                        super::verify::activate_running_application(user_i32, 0);
+                    } else {
+                        return;
+                    }
+                }
+            }
         }
-        raise_app_main_window(app_el.as_ptr());
+        raise_app_main_window(user_pid, target_pid, app_el.as_ptr());
     }
 }
 
-fn frontmost_within(pid: u32, wait: Duration) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrontmostWait {
+    UserFront,
+    ThirdApp,
+    TimedOut,
+}
+
+fn wait_for_user_frontmost(user_pid: u32, target_pid: u32, wait: Duration) -> FrontmostWait {
     let deadline = Instant::now() + wait;
     loop {
-        if frontmost_application_pid() == Some(pid) {
-            return true;
+        match frontmost_application_pid() {
+            Some(front) if front == user_pid => return FrontmostWait::UserFront,
+            Some(front) if front != target_pid => return FrontmostWait::ThirdApp,
+            _ => {}
         }
         if Instant::now() >= deadline {
-            return false;
+            return FrontmostWait::TimedOut;
         }
         std::thread::sleep(Duration::from_millis(15));
     }

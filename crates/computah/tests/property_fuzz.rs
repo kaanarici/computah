@@ -10,7 +10,7 @@ use computah::policy::{
     PlatformOs, blocked_app_reason, is_clipboard_key_chord_for_platform, normalize_key_chord, plain_label,
     refused_key_chord_for_platform, refused_key_chord_in_mode_for_platform,
 };
-use computah::{AxFlags, AxNode, AxTree, render_tree};
+use computah::{AxFlags, AxNode, AxTree, project_query, render_tree};
 use computah::{DeliveryMode, Rect, RootKind, TreeOutputMode};
 use computah::{diff_trees, format_changed_line, format_id_ranges};
 
@@ -350,5 +350,82 @@ fn fuzz_diff_trees_size_and_unicode_invariants() {
             assert!(formatted.starts_with("~ [1] "), "lost [1] header in {formatted:?}");
             assert!(formatted.len() <= l2.text.len() + 2, "excerpt grew longer than full line");
         }
+    }
+}
+
+#[test]
+fn fuzz_project_query_preserves_matching_refs_and_respects_budget() {
+    let mut rng = Rng(0xC0DE_5AFE_0006);
+    let words = ["Controls", "Reconciliation", "Save", "Cancel", "Design", "Amount", "Item", "Footer"];
+    let roles = ["AXButton", "AXRadioButton", "AXTextField", "AXStaticText"];
+    for _ in 0..300 {
+        let count = 2 + rng.usize(40);
+        let mut nodes = Vec::with_capacity(count);
+        for i in 0..count {
+            let id = (i + 1) as u32;
+            let parent_id = if i == 0 { None } else { Some(1 + (rng.usize(i)) as u32) };
+            let depth = if parent_id.is_none() { 0 } else { 1 + rng.usize(4) };
+            let secure = rng.usize(12) == 0;
+            let label = format!("{} {}", words[rng.usize(words.len())], i);
+            let value = if secure {
+                Some(format!("unique-secret-node-{id}"))
+            } else if rng.bool() {
+                Some(format!("val-{}", words[rng.usize(words.len())]))
+            } else {
+                None
+            };
+            nodes.push(AxNode {
+                id,
+                parent_id,
+                depth,
+                role: roles[rng.usize(roles.len())].to_string(),
+                label,
+                value,
+                value_total_chars: None,
+                bounds: Some(Rect { x: 0.0, y: (i * 20) as f64, width: 120.0, height: 20.0 }),
+                flags: AxFlags { enabled: true, secure, ..Default::default() },
+                shortcut: None,
+                secondary_actions: Vec::new(),
+                children: Vec::new(),
+            });
+        }
+        let tree = AxTree {
+            root_kind: RootKind::Window,
+            window_id: 9,
+            title: "QueryFuzz".to_string(),
+            bounds: Rect { x: 0.0, y: 0.0, width: 900.0, height: 600.0 },
+            nodes,
+            focused_id: Some(1),
+            traversal_complete: true,
+            incomplete_reason: None,
+        };
+        let query = words[rng.usize(words.len())];
+        let max_chars = 800 + rng.usize(4000);
+        let proj = project_query(&tree, query, max_chars);
+        // 1. Non-truncated projection must include every node whose label or non-secure value matches `query`.
+        if !proj.truncated {
+            for n in &tree.nodes {
+                let in_label = n.label.to_ascii_lowercase().contains(&query.to_ascii_lowercase());
+                let in_val = !n.flags.secure
+                    && n.value.as_deref().is_some_and(|v| v.to_ascii_lowercase().contains(&query.to_ascii_lowercase()));
+                if in_label || in_val {
+                    let needle = format!("[{}]", n.id);
+                    assert!(proj.markdown.contains(&needle), "query={query:?} missed {needle} in:\n{}", proj.markdown);
+                }
+            }
+        }
+        // 2. Secure values must never appear in projected markdown.
+        for n in &tree.nodes {
+            if n.flags.secure && let Some(v) = &n.value {
+                assert!(!proj.markdown.contains(v.as_str()), "secure value {v:?} leaked in query projection");
+            }
+        }
+        assert!(proj.shown_nodes <= tree.nodes.len());
+        // 3. Rendered query projection stays bounded relative to `max_chars` (header/notice overhead allowed).
+        assert!(
+            proj.markdown.chars().count() <= max_chars + 512,
+            "query projection exceeded max_chars={max_chars}: len={}",
+            proj.markdown.chars().count()
+        );
     }
 }

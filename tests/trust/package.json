@@ -1,0 +1,13 @@
+{
+  "name": "computah-trust-harness",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "pbt": "node --test --test-timeout=60000 pbt.test.mjs",
+    "live": "node mbt-live.mjs",
+    "plant-check": "node mbt-live.mjs --plant-fault=find-miss --expect-fail && node mbt-live.mjs --plant-fault=dangling --expect-fail"
+  },
+  "devDependencies": {
+    "@anomaly/tear": "0.3.1"
+  }
+}

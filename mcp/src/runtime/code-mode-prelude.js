@@ -684,7 +684,7 @@ const { computer } = (function (__tools) {
           ? { ...readArgs, surface: "menubar", windowId: data.windowId }
           : { ...readArgs, query, windowId: data.windowId },
       );
-      return qData.windowId === data.windowId ? findMatchingNodesOrOcr(qData, matcher) : hits;
+      return String(qData.windowId) === String(data.windowId) ? findMatchingNodesOrOcr(qData, matcher) : hits;
     } catch {
       return hits;
     }

@@ -523,12 +523,17 @@ export async function serveStdio(target: Target, opts: StdioOptions = {}): Promi
   let closing = false;
   let taskFailure: { error: unknown } | undefined;
   let finishWrite: (() => void) | undefined;
+  let notifyDisconnect!: () => void;
+  const disconnectSignal = new Promise<void>((resolve) => {
+    notifyDisconnect = resolve;
+  });
 
   const disconnect = () => {
     disconnected = true;
     closing = true;
     input.destroy();
     finishWrite?.();
+    notifyDisconnect();
   };
   const connected = () => !disconnected && !output.writableEnded && !output.destroyed;
 
@@ -564,7 +569,7 @@ export async function serveStdio(target: Target, opts: StdioOptions = {}): Promi
     for await (const rawLine of stdioLines(input)) {
       if (!connected()) break;
       while (inFlight.size >= MAX_STDIO_IN_FLIGHT && connected()) {
-        await Promise.race(inFlight).catch(() => undefined);
+        await Promise.race([...inFlight, disconnectSignal]).catch(() => undefined);
       }
       if (!connected()) break;
       const trimmed = rawLine.trim();
@@ -627,10 +632,19 @@ export async function serveStdio(target: Target, opts: StdioOptions = {}): Promi
     }
   } finally {
     closing = true;
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await Promise.allSettled(inFlight);
-      await writeChain;
+      const drain = Promise.allSettled(inFlight).then(() => writeChain);
+      const disconnectDeadline = disconnectSignal.then(
+        () =>
+          new Promise<void>((resolve) => {
+            drainTimer = setTimeout(resolve, 250);
+            drainTimer.unref?.();
+          }),
+      );
+      await Promise.race([drain, disconnectDeadline]);
     } finally {
+      if (drainTimer) clearTimeout(drainTimer);
       opts.signal?.removeEventListener('abort', disconnect);
       output.off('error', disconnect);
       output.off('close', disconnect);

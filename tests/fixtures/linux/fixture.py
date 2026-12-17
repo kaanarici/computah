@@ -3,6 +3,7 @@
 Prints READY once shown."""
 
 import os
+import signal
 import sys
 
 import gi
@@ -16,10 +17,12 @@ from gi.repository import Gtk  # noqa: E402
 
 MODE = sys.argv[1] if len(sys.argv) > 1 else "list"
 PARENT = os.getppid()
+MAIN_WINDOW = [None]
 
 
 def window(title, quit_on_close=True):
     w = Gtk.Window(title=title)
+    MAIN_WINDOW[0] = w
     w.set_default_size(420, 300)
     if quit_on_close:
         w.connect("destroy", Gtk.main_quit)
@@ -226,6 +229,14 @@ elif MODE in ("screensaver", "screensaver-hang"):
 else:
     sys.exit(f"unknown mode {MODE}")
 
+def on_usr1():
+    w = MAIN_WINDOW[0]
+    if w is not None:
+        w.set_keep_above(True)
+    return True
+
+
+GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, on_usr1)
 GLib.timeout_add(250, orphan_check)
 GLib.timeout_add(300, ready)
 Gtk.main()

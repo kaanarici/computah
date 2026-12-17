@@ -37,7 +37,7 @@ Methods: `health`, `status`, `shutdown`, `displays`, `create_display`, `remove_d
 
 ## macOS Shared Daemon
 
-Plain (non-`.app`) `computah` binaries on macOS connect to one Unix-socket daemon per user, responsible process and binary build (`computah-daemon-<uid>-<resp_pid>-<mtime>.sock` in the temp directory), spawning it if needed, so parallel agents launched by the same host app share one process for capture. The daemon detaches with stdio on `/dev/null`, stays up after its clients exit, and exits after 300 s with no active lease or request (`COMPUTAH_IDLE_EXIT_SECS`). `--no-shared-daemon` or `COMPUTAH_SHARED_DAEMON=0` runs one stdio process per client; the shared daemon is also skipped when `COMPUTAH_AGENT_CURSOR` or `COMPUTAH_FOREGROUND_LOCK` is set or `COMPUTAH_IDLE_EXIT_SECS` is below 30.
+Plain (non-`.app`) `computah` binaries on macOS connect to one Unix-socket daemon per user, responsible process and binary build (`computah-daemon-<uid>-<resp_pid>-<mtime>.sock` in the temp directory), spawning it with `--watch-pid <resp_pid>` if needed, so parallel agents launched by the same host app share one process for capture. The daemon detaches with stdio on `/dev/null` and exits promptly once the last client shuts down, the watched parent exits, or after 2 s idle (300 s without `--watch-pid`, overridable via `COMPUTAH_IDLE_EXIT_SECS`) <!-- not-a-measurement -->. `--no-shared-daemon` or `COMPUTAH_SHARED_DAEMON=0` runs one stdio process per client; the shared daemon is also skipped when `COMPUTAH_FOREGROUND_LOCK` is set or `COMPUTAH_IDLE_EXIT_SECS` is below 30.
 
 ## Uninstall
 

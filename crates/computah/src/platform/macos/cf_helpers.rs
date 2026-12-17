@@ -9,7 +9,8 @@ use std::sync::{Mutex, OnceLock};
 
 use super::ffi::{
     AXUIElementCopyAttributeValue, AXUIElementCreateSystemWide, AXUIElementGetPid, AXUIElementRef, AXValueCreate,
-    AXValueGetType, AXValueGetTypeID, AXValueGetValue, CFArrayCreate, CFArrayGetCount, CFArrayGetTypeID, CFArrayRef, CFBooleanGetTypeID,
+    AXValueGetType, AXValueGetTypeID, AXValueGetValue, CFArrayCreate, CFArrayGetCount, CFArrayGetTypeID,
+    CFArrayGetValueAtIndex, CFArrayRef, CFBooleanGetTypeID,
     CFBooleanGetValue, CFBundleCreate, CFBundleGetIdentifier, CFDataGetBytePtr, CFDataGetLength, CFDataGetTypeID,
     CFDictionaryCreate, CFDictionaryGetValue, CFDictionaryRef, CFGetTypeID, CFNullGetTypeID, CFNumberCreate,
     CFNumberGetTypeID, CFNumberGetValue, CFRange, CFStringCreateWithBytes, CFStringGetBytes, CFStringGetLength,
@@ -38,8 +39,11 @@ pub(super) struct OptionalSpis {
     pub cps_release_key_focus: Option<unsafe extern "C" fn(*const ProcessSerialNumber) -> i32>,
     pub is_secure_event_input_enabled: Option<unsafe extern "C" fn() -> u8>,
     pub sls_main_connection_id: Option<unsafe extern "C" fn() -> u32>,
+    pub sls_get_on_screen_window_list: Option<unsafe extern "C" fn(u32, u32, i32, *mut u32, *mut i32) -> i32>,
+    pub slps_set_front_process_with_options: Option<unsafe extern "C" fn(*const ProcessSerialNumber, u32, u32) -> i32>,
     pub sls_hw_capture_window_list: Option<unsafe extern "C" fn(u32, *const u32, i32, u32, CGRect) -> CFArrayRef>,
     pub sls_copy_spaces_for_windows: Option<unsafe extern "C" fn(u32, i32, CFArrayRef) -> CFArrayRef>,
+    pub sls_copy_managed_display_spaces: Option<unsafe extern "C" fn(u32) -> CFArrayRef>,
     pub responsibility_setdisclaim: Option<unsafe extern "C" fn(*mut c_void, c_int) -> c_int>,
     pub responsibility_get_pid: Option<unsafe extern "C" fn(c_int) -> c_int>,
 }
@@ -71,13 +75,69 @@ pub(super) fn optional_spis() -> &'static OptionalSpis {
                 cps_release_key_focus: dlsym_fn(app_svc, "CPSReleaseKeyFocus"),
                 is_secure_event_input_enabled: dlsym_fn(carbon, "IsSecureEventInputEnabled"),
                 sls_main_connection_id: dlsym_fn(skylight, "SLSMainConnectionID"),
+                sls_get_on_screen_window_list: dlsym_fn(skylight, "SLSGetOnScreenWindowList"),
+                slps_set_front_process_with_options: dlsym_fn(skylight, "_SLPSSetFrontProcessWithOptions"),
                 sls_hw_capture_window_list: dlsym_fn(skylight, "SLSHWCaptureWindowListInRect"),
                 sls_copy_spaces_for_windows: dlsym_fn(skylight, "SLSCopySpacesForWindows"),
+                sls_copy_managed_display_spaces: dlsym_fn(skylight, "SLSCopyManagedDisplaySpaces"),
                 responsibility_setdisclaim: dlsym_fn(libsys, "responsibility_spawnattrs_setdisclaim"),
                 responsibility_get_pid: dlsym_fn(libsys, "responsibility_get_pid_responsible_for_pid"),
             }
         }
     })
+}
+
+/// Active macOS Space IDs across all managed displays via `SLSCopyManagedDisplaySpaces`.
+#[must_use]
+pub(super) fn active_space_ids() -> Option<Vec<i64>> {
+    let spis = optional_spis();
+    let (cid, copy) = (spis.sls_main_connection_id?, spis.sls_copy_managed_display_spaces?);
+    // SAFETY: Returns an owned CFArray of display CFDictionary records or NULL.
+    let arr = CfRef::from_owned(unsafe { copy(cid()) })?;
+    let mut out = Vec::new();
+    // SAFETY: Iterates owned CFArrayRef of CFDictionaryRef display space descriptions.
+    unsafe {
+        if CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID() {
+            return None;
+        }
+        for i in 0..CFArrayGetCount(arr.as_ptr()) {
+            let disp = CFArrayGetValueAtIndex(arr.as_ptr(), i);
+            let cur = cf_dict_get(disp, "Current Space");
+            if let Some(id) = cf_number_i64(cf_dict_get(cur, "ManagedSpaceID")) {
+                out.push(id);
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// `Some(true)` when `window_id` lives on at least one Space NOT in `active_spaces`, `Some(false)`
+/// when it belongs only to active Space(s) or no Space (i.e. closed/ordered-out on macOS 15–27),
+/// and `None` when the SkyLight SPI is unavailable.
+#[must_use]
+pub(super) fn window_is_on_inactive_space(window_id: u64, active_spaces: &[i64]) -> Option<bool> {
+    let spis = optional_spis();
+    let (cid, copy) = (spis.sls_main_connection_id?, spis.sls_copy_spaces_for_windows?);
+    let num = i32::try_from(window_id).ok().and_then(cf_number_from_i32)?;
+    let ids = cf_array_from_refs(&[num.as_ptr()])?;
+    // SAFETY: SkyLight SPI returning an owned CFArray of Space ID CFNumbers or NULL.
+    let spaces = CfRef::from_owned(unsafe { copy(cid(), 7, ids.as_ptr()) })?;
+    // SAFETY: `spaces` is a live owned CFArrayRef.
+    unsafe {
+        if CFGetTypeID(spaces.as_ptr()) != CFArrayGetTypeID() {
+            return None;
+        }
+        let mut on_inactive = false;
+        for i in 0..CFArrayGetCount(spaces.as_ptr()) {
+            if let Some(sid) = cf_number_i64(CFArrayGetValueAtIndex(spaces.as_ptr(), i))
+                && !active_spaces.contains(&sid)
+            {
+                on_inactive = true;
+                break;
+            }
+        }
+        Some(on_inactive)
+    }
 }
 
 /// True when WindowServer places `window_id` on no Space at all: the app closed or ordered it out

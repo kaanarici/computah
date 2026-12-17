@@ -348,6 +348,7 @@ pub(super) fn preferred_focused_window(windows: &[WindowInfo], ax_focused: Optio
                 && top.layer == 0
                 && top.pid == focused.pid
                 && top.window_id > focused.window_id
+                && (!top.title.trim().is_empty() || (top.bounds.width >= 120.0 && top.bounds.height >= 60.0))
                 && top.bounds.intersects(&focused.bounds) =>
         {
             Some(top.window_id)
@@ -1535,6 +1536,9 @@ mod tests {
         assert_eq!(preferred_focused_window(&[win(300, 7, 0, a), win(200, 7, 8, a)], Some(200)), Some(200));
         // Unknown AX focus falls back to the CG z-top layer-0 window.
         assert_eq!(preferred_focused_window(&[win(5, 7, 8, a), win(4, 7, 0, a)], Some(999)), Some(4));
+        // Tiny untitled layer-0 helper overlapping the focused document never steals focus.
+        let tiny = Rect { x: 10.0, y: 10.0, width: 60.0, height: 40.0 };
+        assert_eq!(preferred_focused_window(&[win(300, 7, 0, tiny), win(200, 7, 0, a)], Some(200)), Some(200));
         assert_eq!(preferred_focused_window(&[], Some(1)), None);
     }
 }

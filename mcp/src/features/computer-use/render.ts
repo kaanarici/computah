@@ -25,9 +25,13 @@ function rewriteDiffRefs(markdown: string, id: string, nodes: ReadonlyMap<string
   });
 }
 
-function formatFocusedFooter(id: string, nodes: ReadonlyMap<string, Node>, scrub: (s: string) => string): string | undefined {
-  let focused: [string, Node] | undefined;
-  for (const entry of nodes) {
+function formatFocusedFooter(
+  id: string,
+  entries: Iterable<readonly [string, Node]>,
+  scrub: (s: string) => string,
+): string | undefined {
+  let focused: readonly [string, Node] | undefined;
+  for (const entry of entries) {
     if (entry[1].flags?.includes('focused')) focused = entry;
   }
   if (!focused) return undefined;
@@ -79,18 +83,34 @@ export function renderTree(
       return;
     }
     let count = 0;
+    const maxShown = Math.min(t.shownNodes ?? nodes.size, t.totalNodes ?? nodes.size);
     for (const [e, n] of nodes) {
-      if (count >= (t.shownNodes ?? nodes.size)) {
-        partial = true;
+      if (count >= maxShown) {
+        if (t.shownNodes !== undefined && t.shownNodes < (t.totalNodes ?? nodes.size)) partial = true;
         break;
       }
       yield formatReadNodeLine(id, e, n, scrub);
       count++;
     }
   }
+  const isFullMode = t.outputMode === undefined || t.outputMode === 'full' || t.outputMode === 'full_fallback';
+  const fullLimit = t.totalNodes !== undefined ? Math.min(nodes.size, t.totalNodes) : nodes.size;
+  const observedFullEntries: Array<readonly [string, Node]> = [];
+  if (isFullMode) {
+    let seen = 0;
+    for (const entry of nodes) {
+      if (seen++ >= fullLimit) break;
+      observedFullEntries.push(entry);
+    }
+  }
+  const precomputedFooter = isFullMode ? formatFocusedFooter(id, observedFullEntries, scrub) : undefined;
   const lines: string[] = [];
   const displayed = new Set<string>();
-  let bytes = Buffer.byteLength(header) + 1 + Buffer.byteLength(notice);
+  let bytes =
+    Buffer.byteLength(header) +
+    1 +
+    Buffer.byteLength(notice) +
+    (precomputedFooter ? Buffer.byteLength(precomputedFooter) + 1 : 0);
   for (const line of observationLines()) {
     bytes += Buffer.byteLength(line) + (lines.length ? 1 : 0);
     if (bytes > budget) {
@@ -105,12 +125,25 @@ export function renderTree(
   const reason = !lines.length && !nodes.size && partial && t.outputMode?.startsWith('full') ? t.treeMarkdown : undefined;
   let body = reason ? scrub(reason) : lines.join('\n') || (partial ? '(no elements shown)' : '(nothing here)');
   if (partial && !reason && !body.includes('[Tree incomplete')) body += notice;
-  const focusedFooter = !reason ? formatFocusedFooter(id, nodes, scrub) : undefined;
-  if (focusedFooter && !body.includes('Focused UI element:')) body += `\n${focusedFooter}`;
+  const focusedFooter = reason
+    ? undefined
+    : isFullMode
+      ? precomputedFooter
+      : formatFocusedFooter(
+          id,
+          [...displayed].map((e) => [e, nodes.get(e)!] as const),
+          scrub,
+        );
+  if (
+    focusedFooter &&
+    !body.includes('Focused UI element:') &&
+    (isFullMode || Buffer.byteLength(header) + 1 + Buffer.byteLength(body) + 1 + Buffer.byteLength(focusedFooter) <= budget)
+  ) {
+    body += `\n${focusedFooter}`;
+  }
 
-  if (partial && t.totalNodes !== undefined && (t.outputMode === 'full' || t.outputMode === 'full_fallback')) {
-    const observed = Math.min(nodes.size, t.totalNodes, 2048);
-    for (let index = displayed.size + 1; index <= observed; index++) displayed.add(`e${index}`);
+  if (isFullMode) {
+    for (const [key] of observedFullEntries) displayed.add(key);
   }
   const structuredNodes: Json[] = [...displayed].map((e) => {
     const n = nodes.get(e)!;

@@ -274,6 +274,21 @@ case "form":
     w.orderFrontRegardless()
     keep = [w]
     print("READY"); fflush(stdout)
+case "dropdown":
+    // An NSPopUpButton "Priority" whose selected item is mirrored into a status label.
+    let w = window("Fixture Dropdown", NSRect(x: 200, y: 300, width: 360, height: 180))
+    let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 180, height: 28), pullsDown: false)
+    popup.addItems(withTitles: ["Low", "Medium", "High"])
+    popup.selectItem(withTitle: "Low")
+    popup.setAccessibilityLabel("Priority")
+    let status = NSTextField(labelWithString: "Priority: Low")
+    stack([popup, status], in: w)
+    Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { _ in
+        status.stringValue = "Priority: \(popup.titleOfSelectedItem ?? "none")"
+    }
+    w.orderFrontRegardless()
+    keep = [w]
+    print("READY"); fflush(stdout)
 case "steal":
     // repro --plant-steal: a foreign app that takes the foreground mid-run (launched with `open`, so it may).
     let w = window("Repro Planted Steal", NSRect(x: 300, y: 300, width: 400, height: 200))
@@ -318,4 +333,10 @@ default:
     FileHandle.standardError.write("unknown mode \(mode)\n".data(using: .utf8)!)
     exit(2)
 }
+// SIGUSR1 triggers a pure Z-order-only raise (`orderFrontRegardless` without activating)
+// so the trust harness `--plant-fault=raise` can verify layer-0 raise detection.
+signal(SIGUSR1, SIG_IGN)
+let raiseSrc = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
+raiseSrc.setEventHandler { keep.first?.orderFrontRegardless() }
+raiseSrc.resume()
 app.run()
