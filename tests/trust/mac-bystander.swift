@@ -16,7 +16,7 @@ let window = NSWindow(
     defer: false
 )
 window.title = "Trust Bystander"
-let field = NSTextField(string: "bystander")
+let field = NSTextField(string: "")
 field.frame = NSRect(x: 20, y: 90, width: 380, height: 26)
 window.contentView?.addSubview(field)
 window.makeKeyAndOrderFront(nil)
@@ -62,6 +62,11 @@ func sampleLayer0(_ myWid: Int, _ targetPid: Int32) -> SampleResult {
     return .ok(above: targetAbove, sawBystander: sawBystander, sawTarget: sawTarget)
 }
 
+NotificationCenter.default.addObserver(forName: NSControl.textDidChangeNotification, object: field, queue: .main) { _ in
+    print("TYPED")
+    fflush(stdout)
+}
+
 // Event-driven focus-loss detection catches even sub-millisecond steals between timer ticks.
 NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: app, queue: .main) { _ in
     lock.lock()
@@ -74,7 +79,7 @@ NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotificatio
     lock.unlock()
 }
 
-func emitSummaryAndExit() -> Never {
+@MainActor func emitSummaryAndExit() -> Never {
     lock.lock()
     stopping = true
     let sValid = validSamples
@@ -86,7 +91,9 @@ func emitSummaryAndExit() -> Never {
     let sPl = pollLossCount
     let sStole = (sRa + sRk + sPl) > 0
     lock.unlock()
-    print("SUMMARY {\"samples\":\(sValid),\"validSamples\":\(sValid),\"failedSamples\":\(sFailed),\"sawBoth\":\(sBoth),\"raisedMs\":\(sRaised),\"focusStole\":\(sStole),\"resignActive\":\(sRa),\"resignKey\":\(sRk),\"pollLoss\":\(sPl)}")
+    let typed = field.currentEditor()?.string ?? field.stringValue
+    let json = String(decoding: try! JSONEncoder().encode(typed), as: UTF8.self)
+    print("SUMMARY {\"typed\":\(json),\"samples\":\(sValid),\"validSamples\":\(sValid),\"failedSamples\":\(sFailed),\"sawBoth\":\(sBoth),\"raisedMs\":\(sRaised),\"focusStole\":\(sStole),\"resignActive\":\(sRa),\"resignKey\":\(sRk),\"pollLoss\":\(sPl)}")
     fflush(stdout)
     exit(0)
 }
@@ -131,7 +138,19 @@ func startSampler(_ myWid: Int) {
 
 DispatchQueue.global(qos: .utility).async {
     while let line = readLine() {
-        if line.trimmingCharacters(in: .whitespacesAndNewlines) == "STOP" {
+        if line.hasPrefix("KEY "), let key = line.last, let code = "asdf".firstIndex(of: key) {
+            DispatchQueue.main.async {
+                // Exercise normal keyboard routing only while our own field has focus.
+                guard app.isActive, window.isKeyWindow, field.currentEditor() != nil else { return }
+                for down in [true, false] {
+                    let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code.utf16Offset(in: "asdf")), keyDown: down)
+                    event?.flags = []
+                    var unit = key.utf16.first!
+                    event?.keyboardSetUnicodeString(stringLength: 1, unicodeString: &unit)
+                    event?.post(tap: .cgSessionEventTap)
+                }
+            }
+        } else if line.trimmingCharacters(in: .whitespacesAndNewlines) == "STOP" {
             DispatchQueue.main.async { emitSummaryAndExit() }
             return
         }

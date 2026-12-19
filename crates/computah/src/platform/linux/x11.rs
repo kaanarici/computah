@@ -166,6 +166,13 @@ struct Atoms {
     cm_selection: Atom,
 }
 
+/// Keep XIDs on the connection that observed them. A replacement display can reuse both IDs.
+struct ForegroundFocus {
+    id: String,
+    prior: (Window, u32),
+    target: (Window, u32),
+}
+
 /// Owned Xlib `Display*` (closed on drop when still live) plus probed extension support and per-display I/O error latch.
 pub(crate) struct XConn {
     libs: &'static XLibs,
@@ -185,6 +192,7 @@ pub(crate) struct XConn {
     redirected: HashMap<Window, Redirect>,
     /// Clients this connection hid; WMs drop withdrawn windows from `_NET_CLIENT_LIST`.
     hidden: HashMap<Window, Rect>,
+    foreground_focus: Option<ForegroundFocus>,
     pid_cache: RefCell<HashMap<Window, (u32, Instant)>>,
     #[cfg(test)]
     pid_queries: Cell<u64>,
@@ -314,6 +322,7 @@ impl XConn {
             allow_wm_pid_fallback: false,
             redirected: HashMap::new(),
             hidden: HashMap::new(),
+            foreground_focus: None,
             pid_cache: RefCell::new(HashMap::new()),
             #[cfg(test)]
             pid_queries: Cell::new(0),
@@ -1012,6 +1021,42 @@ impl XConn {
         Some((xid, pid))
     }
 
+    pub(super) fn viewable_by(&self, w: Window, pid: u32) -> bool {
+        self.window_pid(w) == Some(pid) && self.geometry(w).is_some_and(|g| g.viewable)
+    }
+
+    pub(super) fn remember_foreground_focus(&mut self, id: &str, target: (Window, u32)) {
+        // Renewing a reservation may change its target, but must not replace the user's window.
+        if let Some(saved) = self.foreground_focus.as_mut().filter(|s| s.id == id) {
+            saved.target = target;
+            return;
+        }
+        self.foreground_focus = self.active_client_window()
+            .filter(|&(w, _)| self.focus_within(w))
+            .map(|prior| ForegroundFocus { id: id.to_owned(), prior, target });
+    }
+
+    pub(super) fn restore_foreground_focus(&mut self, id: &str) {
+        let Some(saved) = self.foreground_focus.take_if(|s| s.id == id) else { return };
+        let ForegroundFocus { prior: (prior, pid), target, .. } = saved;
+        if (prior, pid) == target { return; }
+        // Recheck both owners even for leases shorter than the PID cache lifetime. Yield to a user switch.
+        self.evict_pid(prior);
+        self.evict_pid(target.0);
+        if !self.viewable_by(prior, pid) || self.active_client_window() != Some(target) || !self.focus_within(target.0) {
+            return;
+        }
+        if !self.has_wm() {
+            self.set_focus(prior);
+        } else if self.request_active(prior) {
+            // Let the WM process the request before the next agent can acquire the lock.
+            let deadline = Instant::now() + Duration::from_millis(100);
+            while Instant::now() < deadline && !self.focus_within(prior) {
+                thread::sleep(Duration::from_millis(4));
+            }
+        }
+    }
+
     fn client_ids(&self) -> Vec<Window> {
         let mut listed = self.longs(self.root, self.atoms.client_list, XA_WINDOW);
         if !listed.is_empty() {
@@ -1327,7 +1372,7 @@ impl XConn {
         // SAFETY: out-params are live locals; the Display is live.
         unsafe { (self.x().get_input_focus)(self.d(), &mut focus, &mut revert) };
         let outside = (!self.io_failed()).then(|| focus <= POINTER_ROOT || self.window_pid(focus) != Some(pid));
-        if outside == Some(true) && restamp && !self.modifiers().is_none_or(|m| m & (BUTTONS | SHORTCUT_MODIFIERS) != 0) {
+        if outside == Some(true) && restamp && self.modifiers().is_some_and(|m| m & (BUTTONS | SHORTCUT_MODIFIERS) == 0) {
             // SAFETY: live Display; BadWindow/BadMatch from a focus window that just went away is trapped.
             self.trapped(|| unsafe {
                 (self.x().set_input_focus)(self.d(), focus, revert, 0);
@@ -2372,7 +2417,7 @@ pub(crate) fn focus_is_owned_by_target(info: FocusOwnership, target_pid: u32) ->
     match info.focus_pid.or(info.focus_top_pid) {
         Some(p) => p == target_pid,
         None => {
-            !info.focus_transient_owner_pid.is_some_and(|p| p != target_pid)
+            info.focus_transient_owner_pid.is_none_or(|p| p == target_pid)
                 && (info.focus_transient_owner_pid == Some(target_pid) || info.focus_top_override_redirect)
         }
     }

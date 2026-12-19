@@ -46,6 +46,8 @@ class NativeOptions : Panel {
 }
 
 static class Fixture {
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool SetProp(IntPtr window, string property, IntPtr value);
     static Form Window(string title) {
         var f = new Form { Text = title, Width = 420, Height = 320, StartPosition = FormStartPosition.Manual, Location = new Point(200, 200) };
@@ -72,6 +74,32 @@ static class Fixture {
     static int Main(string[] args) {
         string mode = args.Length > 0 ? args[0] : "list";
         Application.EnableVisualStyles();
+        if (mode == "reliability") {
+            var name = Process.GetCurrentProcess().ProcessName;
+            var pair = new Form[2];
+            foreach (var side in new[] { "A", "B" }) {
+                var form = Window("Fixture " + side);
+                pair[side == "A" ? 0 : 1] = form;
+                var panel = Stack(form);
+                var status = new Label { Text = "Count 0", AutoSize = true };
+                panel.Controls.Add(new Label { Text = name + " " + side, AutoSize = true });
+                panel.Controls.Add(status);
+                int count = 0;
+                foreach (var id in new[] { "0", "1" }) {
+                    string client = id;
+                    panel.Controls.Add(Btn("Mark " + client, (s, e) => {
+                        status.Text = "Count " + (++count);
+                        Console.WriteLine("EVENT " + side + " mark " + client);
+                    }));
+                }
+                form.KeyPreview = true;
+                form.KeyPress += (s, e) => { Console.WriteLine("EVENT " + side + " key " + e.KeyChar); e.Handled = true; };
+            }
+            pair[0].Show();
+            Ready(pair[1]);
+            Application.Run(pair[1]);
+            return 0;
+        }
         if (mode == "modal") {
             // A parent with a counter, then a modal dialog (ShowDialog disables the parent).
             var parent = Window("Fixture Parent");
@@ -199,7 +227,25 @@ static class Fixture {
                     box.Click += (src, change) => { clicks++; report(); };
                 }
                 report();
-                Console.WriteLine("READY"); Console.Out.Flush();
+                // Show/Activate can return before Windows gives the work window focus.
+                // Stop all activation attempts before the first agent action.
+                var setup = new Timer { Interval = 50 };
+                int attempts = 0;
+                setup.Tick += (src, tick) => {
+                    if (GetForegroundWindow() == user.Handle) {
+                        setup.Stop();
+                        Console.WriteLine("WORK " + user.Handle.ToInt64());
+                        Console.WriteLine("READY"); Console.Out.Flush();
+                    } else if (++attempts > 80) {
+                        Console.Error.WriteLine("Fixture Work did not take foreground");
+                        Environment.Exit(3);
+                    } else {
+                        // Same unassigned key release as the Windows bystander.
+                        keybd_event(0xE8, 0, 2, UIntPtr.Zero);
+                        user.Activate();
+                    }
+                };
+                setup.Start();
             };
             Application.Run(form);
             return 0;

@@ -43,4 +43,4 @@ Plain (non-`.app`) `computah` binaries on macOS connect to one Unix-socket daemo
 
 1. `npx computah-driver uninstall <client>` (`claude`, `claude-desktop`, `codex`, `cursor`, `opencode`, `antigravity`), or delete the `computah-driver` entry from the client's MCP config.
 2. Stop any running driver: `pkill -x computah` (macOS/Linux) or `taskkill /IM computah.exe /F` (Windows).
-3. Delete the `computah` binary.
+3. Remove the native driver if you no longer need it. The CLI installs it at `~/.computah/runtime/computah` (`%USERPROFILE%\.computah\runtime\computah.exe` on Windows) by default. Set `COMPUTAH_NO_AUTO_DOWNLOAD=1` to prevent a later CLI run from downloading it again.

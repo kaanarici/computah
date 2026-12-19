@@ -17,7 +17,7 @@
 
 ---
 
-> **Alpha (`0.1.6`):** APIs, wire schemas and defaults may change. macOS binaries are unsigned and not notarized. macOS `arm64` is the primary tested platform.
+> **Alpha (`0.1.7`):** APIs, wire schemas and defaults may change. macOS binaries are unsigned and not notarized. macOS `arm64` is the primary tested platform.
 
 `computah` lets AI agents read accessibility trees, click, type, scroll, select text, arrange windows across monitors, and capture window screenshots even when other windows cover them. Most actions run in the background without moving your pointer or changing your active window; some apps and controls need focus (see [Background limits](#background-limits)).
 
@@ -27,47 +27,23 @@ It has two parts: the native Rust driver `computah` (2.6 MB on macOS arm64, 2.2 
 
 ## Quickstart
 
-Requires **Node.js 22.19+**. Downloading with `curl` as below avoids the Gatekeeper prompt a browser download of the unsigned macOS binary gets.
+### 1. Install and check permissions
 
-### 1. Install the native driver
-
-`computah-driver` finds the native `computah` binary in `~/.computah/runtime`, on your `PATH`, or at `COMPUTAH_BIN`.
-
-**macOS** (Apple Silicon; on Intel use `computah-darwin-x64`):
-
-```bash
-mkdir -p ~/.computah/runtime
-curl -fsSL https://github.com/kaanarici/computah/releases/download/v0.1.6/computah-darwin-arm64.tar.gz | tar -xz -C ~/.computah/runtime
-```
-
-**Linux** (x64, X11 session; on arm64 use `computah-linux-arm64`). Wayland is not supported yet: on Ubuntu pick "Ubuntu on Xorg" at the login screen.
-
-```bash
-mkdir -p ~/.computah/runtime
-curl -fsSL https://github.com/kaanarici/computah/releases/download/v0.1.6/computah-linux-x64.tar.gz | tar -xz -C ~/.computah/runtime
-```
-
-**Windows** (x64, PowerShell; on arm64 use `computah-win32-arm64`):
-
-```powershell
-New-Item -ItemType Directory -Force "$HOME\.computah\runtime" | Out-Null
-Invoke-WebRequest -UseBasicParsing https://github.com/kaanarici/computah/releases/download/v0.1.6/computah-win32-x64.zip -OutFile "$env:TEMP\computah.zip"
-Expand-Archive -Force "$env:TEMP\computah.zip" "$HOME\.computah\runtime"
-```
-
-On Windows, type `npx.cmd` wherever this README says `npx`: PowerShell's default execution policy blocks `npx`.
-
-### 2. Check permissions
+With **Node.js 22.19+** and `tar` available, run this from an unlocked desktop session. In Windows PowerShell, use `npx.cmd` in place of `npx` throughout.
 
 ```bash
 npx computah-driver doctor
 ```
 
-`doctor` checks the driver, the screen lock, app and display visibility, and on macOS the Accessibility, Screen Recording and (optional) Input Monitoring permissions, with a System Settings link for each one missing. Fix anything marked `FAIL`.
+If the CLI can't find a native driver, it downloads the archive for your OS and Node architecture (arm64 or x64) from the matching GitHub release. It checks the archive's SHA-256 against the release's `SHA256SUMS.txt` before extracting `computah` (`computah.exe` on Windows) into `~/.computah/runtime`. It reuses an existing driver, including one on `PATH`. Set `COMPUTAH_BIN` to an absolute path to use a specific binary.
 
-On Linux, run `doctor` in your graphical session **before opening Chromium or Electron apps**. It turns on desktop accessibility and leaves it on. An app that was already open without an accessibility tree has to be quit and reopened.
+- **macOS 15+** — Follow the links printed by `doctor` to grant **Accessibility** and **Screen Recording** in System Settings → Privacy & Security. Grant them to the launching terminal, IDE or agent host. A different host may need its own grants. **Input Monitoring** is optional and lets you press Escape to release the foreground lock.
+- **Linux** — Run `doctor` on X11 before opening Chromium or Electron apps. It enables desktop accessibility and leaves it on. Restart apps opened while it was off. Wayland is unsupported.
+- **Windows 11** — Run `npx.cmd computah-driver doctor` in PowerShell. The installer uses Windows `tar` to unpack the ZIP.
 
-### 3. Run a first action
+Check the driver version, permissions and displays in the output. Fix any failures and rerun `doctor` until it prints `Ready.`
+
+### 2. Run a first action
 
 Each one opens the OS's text editor, types two lines in the background, and prints what the editor now holds.
 
@@ -89,9 +65,9 @@ npx computah-driver eval 'const a = computer.getApp("gedit"); await a.open(); co
 npx.cmd computah-driver eval "const a = computer.getApp('Notepad'); await a.open(); const [ed] = await a.find({ role: 'document' }); await a.type(ed, 'Hello from computah\nSecond line'); return await a.text(ed);"
 ```
 
-### 4. Connect your agent
+### 3. Connect your agent
 
-Print, apply (`--apply`) or remove the MCP config for `claude`, `claude-desktop`, `codex`, `cursor`, `opencode` or `antigravity`; it pins the driver `doctor` found:
+Use `install` to print the MCP config for `claude`, `claude-desktop`, `codex`, `cursor`, `opencode` or `antigravity`. It pins the path of the driver it finds. Add `--apply` to write the config for clients other than Claude Code.
 
 ```bash
 npx computah-driver install claude
@@ -99,13 +75,19 @@ npx computah-driver install cursor --apply
 npx computah-driver uninstall cursor
 ```
 
-`install claude` prints a `claude mcp add` command for a new registration; for an existing one, update its package version in place.
+`install claude` prints a `claude mcp add` command for a new registration. For an existing one, update its package version in place.
 
-To upgrade, replace the native driver at its installed path and run `npx computah-driver@latest install <client> --apply`. This keeps your app restrictions and card scrubbing; passing `--app` replaces the allowlist. Restart the client after updating.
+**To upgrade**, close the client and run `npx computah-driver@latest install-runtime`. This downloads and verifies a fresh copy in the runtime directory even if a driver exists, then prints its path. If you set `COMPUTAH_BIN`, update that binary or point it at the new path.
+
+Run `npx computah-driver@latest doctor`, then `npx computah-driver@latest install <client> --apply` for clients that support it. This keeps your app restrictions and card scrubbing. Passing `--app` replaces the allowlist. Restart the client after updating.
 
 Give your agent [SKILL.md](SKILL.md) as its operating guide. `computah-driver --help` lists every flag; the main ones are `--app <name>` (allowlist an app; repeatable), `--deny-app <name>`, `--allow-host-app`, `--scrub-cards`, `--no-app-guidance`, and `--http --port <n> --token-file <path>`.
 
-### Or build from source
+### Offline installation
+
+Transfer the matching [0.1.7 release archive](https://github.com/kaanarici/computah/releases/tag/v0.1.7) and [SHA256SUMS.txt](https://github.com/kaanarici/computah/releases/download/v0.1.7/SHA256SUMS.txt) with the CLI and its dependencies. Choose `computah-{darwin,linux}-{arm64,x64}.tar.gz` or `computah-win32-{arm64,x64}.zip`. Verify the archive's SHA-256 against its entry, then extract the executable into `~/.computah/runtime` or extract it elsewhere and set `COMPUTAH_BIN` to its absolute path. Set `COMPUTAH_NO_AUTO_DOWNLOAD=1` and run the locally installed `computah-driver doctor` to check setup.
+
+### Build from source
 
 Requires **Rust 1.89+** as well. `computah-driver` finds a release build in the checkout:
 
@@ -117,6 +99,8 @@ node mcp/dist/host/computer-use-mcp-cli.js doctor
 ```
 
 ### Use from code
+
+Run `npx computah-driver doctor` first. The Node API uses an installed driver and does not download one.
 
 ```mjs
 import { createComputah } from "computah-driver"; // npm install computah-driver
