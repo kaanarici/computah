@@ -25,9 +25,9 @@ It has two parts: the native Rust driver `computah` (2.6 MB on macOS arm64, 2.2 
 
 ### What's new in 0.1.7
 
-![Computah 0.1.7: Windows screenshots 1.6× faster, clicks 1.2× faster](docs/releases/0.1.7.png)
+![Computah 0.1.7 release measurements](docs/releases/0.1.7.png)
 
-Measured release over release; each image's data is next to it in [`docs/releases`](docs/releases). Full notes: [v0.1.7](https://github.com/kaanarici/computah/releases/tag/v0.1.7).
+Measured release over release; each image's data and raw receipts are in [`docs/releases`](docs/releases). Full notes: [v0.1.7](https://github.com/kaanarici/computah/releases/tag/v0.1.7).
 
 ---
 
