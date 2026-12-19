@@ -154,16 +154,12 @@ impl Watches {
         let lease_id = req.lease_id.clone();
         let window_id = req.window_id;
         let relay = thread::Builder::new().name("computah-watch".into()).spawn(move || {
-            let mut listener = Some(native);
+            let _native = native;
             while let Some(change) = queue.next() {
-                let terminal = matches!(change, WindowChange::Closed | WindowChange::Unavailable);
-                // XCloseDisplay may round-trip with the server. Join that worker before
-                // reporting closure. Never hold up a WinEvent on an in-flight PrintWindow.
-                if terminal && cfg!(target_os = "linux") {
-                    drop(listener.take());
-                }
                 output(AsyncEvent::WindowChanged { lease_id: lease_id.clone(), window_id, change });
-                if terminal { break; }
+                if matches!(change, WindowChange::Closed | WindowChange::Unavailable) {
+                    break;
+                }
             }
         }).map_err(|e| DriverError::new(e.to_string()))?;
         active.insert(req.lease_id, LiveWatch { window_id, signals, relay: Some(relay) });

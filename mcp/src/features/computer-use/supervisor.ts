@@ -194,11 +194,7 @@ export class HelperSupervisor {
   readonly #endedDuringTransition = new Set<string>();
   readonly #lateForegroundGrants: { readonly foregroundId: string; readonly leaseId: string; readonly pid: number | undefined }[] = [];
   readonly #leases = new Map<string, ActiveLease>();
-  readonly #watches = new Map<string, {
-    windowId: WindowId;
-    pending: Set<WindowChange>;
-    wake?: () => void;
-  }>();
+  readonly #watches = new Map<string, { windowId: WindowId; pending: Set<WindowChange>; wake?: () => void }>();
   readonly #nativeStops = new Map<string, { generation: number; stopped: boolean }>();
 
   #child: ChildProcessWithoutNullStreams | undefined;
@@ -917,8 +913,7 @@ export class HelperSupervisor {
     await this.#sessionMutex(options.sessionKey).run(async () => {
       const lease = (await this.#authorizedLeaseLocked(options, true))!;
       const id = lease.leaseId;
-      const current = this.#watches.get(id);
-      if (current) throw new DriverError({ message: 'Call unwatch() before starting another watch on this app.' });
+      if (this.#watches.has(id)) throw new DriverError({ message: 'Call unwatch() before starting another watch on this app.' });
       const target = { windowId, pending: new Set<WindowChange>() };
       this.#watches.set(id, target); // The first event can precede the acknowledgment.
       try {
@@ -966,7 +961,12 @@ export class HelperSupervisor {
     }
     const result = [...current.pending];
     current.pending.clear();
-    if (result.includes('closed') || result.includes('unavailable')) this.#endWatch(lease.leaseId);
+    if (result.includes('closed') || result.includes('unavailable')) {
+      // The X11 relay cannot join itself. Wait for the driver to join both threads.
+      if (process.platform === 'linux') await this.#sendRaw('unwatch',
+        { lease_id: lease.leaseId, window_id: current.windowId }, { expectedPid: this.pid });
+      if (this.#watches.get(lease.leaseId) === current) this.#endWatch(lease.leaseId);
+    }
     return result;
   }
 
