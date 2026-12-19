@@ -157,6 +157,7 @@ function launchFixture(mode, name = APP) {
   };
   return {
     ready, kill, name, pid: proc.pid,
+    workWindow: () => /^WORK (\d+)\r?$/m.exec(log)?.[1],
     focused: () => [...log.matchAll(/^FOCUS (\d+)\r?\n/gm)].at(-1)?.[1],
     events: () => [...log.matchAll(/^EVENT ([^\r\n]*)\r?\n/gm)].map(m => m[1]),
   };
@@ -333,6 +334,7 @@ function startLinuxWitness(fixturePid) {
   return {
     ready,
     key: ch => proc.stdin.write(`KEY ${ch}\n`),
+    receivedKeys: () => typed.length,
     async watch(fn) {
       await ready;
       let maxRaisedMs = 0;
@@ -1784,13 +1786,25 @@ async function background(fixture, client, fault) {
   let expected = '';
   try {
     const result = await witness.watch(async () => {
-      const timer = setInterval(() => {
+      const sendKey = () => {
         const ch = 'asdf'[expected.length % 4];
         expected += ch;
         if (fault !== 'lost-key' || expected.length !== 2) witness.key(ch);
-      }, 40);
+      };
+      const timer = setInterval(sendKey, 40);
       try {
-        for (let i = 1; i <= 6; i++) await mark(target, 0, i);
+        for (let i = 1; i <= 6; i++) {
+          const action = mark(target, 0, i);
+          // Six AT-SPI actions can finish before the first timer tick. Send a key
+          // with each in-flight call and require GTK delivery before the final click.
+          if (OS === 'linux') sendKey();
+          await action;
+          if (OS === 'linux' && i === 5) {
+            const until = performance.now() + 2000;
+            while (witness.receivedKeys() < 3 && performance.now() < until) await sleep(10);
+            assert.ok(witness.receivedKeys() >= 3, 'SETUP: GTK did not receive three keys during agent actions');
+          }
+        }
       } finally {
         clearInterval(timer);
       }
@@ -1827,11 +1841,12 @@ async function regression(kind, launch, connect, opts, fault) {
   const witness = kind === 'checkbox' ? bench.startWitness() : createWitness(fixture.pid);
   try {
     await witness.ready;
-    if (kind === 'checkbox') {
-      const prior = await witness.snapshot();
-      assert.ok(prior?.pid === fixture.pid && prior.window > 0, 'SETUP: checkbox fixture not active');
-    }
     const client = await connect();
+    if (kind === 'checkbox') {
+      const id = fixture.workWindow();
+      assert.ok(Number(id) > 0, 'SETUP: missing Fixture Work window handle');
+      await front(witness, {fixture, id}, 'SETUP: checkbox fixture not active');
+    }
     const result = await witness.watch(async () => {
       if (kind === 'list') {
         const elapsed = [];

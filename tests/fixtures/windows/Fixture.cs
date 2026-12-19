@@ -46,6 +46,8 @@ class NativeOptions : Panel {
 }
 
 static class Fixture {
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool SetProp(IntPtr window, string property, IntPtr value);
     static Form Window(string title) {
         var f = new Form { Text = title, Width = 420, Height = 320, StartPosition = FormStartPosition.Manual, Location = new Point(200, 200) };
@@ -225,7 +227,25 @@ static class Fixture {
                     box.Click += (src, change) => { clicks++; report(); };
                 }
                 report();
-                Console.WriteLine("READY"); Console.Out.Flush();
+                // Show/Activate can return before Windows gives the work window focus.
+                // Stop all activation attempts before the first agent action.
+                var setup = new Timer { Interval = 50 };
+                int attempts = 0;
+                setup.Tick += (src, tick) => {
+                    if (GetForegroundWindow() == user.Handle) {
+                        setup.Stop();
+                        Console.WriteLine("WORK " + user.Handle.ToInt64());
+                        Console.WriteLine("READY"); Console.Out.Flush();
+                    } else if (++attempts > 80) {
+                        Console.Error.WriteLine("Fixture Work did not take foreground");
+                        Environment.Exit(3);
+                    } else {
+                        // Same unassigned key release as the Windows bystander.
+                        keybd_event(0xE8, 0, 2, UIntPtr.Zero);
+                        user.Activate();
+                    }
+                };
+                setup.Start();
             };
             Application.Run(form);
             return 0;
