@@ -1684,7 +1684,10 @@ async function runReliabilityCase(kind, opts, bin, fault) {
 
 const faults = {
   'empty-list': ['list', /EMPTY_ORACLE/],
-  ...(OS === 'darwin' ? {'corrupt-unicode':['unicode', /UNICODE_MISMATCH/]} : {}),
+  ...(OS === 'darwin' ? {
+    'corrupt-unicode': ['unicode', /UNICODE_MISMATCH/],
+    'wrong-text': ['unicode', /^WRONG_TEXT_REJECTED /],
+  } : {}),
   ...(OS === 'win32' ? {'wrong-checkbox':['checkbox', /CHECKBOX_MISMATCH/]} : {}),
   'lost-key': ['typing', /LOST_KEY/],
   raise: ['typing', /WINDOW_RAISED/],
@@ -1857,7 +1860,7 @@ async function listSequences(seed, attempts) {
 }
 
 async function regression(kind, launch, connect, opts, fault) {
-  const fixture = await launch({ unicode: 'form', checkbox: 'checks', list: 'list' }[kind], APP);
+  const fixture = await launch({ unicode: fault === 'wrong-text' ? fault : 'form', checkbox: 'checks', list: 'list' }[kind], APP);
   // The checkbox fixture supplies its own foreground window and activation counter.
   const witness = kind === 'checkbox' ? bench.startWitness() : createWitness(fixture.pid);
   try {
@@ -1892,12 +1895,18 @@ async function regression(kind, launch, connect, opts, fault) {
       assert.ok(match, 'SETUP: malformed scenario reply ' + r.text);
       const reply = JSON.parse(match[1]);
       if (reply.setupError) throw Error('SETUP: ' + reply.setupError);
+      if (fault === 'wrong-text') {
+        assert.equal(reply.observed.actual, 'Order ' + '東'.repeat(19) + '📦東京?');
+        assert.match(reply.observed.error, /suspected_noop .*the text did not land as typed/);
+        return reply.observed;
+      }
       assert.equal(reply.pass, true, `${kind.toUpperCase()}_MISMATCH ${JSON.stringify(reply.observed)}`);
     });
     assert.ok(result.samples > 2, 'SETUP: missing witness');
     assert.equal(result.focusStole, false, 'FOCUS_STEAL');
     if (kind !== 'list') assert.equal(result.cursorMoved, false, 'CURSOR_MOVED');
     if (kind === 'list') assert.equal(result.raisedMs, 0, 'WINDOW_RAISED');
+    if (fault === 'wrong-text') throw Error('WRONG_TEXT_REJECTED ' + JSON.stringify(result.value));
   } finally {
     witness.close();
   }

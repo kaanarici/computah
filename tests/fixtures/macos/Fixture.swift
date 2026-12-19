@@ -302,12 +302,19 @@ case "advance":
     document.makeFirstResponder(heading)
     keep = [document]
     print("READY"); fflush(stdout)
-case "form":
+case "form", "wrong-text":
     // An empty "Name" field and an NSSecureTextField "Password"; the label polls the password's length, so it
     // counts text however it arrived (keys, AX value, paste).
     let w = window("Fixture Form", NSRect(x: 200, y: 300, width: 380, height: 200))
     let name = NSTextField(string: "")
     name.setAccessibilityLabel("Name")
+    if mode == "wrong-text" {
+        // Corrupt the actual edit without changing the character or UTF-16 length.
+        _ = NotificationCenter.default.addObserver(forName: NSControl.textDidChangeNotification, object: name, queue: nil) { _ in
+            guard let editor = name.currentEditor(), editor.string.hasSuffix("!") else { return }
+            editor.replaceCharacters(in: NSRange(location: (editor.string as NSString).length - 1, length: 1), with: "?")
+        }
+    }
     let password = NSSecureTextField(string: "")
     password.setAccessibilityLabel("Password")
     password.placeholderString = "Secret here" // OCR finds the field for a coordinate click

@@ -6,6 +6,10 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      unicode:
+        description: Repeat background Unicode typing and check wrong text on a hosted Mac
+        type: boolean
+        default: false
       takeover:
         description: Run the two immediate takeover cases 50 times on a hosted Mac
         type: boolean
@@ -15,7 +19,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: reliability-${{ github.ref }}-${{ inputs.takeover && github.run_id || github.event_name }}
+  group: reliability-${{ github.ref }}-${{ (inputs.takeover || inputs.unicode) && github.run_id || github.event_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -25,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.takeover && '["macos-latest"]' || '["macos-latest","ubuntu-24.04","windows-latest"]') }}
+        os: ${{ fromJSON((inputs.takeover || inputs.unicode) && '["macos-latest"]' || '["macos-latest","ubuntu-24.04","windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     defaults:
@@ -81,11 +85,28 @@ jobs:
           "${driver[@]}" --case immediate-crash --runs 50 || status=1
           "${driver[@]}" --plant-fault=untagged-key --expect-fail || status=1
           exit "$status"
+      - name: Unicode typing, wrong text and background scenarios
+        if: inputs.unicode
+        run: |
+          export COMPUTAH_BIN="$CARGO_TARGET_DIR/release/computah"
+          driver=(node tests/trust/mbt-live.mjs --mode reliability)
+          status=0
+          "${driver[@]}" --case unicode --runs 50 || status=1
+          "${driver[@]}" --plant-fault=wrong-text --expect-fail || status=1
+          passed=0
+          for i in {1..20}; do
+            echo "Scenario $i/20"
+            if node scenarios/repro.mjs run macos-background-unicode-typing; then
+              passed=$((passed + 1))
+            fi
+          done
+          echo "$passed/20 Unicode scenarios passed"
+          [[ "$passed" == 20 && "$status" == 0 ]]
       - name: Properties and counterexamples
-        if: ${{ !inputs.takeover }}
+        if: ${{ !inputs.takeover && !inputs.unicode }}
         run: npm run pbt --prefix tests/trust
       - name: Real clients, repeated regressions and planted faults
-        if: ${{ !inputs.takeover }}
+        if: ${{ !inputs.takeover && !inputs.unicode }}
         run: |
           driver=(node tests/trust/mbt-live.mjs --mode reliability)
           if [[ "$RUNNER_OS" == Linux ]]; then
