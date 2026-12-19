@@ -5,12 +5,17 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      takeover:
+        description: Run the two immediate takeover cases 50 times on a hosted Mac
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: reliability-${{ github.ref }}
+  group: reliability-${{ github.ref }}-${{ inputs.takeover && github.run_id || github.event_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -20,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-24.04, windows-latest]
+        os: ${{ fromJSON(inputs.takeover && '["macos-latest"]' || '["macos-latest","ubuntu-24.04","windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     defaults:
@@ -67,9 +72,20 @@ jobs:
             done
           done
           "$CARGO_TARGET_DIR/release/computah" --self-test
+      - name: Immediate takeover and untagged typing control
+        if: inputs.takeover
+        run: |
+          driver=(node tests/trust/mbt-live.mjs --mode reliability)
+          status=0
+          "${driver[@]}" --case immediate-handover --runs 50 || status=1
+          "${driver[@]}" --case immediate-crash --runs 50 || status=1
+          "${driver[@]}" --plant-fault=untagged-key --expect-fail || status=1
+          exit "$status"
       - name: Properties and counterexamples
+        if: ${{ !inputs.takeover }}
         run: npm run pbt --prefix tests/trust
       - name: Real clients, repeated regressions and planted faults
+        if: ${{ !inputs.takeover }}
         run: |
           driver=(node tests/trust/mbt-live.mjs --mode reliability)
           if [[ "$RUNNER_OS" == Linux ]]; then

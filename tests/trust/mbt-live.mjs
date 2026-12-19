@@ -1586,9 +1586,16 @@ async function foreground([owner, peer], kind, fault) {
     if (kind.endsWith('crash')) {
       if (fault !== 'crash') await owner.client.crash();
     } else if (fault !== 'handover') await release(owner);
+    if (fault === 'untagged-key') {
+      await front(witness, peer, 'NOT_RESTORED');
+      execFileSync(ensureMacBystanderBin(), [String(peer.fixture.pid), '--untagged-key'], {timeout: 3000});
+      for (let i = 0; i < 40 && !peer.fixture.events().length; i++) await sleep(5);
+      checkEvents(peer.fixture.events(), [`${peer.side} key a`], 'UNTAGGED_KEY_MISSING');
+    }
     try {
       await acquire(peer);
     } catch (error) {
+      if (fault === 'untagged-key') throw Error('PEER_ACQUIRE: ' + error.message);
       if (/another agent holds foreground|already held by lease/i.test(error.message)) {
         throw Error('LEASE_NOT_RELEASED: ' + error.message);
       }
@@ -1677,6 +1684,7 @@ const faults = {
   handover: ['handover', /^LEASE_NOT_RELEASED/],
   crash: ['crash', /^LEASE_NOT_RELEASED/],
   key: ['cycle', /WRONG_KEY/],
+  ...(OS === 'darwin' ? {'untagged-key': ['immediate-handover', /^PEER_ACQUIRE: .*wait for typing to stop before taking foreground control/s]} : {}),
   restore: ['cycle', /NOT_RESTORED/],
 };
 
