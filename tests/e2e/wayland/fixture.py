@@ -1,0 +1,34 @@
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gdk, GLib, Gtk
+
+GLib.set_prgname("ComputahFixture")
+GLib.set_application_name("ComputahFixture")
+window = Gtk.Window(title="ComputahFixture")
+assert Gdk.Display.get_default().get_name() == "wayland-0"
+window.set_default_size(540, 300)
+box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+button = Gtk.Button(label="Arm")
+status = Gtk.Label(label="Ready")
+
+
+def arm(*_):
+    print("GTK clicked", flush=True)
+    status.set_text("Armed")
+
+
+def key(_, event):
+    if event.keyval == Gdk.KEY_F8 and status.get_text() == "Armed":
+        print("GTK received F8", flush=True)
+        status.set_text("Received F8")
+
+
+button.connect("clicked", arm)
+window.connect("key-press-event", key)
+box.add(button)
+box.add(status)
+window.add(box)
+window.show_all()
+GLib.idle_add(lambda: print("READY", flush=True))
+Gtk.main()
