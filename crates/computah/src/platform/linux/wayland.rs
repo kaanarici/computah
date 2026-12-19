@@ -113,6 +113,8 @@ pub use native::PortalSession;
 #[cfg(target_os = "linux")]
 mod native {
     use super::*;
+    use super::super::{atspi, derive_surface_id, state};
+    use crate::protocol::Rect;
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
     use zbus::blocking::{Connection, MessageIterator, connection::Builder};
@@ -149,6 +151,87 @@ mod native {
         }
     }
 
+    // GNOME's window stream has a monitor-sized buffer and no window ID. Bind only
+    // a fresh, unambiguous choice in the portal backend's own accessibility tree.
+    // A restored grant, focus alone, or matching dimensions cannot identify pixels.
+    struct Window {
+        conn: Connection,
+        pid: u32,
+        obj: Obj,
+        title: String,
+        bounds: Rect,
+    }
+
+    impl Window {
+        fn focused(conn: &Connection) -> Option<Self> {
+            let windows = atspi::app_windows_with_apps(conn, None);
+            let mut active = windows.iter().filter(|(_, _, win)| {
+                atspi::states(conn, win).is_some_and(|s| s.has(state::ACTIVE) && s.has(state::SHOWING))
+            });
+            let (pid, _, obj) = active.next()?;
+            let title = atspi::name(conn, obj)?;
+            if active.next().is_some() || title.is_empty() || windows.iter().any(|(_, _, other)| {
+                other != obj && atspi::name(conn, other).as_ref() == Some(&title)
+            }) {
+                return None;
+            }
+            Some(Self { conn: conn.clone(), pid: *pid, obj: obj.clone(), title, bounds: atspi::extents(conn, obj)? })
+        }
+
+        fn matches(&self, pid: u32, id: u64) -> bool {
+            let conn = &self.conn;
+            let win = &self.obj;
+            self.pid == pid && derive_surface_id(pid, &win.bus, &win.path) == id
+                && atspi::bus_pid(conn, &win.bus) == Some(pid)
+                && atspi::states(conn, win).is_some_and(|s| s.has(state::ACTIVE) && s.has(state::SHOWING)
+                    && !s.has(state::DEFUNCT) && !s.has(state::ICONIFIED))
+                && atspi::name(conn, win).as_ref() == Some(&self.title)
+                && atspi::extents(conn, win) == Some(self.bounds)
+        }
+    }
+
+    struct Chooser {
+        backend: u32,
+        target: Window,
+        choice: Option<(Obj, Obj)>,
+        selected: bool,
+    }
+
+    impl Chooser {
+        fn new(bus: &Connection, conn: &Connection) -> Option<Self> {
+            let backend = atspi::bus_pid(bus, "org.freedesktop.impl.portal.desktop.gnome")?;
+            if !atspi::app_windows_with_apps(conn, Some(backend)).is_empty() { return None; }
+            let target = Window::focused(conn)?;
+            Some(Self { backend, target, choice: None, selected: false })
+        }
+
+        fn observe(&mut self) -> Option<()> {
+            let conn = &self.target.conn;
+            if self.choice.is_none() {
+                let dialogs = atspi::app_windows_with_apps(conn, Some(self.backend));
+                let [(_, _, dialog)] = dialogs.as_slice() else { return None };
+                if !atspi::states(conn, dialog)?.has(state::ACTIVE) { return None; }
+                let deadline = Instant::now() + Duration::from_millis(150);
+                let item = atspi::find_descendant(conn, dialog, &["list item"],
+                    &[state::SELECTABLE, state::SHOWING, state::SELECTED], 20, deadline)?;
+                let list = atspi::parent(conn, &item)?;
+                if list.bus != item.bus || atspi::bus_pid(conn, &item.bus) != Some(self.backend) { return None; }
+                self.choice = Some((list, item));
+            }
+            let (list, item) = self.choice.as_ref()?;
+            let states = atspi::states(conn, item)?;
+            // The list disappears during dialog teardown, before Start replies.
+            // Only a complete sample can establish a selection.
+            let title = atspi::name(conn, item)?;
+            let children = atspi::children(conn, list);
+            if children.is_empty() { return None; }
+            self.selected = states.has(state::SELECTED) && states.has(state::SHOWING)
+                && children.as_slice() == std::slice::from_ref(item)
+                && title == self.target.title;
+            Some(())
+        }
+    }
+
     pub struct PortalSession {
         bus: Connection,
         owner: String,
@@ -156,7 +239,8 @@ mod native {
         version: u32,
         state: Arc<Mutex<Consent>>,
         streams: Vec<Stream>,
-        pipewire: Option<OwnedFd>,
+        pipewire: Mutex<Option<OwnedFd>>,
+        window: Option<Window>,
     }
 
     impl Drop for PortalSession {
@@ -171,6 +255,10 @@ mod native {
 
     impl PortalSession {
         pub fn start(store: Option<&TokenStore>) -> Result<Self> {
+            Self::start_with_window(store, None)
+        }
+
+        pub(in crate::platform::linux) fn start_with_window(store: Option<&TokenStore>, a11y: Option<&Connection>) -> Result<Self> {
             let bus = Builder::session()?.method_timeout(Duration::from_secs(3)).build()?;
             let version = bus.call_method(Some(DESKTOP), PATH, Some("org.freedesktop.DBus.Properties"),
                 "Get", &(REMOTE, "version"))?;
@@ -180,10 +268,11 @@ mod native {
             let token = handle_token()?;
             let handle = OwnedObjectPath::try_from(format!("{PATH}/session/{}/{token}", sender[1..].replace('.', "_")))?;
             let state = Arc::new(Mutex::new(Consent::Pending));
-            let mut session = Self { bus, owner, handle, version, state, streams: Vec::new(), pipewire: None };
+            let mut session = Self { bus, owner, handle, version, state, streams: Vec::new(),
+                pipewire: Mutex::new(None), window: None };
             let responses = session.subscribe()?;
             let deadline = Instant::now() + Duration::from_secs(45);
-            let request = |send: &dyn Fn(&str) -> Result<Message>| -> Result<Dict> {
+            let request = |mut chooser: Option<&mut Chooser>, send: &dyn Fn(&str) -> Result<Message>| -> Result<Dict> {
                 let id = handle_token()?;
                 let handle = send(&id)?.body().deserialize::<OwnedObjectPath>()?;
                 let sender = session.bus.unique_name().ok_or_else(|| failure("missing bus name"))?;
@@ -192,9 +281,17 @@ mod native {
                 }
                 loop {
                     let remaining = deadline.saturating_duration_since(Instant::now());
-                    let Ok(response) = responses.recv_timeout(remaining) else {
-                        drop(session.bus.call_method(Some(session.owner.as_str()), &handle, Some(REQUEST), "Close", &()));
-                        return Err(failure("portal consent timed out or closed"));
+                    let wait = if chooser.is_some() { remaining.min(Duration::from_millis(25)) } else { remaining };
+                    let response = match responses.recv_timeout(wait) {
+                        Ok(msg) => msg,
+                        Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {
+                            if let Some(watch) = chooser.as_deref_mut() { let _ = watch.observe(); }
+                            continue;
+                        }
+                        Err(_) => {
+                            drop(session.bus.call_method(Some(session.owner.as_str()), &handle, Some(REQUEST), "Close", &()));
+                            return Err(failure("portal consent timed out or closed"));
+                        }
                     };
                     if response.header().path().map(|p| p.as_str()) == Some(handle.as_str()) {
                         let (status, results) = response.body().deserialize::<(u32, Dict)>()?;
@@ -203,7 +300,7 @@ mod native {
                     }
                 }
             };
-            let mut created = request(&|id| {
+            let mut created = request(None, &|id| {
                 let opts = Options::from([("handle_token", Value::from(id)), ("session_handle_token", Value::from(token.as_str()))]);
                 session.call(REMOTE, "CreateSession", &(opts,))
             })?;
@@ -219,7 +316,7 @@ mod native {
             for (interface, method, selection) in [
                 (REMOTE, "SelectDevices", Selection::Devices), (CAST, "SelectSources", Selection::Sources)
             ] {
-                request(&|id| {
+                request(None, &|id| {
                     let opts: Options<'_> = selection.options(id, version, restore.as_deref()).into_iter()
                         .map(|(k, v)| (k, match v {
                             OptionValue::Text(s) => Value::from(s),
@@ -228,7 +325,8 @@ mod native {
                     session.call(interface, method, &(&session.handle, opts))
                 })?;
             }
-            let mut started = request(&|id| {
+            let mut chooser = a11y.and_then(|conn| Chooser::new(&session.bus, conn));
+            let mut started = request(chooser.as_mut(), &|id| {
                 let opts = Options::from([("handle_token", Value::from(id))]);
                 session.call(REMOTE, "Start", &(&session.handle, "", opts))
             })?;
@@ -245,7 +343,8 @@ mod native {
             if let Some(streams) = started.remove("streams") {
                 session.streams = Vec::<(u32, Dict)>::try_from(streams)?.into_iter().map(Stream::parse).collect::<Result<_>>()?;
                 if !session.streams.is_empty() {
-                    session.pipewire = Some(session.fd(CAST, "OpenPipeWireRemote")?);
+                    session.pipewire = Mutex::new(Some(session.fd(CAST, "OpenPipeWireRemote")?));
+                    session.window = chooser.filter(|c| c.selected).map(|c| c.target);
                 }
             }
             Ok(session)
@@ -291,7 +390,19 @@ mod native {
         }
 
         pub fn streams(&self) -> &[Stream] {
-            if self.active() && self.pipewire.is_some() { &self.streams } else { &[] }
+            if self.active() { &self.streams } else { &[] }
+        }
+
+        pub(in crate::platform::linux) fn window_bounds(&self, pid: u32, id: u64) -> Option<Rect> {
+            let window = self.window.as_ref()?;
+            (self.active() && window.matches(pid, id)).then_some(window.bounds)
+        }
+
+        // A PipeWire protocol connection cannot be reused or dup'ed for a new reader.
+        pub(in crate::platform::linux) fn pipewire_fd(&self) -> Result<std::os::fd::OwnedFd> {
+            if !self.active() { return Err(failure(CONSENT_HINT)); }
+            let first = self.pipewire.lock().map_err(|_| failure("portal state lost"))?.take();
+            Ok(first.map_or_else(|| self.fd(CAST, "OpenPipeWireRemote"), Ok)?.into())
         }
 
         /// A successful v2 handoff disables Notify* for the rest of this session.
@@ -347,14 +458,24 @@ mod native {
     #[ignore = "requires the disposable GNOME session in tests/e2e/wayland"]
     fn live_portal_transport() -> std::result::Result<(), Box<dyn std::error::Error>> {
         use std::os::fd::OwnedFd as StdFd;
-        use std::process::Command;
+        use std::process::{Command, Stdio};
 
-        let mut session = PortalSession::start(None)?;
+        use crate::platform::linux::{LinuxDriver, SurfaceDriver};
+        let mut driver = LinuxDriver::new(&StartupEnv::capture());
+        driver.portal_store = None;
+        let target = driver.collect_windows(None).into_iter()
+            .find(|w| w.focused && w.title == "ComputahFixture").ok_or("no focused GTK fixture")?;
+        let pid = target.surface.pid;
+        let id = target.window_id;
+        driver.enter_foreground("transport", "window test").map_err(|e| e.message)?;
+        let mut slot = driver.foreground.lock().map_err(|_| "lost foreground")?;
+        let session = slot.active.as_mut().and_then(|(_, guard)| guard.portal.as_mut())
+            .and_then(Arc::get_mut).ok_or("missing portal session")?;
         let [stream] = session.streams() else { return Err("expected one ScreenCast stream".into()) };
         println!("ScreenCast {stream:?}");
         assert_eq!(stream.source_type, Some(2));
         let path = format!("path={}", stream.node_id);
-        let fd = StdFd::from(session.pipewire.take().ok_or("missing PipeWire fd")?);
+        let fd = session.pipewire_fd()?;
         let status = Command::new("gst-launch-1.0")
             .args(["-q", "pipewiresrc", "fd=0", &path, "num-buffers=1", "!", "videoconvert",
                 "!", "pngenc", "!", "filesink", "location=window.png"])
@@ -363,6 +484,30 @@ mod native {
         let eis = StdFd::from(session.connect_to_eis()?);
         let status = Command::new("./send-key").stdin(eis).status()?;
         assert!(status.success(), "libei sender: {status}");
+        drop(slot);
+        let capture = |window| driver.capture_window(pid, window, 1440);
+        let image = capture(id).map_err(|e| e.message)?;
+        assert_eq!(image.captured_bounds, target.bounds);
+        assert_eq!((image.width, image.height), (target.bounds.width as u32, target.bounds.height as u32));
+        // Decode the driver's PNG independently. The transport probe above can
+        // still succeed if capture returns an empty or channel-swapped image.
+        let mut check = Command::new("/usr/bin/python3").args(["-c", r#"
+import base64, io, sys
+from PIL import Image
+png = base64.b64decode(sys.stdin.buffer.read(), validate=True)
+im = Image.open(io.BytesIO(png)).convert("RGB")
+green = sum(1 for r,g,b in im.getdata() if abs(r-33)+abs(g-196)+abs(b-123) < 10)
+assert green > 50000, f"Got {green} green pixels in driver PNG"
+print(f"Driver PNG {im.size} contains {green} green pixels")
+"#]).stdin(Stdio::piped()).spawn()?;
+        let encoded = image.data_url.strip_prefix("data:image/png;base64,").ok_or("missing PNG")?;
+        check.stdin.take().ok_or("missing stdin")?.write_all(encoded.as_bytes())?;
+        assert!(check.wait()?.success());
+        let wrong = capture(id ^ 1).err().ok_or("returned pixels for a different window")?;
+        assert_eq!(wrong.refusal, Some(RefusalCode::SurfaceIdentityUnproven));
+        let again = capture(id).map_err(|e| e.message)?;
+        assert_eq!(again.window_id, id);
+        println!("Window crop {}x{}; same PID, wrong window refused; repeated capture passed", image.width, image.height);
         Ok(())
     }
 }

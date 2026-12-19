@@ -1,7 +1,7 @@
 //! Native Linux `SurfaceDriver`: AT-SPI2 semantics over cached `zbus::blocking` connections, plus
 //! runtime-loaded X11 (XComposite per-window capture, XTest input, EWMH window operations,
 //! `XSetIOErrorExitHandler` disconnect survival, foreground Escape abort, and lossless clipboard
-//! paste) for X11 and verified Xvfb, with consent-scoped Wayland portal input.
+//! paste) for X11 and verified Xvfb, with consent-scoped Wayland portal input and window capture.
 //!
 //! Window identity: X11 clients come from `_NET_CLIENT_LIST` pinned to their server-verified PID
 //! (`XResQueryClientIds` / verified-Xvfb `_NET_WM_PID`), and each AT-SPI2 window is bound to the
@@ -1849,8 +1849,7 @@ impl SurfaceDriver for LinuxDriver {
             } else { message.into() }));
         }
         if wayland {
-            // No XID or stream metadata can establish a per-window pixel source.
-            return Err(capture::wayland_screencast_refusal(self.portal_session(None).as_deref()));
+            return self.capture_wayland(pid, window_id, max_side, region);
         }
         let surface = self.surface(window_id).or_else(|| {
             self.collect_windows(Some(pid));
@@ -1873,7 +1872,7 @@ impl SurfaceDriver for LinuxDriver {
                 "Linux window capture refused: surface identity is unproven (never fakes a cropped desktop capture)",
             )),
             Ok(LinuxCaptureMethod::WaylandScreenCastPortal { .. }) => {
-                Err(capture::wayland_screencast_refusal(None))
+                Err(capture::unproven(wayland::CONSENT_HINT))
             }
             Ok(LinuxCaptureMethod::HeadlessFramebuffer { compositor: VirtualCompositor::WestonHeadless, .. }) => {
                 Err(DriverError::refused(
@@ -2284,7 +2283,7 @@ impl SurfaceDriver for LinuxDriver {
             cross_agent,
         )?;
         if matches!(backend, LinuxDisplayBackend::Wayland { .. }) {
-            let session = wayland::PortalSession::start(self.portal_store.as_ref()).map_err(|err| {
+            let session = wayland::PortalSession::start_with_window(self.portal_store.as_ref(), self.connect_a11y().ok().as_ref()).map_err(|err| {
                 DriverError::refused(RefusalCode::PermissionDenied, format!("Wayland portal failed ({err}). {}", wayland::CONSENT_HINT))
             })?;
             guard.portal = Some(Arc::new(session));
