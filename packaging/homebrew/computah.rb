@@ -1,30 +1,31 @@
+# After release, run from the repo root: node packaging/homebrew/fill-checksums.mjs
 class Computah < Formula
   desc "Background-first native computer use driver for desktop apps"
   homepage "https://github.com/kaanarici/computah"
-  version "0.1.6"
+  version "0.1.7"
   license "MIT"
 
   on_macos do
     on_arm do
       url "https://github.com/kaanarici/computah/releases/download/v#{version}/computah-darwin-arm64.tar.gz"
-      sha256 "7e472e2e76563ee0a7f29abe7ef191df6faf6522d9839e41610fbefe21c97785"
+      sha256 "REPLACE_SHA256"
     end
 
     on_intel do
       url "https://github.com/kaanarici/computah/releases/download/v#{version}/computah-darwin-x64.tar.gz"
-      sha256 "0a4bdb4b9b656b422b8458c6488df689566b933b29c58ce59696e1d8991765b8"
+      sha256 "REPLACE_SHA256"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/kaanarici/computah/releases/download/v#{version}/computah-linux-arm64.tar.gz"
-      sha256 "4b055f240e04b29244a5bf30515ff02618c9277353f5aa061614935302feec86"
+      sha256 "REPLACE_SHA256"
     end
 
     on_intel do
       url "https://github.com/kaanarici/computah/releases/download/v#{version}/computah-linux-x64.tar.gz"
-      sha256 "5770b56380bea7ca4fc82f8c74af1d596d9b452a0b4de589de4d9cff0d5c0c5c"
+      sha256 "REPLACE_SHA256"
     end
   end
 
