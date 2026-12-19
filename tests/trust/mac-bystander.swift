@@ -7,16 +7,6 @@ guard CommandLine.arguments.count >= 2, let fixturePid = Int32(CommandLine.argum
     exit(2)
 }
 
-if CommandLine.arguments.dropFirst(2).first == "--untagged-key" {
-    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == fixturePid else { exit(3) }
-    for down in [true, false] {
-        guard let key = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down) else { exit(4) }
-        key.flags = []
-        key.post(tap: .cghidEventTap)
-    }
-    exit(0)
-}
-
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
 let window = NSWindow(
@@ -70,6 +60,11 @@ func sampleLayer0(_ myWid: Int, _ targetPid: Int32) -> SampleResult {
         }
     }
     return .ok(above: targetAbove, sawBystander: sawBystander, sawTarget: sawTarget)
+}
+
+NotificationCenter.default.addObserver(forName: NSControl.textDidChangeNotification, object: field, queue: .main) { _ in
+    print("TYPED")
+    fflush(stdout)
 }
 
 // Event-driven focus-loss detection catches even sub-millisecond steals between timer ticks.

@@ -182,6 +182,7 @@ function startMacWitness(fixturePid) {
   let errBuf = '';
   let summaryResolve = null;
   const summaryPromise = new Promise((resolve) => (summaryResolve = resolve));
+  let typed = false;
   let readySettled = false;
   const ready = new Promise((resolve, reject) => {
     const t = setTimeout(() => {
@@ -191,6 +192,7 @@ function startMacWitness(fixturePid) {
       outBuf += String(chunk);
       for (let i; (i = outBuf.indexOf('\n')) >= 0; outBuf = outBuf.slice(i + 1)) {
         const line = outBuf.slice(0, i).trim();
+        if (line === 'TYPED') typed = true;
         if (line.startsWith('READY ') && !readySettled) {
           readySettled = true;
           clearTimeout(t);
@@ -224,6 +226,7 @@ function startMacWitness(fixturePid) {
 
   return {
     ready,
+    hasTyped: () => typed,
     key: ch => proc.stdin.write(`KEY ${ch}\n`),
     async watch(fn) {
       await ready;
@@ -1587,15 +1590,25 @@ async function foreground([owner, peer], kind, fault) {
       if (fault !== 'crash') await owner.client.crash();
     } else if (fault !== 'handover') await release(owner);
     if (fault === 'untagged-key') {
-      await front(witness, peer, 'NOT_RESTORED');
-      execFileSync(ensureMacBystanderBin(), [String(peer.fixture.pid), '--untagged-key'], {timeout: 3000});
-      for (let i = 0; i < 40 && !peer.fixture.events().length; i++) await sleep(5);
-      checkEvents(peer.fixture.events(), [`${peer.side} key a`], 'UNTAGGED_KEY_MISSING');
+      const typist = startMacWitness(peer.fixture.pid);
+      try {
+        const observed = await typist.watch(async () => {
+          typist.key('a');
+          for (let i = 0; i < 100 && !typist.hasTyped(); i++) await sleep(5);
+          assert.ok(typist.hasTyped(), 'UNTAGGED_KEY_MISSING');
+          return peer.client.evalCode(`${peer.code} await a.foreground();`);
+        });
+        assert.equal(observed.typed, 'a', 'UNTAGGED_KEY_MISSING');
+        assert.equal(observed.focusStole, false, 'FOCUS_STEAL');
+        if (observed.value.isError) throw Error('PEER_ACQUIRE: ' + observed.value.text);
+        return;
+      } finally {
+        typist.close();
+      }
     }
     try {
       await acquire(peer);
     } catch (error) {
-      if (fault === 'untagged-key') throw Error('PEER_ACQUIRE: ' + error.message);
       if (/another agent holds foreground|already held by lease/i.test(error.message)) {
         throw Error('LEASE_NOT_RELEASED: ' + error.message);
       }
@@ -1684,7 +1697,7 @@ const faults = {
   handover: ['handover', /^LEASE_NOT_RELEASED/],
   crash: ['crash', /^LEASE_NOT_RELEASED/],
   key: ['cycle', /WRONG_KEY/],
-  ...(OS === 'darwin' ? {'untagged-key': ['immediate-handover', /^PEER_ACQUIRE: .*wait for typing to stop before taking foreground control/s]} : {}),
+  ...(OS === 'darwin' ? {'untagged-key': ['immediate-handover', /^PEER_ACQUIRE: .*wait for typing to stop before taking foreground control \(user_active\)/s]} : {}),
   restore: ['cycle', /NOT_RESTORED/],
 };
 
