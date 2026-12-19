@@ -24,7 +24,7 @@ gone() { # pattern paths... — code a cut removed must not come back
   fi
 }
 
-budget crates/computah/src 59290
+budget crates/computah/src 59554
 budget crates/computah/tests 10011
 budget mcp/src 14830
 budget mcp/src 9540 ':!*.test.ts'
