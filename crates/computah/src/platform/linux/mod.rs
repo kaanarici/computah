@@ -1120,8 +1120,9 @@ impl LinuxDriver {
 
     /// Arm the focus fence for this action's app, starting it on first use and restarting it if its thread died.
     /// Returns the arm it replaced, or None when there is no fence to arm.
-    fn arm_focus_fence(&self, ctx: &ActionContext<'_>, prior_active: Option<(u64, u32)>) -> Option<Option<Arm>> {
+    fn arm_focus_fence(&self, ctx: &ActionContext<'_>, prior_active: (u64, u32)) -> Option<Option<Arm>> {
         let display = self.x_display.as_deref()?;
+        let stack = self.with_x(|c| c.stacking()).unwrap_or_default();
         let mut slot = self.focus_fence.lock().ok()?;
         let died = slot.as_ref().is_some_and(|f| !f.alive());
         if slot.as_ref().is_none_or(|f| !f.alive()) {
@@ -1140,7 +1141,7 @@ impl LinuxDriver {
         if let Ok(mut told) = self.focus_fence_failed.lock() {
             told.clear();
         }
-        Some(fence.arm(ctx.lease.app.pid, &ctx.lease.session_id, ctx.action_id, prior_active))
+        Some(fence.arm(ctx.lease.app.pid, &ctx.lease.session_id, ctx.action_id, prior_active, stack))
     }
 
     fn restore_x11_focus_if_stolen(&self, ctx: &ActionContext<'_>, prior_active: Option<(u64, u32)>, check_delayed: bool) {
@@ -1872,8 +1873,8 @@ impl SurfaceDriver for LinuxDriver {
             .filter(|&(_, active_pid)| active_pid != pid);
         // Arm before the action, for windows the app opens while it runs; after it, re-arm for ones it opens later,
         // or put back the previous arm if the action was refused.
-        let guarded = prior_active.is_some() && !self.is_owned_virtual_display();
-        let previous_arm = guarded.then(|| self.arm_focus_fence(ctx, prior_active)).flatten();
+        let previous_arm = prior_active.filter(|_| !self.is_owned_virtual_display())
+            .and_then(|prior| self.arm_focus_fence(ctx, prior));
         let eff = (|| -> ActionEffect {
         self.attach_foreground_fence(ctx.fence);
         if let Err(eff) = ctx.fence.check() {
@@ -2159,7 +2160,7 @@ impl SurfaceDriver for LinuxDriver {
             if eff.refusal_code().is_some() {
                 fence.restore(pid, previous);
             } else {
-                fence.arm(pid, &ctx.lease.session_id, ctx.action_id, prior_active);
+                fence.renew(pid, &ctx.lease.session_id, ctx.action_id);
             }
         }
         eff
@@ -2510,7 +2511,7 @@ mod tests {
         setup_conn.set_active_window_prop(prior_w);
         let mut elapsed = Duration::ZERO;
         with_dummy_bg_ctx(prior_pid.wrapping_add(9999), |ctx| {
-            let _prev = driver.arm_focus_fence(ctx, Some((prior_w, prior_pid)));
+            let _prev = driver.arm_focus_fence(ctx, (prior_w, prior_pid));
             let started = Instant::now();
             for _ in 0..5 {
                 driver.restore_x11_focus_if_stolen(ctx, Some((prior_w, prior_pid)), true);
