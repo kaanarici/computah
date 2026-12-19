@@ -409,7 +409,9 @@ pub(super) fn post_unicode_text_acquired(
             }
         } else if let Some(el) = target_el {
             check_background_typing_element(el.as_ptr(), || {
-                recheck_keyboard_recipient(pid, window_id, true, Some(el))
+                let result = recheck_keyboard_recipient(pid, window_id, true, Some(el));
+                trace_typing("driver.log", format_args!("target={pid} busy_recheck={}", result.is_ok()));
+                result
             })?;
         }
         Ok(())

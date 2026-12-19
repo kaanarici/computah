@@ -46,13 +46,13 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: ${{ inputs.compare && '0' || '1' }}
-      - name: Use the selected product with identical diagnostic instrumentation
+      - name: Use the selected product with the same proposed typing fix and diagnostics
         if: inputs.compare
         env:
           SOURCE: ${{ matrix.source == 'candidate' && 'bb1ace96363f2f54adb6698adcd74c2a092eb2ff' || '1707502c3226a10f51d0640a68511c6d1b5357f5' }}
         run: |
           echo "Product $SOURCE on $RUNNER_NAME"
-          git diff 1707502c3226a10f51d0640a68511c6d1b5357f5 HEAD -- crates/computah/src/platform/macos/keyboard.rs > "$RUNNER_TEMP/trace.patch"
+          git diff 1707502c3226a10f51d0640a68511c6d1b5357f5 HEAD -- crates/computah/src/platform/macos/{keyboard,ax_security}.rs > "$RUNNER_TEMP/trace.patch"
           git restore --source="$SOURCE" -- crates mcp Cargo.toml Cargo.lock
           git diff --exit-code "$SOURCE" -- crates mcp Cargo.toml Cargo.lock
           git apply "$RUNNER_TEMP/trace.patch"

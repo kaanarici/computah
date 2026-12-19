@@ -12,7 +12,9 @@ for mode in "${modes[@]}"; do
   export UNICODE_WATCH="$mode"
   echo "source=$SOURCE_KIND replica=$REPLICA watch=$mode"
   for log in driver readback; do echo "watch=$mode" >> "$COMPUTAH_TRACE_AX/$log.log"; done
+  start=$(wc -l < "$COMPUTAH_TRACE_AX/driver.log")
   "${driver[@]}" --case mid-unicode --runs 2 || status=1
+  tail -n "+$((start + 1))" "$COMPUTAH_TRACE_AX/driver.log"
   "${driver[@]}" --case slow-unicode --runs 1 || status=1
   "${driver[@]}" --plant-fault=wrong-text --expect-fail || status=1
   "${driver[@]}" --case unicode --runs 50 || status=1
