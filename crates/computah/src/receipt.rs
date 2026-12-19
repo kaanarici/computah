@@ -4,7 +4,7 @@ use std::ops::Deref;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::protocol::{DeliveryMode, ObserveResponse};
+use crate::protocol::{DeliveryMode, ObserveResponse, WindowChange};
 
 /// Error returned when attempting to construct an invalid action receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,6 +244,23 @@ impl ActionEffect {
     }
 }
 
+/// Window activity during dispatch and the bounded quiet interval. This is not delivery evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settlement {
+    pub status: SettleStatus,
+    pub changes: Vec<WindowChange>,
+    pub waited_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettleStatus {
+    Quiet,
+    TimedOut,
+    Unavailable,
+    Closed,
+}
+
 /// Complete receipt returned by every `act` command.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActionReceipt {
@@ -258,6 +275,8 @@ pub struct ActionReceipt {
     /// What else the action caused that the caller must know, such as the app moving the user's focus.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settle: Option<Settlement>,
     pub elapsed_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fresh_observe: Option<Box<ObserveResponse>>,

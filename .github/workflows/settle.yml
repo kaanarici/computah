@@ -1,0 +1,85 @@
+name: Window settling experiment
+on:
+  push:
+    branches: [exp/v02-auto-settle]
+
+permissions:
+  contents: read
+
+env:
+  BASE: 1707502c3226a10f51d0640a68511c6d1b5357f5
+
+jobs:
+  paired:
+    if: ${{ !github.event.repository.private }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y xvfb dbus-x11 at-spi2-core libatk-adaptor python3-gi python3-gi-cairo gir1.2-gtk-3.0 openbox x11-utils xdotool
+      - name: Build both revisions and check identical MCP dependencies
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$HOME/computah/target"
+          node -e 'console.log("CARGO_TARGET_DIR=" + require("path").join(require("os").homedir(), "computah", "target"))' >> "$GITHUB_ENV"
+          mkdir mcp/.before
+          git archive "$BASE" Cargo.toml Cargo.lock crates mcp | tar -x -C mcp/.before
+          cmp mcp/package-lock.json mcp/.before/mcp/package-lock.json
+          npm ci --prefix mcp --no-audit --no-fund
+          cargo build --locked --release --manifest-path mcp/.before/Cargo.toml
+          ext=""
+          if [[ "$RUNNER_OS" == "Windows" ]]; then ext=".exe"; fi
+          cp "$CARGO_TARGET_DIR/release/computah$ext" "$CARGO_TARGET_DIR/release/computah-before$ext"
+          touch crates/computah/src/lib.rs
+          cargo build --locked --release
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tests/fixtures/windows/build.ps1
+      - if: runner.os == 'macOS'
+        name: Build AppKit fixtures and provision hosted runner accessibility permissions
+        run: |
+          tests/fixtures/macos/build.sh
+          db="/Library/Application Support/com.apple.TCC/TCC.db"
+          clients=("$CARGO_TARGET_DIR/release/computah" "$(command -v node)" "$CARGO_TARGET_DIR/release/computah-before")
+          pid=$$
+          while [ "$pid" -gt 1 ]; do
+            clients+=("$(ps -o comm= -p "$pid")")
+            pid=$(ps -o ppid= -p "$pid" | tr -d ' ')
+          done
+          for client in "${clients[@]}"; do
+            for svc in kTCCServiceAccessibility kTCCServiceScreenCapture kTCCServicePostEvent kTCCServiceListenEvent; do
+              sudo sqlite3 "$db" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, indirect_object_identifier, flags, last_modified) VALUES ('$svc', '$client', 1, 2, 4, 1, 'UNUSED', 0, strftime('%s','now'));"
+            done
+          done
+          "$CARGO_TARGET_DIR/release/computah" --self-test
+      - name: Measure action receipts through MCP on the native fixture
+        run: |
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            scripts/linux-trust.sh --settle
+          else
+            node mcp/bench-settle.mjs
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: settle-${{ runner.os }}
+          path: settle.jsonl
+          if-no-files-found: error
+          retention-days: 3

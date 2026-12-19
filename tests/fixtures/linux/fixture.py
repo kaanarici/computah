@@ -78,6 +78,43 @@ elif MODE == "insert":
     w.show_all()
     target.set_text("hello")
     other.grab_focus()
+elif MODE == "settle":
+    w, box = window("Queue")
+    run = Gtk.Button(label="Fetch")
+    box.add(run)
+    rows = [Gtk.Label(label="Pending") for _ in range(6)]
+    for row in rows:
+        box.add(row)
+
+    def open_review():
+        dialog = Gtk.Dialog(title="Review", transient_for=w, modal=True)
+        dialog.get_content_area().add(Gtk.Label(label="Confirm Review"))
+        dialog.add_button("Close", Gtk.ResponseType.CLOSE)
+        dialog.show_all()
+        print("DIALOG", flush=True)
+
+    def show_row(i):
+        rows[i].set_text(f"Record {i + 1}")
+        print(rows[i].get_text(), flush=True)
+
+    def tick():
+        w.set_title(f"Change {GLib.get_monotonic_time()}")
+        print("TICK", flush=True)
+        return True
+
+    def fetch(_button):
+        print("CLICK", flush=True)
+        rows[0].set_text("Loading")
+        if sys.argv[2] == "dialog":
+            GLib.timeout_add(420, open_review)
+        elif sys.argv[2] == "list":
+            for i in range(6):
+                GLib.timeout_add(240 + 85 * i, show_row, i)
+        else:
+            GLib.timeout_add(40, tick)
+
+    run.connect("clicked", fetch)
+    w.show_all()
 elif MODE == "watch":
     w, box = window("Watch Document")
     canvas = Gtk.DrawingArea()

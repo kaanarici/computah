@@ -92,6 +92,41 @@ Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in if getppid() 
 var keep: [NSWindow] = []
 
 switch mode {
+case "settle":
+    let w = window("Queue", NSRect(x: 140, y: 240, width: 430, height: 360))
+    let sheet = window("Review", NSRect(x: 0, y: 0, width: 250, height: 120))
+    stack([NSTextField(labelWithString: "Confirm Review")], in: sheet)
+    func mark(_ event: String) { print(event); fflush(stdout) }
+    let rows = (1...6).map { _ in NSTextField(labelWithString: "Pending") }
+    let run = button("Fetch") {
+        mark("CLICK")
+        rows[0].stringValue = "Loading"
+        switch CommandLine.arguments[2] {
+        case "dialog":
+            later(0.42) {
+                w.beginSheet(sheet)
+                if sheet.isVisible { mark("DIALOG") }
+            }
+        case "list":
+            for i in rows.indices {
+                later(0.24 + 0.085 * Double(i)) {
+                    rows[i].stringValue = "Record \(i + 1)"
+                    mark(rows[i].stringValue)
+                }
+            }
+        default:
+            var count = 0
+            Timer.scheduledTimer(withTimeInterval: 0.04, repeats: true) { _ in
+                count += 1
+                w.title = "Change \(count)"
+                mark("TICK")
+            }
+        }
+    }
+    stack([run] + rows, in: w)
+    keep = [w, sheet]
+    w.makeKeyAndOrderFront(nil)
+    DispatchQueue.main.async { readyOnTop([w.windowNumber], "READY") { w.orderFrontRegardless() } }
 case "reliability":
     let name = ProcessInfo.processInfo.processName
     for side in ["A", "B"] {

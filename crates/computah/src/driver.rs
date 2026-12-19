@@ -124,6 +124,8 @@ pub(crate) const FOREGROUND_KEPT: &str = "another window kept the foreground and
 
 /// Unified cross-OS perception and action contract implemented by macOS, Windows, and Linux drivers.
 pub trait SurfaceDriver: Send + Sync {
+    /// Only native desktop drivers can subscribe to the OS window IDs in their snapshots.
+    fn supports_window_watch(&self) -> bool { false }
     fn platform_name(&self) -> &'static str;
     fn minimum_os(&self) -> &'static str;
     fn supported_os(&self) -> bool;

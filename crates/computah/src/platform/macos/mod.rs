@@ -559,6 +559,8 @@ fn disambiguate_macos_apps(apps: &mut [AppInfo], title_by_pid: &HashMap<u32, Str
 }
 
 impl SurfaceDriver for MacOsDriver {
+    fn supports_window_watch(&self) -> bool { true }
+
     fn platform_name(&self) -> &'static str {
         "macos"
     }

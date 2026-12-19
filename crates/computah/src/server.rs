@@ -7,7 +7,7 @@
 //! - Stdout async event: `{ "type": "event", "event": "foreground_ended" | "lease_stopped" | "window_changed" | "shutdown_ack", ... }`
 //! - Stdout protocol error: `{ "type": "protocol_error", "message": "..." }`
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -27,7 +27,7 @@ use crate::protocol::{
     ShutdownResponse, StartRequest, StopRequest, UpdatePermissionsRequest, UpdatePermissionsResponse, WatchRequest,
     WindowChange, WindowsRequest, canonical_command_name,
 };
-use crate::receipt::RefusalCode;
+use crate::receipt::{RefusalCode, SettleStatus, Settlement};
 
 const WORKER_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITER_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -44,12 +44,27 @@ const RESERVED_CRITICAL_CONTROL_SLOTS: usize = 32;
 // A slow socket must never block an OS callback. Coalesce by kind, so a stream of
 // frames cannot crowd out a sheet, closure or focus change.
 pub(crate) struct WindowSignals {
+    // A relay can drain pending while an action is in flight. Retain just the latest
+    // time per kind independently, including repeated damage of an already dirty frame.
+    latest: Mutex<BTreeMap<WindowChange, Instant>>,
+    changed: Condvar,
     pending: Mutex<Option<BTreeSet<WindowChange>>>,
     ready: Condvar,
 }
 
 impl WindowSignals {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            latest: Mutex::default(), changed: Condvar::new(),
+            pending: Mutex::new(Some(BTreeSet::new())), ready: Condvar::new(),
+        })
+    }
+
     pub(crate) fn notify(&self, change: WindowChange) {
+        if let Ok(mut latest) = self.latest.lock() {
+            latest.insert(change, Instant::now());
+            self.changed.notify_all();
+        }
         if let Ok(mut pending) = self.pending.lock()
             && let Some(changes) = pending.as_mut()
             && changes.insert(change)
@@ -62,6 +77,76 @@ impl WindowSignals {
         let guard = self.pending.lock().ok()?;
         let mut pending = self.ready.wait_while(guard, |p| p.as_ref().is_some_and(BTreeSet::is_empty)).ok()?;
         pending.as_mut()?.pop_first()
+    }
+}
+
+/// Borrow the caller's exact watch or own a short-lived registration. The native
+/// handle lives on its worker so a slow attach or teardown cannot stall dispatch.
+pub(crate) struct ActionWatch {
+    signals: Result<Arc<WindowSignals>, Settlement>,
+    _until_drop: Option<mpsc::Sender<()>>,
+}
+
+impl ActionWatch {
+    pub(crate) fn arm(watches: Option<&Watches>, lease: &str, pid: u32, id: u64) -> Self {
+        if let Some(active) = watches.and_then(|w| w.active.lock().ok())
+            && let Some(watch) = active.get(lease).filter(|w| w.window_id == id)
+        {
+            return Self { signals: Ok(Arc::clone(&watch.signals)), _until_drop: None };
+        }
+        let start = Instant::now();
+        let (ready, started) = mpsc::sync_channel(0);
+        let (stop, stopped) = mpsc::channel();
+        let worker = thread::Builder::new().name("computah-action-watch".into()).spawn(move || {
+            let signals = WindowSignals::new();
+            let Ok(_native) = signals.attach(pid, id) else { return };
+            if ready.send(signals).is_ok() {
+                let _closed = stopped.recv();
+            }
+        });
+        let signals = match worker {
+            Ok(_) => started.recv_timeout(Duration::from_millis(750)).map_err(|e| match e {
+                mpsc::RecvTimeoutError::Timeout => SettleStatus::TimedOut,
+                mpsc::RecvTimeoutError::Disconnected => SettleStatus::Unavailable,
+            }),
+            Err(_) => Err(SettleStatus::Unavailable),
+        };
+        let signals = signals.map_err(|status| Settlement {
+            status, changes: Vec::new(), waited_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+        });
+        Self { signals, _until_drop: Some(stop) }
+    }
+
+    pub(crate) fn finish(self, since: Instant, navigation: bool) -> Settlement {
+        let signals = match self.signals {
+            Ok(signals) => signals,
+            Err(failure) => return failure,
+        };
+        // Opening a window can trail the first button repaint. Allow the existing
+        // shortcut discovery horizon even if that first frame arrived immediately.
+        let grace = if navigation { 500 } else { 150 };
+        signals.settle(since, Duration::from_millis(grace), Duration::from_millis(1500))
+    }
+}
+
+impl WindowSignals {
+    fn settle(&self, since: Instant, grace: Duration, cap: Duration) -> Settlement {
+        let start = Instant::now();
+        let deadline = start + cap;
+        let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        let status = loop {
+            if latest.contains_key(&WindowChange::Closed) { break SettleStatus::Closed; }
+            if latest.contains_key(&WindowChange::Unavailable) { break SettleStatus::Unavailable; }
+            let now = Instant::now();
+            if now >= deadline { break SettleStatus::TimedOut; }
+            let last = latest.values().copied().max().unwrap_or(start);
+            let quiet_at = (start + grace).max(last + Duration::from_millis(150));
+            if now >= quiet_at { break SettleStatus::Quiet; }
+            let wait = deadline.min(quiet_at) - now;
+            latest = self.changed.wait_timeout(latest, wait).unwrap_or_else(|e| e.into_inner()).0;
+        };
+        let changes = latest.iter().filter_map(|(&kind, &time)| (time >= since).then_some(kind)).collect();
+        Settlement { status, changes, waited_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX) }
     }
 }
 
@@ -84,7 +169,7 @@ impl Drop for LiveWatch {
 type EventOutput = Arc<dyn Fn(AsyncEvent) + Send + Sync>;
 
 /// A connection owns its registrations, even when other clients share the same daemon and PID.
-struct Watches {
+pub(crate) struct Watches {
     active: Mutex<HashMap<String, LiveWatch>>,
     closed: AtomicBool,
     output: EventOutput,
@@ -141,7 +226,7 @@ impl Watches {
             lease_id: Some(req.lease_id.clone()), ..WindowsRequest::default()
         })?.into_iter().find(|w| w.window_id == req.window_id && w.selectable)
             .ok_or_else(|| DriverError::refused(RefusalCode::WindowMoved, "watch requires a selectable leased window"))?;
-        let signals = Arc::new(WindowSignals { pending: Mutex::new(Some(BTreeSet::new())), ready: Condvar::new() });
+        let signals = WindowSignals::new();
         let native = signals.attach(window.pid, req.window_id)?;
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         if self.closed.load(Ordering::Acquire) {
@@ -226,17 +311,12 @@ impl NdjsonServer {
     /// Execute one canonical RPC request (shared between NDJSON loop and one-shot CLI mode).
     /// Returns `(ServerMessage, should_exit)`.
     pub fn dispatch_request(&self, request_id: String, raw_method: &str, params: Value) -> (ServerMessage, bool) {
-        self.dispatch_with(&ValueSink(request_id), raw_method, params)
+        self.dispatch_with(&ValueSink(request_id), raw_method, params, None)
     }
 
-    /// Execute one canonical RPC request and serialize its NDJSON response frame in a single pass
-    /// (avoiding an intermediate `serde_json::Value` tree allocation).
-    /// Returns `(encoded_ndjson_line_with_newline, should_exit)`.
-    fn dispatch_request_to_bytes(&self, request_id: &str, raw_method: &str, params: Value) -> (Vec<u8>, bool) {
-        self.dispatch_with(&BytesSink(request_id), raw_method, params)
-    }
-
-    fn dispatch_with<S: ReplySink>(&self, sink: &S, raw_method: &str, params: Value) -> (S::Out, bool) {
+    fn dispatch_with<S: ReplySink>(
+        &self, sink: &S, raw_method: &str, params: Value, watches: Option<&Watches>,
+    ) -> (S::Out, bool) {
         let method = canonical_command_name(raw_method);
         match method {
             "health" => {
@@ -268,7 +348,7 @@ impl NdjsonServer {
             "keepalive" => (sink.result(parse_payload::<KeepaliveRequest>(params).and_then(|req| self.engine.keepalive(&req))), false),
             "observe" => (sink.result(parse_payload::<ObserveRequest>(params).and_then(|req| self.engine.observe(&req))), false),
             "read_text" => (sink.result(parse_payload::<ReadTextRequest>(params).and_then(|req| self.engine.read_text(&req))), false),
-            "act" => (sink.result(parse_payload::<ActRequest>(params).map(|req| self.engine.act(&req))), false),
+            "act" => (sink.result(parse_payload::<ActRequest>(params).map(|req| self.engine.act_watched(&req, watches))), false),
             "preview" => (sink.result(parse_payload::<PreviewRequest>(params).and_then(|req| self.engine.preview(&req))), false),
             "foreground" => (sink.result(parse_payload::<ForegroundRequest>(params).and_then(|req| self.engine.foreground(&req))), false),
             "end_foreground" => (sink.result(parse_or_default::<EndForegroundRequest>(params).and_then(|req| self.engine.end_foreground(&req))), false),
@@ -307,7 +387,7 @@ impl NdjsonServer {
                 let result = parse_payload(env.params).and_then(|req| watches.set(&self.engine, req, method == "watch"));
                 return (BytesSink(&env.request_id).result(result), false);
             }
-            let reply = self.dispatch_request_to_bytes(&env.request_id, &env.method, env.params);
+            let reply = self.dispatch_with(&BytesSink(&env.request_id), &env.method, env.params, Some(watches));
             if matches!(method, "stop" | "start" | "update_permissions") {
                 watches.prune(&self.engine);
             }
@@ -1712,6 +1792,36 @@ mod tests {
     use crate::protocol::{AppInfo, CapturedImage, PermissionStatus, PlatformCapabilities, Rect, RootKind, WindowInfo};
     use crate::receipt::{ActionEffect, RefusalCode};
     use crate::tree::{AxFlags, AxNode, AxTree};
+
+    #[test]
+    fn action_activity_survives_coalescing_and_relay_drain() {
+        let signals = WindowSignals::new();
+        signals.notify(WindowChange::Title);
+        signals.notify(WindowChange::Frame);
+        let since = Instant::now();
+        signals.notify(WindowChange::Frame);
+        signals.notify(WindowChange::Modal);
+        assert_eq!(signals.next(), Some(WindowChange::Modal));
+        let result = signals.settle(since, Duration::ZERO, Duration::from_secs(2));
+        assert_eq!(result.status, SettleStatus::Quiet);
+        assert_eq!(result.changes, [WindowChange::Modal, WindowChange::Frame]);
+        assert!(result.waited_ms >= 145);
+        assert_eq!(signals.next(), Some(WindowChange::Title));
+        assert_eq!(signals.next(), Some(WindowChange::Frame));
+    }
+
+    #[test]
+    fn deadline_and_terminal_events_cannot_be_quiet() {
+        let signals = WindowSignals::new();
+        let since = Instant::now();
+        signals.notify(WindowChange::Frame);
+        let observe = || signals.settle(since, Duration::from_secs(1), Duration::from_millis(5)).status;
+        assert_eq!(observe(), SettleStatus::TimedOut);
+        signals.notify(WindowChange::Unavailable);
+        assert_eq!(observe(), SettleStatus::Unavailable);
+        signals.notify(WindowChange::Closed);
+        assert_eq!(observe(), SettleStatus::Closed);
+    }
 
     struct BlockingActionDriver {
         entered: Arc<(Mutex<bool>, Condvar)>,

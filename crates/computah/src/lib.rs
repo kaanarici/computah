@@ -31,10 +31,10 @@ pub use protocol::{
     PermissionStatus, PlatformCapabilities, PreviewRequest, ProtocolError, Rect, RemoveDisplayRequest,
     RemoveDisplayResponse, RootKind, ScrollDirection, SelfTestReport, ServerMessage, ShutdownResponse, StartRequest,
     StatusResponse, StopRequest, TextSelectionMode, TreeOutputMode, UpdatePermissionsRequest,
-    UpdatePermissionsResponse, WindowInfo, WindowOperation, WindowsRequest,
+    UpdatePermissionsResponse, WindowChange, WindowInfo, WindowOperation, WindowsRequest,
 };
 pub use receipt::{
-    ActionEffect, ActionReceipt, NonEmptyEvidence, ReadbackEvidence, ReceiptError, RefusalCode, TextWant, text_readback,
+    ActionEffect, ActionReceipt, NonEmptyEvidence, ReadbackEvidence, ReceiptError, RefusalCode, SettleStatus, Settlement, TextWant, text_readback,
 };
 pub use server::NdjsonServer;
 #[cfg(unix)]

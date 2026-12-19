@@ -99,37 +99,14 @@ const REFUSAL_CODES = [
 type RefusalCode = (typeof REFUSAL_CODES)[number];
 const isRefusalCode = memberOf(REFUSAL_CODES);
 
-export type ActionReceipt =
-  | {
-      readonly effect: 'confirmed';
-      readonly evidence: ReceiptEvidence;
-      readonly snapshot_id?: string;
-      readonly summary?: string;
-    }
-  | {
-      readonly effect: 'partial';
-      readonly delivered_count: number;
-      readonly total_count?: number;
-      readonly snapshot_id?: string;
-      readonly summary?: string;
-    }
-  | {
-      readonly effect: 'unverifiable';
-      readonly snapshot_id?: string;
-      readonly summary?: string;
-      readonly deliveryUncertain?: true;
-    }
-  | {
-      readonly effect: 'suspected_noop';
-      readonly snapshot_id?: string;
-      readonly summary?: string;
-    }
-  | {
-      readonly effect: 'refused';
-      readonly reason: string;
-      readonly code?: RefusalCode;
-      readonly snapshot_id?: string;
-    };
+type Settlement = { status: 'quiet' | 'timed_out' | 'closed' | 'unavailable'; changes: WindowChange[]; waited_ms: number };
+export type ActionReceipt = { readonly snapshot_id?: string; readonly summary?: string; readonly settle?: Settlement } & (
+  | { readonly effect: 'confirmed'; readonly evidence: ReceiptEvidence }
+  | { readonly effect: 'partial'; readonly delivered_count: number; readonly total_count?: number }
+  | { readonly effect: 'unverifiable'; readonly deliveryUncertain?: true }
+  | { readonly effect: 'suspected_noop' }
+  | { readonly effect: 'refused'; readonly reason: string; readonly code?: RefusalCode }
+);
 
 type ReceiptValidationResult =
   | { readonly ok: true; readonly receipt: ActionReceipt }
@@ -192,7 +169,16 @@ export function validateActionReceipt(raw: Json | undefined): ReceiptValidationR
 
   const snapshotId = readOptionalNonEmptyString(obj, 'snapshot_id');
   const summary = readOptionalNonEmptyString(obj, 'summary') ?? readOptionalNonEmptyString(obj, 'reason');
+  let settle: Settlement | undefined;
+  if (obj.settle !== undefined) {
+    const { status, changes, waited_ms } = asJsonObject(obj.settle) ?? {};
+    if (!isSettleStatus(status) || !Array.isArray(changes) || !changes.every(isWindowChange)
+        || typeof waited_ms !== 'number' || !Number.isSafeInteger(waited_ms) || waited_ms < 0)
+      return fail('Invalid window settlement.');
+    settle = { status, changes, waited_ms };
+  }
   const common = {
+    ...(settle ? { settle } : {}),
     ...(snapshotId !== undefined ? { snapshot_id: snapshotId } : {}),
     ...(summary !== undefined ? { summary } : {}),
   };
@@ -269,6 +255,7 @@ export type HelperRequest = {
 const WINDOW_CHANGES = ['modal', 'closed', 'unavailable', 'focus', 'bounds', 'title', 'frame'] as const;
 export type WindowChange = (typeof WINDOW_CHANGES)[number];
 const isWindowChange = memberOf(WINDOW_CHANGES);
+const isSettleStatus = memberOf(['quiet', 'timed_out', 'closed', 'unavailable'] as const);
 
 const PUSH_EVENTS = ['window_changed', 'foreground_ended', 'lease_stopped', 'shutdown_ack'] as const;
 

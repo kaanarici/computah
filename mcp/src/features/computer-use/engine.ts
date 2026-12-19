@@ -511,6 +511,7 @@ function runSteps(
     let revoked = false;
     let paused = '';
     let lastSummary = '';
+    const activity: string[] = [];
     let refusal: Refusal | undefined;
     let pausedCode: string | undefined;
     const scrub = (value: string) => rt.scrubber.scrub(value);
@@ -612,6 +613,11 @@ function runSteps(
       }
       const outcome = r.success;
       effect = outcome.effect;
+      const settle = outcome.settle;
+      if (settle) {
+        const status = settle.status === 'timed_out' ? `settle timed out after ${settle.waited_ms} ms` : settle.status;
+        activity.push(`UI ${status} (${settle.changes.join(', ') || 'no changes observed'})`);
+      }
       const rawSummary =
         outcome.summary ??
         (outcome.effect === 'confirmed' && outcome.evidence.kind === 'window_state_changed'
@@ -620,6 +626,7 @@ function runSteps(
       lastSummary = rawSummary ? rt.scrubber.scrub(rawSummary) : '';
       outcomes.push({
         effect: outcome.effect,
+        ...(settle ? { settle } : {}),
         summary: lastSummary,
         ...(outcome.effect === 'partial' ? { deliveredCount: outcome.delivered_count } : {}),
       });
@@ -639,6 +646,13 @@ function runSteps(
         rt.lastSelectedText = { appId: app.id, windowId: attemptedWindow, nodeId: s.node.id };
       }
       done++;
+      if (done < steps.length && settle && (settle.status !== 'quiet' || settle.changes.includes('modal'))) {
+        const change = settle.changes.includes('modal') ? 'modal' : settle.status;
+        return {
+          text: `Stopped after ${done} of ${steps.length} steps. ${activity.join('. ')}. Read again.`,
+          isError: true, code: 'window_changed', details: { outcomes, change },
+        };
+      }
     }
 
     const singleNote = steps.length === 1 && !failure && !paused && lastSummary ? ` (${lastSummary})` : '';
@@ -659,6 +673,7 @@ function runSteps(
         code: 'revoked',
       };
     }
+    const ui = activity.length ? ' ' + activity.join('. ') + '.' : '';
     const isError = Boolean(failure || paused);
     const errorCode = refusal?.code ?? pausedCode;
     const errorTags = {
@@ -681,7 +696,7 @@ function runSteps(
             ? 'Expected state not observed'
             : 'Could not verify expected state';
       return {
-        text: `${heading} in the action’s window (native effect: ${effect}).${status === 'met' ? '' : ' Do not assume the action did not run or retry without inspecting.'}${paused ? `\n${paused}` : ''}${windows}${observed ? `\n${observed.text}` : ''}`,
+        text: `${heading} in the action’s window (native effect: ${effect}).${ui}${status === 'met' ? '' : ' Do not assume the action did not run or retry without inspecting.'}${paused ? `\n${paused}` : ''}${windows}${observed ? `\n${observed.text}` : ''}`,
         details: { ...observed?.details, outcomes, postcondition: { status } },
         ...(isError || status !== 'met'
           ? { isError: true, code: errorCode ?? (status === 'not_met' ? 'expect_not_met' : 'expect_unverified') }
@@ -692,21 +707,15 @@ function runSteps(
     if (readback === 'none' && !failure && !paused) {
       let openedNote = '';
       if (preShortcutIds && effect === 'unverifiable') {
-        for (const delay of [0, 120, 160, 180]) {
-          if (delay > 0) yield* Effect.sleep(`${delay} millis`);
-          const afterWins = yield* Effect.result(windowsFor(rt, app, meta, allowed));
-          if (afterWins._tag !== 'Success') break;
-          const opened = afterWins.success
-            .filter((w) => isNoteworthyWindow(w) && !sameWindowId(w.id, attemptedWindow) && !preShortcutIds!.has(String(w.id)))
-            .slice(0, 3);
-          if (opened.length > 0) {
-            rememberWindows(rt, app.id, opened.map((w) => w.id));
-            openedNote = `\nOpened window in ${app.name}: ${describeWindows(rt, opened, 'untitled sheet or dialog')} (pass { windowId } to inspect or act on it).`;
-            break;
-          }
+        const after = yield* Effect.result(windowsFor(rt, app, meta, allowed));
+        const opened = after._tag === 'Success' ? after.success.filter(w =>
+          isNoteworthyWindow(w) && !sameWindowId(w.id, attemptedWindow) && !preShortcutIds.has(String(w.id))).slice(0, 3) : [];
+        if (opened.length) {
+          rememberWindows(rt, app.id, opened.map(w => w.id));
+          openedNote = `\nOpened window in ${app.name}: ${describeWindows(rt, opened, 'untitled sheet or dialog')} (pass { windowId } to inspect or act on it).`;
         }
       }
-      return { text: `${summary}.${openedNote}`, details: { outcomes } };
+      return { text: `${summary}.${ui}${openedNote}`, details: { outcomes } };
     }
     const afterMeta: CallMeta = {
       ...meta,
@@ -730,7 +739,7 @@ function runSteps(
       };
     }
     return {
-      text: `${summary}${paused ? '' : '.'}\n${nowText}`,
+      text: `${summary}${paused ? '' : '.'}${ui}\n${nowText}`,
       details: { ...(after._tag === 'Success' ? after.success.details : {}), outcomes },
       ...(isError ? { isError: true, ...errorTags } : {}),
     };

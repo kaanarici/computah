@@ -303,6 +303,7 @@ pub(super) fn refuse(
         effect: ActionEffect::refused(code, reason),
         non_replayable_id: None,
         summary: None,
+        settle: None,
         elapsed_ms: elapsed_ms(started),
         fresh_observe,
     }

@@ -5,7 +5,8 @@ use std::time::Instant;
 use crate::driver::ActionContext;
 use crate::lease::LeaseManager;
 use crate::policy::blocked_app_info_reason;
-use crate::protocol::{ActRequest, DeliveryMode, ObserveRequest, ObserveSurface};
+use crate::server::{ActionWatch, Watches};
+use crate::protocol::{ActRequest, ActionKind, DeliveryMode, ObserveRequest, ObserveSurface};
 use crate::receipt::{ActionEffect, ActionReceipt, RefusalCode};
 
 use super::ComputerEngine;
@@ -13,6 +14,10 @@ use super::validate::{elapsed_ms, refuse, validate_action_targets};
 
 impl ComputerEngine {
     pub fn act(&self, req: &ActRequest) -> ActionReceipt {
+        self.act_watched(req, None)
+    }
+
+    pub(crate) fn act_watched(&self, req: &ActRequest, watches: Option<&Watches>) -> ActionReceipt {
         self.inner.touch_activity();
         let started = Instant::now();
         let req_mode = req.delivery_mode.unwrap_or(DeliveryMode::Background);
@@ -86,6 +91,11 @@ impl ComputerEngine {
             },
             Err(_) => return fail(RefusalCode::LeaseRevoked, "lease lock poisoned".to_string()),
         };
+
+        // Subscribe before the final bounds, human-activity and dispatch checks, never
+        // between the last preflight and input. A failed subscription grants no authority.
+        let watch = (snapshot.window_id != 0 && self.inner.driver.supports_window_watch())
+            .then(|| ActionWatch::arm(watches, &lease.lease_id, lease.app.pid, snapshot.window_id));
 
         let uses_point_target = (resolved.point.is_some() && resolved.element.is_none())
             || (resolved.secondary_point.is_some() && resolved.secondary_element.is_none());
@@ -177,7 +187,12 @@ impl ComputerEngine {
             return fail(err.refusal.unwrap_or(RefusalCode::InvalidAction), err.message);
         }
 
+        let since = Instant::now();
         let mut effect = self.inner.driver.perform_action(&ctx);
+        let settle = watch.filter(|_| effect.refusal_code().is_none() && !fence.is_revoked()).map(|watch| {
+            watch.finish(since, matches!(req.kind, ActionKind::Click { .. } | ActionKind::PressKey { .. }
+                | ActionKind::SecondaryAction { .. } | ActionKind::SelectOption { .. } | ActionKind::SetExpanded { .. }))
+        });
         if fence.is_revoked() && effect.refusal_code().is_none() {
             effect = ActionEffect::refused(
                 RefusalCode::LeaseRevoked,
@@ -215,6 +230,7 @@ impl ComputerEngine {
             effect,
             non_replayable_id: Some(marker_id),
             summary,
+            settle,
             elapsed_ms: elapsed_ms(started),
             fresh_observe: None,
         }

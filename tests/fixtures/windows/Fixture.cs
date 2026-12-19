@@ -149,6 +149,43 @@ static class Fixture {
         string mode = args.Length > 0 ? args[0] : "list";
         if (mode == "stats") { Stats(int.Parse(args[1])); return 0; }
         Application.EnableVisualStyles();
+        if (mode == "settle") {
+            var f = Window("Queue");
+            var panel = Stack(f);
+            var rows = new Label[6];
+            var timer = new System.Windows.Forms.Timer();
+            int n = 0;
+            panel.Controls.Add(Btn("Fetch", (sender, e) => {
+                Console.WriteLine("CLICK");
+                rows[0].Text = "Loading";
+                timer.Interval = args[1] == "dialog" ? 420 : args[1] == "list" ? 240 : 40;
+                timer.Start();
+            }));
+            for (int i = 0; i < rows.Length; i++) {
+                rows[i] = new Label { Text = "Pending", AutoSize = true };
+                panel.Controls.Add(rows[i]);
+            }
+            timer.Tick += (sender, e) => {
+                if (args[1] == "dialog") {
+                    timer.Stop();
+                    var dialog = Window("Review");
+                    Stack(dialog).Controls.Add(new Label { Text = "Confirm Review", AutoSize = true });
+                    dialog.Shown += (s, ev) => Console.WriteLine("DIALOG");
+                    dialog.ShowDialog(f);
+                } else if (args[1] == "list") {
+                    timer.Interval = 85;
+                    rows[n].Text = "Record " + (n + 1);
+                    Console.WriteLine(rows[n].Text);
+                    if (++n == rows.Length) timer.Stop();
+                } else {
+                    f.Text = "Change " + (++n);
+                    Console.WriteLine("TICK");
+                }
+            };
+            Ready(f);
+            Application.Run(f);
+            return 0;
+        }
         if (mode == "watch") { Watch(); return 0; }
         if (mode == "reliability") {
             var name = Process.GetCurrentProcess().ProcessName;

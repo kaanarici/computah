@@ -1322,6 +1322,8 @@ impl LinuxDriver {
 }
 
 impl SurfaceDriver for LinuxDriver {
+    fn supports_window_watch(&self) -> bool { true }
+
     fn platform_name(&self) -> &'static str {
         "linux"
     }

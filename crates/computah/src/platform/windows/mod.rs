@@ -806,6 +806,8 @@ fn spawn_background_process(cmdline: &str) -> Result<u32, DriverError> {
 }
 
 impl SurfaceDriver for WindowsDriver {
+    fn supports_window_watch(&self) -> bool { true }
+
     fn platform_name(&self) -> &'static str {
         "windows"
     }

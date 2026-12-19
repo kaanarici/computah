@@ -52,7 +52,9 @@ exec dbus-run-session -- bash -c '
   fi
   dbus-send --session --print-reply --dest=org.a11y.Bus /org/a11y/bus \
     org.freedesktop.DBus.Properties.Set string:org.a11y.Status string:IsEnabled variant:boolean:true >/dev/null 2>&1 || true
-  if [ "${1:-}" = "--watch" ]; then
+  if [ "${1:-}" = "--settle" ]; then
+    node mcp/bench-settle.mjs
+  elif [ "${1:-}" = "--watch" ]; then
     node --test mcp/desktop/window-watch-desktop.test.ts
   elif [ "${1:-}" = "--suite" ]; then
     node tests/trust/mbt-live.mjs --runs 3 --mode list
