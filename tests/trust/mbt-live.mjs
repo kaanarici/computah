@@ -16,10 +16,11 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { checkProperty, gen } from '@anomaly/tear/pbt';
 import * as bench from '../../bench/lib.mjs';
 
@@ -43,7 +44,8 @@ function runAllCleanups() {
   }
   activeCleanups.clear();
 }
-for (const sig of ['SIGINT', 'SIGTERM']) {
+const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+for (const sig of isMain ? ['SIGINT', 'SIGTERM'] : []) {
   process.once(sig, () => {
     runAllCleanups();
     process.exit(128 + (sig === 'SIGINT' ? 2 : 15));
@@ -84,7 +86,7 @@ function resolveComputahBin() {
 
 function parseArgs(argv) {
   const opts = {
-    runs: 3,
+    runs: argv.includes('--case') ? 1 : 3,
     seed: 20261215,
     mode: 'list',
     plantFault: null,
@@ -95,7 +97,8 @@ function parseArgs(argv) {
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--runs') opts.runs = Math.max(1, Number(argv[++i]) || 3);
+    if (a === '--runs') opts.runs = Number(argv[++i]);
+    else if (a === '--case') opts.case = argv[++i];
     else if (a === '--seed') opts.seed = Number(argv[++i]) || 20261215;
     else if (a === '--mode') opts.mode = argv[++i] || 'list';
     else if (a === '--plant-fault') opts.plantFault = argv[++i] || null;
@@ -108,15 +111,19 @@ function parseArgs(argv) {
   return opts;
 }
 
-function fixtureCommand(mode) {
-  if (OS === 'darwin') return [join(FIX, 'macos', 'build', `${APP}.app`, 'Contents', 'MacOS', APP), [mode]];
-  if (OS === 'linux') return ['python3', [join(FIX, 'linux', 'fixture.py'), mode]];
-  if (OS === 'win32') return [join(FIX, 'windows', 'build', `${APP}.exe`), [mode]];
+function fixtureCommand(mode, name) {
+  if (OS === 'darwin') return [join(FIX, 'macos', 'build', `${name}.app`, 'Contents', 'MacOS', name), [mode]];
+  if (OS === 'linux') return ['python3', [join(FIX, 'linux', 'fixture.py'), mode, name]];
+  if (OS === 'win32') {
+    const path = join(FIX, 'windows', 'build', `${name}.exe`);
+    if (name !== APP) copyFileSync(join(FIX, 'windows', 'build', `${APP}.exe`), path);
+    return [path, [mode]];
+  }
   throw new Error(`unsupported OS: ${OS}`);
 }
 
-function launchFixture(mode) {
-  const [cmd, args] = fixtureCommand(mode);
+function launchFixture(mode, name = APP) {
+  const [cmd, args] = fixtureCommand(mode, name);
   if (OS !== 'linux' && !existsSync(cmd)) {
     throw new Error(`fixture binary missing at ${cmd}; build fixtures first`);
   }
@@ -148,7 +155,11 @@ function launchFixture(mode) {
     proc.stdout.destroy();
     proc.stderr.destroy();
   };
-  return { ready, kill, pid: proc.pid };
+  return {
+    ready, kill, name, pid: proc.pid,
+    focused: () => [...log.matchAll(/^FOCUS (\d+)\r?\n/gm)].at(-1)?.[1],
+    events: () => [...log.matchAll(/^EVENT ([^\r\n]*)\r?\n/gm)].map(m => m[1]),
+  };
 }
 
 function ensureMacBystanderBin() {
@@ -212,6 +223,7 @@ function startMacWitness(fixturePid) {
 
   return {
     ready,
+    key: ch => proc.stdin.write(`KEY ${ch}\n`),
     async watch(fn) {
       await ready;
       const baseRes = await base.watch(fn);
@@ -234,6 +246,7 @@ function startMacWitness(fixturePid) {
       const foreignNonFixture = (baseRes.foreignForeground ?? []).some((e) => Number(e?.pid ?? e) !== fixturePid);
       return {
         ...baseRes,
+        typed: summary.typed,
         focusStole: Boolean(summary.focusStole) || foreignNonFixture,
         raisedMs: Number(summary.raisedMs ?? 0),
         samples: summary.validSamples,
@@ -253,10 +266,16 @@ function startMacWitness(fixturePid) {
 function startLinuxWitness(fixturePid) {
   const base = bench.startWitness();
   const bystanderScript = [
-    'import gi',
+    'import gi, sys, threading, subprocess',
     'gi.require_version("Gtk", "3.0"); gi.require_version("GdkX11", "3.0")',
     'from gi.repository import Gtk, Gdk, GdkX11, GLib',
-    'w = Gtk.Window(title="Trust Bystander"); w.set_default_size(460, 260); w.move(180, 180); w.show_all()',
+    'w = Gtk.Window(title="Trust Bystander"); w.set_default_size(460, 260); w.move(180, 180)',
+    'entry = Gtk.Entry(); w.add(entry); w.show_all(); entry.grab_focus()',
+    'entry.connect("changed", lambda e: print("TEXT", e.get_text(), flush=True))',
+    'def keys():',
+    '    for line in sys.stdin:',
+    '        if line.startswith("KEY "): subprocess.run(["xdotool", "key", "--delay", "1", line.strip()[-1]], check=True)',
+    'threading.Thread(target=keys, daemon=True).start()',
     'def check():',
     '    a = Gdk.Screen.get_default().get_active_window()',
     '    if a is not None and a.get_xid() == w.get_window().get_xid():',
@@ -265,9 +284,17 @@ function startLinuxWitness(fixturePid) {
     'GLib.timeout_add(40, check)',
     'Gtk.main()',
   ].join('\n');
-  const proc = spawn('python3', ['-c', bystanderScript], { stdio: ['ignore', 'pipe', 'ignore'], detached: true });
+  const proc = spawn('python3', ['-c', bystanderScript], { stdio: ['pipe', 'pipe', 'ignore'], detached: true });
   const unregister = registerCleanup(() => killTree(proc.pid));
   let xid = 0;
+  let typed = '';
+  let textBuffer = '';
+  proc.stdout.on('data', c => {
+    textBuffer += c;
+    const lines = textBuffer.split('\n');
+    textBuffer = lines.pop();
+    for (const line of lines) if (line.startsWith('TEXT ')) typed = line.slice(5);
+  });
   const ready = new Promise((resolve, reject) => {
     let out = '';
     const t = setTimeout(() => reject(new Error('Linux bystander window did not become active')), 10_000);
@@ -305,6 +332,7 @@ function startLinuxWitness(fixturePid) {
 
   return {
     ready,
+    key: ch => proc.stdin.write(`KEY ${ch}\n`),
     async watch(fn) {
       await ready;
       let maxRaisedMs = 0;
@@ -364,6 +392,7 @@ function startLinuxWitness(fixturePid) {
       assert.ok(stackObservations > 0, 'Linux witness produced zero _NET_CLIENT_LIST_STACKING observations');
       return {
         ...res,
+        typed,
         focusStole: Boolean(res.focusStole) || activeOthers.length > 0,
         raisedMs: Math.round(maxRaisedMs * 10) / 10,
       };
@@ -440,9 +469,13 @@ stop_flag = False
 samples = 0
 max_raised_run = 0
 focus_lost = 0
+typed = []
 
 @WNDPROC
 def proc(h, m, w, l):
+    if m == 0x102:  # WM_CHAR produced by TranslateMessage
+        typed.append(chr(w))
+        return 0
     if m == 2:
         u32.PostQuitMessage(0)
         return 0
@@ -480,7 +513,12 @@ print("READY", hwnd, flush=True)
 def watch_stdin():
     global stop_flag
     try:
-        sys.stdin.readline()
+        for line in sys.stdin:
+            if not line.startswith("KEY "): break
+            if u32.GetForegroundWindow() != hwnd: continue
+            vk = ord(line.strip()[-1].upper())
+            u32.keybd_event(vk, 0, 0, 0)
+            u32.keybd_event(vk, 0, 2, 0)
     except Exception:
         pass
     stop_flag = True
@@ -517,7 +555,7 @@ threading.Thread(target=sampler, daemon=True).start()
 while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
     u32.TranslateMessage(ctypes.byref(msg))
     u32.DispatchMessageW(ctypes.byref(msg))
-print("SUMMARY " + json.dumps({"samples": samples, "raisedMs": max_raised_run * 20, "focusStole": focus_lost > 0}), flush=True)
+print("SUMMARY " + json.dumps({"typed": "".join(typed), "samples": samples, "raisedMs": max_raised_run * 20, "focusStole": focus_lost > 0}), flush=True)
 `;
   const proc = spawn('python', ['-c', winScript, String(fixturePid)], { stdio: ['pipe', 'pipe', 'pipe'] });
   const unregister = registerCleanup(() => killTree(proc.pid));
@@ -566,6 +604,7 @@ print("SUMMARY " + json.dumps({"samples": samples, "raisedMs": max_raised_run * 
   });
   return {
     ready,
+    key: ch => proc.stdin.write(`KEY ${ch}\n`),
     async watch(fn) {
       await ready;
       const res = await base.watch(fn);
@@ -577,6 +616,7 @@ print("SUMMARY " + json.dumps({"samples": samples, "raisedMs": max_raised_run * 
       assert.ok(summary && summary.samples > 0, `Windows bystander produced zero samples (${err})`);
       return {
         ...res,
+        typed: summary.typed,
         focusStole: Boolean(res.focusStole) || Boolean(summary.focusStole),
         raisedMs: Number(summary.raisedMs ?? 0),
       };
@@ -819,6 +859,9 @@ function startMcpSession(binPath, privateTmp, trustTag, deadlineMs) {
       ...process.env,
       COMPUTAH_BIN: binPath,
       COMPUTAH_TRUST_TAG: trustTag,
+      HOME: privateTmp,
+      CODEX_HOME: privateTmp,
+      CLAUDE_CONFIG_DIR: privateTmp,
       TMPDIR: privateTmp,
       TEMP: privateTmp,
       TMP: privateTmp,
@@ -890,6 +933,11 @@ function startMcpSession(binPath, privateTmp, trustTag, deadlineMs) {
       const text = (resp.result?.content ?? []).map((c) => c.text ?? '').join('\n');
       return { isError: Boolean(resp.result?.isError || resp.error), text, elapsedMs, raw: resp };
     },
+    async crash() {
+      assert.ok(proc.kill('SIGKILL'), 'failed to kill MCP');
+      await exitPromise;
+      unregister();
+    },
     async close() {
       unregister();
       let forcedKill = false;
@@ -951,6 +999,7 @@ function buildStepCode(action, stepIdx, opts) {
       }
       const target = ${JSON.stringify(action.target)};
       const lc = target.toLowerCase();
+      ${opts.plantFault === 'empty-list' ? "full.nodes = full.nodes.filter(n => n.label !== 'Item A');" : ''}
       const expected = full.nodes.filter((n) => (n.label || '').toLowerCase().includes(lc) || String(n.value ?? '').toLowerCase().includes(lc));
       if (expected.length === 0) {
         throw new Error('EMPTY_ORACLE: known fixture target ' + JSON.stringify(target) + ' not present in readNodes()');
@@ -1099,22 +1148,7 @@ const EXPECTED_FAULT_RE = {
   raise: /WINDOW_RAISED/,
 };
 
-async function main() {
-  const opts = parseArgs(process.argv.slice(2));
-  const binPath = resolveComputahBin();
-  const latencies = [];
-  let totalSteps = 0;
-  let peakMcpRssMb = 0;
-  let peakHelperRssMb = 0;
-  let stealCount = 0;
-  let maxRaisedMs = 0;
-  let danglingCount = 0;
-  let plantedDummy = null;
-  const failureDir = mkdtempSync(join(tmpdir(), 'ct-fail-'));
-
-  const actionCounts = new Map();
-  let observedHelpersTotal = 0;
-
+function trustSteps(opts) {
   const mandatorySteps =
     opts.mode === 'form'
       ? [
@@ -1177,6 +1211,28 @@ async function main() {
             gen.constant({ kind: 'pause_session' }),
           ]);
 
+  return { mandatorySteps, actionGen };
+}
+
+async function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  assert.ok(Number.isSafeInteger(opts.runs) && opts.runs > 0, 'invalid --runs');
+  const binPath = resolveComputahBin();
+  if (opts.mode === 'reliability') return reliability(opts, binPath);
+  const latencies = [];
+  let totalSteps = 0;
+  let peakMcpRssMb = 0;
+  let peakHelperRssMb = 0;
+  let stealCount = 0;
+  let maxRaisedMs = 0;
+  let danglingCount = 0;
+  let plantedDummy = null;
+  const failureDir = mkdtempSync(join(tmpdir(), 'ct-fail-'));
+
+  const actionCounts = new Map();
+  let observedHelpersTotal = 0;
+
+  const { mandatorySteps, actionGen } = trustSteps(opts);
   let caughtError = null;
   try {
     await checkProperty(
@@ -1408,7 +1464,410 @@ async function main() {
   process.exit(summary.passed ? 0 : 1);
 }
 
-main().catch((err) => {
+// --mode reliability [--case NAME] [--runs N] [--plant-fault=NAME|all --expect-fail]
+// Each process has a separate MCP connection. The lock and shared daemon must see the SAME tmpdir.
+async function call(client, code, deadline) {
+  const result = await client.evalCode(code, deadline);
+  assert.ok(!result.isError, result.text || JSON.stringify(result.raw.error));
+  return result;
+}
+
+async function bind(client, fixture, side) {
+  const response = await call(client, `
+    const windows = await computer.getApp("${fixture.name}").listWindows();
+    const found = windows.filter(w => w.title === "Fixture ${side}");
+    if (found.length !== 1) throw Error("window missing or ambiguous: " + JSON.stringify(windows));
+    console.log("WINDOW=" + found[0].id);`);
+  const id = /WINDOW=(\d+)/.exec(response.text)?.[1];
+  assert.ok(id, response.text);
+  const app = `computer.getApp("${fixture.name}", {windowId:"${id}"})`;
+  const code = `const a = ${app};`;
+  await call(client, `${code}
+    const tree = await a.readNodes();
+    if (String(tree.windowId) !== "${id}" || !tree.text.includes("${fixture.name} ${side}"))
+      throw Error("WRONG_READ " + tree.windowId + " " + tree.text);`);
+  return { client, fixture, side, id, code };
+}
+
+async function mark(target, clientId, count, fault) {
+  const { client, code, fixture, side, id } = target;
+  const response = await call(client, `${code}
+    const before = await a.readNodes();
+    const button = before.nodes.find(n => n.label === "Mark ${clientId}");
+    if (!button) throw Error("MISSING_BUTTON " + before.text);
+    await a.click(button);
+    const after = await a.readNodes(${fault === 'wrong-read' ? `{windowId: "${target.foreignId}"}` : ''});
+    if (String(after.windowId) !== "${id}" || !after.text.includes("${fixture.name} ${side}") ||
+        !/\\bCount ${count}\\b/.test(after.text))
+      throw Error("WRONG_READ " + after.windowId + " " + after.text);
+    ${fault === 'hang' ? 'await computer.wait(5000);' : ''}`, fault === 'hang' ? 2000 : undefined);
+  return response.elapsedMs;
+}
+
+export function checkEvents(actual, expected, reason) {
+  // Arrival order between windows is unconstrained. Never sort within a window.
+  for (const side of ['A', 'B']) {
+    const onSide = events => events.filter(event => event.startsWith(side + ' '));
+    assert.deepEqual(onSide(actual), onSide(expected), reason + ' ' + JSON.stringify(actual.slice(-6)));
+  }
+  assert.equal(actual.length, expected.length, reason);
+}
+
+async function concurrent(targets, steps, fault) {
+  const times = [[], []];
+  const samples = [];
+  for (let i = 1; i <= steps; i++) {
+    const round = await Promise.all(targets.map((t, k) =>
+      mark(t, fault === 'cross-talk' ? 1 - k : k, i, fault).catch(e => {
+        throw Error(`client ${k} step ${i}: ${e.message}`);
+      })));
+    round.forEach((ms, k) => times[k].push(ms));
+    if (steps >= 200 && i % 20 === 0) samples.push(sampleResources(targets.map(t => t.client.pid)));
+  }
+  await sleep(100);
+  for (const fixture of new Set(targets.map(t => t.fixture))) {
+    const wanted = targets.flatMap((t, k) => t.fixture === fixture ? Array(steps).fill(`${t.side} mark ${k}`) : []);
+    checkEvents(fixture.events(), wanted, 'CROSS_TALK');
+  }
+  if (steps >= 200) {
+    console.log(JSON.stringify({ steps, samples, latency: times.map(latencyStats) }));
+    checkSoak(times, samples);
+  }
+}
+
+async function front(witness, {fixture, id}, reason) {
+  const end = Date.now() + 1500;
+  let seen;
+  do {
+    const snap = await witness.snapshot();
+    seen = {pid: snap?.pid, window: OS === 'darwin' ? fixture.focused() : String(snap?.window)};
+    if (seen.pid === fixture.pid && seen.window === id) return;
+    await sleep(40);
+  } while (Date.now() < end);
+  assert.fail(`${reason}: expected ${fixture.pid}/${id}, got ${JSON.stringify(seen)}`);
+}
+
+async function foreground([owner, peer], kind, fault) {
+  const witness = bench.startWitness();
+  const acquire = async t => {
+    const r = await call(t.client, `${t.code} console.log(await a.foreground());`);
+    assert.match(r.text, /Foreground screen control active/);
+    await front(witness, t, 'NOT_FOREGROUND');
+  };
+  const release = async t => {
+    const r = await call(t.client, `${t.code} console.log(await a.endForeground());`);
+    assert.match(r.text, /Ended foreground screen control/);
+  };
+  const key = async (t, expected) => {
+    await front(witness, t, 'NOT_FOREGROUND');
+    await call(t.client, `${t.code} await a.press("${fault === 'key' ? 'z' : expected}");`);
+    await sleep(120);
+    checkEvents(t.fixture.events(), [`${t.side} key ${expected}`], 'WRONG_KEY');
+  };
+  try {
+    await front(witness, peer, 'SETUP_PRIOR');
+    await acquire(owner);
+    if (kind === 'cycle') {
+      await key(owner, 'x');
+      if (fault !== 'restore') await release(owner);
+      await front(witness, peer, 'NOT_RESTORED');
+      checkEvents(peer.fixture.events(), [], 'WRONG_KEY');
+      return;
+    }
+    if (fault === 'contention') await release(owner);
+    const blocked = await peer.client.evalCode(`${peer.code} await a.foreground();`);
+    assert.ok(blocked.isError, 'DOUBLE_GRANT');
+    assert.match(blocked.text, /already held by lease|another agent holds foreground|held by another session/i);
+    await key(owner, 'x');
+    // Run both sides of macOS's 500 ms keyboard quiet period. Keep fast failures red.
+    if (!kind.startsWith('immediate-')) await sleep(550);
+    if (kind.endsWith('crash')) {
+      if (fault !== 'crash') await owner.client.crash();
+    } else if (fault !== 'handover') await release(owner);
+    try {
+      await acquire(peer);
+    } catch (error) {
+      if (/another agent holds foreground|already held by lease/i.test(error.message)) {
+        throw Error('LEASE_NOT_RELEASED: ' + error.message);
+      }
+      throw error;
+    }
+    await key(peer, 'y');
+    await release(peer);
+    checkEvents(owner.fixture.events(), [`${owner.side} key x`], 'WRONG_KEY');
+  } finally {
+    witness.close();
+  }
+}
+
+async function runReliabilityCase(kind, opts, bin, fault) {
+  const dir = mkdtempSync(join(OS === 'darwin' ? '/tmp' : tmpdir(), 'ct-'));
+  const tag = randomBytes(6).toString('hex');
+  let primaryError;
+  const clients = [];
+  const fixtures = [];
+  const launch = async (mode, name) => {
+    const f = launchFixture(mode, name);
+    fixtures.push(f);
+    await f.ready.catch(e => { throw Error('SETUP: ' + e.message); });
+    return f;
+  };
+  const connect = async () => {
+    const client = startMcpSession(bin, dir, tag, opts.deadlineMs);
+    clients.push(client);
+    await client.init();
+    return client;
+  };
+  try {
+    if (['unicode','checkbox','list'].includes(kind)) return await regression(kind, launch, connect, opts, fault);
+    const first = await launch('reliability', APP);
+    if (kind === 'typing') return await background(first, await connect(), fault);
+    const other = kind === 'shared' ? first : await launch('reliability', 'ComputahCover');
+    const targets = await Promise.all([first, other].map(async (fixture, i) => {
+      const client = await connect();
+      try {
+        return await bind(client, fixture, i ? 'B' : 'A');
+      } catch (error) {
+        throw Error(`client ${i} bind ${fixture.name}: ${error.message}`);
+      }
+    }));
+    if (kind === 'shared') assert.notEqual(targets[0].id, targets[1].id);
+    if (fault === 'wrong-read') {
+      await mark({...targets[0], foreignId: targets[1].id}, 0, 1, fault);
+      return;
+    }
+    if (kind === 'shared' || kind === 'soak') {
+      if (fault === 'window') {
+        // A genuine stray click in A instead of B, recorded independently of MCP readback.
+        await mark(await bind(clients[1], first, 'A'), 1, 1);
+        await sleep(100);
+        assert.deepEqual(first.events(), ['A mark 1'], 'plant did not land in window A');
+        checkEvents(first.events(), ['B mark 1'], 'WRONG_WINDOW');
+      }
+      return await concurrent(targets, kind === 'soak' && !fault ? 200 : 6, fault);
+    }
+    return await foreground(targets, kind, fault);
+  } catch (error) {
+    primaryError = error;
+    throw error;
+  } finally {
+    const exits = await Promise.all(clients.map(c => c.close()));
+    for (const f of fixtures) f.kill();
+    rmSync(dir, { recursive: true, force: true });
+    if (exits.some(e => e.forcedKill)) {
+      throw Error('MCP shutdown timed out' + (primaryError ? ' after ' + primaryError.message : ''));
+    }
+  }
+}
+
+const faults = {
+  'empty-list': ['list', /EMPTY_ORACLE/],
+  ...(OS === 'darwin' ? {'corrupt-unicode':['unicode', /UNICODE_MISMATCH/]} : {}),
+  ...(OS === 'win32' ? {'wrong-checkbox':['checkbox', /CHECKBOX_MISMATCH/]} : {}),
+  'lost-key': ['typing', /LOST_KEY/],
+  raise: ['typing', /WINDOW_RAISED/],
+  steal: ['typing', /FOCUS_STEAL/],
+  'cross-talk': ['soak', /CROSS_TALK/],
+  window: ['shared', /WRONG_WINDOW/],
+  'wrong-read': ['shared', /WRONG_READ/],
+  hang: ['soak', /HANG: MCP "tools\/call"/],
+  contention: ['handover', /DOUBLE_GRANT/],
+  handover: ['handover', /^LEASE_NOT_RELEASED/],
+  crash: ['crash', /^LEASE_NOT_RELEASED/],
+  key: ['cycle', /WRONG_KEY/],
+  restore: ['cycle', /NOT_RESTORED/],
+};
+
+async function reliability(opts, bin) {
+  const cases = ['shared', 'soak', 'typing', 'cycle', 'handover', 'crash', 'immediate-handover', 'immediate-crash', 'list'];
+  if (OS === 'darwin') cases.push('unicode');
+  if (OS === 'win32') cases.push('checkbox');
+  const plants = opts.plantFault === 'all' ? Object.keys(faults) : [opts.plantFault];
+  assert.ok(!opts.expectFail || opts.plantFault, 'specify a fault');
+  assert.ok(!opts.case || !opts.plantFault, 'select --case or --plant-fault');
+  assert.ok(!opts.case || cases.includes(opts.case), 'unknown or unsupported case');
+  console.log(JSON.stringify({os: OS, driverModified: statSync(bin).mtime, mcpModified: statSync(CLI).mtime}));
+  let red = false;
+  for (const fault of plants) {
+    if (fault) assert.ok(Object.hasOwn(faults, fault), 'unknown planted fault');
+    for (const kind of fault ? [faults[fault][0]] : opts.case ? [opts.case] : cases) {
+      const attempts = !fault && (opts.case || ['unicode', 'checkbox', 'list', 'shared'].includes(kind)) ? opts.runs : 1;
+      let failed = 0, setup = 0;
+      const signatures = {};
+      const started = new Date().toISOString();
+      const lists = kind === 'list' ? await listSequences(opts.seed, attempts) : [];
+      for (let run = 1; run <= attempts; run++) {
+        try {
+          await runReliabilityCase(kind, {...opts, plantFault:fault, sequence:lists[run-1]}, bin, fault);
+          if (opts.expectFail) throw Error('planted fault escaped');
+        } catch (e) {
+          if (opts.expectFail && !e.message.startsWith('MCP shutdown') && faults[fault][1].test(e.message)) {
+            console.log('caught', fault, e.message.split('\n')[0]);
+            continue;
+          }
+          if (/^SETUP/.test(e.message)) setup++;
+          else {
+            failed++;
+            const name = e.message.includes('surface_identity_unproven') ? 'surface_identity_unproven'
+              : /Helper exited with code 0|MCP shutdown timed out|EMPTY_ORACLE|UNICODE_MISMATCH|CHECKBOX_MISMATCH|FOCUS_STEAL|WINDOW_RAISED|HANG:|user_active|NOT_RESTORED|NOT_FOREGROUND/.exec(e.message)?.[0] ?? 'other';
+            signatures[name] = (signatures[name] ?? 0) + 1;
+          }
+          console.error({ at: new Date().toISOString(), kind, fault, run, seed: opts.seed, error: e.stack });
+          red = true;
+        }
+      }
+      const completed = attempts - setup;
+      console.log(JSON.stringify({ started, kind, fault, attempts, setup, failed, completed, signatures,
+        failureRate: completed ? failed / completed : null }));
+    }
+  }
+  process.exitCode = red ? 1 : 0;
+}
+
+// Sample both MCP hosts and the real driver(s), including the macOS daemon below a stdio proxy.
+// Avoid process environments and command lines. A missing PID or counter is a failure.
+function sampleResources(pids) {
+  const run = (cmd, args) => execFileSync(cmd, args, {encoding:'utf8', timeout:10_000}).trim();
+  const rows = OS === 'win32'
+    ? run('powershell', ['-NoProfile', '-Command', `Get-CimInstance Win32_Process -Filter "Name='computah.exe' OR ProcessId=${pids.join(' OR ProcessId=')}" | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $($_.WorkingSetSize) $($_.Name) $($_.HandleCount)" }`])
+    : run('ps', ['-axo','pid=,ppid=,rss=,comm=']);
+  const all = rows.split(/\r?\n/).map(line => line.trim().split(/\s+/));
+  const tracked = new Set(pids);
+  for (let depth = 0; depth < 2; depth++) {
+    for (const [pid, parent,, exe] of all) {
+      if (tracked.has(+parent) && /(?:^|\/)computah(?:\.exe)?$/i.test(exe)) tracked.add(+pid);
+    }
+  }
+  for (const pid of pids) assert.ok(all.some(([child, parent]) => +parent === pid && tracked.has(+child)), 'missing helper');
+  const fds = new Map();
+  if (OS === 'darwin') {
+    let current;
+    for (const line of run('lsof', ['-nP','-p',[...tracked].join(','),'-Fpf']).split('\n')) {
+      if (line.startsWith('p')) current = +line.slice(1);
+      if (/^f\d+/.test(line)) fds.set(current, (fds.get(current) ?? 0) + 1);
+    }
+  }
+  return [...tracked].sort((a, b) => a - b).map(pid => {
+    const row = all.find(r => +r[0] === pid);
+    const rss = Math.ceil(Number(row?.[2]) / (OS === 'win32' ? 1048576 : 1024));
+    const handles = OS === 'linux' ? readdirSync(`/proc/${pid}/fd`).length : OS === 'darwin' ? fds.get(pid) : +row?.[4];
+    assert.ok(rss > 0 && handles > 0, `missing resource counters for ${pid}`);
+    return {pid,rss,handles};
+  });
+}
+
+function latencyStats(times) {
+  const first = times.slice(0, 50);
+  const last = times.slice(-50);
+  return {firstP95:percentile(first, .95), lastP95:percentile(last, .95), max:Math.max(...times)};
+}
+
+export function checkSoak(times, samples) {
+  assert.ok(times.length >= 2 && samples.length >= 10, 'incomplete soak');
+  for (const t of times) {
+    assert.ok(t.length >= 200 && t.every(ms => Number.isFinite(ms) && ms > 0), 'incomplete calls');
+    const {firstP95, lastP95} = latencyStats(t);
+    assert.ok(lastP95 <= 2 * firstP95 + 50, 'LATENCY_DRIFT');
+  }
+  for (const sample of samples) {
+    assert.deepEqual(sample.map(p => p.pid), samples[0].map(p => p.pid), 'process churn');
+    sample.forEach(({rss,handles}, i) => {
+      assert.ok(rss < 512 && rss <= samples[0][i].rss + 128, 'RSS_GROWTH');
+      assert.ok(handles <= samples[0][i].handles + (OS === 'win32' ? 64 : 16), 'HANDLE_GROWTH');
+    });
+  }
+}
+
+async function background(fixture, client, fault) {
+  const target = await bind(client, fixture, 'A');
+  const witness = createWitness(fixture.pid);
+  let expected = '';
+  try {
+    const result = await witness.watch(async () => {
+      const timer = setInterval(() => {
+        const ch = 'asdf'[expected.length % 4];
+        expected += ch;
+        if (fault !== 'lost-key' || expected.length !== 2) witness.key(ch);
+      }, 40);
+      try {
+        for (let i = 1; i <= 6; i++) await mark(target, 0, i);
+      } finally {
+        clearInterval(timer);
+      }
+      await sleep(200);
+      if (fault === 'steal') await plantFocusSteal();
+      if (fault === 'raise') await plantZOrderRaise(fixture.pid);
+    });
+    assert.ok(expected.length >= 3 && result.samples > 2, 'SETUP: insufficient typing overlap');
+    assert.equal(result.focusStole, false, 'FOCUS_STEAL');
+    assert.equal(result.raisedMs, 0, 'WINDOW_RAISED');
+    assert.ok(result.typed === expected, `LOST_KEY: received ${result.typed?.length} of ${expected.length} keys`);
+    checkEvents(fixture.events(), Array(6).fill('A mark 0'), 'CROSS_TALK');
+    console.log(JSON.stringify({keys:expected.length, samples:result.samples, raisedMs:result.raisedMs}));
+  } finally {
+    witness.close();
+  }
+}
+
+// Materialize the original list generator without shrinking or replaying failed attempts
+// into the denominator. Each sequence gets a fresh native process and MCP session.
+async function listSequences(seed, attempts) {
+  const { mandatorySteps, actionGen } = trustSteps({ mode: 'list' });
+  const sequences = [];
+  await checkProperty({ seed, profile: 'nightly', maxRuns: attempts },
+    gen.array(actionGen, { minLength: 4, maxLength: 8 }),
+    seq => { sequences.push([...mandatorySteps, ...seq]); });
+  assert.equal(sequences.length, attempts);
+  return sequences;
+}
+
+async function regression(kind, launch, connect, opts, fault) {
+  const fixture = await launch({ unicode: 'form', checkbox: 'checks', list: 'list' }[kind], APP);
+  // The checkbox fixture supplies its own foreground window and activation counter.
+  const witness = kind === 'checkbox' ? bench.startWitness() : createWitness(fixture.pid);
+  try {
+    await witness.ready;
+    if (kind === 'checkbox') {
+      const prior = await witness.snapshot();
+      assert.ok(prior?.pid === fixture.pid && prior.window > 0, 'SETUP: checkbox fixture not active');
+    }
+    const client = await connect();
+    const result = await witness.watch(async () => {
+      if (kind === 'list') {
+        const elapsed = [];
+        try {
+          for (const [i, step] of opts.sequence.entries()) {
+            const r = await client.evalCode(buildStepCode(step, i, opts));
+            elapsed.push(r.elapsedMs);
+            assert.ok(!r.isError, `step ${i} ${step.kind}: ${r.text}`);
+          }
+        } finally {
+          console.log(JSON.stringify({seed: opts.seed, p95: percentile(elapsed, .95), steps: elapsed.length}));
+        }
+        return;
+      }
+      const id = kind === 'unicode' ? 'macos-background-unicode-typing' : 'windows-checkbox-background';
+      let script = readFileSync(join(ROOT, 'scenarios', id, 'repl.js'), 'utf8');
+      if (fault === 'corrupt-unicode') script = script.replace('type(target, expected,', 'type(target, expected.slice(1),');
+      if (fault === 'wrong-checkbox') script = script.replace('app.check(box, action)', 'app.check(box, !action)');
+      const r = await call(client, `const APP="${APP}"; const result = await (async () => { ${script} })();
+        console.log("RESULT=" + JSON.stringify(result));`);
+      const match = /RESULT=(\{.*\})/.exec(r.text);
+      assert.ok(match, 'SETUP: malformed scenario reply ' + r.text);
+      const reply = JSON.parse(match[1]);
+      if (reply.setupError) throw Error('SETUP: ' + reply.setupError);
+      assert.equal(reply.pass, true, `${kind.toUpperCase()}_MISMATCH ${JSON.stringify(reply.observed)}`);
+    });
+    assert.ok(result.samples > 2, 'SETUP: missing witness');
+    assert.equal(result.focusStole, false, 'FOCUS_STEAL');
+    if (kind !== 'list') assert.equal(result.cursorMoved, false, 'CURSOR_MOVED');
+    if (kind === 'list') assert.equal(result.raisedMs, 0, 'WINDOW_RAISED');
+  } finally {
+    witness.close();
+  }
+}
+
+if (isMain) main().catch((err) => {
   runAllCleanups();
   console.error(err);
   process.exit(1);

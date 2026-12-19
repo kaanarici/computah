@@ -92,6 +92,52 @@ Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in if getppid() 
 var keep: [NSWindow] = []
 
 switch mode {
+case "reliability":
+    let name = ProcessInfo.processInfo.processName
+    for side in ["A", "B"] {
+        let w = window("Fixture \(side)", NSRect(x: side == "A" ? 120 : 500, y: 280, width: 340, height: 220))
+        var count = 0
+        let status = NSTextField(labelWithString: "Count 0")
+        let marks = ["0", "1"].map { client in
+            button("Mark \(client)") {
+                count += 1
+                status.stringValue = "Count \(count)"
+                print("EVENT \(side) mark \(client)")
+                fflush(stdout)
+            }
+        }
+        stack([NSTextField(labelWithString: "\(name) \(side)"), status] + marks, in: w)
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            if event.window === w {
+                print("EVENT \(side) key \(event.charactersIgnoringModifiers ?? "")")
+                fflush(stdout)
+                return nil
+            }
+            return event
+        }
+        w.makeKeyAndOrderFront(nil)
+        keep.append(w)
+    }
+    app.activate(ignoringOtherApps: true)
+    var previous = -1
+    var ready = false
+    Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { _ in
+        let key = app.isActive ? app.keyWindow?.windowNumber ?? 0 : 0
+        if key != previous {
+            print("FOCUS \(key)")
+            fflush(stdout)
+            previous = key
+        }
+        if !ready {
+            if key == keep.last?.windowNumber {
+                print("READY"); fflush(stdout)
+                ready = true
+            } else {
+                keep.last?.makeKeyAndOrderFront(nil)
+                app.activate(ignoringOtherApps: true)
+            }
+        }
+    }
 case "editor":
     let document = window("Fixture Draft", NSRect(x: 180, y: 180, width: 440, height: 260))
     let inspector = window("Draft Details", NSRect(x: 200, y: 400, width: 320, height: 160))
