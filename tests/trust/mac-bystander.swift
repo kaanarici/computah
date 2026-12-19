@@ -62,6 +62,11 @@ func sampleLayer0(_ myWid: Int, _ targetPid: Int32) -> SampleResult {
     return .ok(above: targetAbove, sawBystander: sawBystander, sawTarget: sawTarget)
 }
 
+NotificationCenter.default.addObserver(forName: NSControl.textDidChangeNotification, object: field, queue: .main) { _ in
+    print("TYPED")
+    fflush(stdout)
+}
+
 // Event-driven focus-loss detection catches even sub-millisecond steals between timer ticks.
 NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: app, queue: .main) { _ in
     lock.lock()
