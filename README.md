@@ -17,7 +17,7 @@
 
 ---
 
-> **Alpha (`0.1.6`):** APIs, wire schemas and defaults may change. macOS binaries are unsigned and not notarized. macOS `arm64` is the primary tested platform.
+> **Alpha (`0.1.7`):** APIs, wire schemas and defaults may change. macOS binaries are unsigned and not notarized. macOS `arm64` is the primary tested platform.
 
 `computah` lets AI agents read accessibility trees, click, type, scroll, select text, arrange windows across monitors, and capture window screenshots even when other windows cover them. Most actions run in the background without moving your pointer or changing your active window; some apps and controls need focus (see [Background limits](#background-limits)).
 
@@ -37,21 +37,21 @@ Requires **Node.js 22.19+**. Downloading with `curl` as below avoids the Gatekee
 
 ```bash
 mkdir -p ~/.computah/runtime
-curl -fsSL https://github.com/kaanarici/computah/releases/download/v0.1.6/computah-darwin-arm64.tar.gz | tar -xz -C ~/.computah/runtime
+curl -fsSL https://github.com/kaanarici/computah/releases/download/v0.1.7/computah-darwin-arm64.tar.gz | tar -xz -C ~/.computah/runtime
 ```
 
 **Linux** (x64, X11 session; on arm64 use `computah-linux-arm64`). Wayland is not supported yet: on Ubuntu pick "Ubuntu on Xorg" at the login screen.
 
 ```bash
 mkdir -p ~/.computah/runtime
-curl -fsSL https://github.com/kaanarici/computah/releases/download/v0.1.6/computah-linux-x64.tar.gz | tar -xz -C ~/.computah/runtime
+curl -fsSL https://github.com/kaanarici/computah/releases/download/v0.1.7/computah-linux-x64.tar.gz | tar -xz -C ~/.computah/runtime
 ```
 
 **Windows** (x64, PowerShell; on arm64 use `computah-win32-arm64`):
 
 ```powershell
 New-Item -ItemType Directory -Force "$HOME\.computah\runtime" | Out-Null
-Invoke-WebRequest -UseBasicParsing https://github.com/kaanarici/computah/releases/download/v0.1.6/computah-win32-x64.zip -OutFile "$env:TEMP\computah.zip"
+Invoke-WebRequest -UseBasicParsing https://github.com/kaanarici/computah/releases/download/v0.1.7/computah-win32-x64.zip -OutFile "$env:TEMP\computah.zip"
 Expand-Archive -Force "$env:TEMP\computah.zip" "$HOME\.computah\runtime"
 ```
 

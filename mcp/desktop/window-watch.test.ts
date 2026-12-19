@@ -10,9 +10,9 @@ import { test } from 'node:test';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Effect } from 'effect';
-import { handle } from '../domain/agent-mcp.ts';
-import { HelperSupervisor } from '../features/computer-use/supervisor.ts';
-import { createComputerMcpServer } from './computer-use-mcp.ts';
+import { handle } from '../src/domain/agent-mcp.ts';
+import { HelperSupervisor } from '../src/features/computer-use/supervisor.ts';
+import { createComputerMcpServer } from '../src/host/computer-use-mcp.ts';
 
 const fixture = String.raw`
 import AppKit

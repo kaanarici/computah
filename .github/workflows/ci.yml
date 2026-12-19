@@ -255,7 +255,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           tests/fixtures/windows/build.ps1
           $env:COMPUTAH_BIN = (Resolve-Path target/release/computah.exe).Path
-          node --test mcp/src/host/window-watch-desktop.test.ts
+          node --test mcp/desktop/window-watch-desktop.test.ts
       - name: Python SDK tests
         working-directory: sdk/python
         shell: pwsh

@@ -380,6 +380,7 @@ unsafe extern "C" {
     pub fn CGDisplayModeGetWidth(mode: CFTypeRef) -> usize;
 
     pub fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
+    pub fn CGEventSourceCounterForEventType(state_id: i32, event_type: u32) -> u32;
     pub fn CGEventSourceSecondsSinceLastEventType(state_id: i32, event_type: u32) -> f64;
     pub fn CGEventSourceButtonState(state_id: i32, button: u32) -> u8;
     pub fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;

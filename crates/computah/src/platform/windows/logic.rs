@@ -3,6 +3,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, Instant};
 
 use crate::policy::{is_sensitive_field_label, plain_label};
 use crate::protocol::{AppInfo, ObserveSurface, Rect, WindowInfo};
@@ -1453,9 +1454,6 @@ pub(crate) fn element_needs_scroll_into_view(
 #[allow(dead_code, reason = "consumed by windows/input.rs and mod.rs on target_os = windows")]
 pub(crate) fn is_xaml_island_class(class_name: &str) -> bool {
     let c = class_name.trim().to_ascii_lowercase();
-    if c.is_empty() {
-        return false;
-    }
     matches!(
         c.as_str(),
         "applicationframewindow"
@@ -1471,6 +1469,11 @@ pub(crate) fn is_xaml_island_class(class_name: &str) -> bool {
         || c.contains("xaml")
 }
 
+pub(crate) fn is_chromium_class(class: &str) -> bool {
+    let class = class.trim().to_ascii_lowercase();
+    class.starts_with("chrome_widgetwin_") || class == "chrome_renderwidgethosthwnd"
+}
+
 /// True when the top-level window, its UIA framework ID, or its resolved child HWND indicates
 /// UWP / WinUI 3 / XAML island hosting (refusing `PostMessageW` background delivery).
 /// Non-UWP frameworks (Win32, Chrome/Electron, LibreOffice `SALFRAME`, GnuCash/GTK, Qt,
@@ -1484,7 +1487,8 @@ pub(crate) fn is_uwp_or_winui3_target(
     if is_xaml_island_class(window_class) || child_class.is_some_and(is_xaml_island_class) {
         return true;
     }
-    framework_id.is_some_and(|fw| matches!(fw.trim().to_ascii_lowercase().as_str(), "xaml" | "winui" | "directui" | "uwp"))
+    framework_id.is_some_and(|fw| matches!(fw.trim().to_ascii_lowercase().as_str(),
+        "xaml" | "winui" | "winui3" | "winui 3" | "directui" | "uwp" | "microsoft.ui.xaml" | "windows.ui.xaml"))
 }
 
 /// Pure eligibility predicate for background `PostMessageW` mouse click delivery.
@@ -1569,30 +1573,52 @@ pub(crate) fn is_native_win32_radiobutton(class_name: &str, style: u32) -> bool 
     is_win32_button_class(class_name) && matches!(style & 0x0f, 0x04 | 0x09)
 }
 
-/// Decide whether a background action stole foreground focus from `prior_fg` and needs restoration.
-/// Never triggers in foreground mode, when `prior_fg` already owns foreground, when `prior_fg`
-/// belonged to the target process, or when `now_fg` belongs to an unrelated third process.
-#[allow(dead_code, reason = "consumed by windows/mod.rs on target_os = windows and tested cross-platform")]
+pub(crate) struct FocusWatch {
+    pub(crate) action: String,
+    pub(crate) prior: (u64, u32),
+    pub(crate) target: (u64, u32),
+    pub(crate) core: Option<u32>,
+    pub(crate) input: u32,
+    pub(crate) fence: crate::RevocationFence,
+    pub(crate) until: Option<Instant>,
+}
+
+/// Keep watching a stable foreground (or a transient null HWND) through dispatch and for
+/// delayed owner activation. A real change consumes the watch, even if a third app won.
+pub(crate) fn check_focus(
+    pending: &mut Vec<FocusWatch>, now: Option<(u64, u32)>, input: Option<u32>,
+    time: Instant, finished: Option<(&str, bool)>,
+) -> Option<(u64, u32)> {
+    let mut restore = None;
+    pending.retain_mut(|w| {
+        let live = !w.fence.is_revoked() && w.until.is_none_or(|end| time < end) && input == Some(w.input);
+        if now.is_some_and(|fg| fg != w.prior) {
+            // An explicit background override can still carry the foreground owner's Escape fence.
+            if should_restore_background_focus(true, Some(w.prior), now, w.target, w.core, live) {
+                restore = Some(w.prior);
+            }
+            return false;
+        }
+        if let Some((_, dispatched)) = finished.filter(|(id, _)| *id == w.action) {
+            w.until = Some(time + Duration::from_millis(250));
+            return live && dispatched;
+        }
+        live
+    });
+    restore
+}
+
+/// The host PID alone cannot distinguish two UWP frames. A Win32 dialog, however, can close
+/// and activate a different window of the same process after the action returns.
 pub(crate) fn should_restore_background_focus(
-    is_background: bool,
-    prior_fg: Option<(u64, u32)>,
-    now_fg: Option<(u64, u32)>,
-    target_pid: u32,
-    target_core_pid: Option<u32>,
-    prior_valid_visible_not_iconic: bool,
+    is_background: bool, prior: Option<(u64, u32)>, now: Option<(u64, u32)>,
+    (target, pid): (u64, u32), core: Option<u32>, prior_valid: bool,
 ) -> bool {
-    if !is_background || !prior_valid_visible_not_iconic {
-        return false;
-    }
-    let (Some((prior_hwnd, prior_pid)), Some((now_hwnd, now_pid))) = (prior_fg, now_fg) else {
-        return false;
-    };
-    if prior_hwnd == 0 || now_hwnd == 0 || prior_hwnd == now_hwnd {
-        return false;
-    }
-    let prior_is_target = prior_pid == target_pid || target_core_pid == Some(prior_pid);
-    let now_is_target = now_pid == target_pid || target_core_pid == Some(now_pid);
-    !prior_is_target && now_is_target
+    let (Some((before, owner)), Some((after, current))) = (prior, now) else { return false };
+    let target_active = if current == pid { core.is_none() || after == target } else { core == Some(current) };
+    is_background && prior_valid && target_active && before != 0 && after != 0 && target != 0
+        && before != after && before != target && owner != 0 && current != 0 && pid != 0
+        && owner != pid && core != Some(owner)
 }
 
 /// Look up cached UIA metadata for `element_id` first in the exact `snapshot_id`, then across
@@ -1773,19 +1799,19 @@ mod tests {
     #[test]
     fn background_focus_restore_only_fires_when_target_stole_from_another_process() {
         // Stolen by target PID -> restore.
-        assert!(should_restore_background_focus(true, Some((10, 100)), Some((20, 200)), 200, None, true));
+        assert!(should_restore_background_focus(true, Some((10, 100)), Some((20, 200)), (20, 200), None, true));
         // Stolen by UWP hosted core PID -> restore.
-        assert!(should_restore_background_focus(true, Some((10, 100)), Some((20, 201)), 200, Some(201), true));
+        assert!(should_restore_background_focus(true, Some((10, 100)), Some((20, 201)), (20, 200), Some(201), true));
         // Foreground mode -> never restore.
-        assert!(!should_restore_background_focus(false, Some((10, 100)), Some((20, 200)), 200, None, true));
+        assert!(!should_restore_background_focus(false, Some((10, 100)), Some((20, 200)), (20, 200), None, true));
         // Prior is already foreground -> no-op.
-        assert!(!should_restore_background_focus(true, Some((10, 100)), Some((10, 100)), 200, None, true));
+        assert!(!should_restore_background_focus(true, Some((10, 100)), Some((10, 100)), (20, 200), None, true));
         // Prior belonged to target -> no-op.
-        assert!(!should_restore_background_focus(true, Some((10, 200)), Some((20, 200)), 200, None, true));
+        assert!(!should_restore_background_focus(true, Some((10, 200)), Some((20, 200)), (20, 200), None, true));
         // Unrelated third app took foreground -> never steal from user's third app.
-        assert!(!should_restore_background_focus(true, Some((10, 100)), Some((30, 300)), 200, None, true));
+        assert!(!should_restore_background_focus(true, Some((10, 100)), Some((30, 300)), (20, 200), None, true));
         // Prior window invalid/minimized -> do not restore.
-        assert!(!should_restore_background_focus(true, Some((10, 100)), Some((20, 200)), 200, None, false));
+        assert!(!should_restore_background_focus(true, Some((10, 100)), Some((20, 200)), (20, 200), None, false));
     }
 
     #[test]

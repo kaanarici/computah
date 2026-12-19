@@ -11,8 +11,9 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import GLib  # noqa: E402
 
-GLib.set_prgname("ComputahFixture")
-GLib.set_application_name("ComputahFixture")
+APP = sys.argv[2] if sys.argv[1:2] == ["reliability"] and len(sys.argv) > 2 else "ComputahFixture"
+GLib.set_prgname(APP)
+GLib.set_application_name(APP)
 from gi.repository import Gtk  # noqa: E402
 
 MODE = sys.argv[1] if len(sys.argv) > 1 else "list"
@@ -42,7 +43,30 @@ def orphan_check():
     return True
 
 
-if MODE == "insert":
+if MODE == "reliability":
+    def paired_window(side):
+        w, box = window("Fixture " + side)
+        count = Gtk.Label(label="Count 0")
+        box.add(Gtk.Label(label=f"{APP} {side}"))
+        box.add(count)
+        total = 0
+
+        def mark(_, client):
+            nonlocal total
+            total += 1
+            count.set_text(f"Count {total}")
+            print(f"EVENT {side} mark {client}", flush=True)
+
+        for client in ("0", "1"):
+            button = Gtk.Button(label=f"Mark {client}")
+            button.connect("clicked", mark, client)
+            box.add(button)
+        w.connect("key-press-event", lambda _, e: print(f"EVENT {side} key {e.string}", flush=True) or True)
+        w.show_all()
+        return w
+
+    pair = [paired_window(side) for side in ("A", "B")]
+elif MODE == "insert":
     # An entry whose text was set programmatically while another widget holds focus.
     w, box = window("Fixture Insert")
     other = Gtk.Entry()

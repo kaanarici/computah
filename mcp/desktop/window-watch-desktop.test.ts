@@ -11,13 +11,13 @@ import type { Readable, Writable } from 'node:stream';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Effect } from 'effect';
-import { handle } from '../domain/agent-mcp.ts';
-import { HelperSupervisor } from '../features/computer-use/supervisor.ts';
-import { createComputerMcpServer } from './computer-use-mcp.ts';
+import { handle } from '../src/domain/agent-mcp.ts';
+import { HelperSupervisor } from '../src/features/computer-use/supervisor.ts';
+import { createComputerMcpServer } from '../src/host/computer-use-mcp.ts';
 
 const windows = process.platform === 'win32';
 const bin = process.env.COMPUTAH_BIN!;
-const fixtures = resolve(import.meta.dirname, '../../../tests/fixtures');
+const fixtures = resolve(import.meta.dirname, '../../tests/fixtures');
 const exe = join(fixtures, 'windows/build/ComputahFixture.exe');
 const hz = windows ? 10_000_000 : Number(execFileSync('getconf', ['CLK_TCK']));
 const expected = windows ? ['computah-frame-watch', 'computah-watch', 'computah-winevent'] :

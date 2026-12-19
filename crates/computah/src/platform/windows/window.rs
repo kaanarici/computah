@@ -8,14 +8,15 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, IsWindowEnabled, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
+    GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, IsWindowEnabled, KEYBDINPUT, KEYEVENTF_KEYUP, LASTINPUTINFO,
+    SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, EnumWindows,
     FindWindowExW, GA_ROOT, GUITHREADINFO, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect,
     GetForegroundWindow, GetGUIThreadInfo, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, HWND_BOTTOM, IsHungAppWindow, IsIconic, IsWindowVisible, SW_HIDE, SW_RESTORE,
-    SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, SW_HIDE, SW_RESTORE,
+    SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER,
     SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, WindowFromPoint,
 };
 use windows::core::{BOOL, HRESULT, w};
@@ -81,11 +82,27 @@ impl Drop for PhysicalPixels {
     }
 }
 
-pub(super) fn owned_by(hwnd: HWND, pid: u32) -> bool {
+fn owner_pid(hwnd: HWND) -> Option<u32> {
     let mut owner = 0;
     // SAFETY: Win32 validates the handle and writes at most one DWORD to owner.
     let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
-    thread != 0 && pid != 0 && owner == pid
+    (thread != 0 && owner != 0).then_some(owner)
+}
+
+pub(super) fn owned_by(hwnd: HWND, pid: u32) -> bool {
+    owner_pid(hwnd) == Some(pid)
+}
+
+pub(super) fn foreground() -> Option<(u64, u32)> {
+    // SAFETY: Snapshot the live HWND and its owner, never trusting a queued event's HWND.
+    let hwnd = unsafe { GetForegroundWindow() };
+    Some((hwnd.0 as usize as u64, owner_pid(hwnd)?))
+}
+
+pub(super) fn last_input() -> Option<u32> {
+    let mut input = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    // SAFETY: GetLastInputInfo writes one initialized LASTINPUTINFO for this session.
+    unsafe { GetLastInputInfo(&mut input) }.as_bool().then_some(input.dwTime)
 }
 
 /// Read the Win32 class name of `hwnd` into a UTF-8 `String` (empty on failure).
@@ -120,10 +137,9 @@ pub(super) fn display_affinity_protected(hwnd: HWND) -> bool {
     !ok.as_bool() || affinity != 0
 }
 
-/// True for Chromium / Edge / Electron top-level windows (`Chrome_WidgetWin_*`) whose renderer
-/// UIA document tree initializes lazily on the first UIA client probe.
+/// Use the same renderer test for UIA default actions and posted input.
 pub(super) fn is_chromium_window(hwnd: HWND) -> bool {
-    class_name(hwnd).starts_with("Chrome_WidgetWin_")
+    owner_pid(hwnd).is_some_and(|pid| is_chromium_or_webview_window(hwnd, pid))
 }
 
 /// Locate a same-PID `Chrome_RenderWidgetHostHWND` child inside a Chromium/Electron/CEF/WebView2
@@ -145,7 +161,7 @@ pub(super) fn find_chromium_render_child(hwnd: HWND, pid: u32) -> Option<HWND> {
 
 /// True when `hwnd` is a Chromium/Electron window or hosts a same-PID Chromium renderer child.
 pub(super) fn is_chromium_or_webview_window(hwnd: HWND, pid: u32) -> bool {
-    is_chromium_window(hwnd) || find_chromium_render_child(hwnd, pid).is_some()
+    logic::is_chromium_class(&class_name(hwnd)) || find_chromium_render_child(hwnd, pid).is_some()
 }
 
 /// True when `hwnd` has a same-PID `GW_OWNER` window that is currently disabled (canonical Win32
@@ -269,25 +285,14 @@ fn enabled_owned_popup(hwnd: HWND, pid: u32) -> Option<HWND> {
 /// returns the PID of the direct hosted `Windows.UI.Core.CoreWindow` child whose root ancestor
 /// is `hwnd`. Returns `None` for normal Win32 windows.
 pub(super) fn uwp_core_window_pid(hwnd: HWND) -> Option<u32> {
-    let mut cls = [0u16; 64];
-    // SAFETY: Read-only Win32 class query into stack buffer.
-    let len = unsafe { GetClassNameW(hwnd, &mut cls) } as usize;
-    if len == 0 || String::from_utf16_lossy(&cls[..len]) != "ApplicationFrameWindow" {
+    if class_name(hwnd) != "ApplicationFrameWindow" {
         return None;
     }
-    // SAFETY: Read-only child window lookup for the verified ApplicationFrameWindow HWND.
-    let core = unsafe { FindWindowExW(Some(hwnd), None, w!("Windows.UI.Core.CoreWindow"), None) }.ok()?;
-    if core.0.is_null() {
-        return None;
+    // SAFETY: Only accept a CoreWindow rooted in this exact frame.
+    unsafe {
+        let core = FindWindowExW(Some(hwnd), None, w!("Windows.UI.Core.CoreWindow"), None).ok()?;
+        (GetAncestor(core, GA_ROOT) == hwnd).then(|| owner_pid(core))?
     }
-    // SAFETY: Verifies the child CoreWindow's root ancestor is this exact frame HWND.
-    if unsafe { GetAncestor(core, GA_ROOT) } != hwnd {
-        return None;
-    }
-    let mut core_pid = 0u32;
-    // SAFETY: Read-only PID query on the verified CoreWindow child HWND.
-    let thread = unsafe { GetWindowThreadProcessId(core, Some(&mut core_pid)) };
-    (thread != 0 && core_pid != 0).then_some(core_pid)
 }
 
 pub(super) fn pid_matches(observed_pid: u32, frame_pid: u32, core_pid: Option<u32>) -> bool {
@@ -417,44 +422,35 @@ pub(super) fn focused_child_hwnd_in_window(root_hwnd: HWND, pid: u32, core_pid: 
     }
 }
 
-struct ThreadInputAttachGuard {
-    attach: u32,
-    to: u32,
-    active: bool,
-}
+struct ThreadInputAttachGuard(u32, u32);
 
 impl Drop for ThreadInputAttachGuard {
     fn drop(&mut self) {
-        if self.active {
-            // SAFETY: Balances the matching `AttachThreadInput(..., true)` on the same thread pair.
-            let _detached = unsafe { AttachThreadInput(self.attach, self.to, false) };
-        }
+        // SAFETY: Balances a successful attachment of the same thread pair.
+        let _detached = unsafe { AttachThreadInput(self.0, self.1, false) };
     }
 }
 
-/// Demote a background window `stolen_fg` that unexpectedly took foreground and restore `prior_hwnd`
-/// without leaving `stolen_fg` raised above `prior_hwnd`.
-pub(super) fn restore_background_foreground(stolen_fg: HWND, prior_hwnd: HWND) {
-    // SAFETY: Both HWNDs were verified by the caller (`stolen_fg` belongs to the background target
-    // PID and `prior_hwnd` is still valid, visible, and non-iconic).
+/// A foreground event can be spurious. Never demote a window or retry an accepted activation.
+pub(super) fn restore_background_foreground(stolen: (u64, u32), prior: (u64, u32), input: u32) {
+    let (Ok(target), Ok(user)) = (verified_hwnd(stolen.0, stolen.1), verified_hwnd(prior.0, prior.1)) else { return };
+    // SAFETY: Recheck both owners, the input desktop and human activity before each mutation.
     unsafe {
-        // Push the focus-stealing background window to the bottom without activating it.
-        let _demoted =
-            SetWindowPos(stolen_fg, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        let _restored = SetForegroundWindow(prior_hwnd);
-        if GetForegroundWindow() == prior_hwnd {
+        let live = || !super::desktop::screen_locked() && owned_by(user, prior.1)
+            && IsWindowVisible(user).as_bool() && !IsIconic(user).as_bool() && !is_cloaked(user)
+            && last_input() == Some(input) && foreground() == Some(stolen);
+        if user == target || !live() || SetForegroundWindow(user).as_bool()
+            || IsHungAppWindow(target).as_bool() || IsHungAppWindow(user).as_bool()
+        {
             return;
         }
-        // Under Windows 11's foreground lock, a background helper cannot always restore another
-        // process's window unless briefly attached to the stealing foreground thread.
-        if IsHungAppWindow(stolen_fg).as_bool() || IsHungAppWindow(prior_hwnd).as_bool() {
-            return;
-        }
-        let fg_tid = GetWindowThreadProcessId(stolen_fg, None);
-        let cur_tid = GetCurrentThreadId();
-        if fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool() {
-            let _guard = ThreadInputAttachGuard { attach: cur_tid, to: fg_tid, active: true };
-            let _restored = SetForegroundWindow(prior_hwnd);
+        let from = GetCurrentThreadId();
+        let to = GetWindowThreadProcessId(target, None);
+        if to != 0 && from != to && live() && AttachThreadInput(from, to, true).as_bool() {
+            let _guard = ThreadInputAttachGuard(from, to);
+            if live() {
+                let _restored = SetForegroundWindow(user);
+            }
         }
     }
 }
