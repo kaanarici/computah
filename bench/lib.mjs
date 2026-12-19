@@ -86,11 +86,12 @@ export function percentile(values, p) {
 }
 
 export function summarize(samples) {
-  if (samples.length === 0) return { n: 0, p50: 0, p95: 0, min: 0, max: 0 };
+  if (samples.length === 0) return { n: 0, p50: 0, p90: 0, p95: 0, min: 0, max: 0 };
   const sorted = [...samples].sort((a, b) => a - b);
   return {
     n: samples.length,
     p50: percentile(sorted, 50),
+    p90: percentile(sorted, 90),
     p95: percentile(sorted, 95),
     min: Number(sorted[0].toFixed(2)),
     max: Number(sorted[sorted.length - 1].toFixed(2)),

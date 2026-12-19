@@ -64,20 +64,32 @@ const native = startNativeClient();
 const checkedNative = async (method, params = {}) => {
   const res = await native.call(method, params);
   if (!res.msg?.ok) throw new Error(`native.${method} failed: ${JSON.stringify(res.msg)}`);
+  if (process.platform === 'win32' && method === 'observe') {
+    if (!res.msg.result?.elements?.length) throw new Error('Empty UIA read');
+    if (params.include_screenshot && !res.msg.result.screenshot?.data_url) throw new Error('Empty capture');
+  }
   return res;
 };
 
 let mcp;
 let stopDecoy = () => {};
 try {
+  if (process.platform === 'win32' && process.env.PERF_MACHINE) stopDecoy = await holdFront('perf user app');
   const selfTest = await witness.selfTest();
   const loadNow = async () => (process.platform === 'win32' ? [await load1()] : os.loadavg().map(round2));
   const load = { before: await loadNow() };
 
   let app = target.find((await checkedNative('apps')).msg.result ?? []);
   const mcpApp = target.mcpApp ?? app?.name ?? app?.app_id;
-  mcp = startMcpClient(['--app', mcpApp]);
-  const initRes = await mcp.init();
+  const cold = await witness.watch(async () => {
+    const start = performance.now();
+    mcp = startMcpClient(['--app', mcpApp]);
+    const init = await mcp.init();
+    const ms = performance.now() - start;
+    if (!init.msg.result?.protocolVersion) throw new Error('MCP initialization failed');
+    return { ms, init };
+  });
+  const initRes = cold.value.init;
   const repl = async (code) => {
     const r = await mcp.repl(code);
     if (r.isError) throw new Error(r.text);
@@ -109,8 +121,8 @@ try {
         execFileSync('osascript', ['-e', `tell application "${mcpApp}" to activate`]);
         await sleep(800);
       } else if (process.platform === 'win32') {
-        const form = '$f = New-Object Windows.Forms.Form; $f.Text = "perf live probe"; $f.Add_Shown({ $f.Activate() }); $t = New-Object Windows.Forms.Timer; $t.Interval = 1200; $t.Add_Tick({ $f.Close() }); $t.Start(); [void]$f.ShowDialog()';
-        execFileSync('powershell', ['-NoProfile', '-Command', `Add-Type -AssemblyName System.Windows.Forms; ${form}`], { stdio: 'ignore' });
+        const closeProbe = await holdFront('perf live probe');
+        try { await sleep(500); } finally { closeProbe(); }
       } else {
         const gtk = 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk, GLib; w = Gtk.Window(title="perf live probe"); w.show_all(); w.present(); GLib.timeout_add(1200, Gtk.main_quit); Gtk.main()';
         execFileSync('python3', ['-c', gtk], { stdio: 'ignore' });
@@ -121,6 +133,7 @@ try {
     else await sleep(1000);
   }
   const frontBefore = await witness.snapshot();
+  if (process.platform === 'win32' && !frontBefore?.pid) throw new Error('No foreground witness');
   if (frontBefore?.pid === app.pid) throw new Error(`${target.label} is frontmost before measuring; focus steals would be invisible`);
 
   const metrics = {};
@@ -173,7 +186,8 @@ try {
       await c.click(btn);
       for (let i = 0; i < 100; i++) {
         nodes = (await c.readNodes()).nodes;
-        if (text(nodes) !== before) return i;
+        const after = text(nodes);
+        if (${process.platform === 'win32'} ? after === 'Last: ' + labels[0] : after !== undefined && after !== before) return i;
       }
       throw new Error("click effect not observed");
     `),
@@ -183,8 +197,8 @@ try {
   if (target.open) await repl(`await computer.stop(${APP});`);
   load.after = await loadNow();
 
-  const focusSteals = Object.values(metrics).reduce((s, m) => s + m.focusSteals, 0);
-  const cursorMoves = Object.values(metrics).reduce((s, m) => s + m.cursorMoves, 0);
+  const focusSteals = Object.values(metrics).reduce((s, m) => s + m.focusSteals, Number(cold.focusStole));
+  const cursorMoves = Object.values(metrics).reduce((s, m) => s + m.cursorMoves, Number(cold.cursorMoved));
   const targetFrontmost = front ? front.pid === app.pid : null;
   const passed =
     selfTest.passed === true && liveProbe !== false && targetFrontmost === false && focusSteals === 0 && (!strictCursor || cursorMoves === 0);
@@ -198,6 +212,7 @@ try {
     injectMs,
     timestamp: new Date().toISOString(),
     load,
+    mcpColdMs: round2(cold.value.ms),
     mcpInitMs: round2(initRes.ms),
     witness: {
       kind: witness.kind,

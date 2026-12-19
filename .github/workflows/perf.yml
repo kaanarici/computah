@@ -1,32 +1,23 @@
 name: Perf
 
-# Latency numbers are only measured on idle dedicated machines, never on shared GitHub runners:
-#   claims: cheap check on any runner that README numbers match committed receipts.
-#   linux:  paired base-vs-candidate run on a Boat CI VM (`runs-on: boat-large`), the job's own machine.
-#   macos:  paired run on a Revyl M5 Pro cloud Mac, driven from a small runner via the Revyl CLI.
-# The paired jobs run only on manual dispatch until a boat-large runner and the REVYL_API_KEY secret exist;
-# agents run scripts/perf.sh before landing. Both paired jobs fail on a regression (rule in bench/README.md) and upload the sealed receipt.
-
+# Branch-only experiment. Hosted timings are exploratory, never README receipts.
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
-    inputs:
-      base:
-        description: Base ref to compare against
-        default: main
 
 permissions:
   contents: read
 
 concurrency:
-  group: perf-${{ github.ref }}
+  group: perf-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 jobs:
   claims:
-    runs-on: ${{ github.event.repository.private && 'boat' || 'ubuntu-latest' }}
+    if: github.event_name != 'workflow_dispatch' && !github.event.repository.private
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -36,47 +27,74 @@ jobs:
           node-version: "24"
       - run: node bench/claims.mjs
 
-  linux:
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: boat-large
-    timeout-minutes: 60
+  windows:
+    if: github.event_name == 'workflow_dispatch' && !github.event.repository.private
+    runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          fetch-depth: 0
-      - name: Paired perf (candidate vs base)
-        env:
-          PERF_MACHINE: boat-ci-linux-large
-        run: |
-          git fetch origin "${{ inputs.base || github.base_ref || 'main' }}"
-          scripts/perf.sh here --base FETCH_HEAD --cand HEAD
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: always()
-        with:
-          name: perf-linux
-          path: bench/results/
-
-  macos:
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
+          persist-credentials: false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          fetch-depth: 0
+          ref: a4aded6c0da1e495c96ce3bf164d74af1851463b
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: cf3c627e9309724d9e6ab86679ee20147d59cbba
+          path: cand
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
-      - name: Paired perf on a Revyl M5 Pro (candidate vs base)
-        env:
-          REVYL_API_KEY: ${{ secrets.REVYL_API_KEY }}
-          REVYL_BIN: revyl
+      - name: Build both releases and the Windows fixtures
         run: |
-          pip install --quiet revyl
-          git fetch origin "${{ inputs.base || github.base_ref || 'main' }}"
-          scripts/perf.sh revyl --base FETCH_HEAD --cand HEAD
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory results
+          foreach ($side in 'base','cand') {
+            Push-Location $side
+            git rev-parse HEAD
+            cargo build --locked --release -p computah
+            npm --prefix mcp ci --no-audit --no-fund
+            npm --prefix mcp run build
+            npm --prefix tests/trust ci --no-audit --no-fund
+            ./tests/fixtures/windows/build.ps1
+            Pop-Location
+          }
+          Get-FileHash base/target/release/computah.exe,cand/target/release/computah.exe | Format-List
+          "HOME=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          "CODEX_HOME=$env:RUNNER_TEMP/codex" >> $env:GITHUB_ENV
+          "CLAUDE_CONFIG_DIR=$env:RUNNER_TEMP/claude" >> $env:GITHUB_ENV
+      - name: Alternate main and bundle on the same desktop
+        run: |
+          $fixture = Start-Process base/tests/fixtures/windows/build/ComputahFixture.exe -ArgumentList list -PassThru
+          try {
+            Start-Sleep 4
+            $env:APP_PID = $fixture.Id
+            $env:PERF_MACHINE = "github-windows-$env:COMPUTERNAME"
+            node bench/paired.mjs --base base --cand cand --abab --rounds 10 --n 5 --out results/paired.json
+          } finally {
+            $fixture.Kill()
+            $fixture.WaitForExit()
+          }
+      - name: Check both drivers with the same trust sequences and a planted steal
+        if: success() || failure()
+        run: |
+          $failed = $false
+          foreach ($side in 'base','cand') {
+            $env:COMPUTAH_BIN = (Resolve-Path "$side/target/release/computah.exe").Path
+            node "$side/tests/trust/mbt-live.mjs" --mode list --runs 3 --json | Tee-Object "results/trust-$side.json"
+            if ($LASTEXITCODE) { $failed = $true }
+            node "$side/tests/trust/mbt-live.mjs" --plant-fault=steal --expect-fail --json | Tee-Object "results/control-$side.json"
+            if ($LASTEXITCODE) { $failed = $true }
+          }
+          if ($failed) { throw 'Trust or control failed. See raw summaries.' }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: perf-macos
-          path: bench/results/
+          name: windows-ab
+          path: results/
+          if-no-files-found: error
+          retention-days: 7

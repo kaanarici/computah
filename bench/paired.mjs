@@ -43,11 +43,11 @@ const tmp = mkdtempSync(join(os.tmpdir(), 'computah-paired-'));
 const runs = { base: [], cand: [] };
 const schedule = [];
 for (let r = 0; r < rounds; r++) {
-  const order = r % 2 === 0 ? ['base', 'cand'] : ['cand', 'base'];
+  const order = args.includes('--abab') || r % 2 === 0 ? ['base', 'cand'] : ['cand', 'base'];
   for (const side of order) {
     // The macOS shared daemon outlives its clients; kill it so a side never talks to the other side's
     // build. Only on perf machines: on a laptop this would kill the user's own computah sessions.
-    if (process.env.PERF_MACHINE) spawnSync('pkill', ['-f', 'computah --serve-socket']);
+    if (process.platform === 'darwin' && process.env.PERF_MACHINE) spawnSync('pkill', ['-f', 'computah --serve-socket']);
     const idle = await waitForIdle();
     const out = join(tmp, `${side}-${r}.json`);
     const res = spawnSync(
@@ -90,6 +90,10 @@ function pool(side) {
   }
   const init = list.map((r) => r.mcpInitMs);
   metrics['mcp.initialize'] = { name: 'mcp.initialize', ...summarize(init), roundP50s: init, samples: init };
+  if (list.every((r) => Number.isFinite(r.mcpColdMs))) {
+    const cold = list.map((r) => r.mcpColdMs);
+    metrics['mcp.cold'] = { name: 'mcp.cold', ...summarize(cold), roundP50s: cold, samples: cold };
+  }
   const wfRuns = list.map((r) => (r.workflows ?? []).map((w) => ({ ...w, name: w.name.replace(/#\d+$/, '') })));
   for (const name of [...new Set(wfRuns.flat().map((w) => w.name))]) {
     const perRound = wfRuns.map((ws) => ws.filter((w) => w.name === name).map((w) => w.ms));
@@ -127,7 +131,7 @@ const comparison = Object.keys(sides.base.metrics).map((name) => {
   return { name, baseP50: b.p50, candP50: c.p50, ratio: round2(ratio), slowerRounds, regression };
 });
 const regressions = comparison.filter((c) => c.regression).map((c) => c.name);
-const passed = regressions.length === 0 && sides.cand.witness.verdict === 'pass' && sides.cand.workflowsPassed;
+const passed = sides.base.witness.verdict === 'pass' && regressions.length === 0 && sides.cand.witness.verdict === 'pass' && sides.cand.workflowsPassed;
 
 const receipt = seal({
   schema: 'computah.perf/v1',
