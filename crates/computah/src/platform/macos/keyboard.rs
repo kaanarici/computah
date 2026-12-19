@@ -483,15 +483,37 @@ pub(super) fn post_unicode_text_acquired(
     if let (Some((el, summary)), Some(kept), false) = (readback_target, kept, navigated) {
         let want = TextWant::Inserted { kept, text };
         let equiv = |s: &str| before_val.as_deref() != Some(s) && values_format_equivalent(text, s);
+        let began = Instant::now();
+        let mut trace = Vec::new();
         let after = poll_typed_value(
             || {
                 // An inline autocomplete suggestion stays selected after the caret; it is offered, not typed.
-                let value = copy_ax_string(el.as_ptr(), "AXValue")?;
+                let raw = super::ax_filters::copy_ax_raw(el.as_ptr(), "AXValue");
+                let rc = match &raw { Err(code) => *code, Ok(None) => 1, Ok(Some(_)) => 0 };
+                let value = raw.ok().flatten().and_then(|v| super::cf_helpers::cf_string_to_rust(v.as_ptr()));
+                trace.push((began.elapsed().as_millis(), rc, value.is_some()));
+                let value = value?;
                 let offered = copy_ax_string(el.as_ptr(), "AXSelectedText").unwrap_or_default();
                 Some(value.strip_suffix(offered.as_str()).unwrap_or(&value).to_owned())
             },
             |s| want.holds(s) || equiv(s),
         );
+        if trace.iter().any(|t| !t.2) && let Some(path) = std::env::var_os("COMPUTAH_TRACE_AX") {
+            use std::io::Write;
+            let elapsed = began.elapsed().as_millis();
+            let focused = super::verify::keyboard_focus(pid, mode);
+            let same = focused.as_ref().map(|v| super::verify::same_element(el, v));
+            let live = super::ax_filters::copy_ax_raw(el.as_ptr(), "AXRole").map(|v| v.is_some());
+            let recovered_at = (0..10).find_map(|_| {
+                if check_fence().is_err() { return None; }
+                if copy_ax_string(el.as_ptr(), "AXValue").is_some() { return Some(began.elapsed().as_millis()); }
+                thread::sleep(Duration::from_millis(50));
+                None
+            });
+            if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(log, "readback trace {trace:?} elapsed={elapsed} same={same:?} role={live:?} recovered_at={recovered_at:?} fence={}", check_fence().is_ok());
+            }
+        }
         if let Some(ref observed) = after
             && equiv(observed)
         {
