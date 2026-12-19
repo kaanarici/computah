@@ -101,6 +101,7 @@ static class Fixture {
         var witness = Window("Bystander");
         witness.Location = new Point(650, 100);
         witness.Deactivate += (s, e) => Mark("lost");
+        doc.Activated += (s, e) => Mark("focused");
         Form dialog = null;
         doc.Shown += (s, e) => {
             witness.Show();

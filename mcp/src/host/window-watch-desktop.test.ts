@@ -195,8 +195,11 @@ test('native window events reach a waiting agent', { timeout: 120_000 }, async t
           if (changes.includes("${name}") || changes.includes("unavailable")) return changes;
         } return [];`).then(text => ({ text, at: Date.now() }));
         await delay(50);
-        await send(name);
-        const result = await waiting;
+        // X11 can notify the driver before GTK dispatches either activation callback.
+        // Require both independent witnesses, keeping them out of the timed agent path.
+        const witnesses = name === 'focus' ? ['lost', 'focused'].map(mark =>
+          once(lines, 'mark-' + mark, { signal: AbortSignal.timeout(1500) })) : [];
+        const [result] = await Promise.all([waiting, send(name), ...witnesses]);
         assert.ok(JSON.parse(result.text).includes(name), name + ' missing: ' + result.text);
         const start = marks.get(name)!;
         const push = times.get(name)! - start, agent = result.at - start;

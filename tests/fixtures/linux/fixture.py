@@ -78,7 +78,8 @@ elif MODE == "watch":
     def mark(name):
         print(name, time.time_ns() // 1_000_000, flush=True)
 
-    witness.connect("focus-out-event", lambda *_: mark("lost"))
+    witness.connect("notify::is-active", lambda win, _: None if win.is_active() else mark("lost"))
+    w.connect("notify::is-active", lambda win, _: mark("focused") if win.is_active() else None)
 
     def command(*_):
         global blue, dialog
