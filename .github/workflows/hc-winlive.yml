@@ -1,0 +1,170 @@
+name: Windows live-frame hillclimb
+on:
+  push:
+    branches: [hc/windows-live-frame]
+permissions:
+  contents: read
+jobs:
+  bench:
+    if: ${{ !github.event.repository.private }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [1, 2]
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          components: clippy
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - name: Build Windows fixture
+        shell: pwsh
+        run: ./tests/fixtures/windows/build.ps1
+      - name: Check candidate clippy and tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$HOME/computah/target"
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+      - name: Build baseline and candidate releases
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --prefix mcp
+          export CARGO_TARGET_DIR="$HOME/computah/target"
+          BASE_REV=1707502c3226a10f51d0640a68511c6d1b5357f5
+          if git diff --quiet "$BASE_REV" "$GITHUB_SHA" -- crates Cargo.toml Cargo.lock; then
+            echo "MODE=baseline" >> "$GITHUB_ENV"
+            cargo build --release --locked
+            mkdir -p bin/baseline
+            cp "$CARGO_TARGET_DIR/release/computah.exe" bin/baseline/
+            echo "baseline $BASE_REV $(sha256sum bin/baseline/computah.exe | awk '{print $1}')"
+          else
+            echo "MODE=ab" >> "$GITHUB_ENV"
+            for variant in baseline candidate; do
+              rev="$GITHUB_SHA"
+              if [[ "$variant" == baseline ]]; then rev="$BASE_REV"; fi
+              git restore --source="$rev" --worktree -- crates Cargo.lock Cargo.toml
+              cargo build --release --locked
+              mkdir -p "bin/$variant"
+              cp "$CARGO_TARGET_DIR/release/computah.exe" "bin/$variant/"
+              echo "$variant $rev $(sha256sum "bin/$variant/computah.exe" | awk '{print $1}')"
+            done
+            git diff --exit-code -- crates Cargo.lock Cargo.toml
+          fi
+      - name: Run interleaved desktop watch rounds (12 rounds per side per runner)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bench-logs
+          status=0
+          if [[ "$MODE" == baseline ]]; then
+            seq=(baseline baseline)
+          else
+            # Counterbalanced A/B/B/A (2 batches x 6 desktops = 12 rounds per side on this runner)
+            seq=(baseline candidate candidate baseline)
+          fi
+          idx=0
+          for variant in "${seq[@]}"; do
+            idx=$((idx + 1))
+            log="bench-logs/${idx}-${variant}.log"
+            echo "BEGIN batch $idx $variant (runner ${{ matrix.runner }})"
+            export COMPUTAH_BIN="$(cygpath -w "$PWD/bin/$variant/computah.exe")"
+            if ! node --test mcp/desktop/window-watch-desktop.test.ts 2>&1 | tee "$log"; then
+              status=1
+            fi
+            echo "END batch $idx $variant"
+          done
+          node -e '
+            const fs = require("fs");
+            const files = fs.readdirSync("bench-logs").sort();
+            const byVariant = {};
+            const pct = (arr, p) => {
+              const s = [...arr].sort((a, b) => a - b);
+              const pos = (s.length - 1) * p;
+              const lo = Math.floor(pos), hi = Math.ceil(pos);
+              return s[lo] + (s[hi] - s[lo]) * (pos - lo);
+            };
+            const mean = arr => arr.reduce((a, b) => a + b, 0) / arr.length;
+            for (const f of files) {
+              const variant = f.replace(/^\d+-/, "").replace(/\.log$/, "");
+              const text = fs.readFileSync("bench-logs/" + f, "utf8");
+              byVariant[variant] ??= { frame: [], framePush: [], title: [], bounds: [], focus: [], modal: [], closed: [], idleWatched: [], idleUnwatched: [] };
+              const d = byVariant[variant];
+              for (const m of text.matchAll(/driver idle % of one core unwatched ([0-9.]+) watched ([0-9.]+)/g)) {
+                d.idleUnwatched.push(Number(m[1]));
+                d.idleWatched.push(Number(m[2]));
+              }
+              for (const kind of ["frame", "title", "bounds", "focus", "modal", "closed"]) {
+                const re = new RegExp(kind + " push ([0-9.]+) ms agent ([0-9.]+) ms", "g");
+                for (const m of text.matchAll(re)) {
+                  if (kind === "frame") d.framePush.push(Number(m[1]));
+                  d[kind].push(Number(m[2]));
+                }
+              }
+            }
+            console.log("=== SUMMARY runner ${{ matrix.runner }} ===");
+            for (const [v, d] of Object.entries(byVariant)) {
+              const row = {
+                variant: v,
+                n_frame: d.frame.length,
+                frame_p50_ms: Number(pct(d.frame, 0.5).toFixed(3)),
+                frame_p90_ms: Number(pct(d.frame, 0.9).toFixed(3)),
+                frame_min_ms: Number(Math.min(...d.frame).toFixed(3)),
+                frame_max_ms: Number(Math.max(...d.frame).toFixed(3)),
+                frame_push_p50_ms: Number(pct(d.framePush, 0.5).toFixed(3)),
+                idle_watched_p50_pct: Number(pct(d.idleWatched, 0.5).toFixed(3)),
+                idle_watched_mean_pct: Number(mean(d.idleWatched).toFixed(3)),
+                idle_watched_p90_pct: Number(pct(d.idleWatched, 0.9).toFixed(3)),
+                idle_unwatched_mean_pct: Number(mean(d.idleUnwatched).toFixed(3)),
+                other_max_ms: Number(Math.max(...d.title, ...d.bounds, ...d.focus, ...d.modal, ...d.closed).toFixed(3)),
+                title_p50: Number(pct(d.title, 0.5).toFixed(3)),
+                bounds_p50: Number(pct(d.bounds, 0.5).toFixed(3)),
+                focus_p50: Number(pct(d.focus, 0.5).toFixed(3)),
+                modal_p50: Number(pct(d.modal, 0.5).toFixed(3)),
+                closed_p50: Number(pct(d.closed, 0.5).toFixed(3)),
+              };
+              console.log("RECEIPT_JSON=" + JSON.stringify(row));
+            }
+          '
+          exit "$status"
+      - name: Probe Windows capture capabilities (baseline only)
+        if: env.MODE == 'baseline' && matrix.runner == 1
+        shell: powershell
+        run: |
+          Write-Host "OS: $([System.Environment]::OSVersion.VersionString)"
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber | Format-List
+          Get-CimInstance Win32_VideoController | Select-Object Name, DriverVersion, AdapterCompatibility, Status | Format-List
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class DwmProbe {
+              [DllImport("dwmapi.dll")] public static extern int DwmIsCompositionEnabled(out bool enabled);
+          }
+          "@
+          $dwm = $false
+          $hr = [DwmProbe]::DwmIsCompositionEnabled([ref]$dwm)
+          Write-Host "DwmIsCompositionEnabled hr=$hr enabled=$dwm"
+          try {
+            $supported = [Windows.Graphics.Capture.GraphicsCaptureSession, Windows.Graphics.Capture, ContentType=WindowsRuntime]::IsSupported()
+            Write-Host "WGC GraphicsCaptureSession.IsSupported() = $supported"
+          } catch {
+            Write-Host "WGC IsSupported error: $_"
+          }
+          try {
+            $border = [Windows.Foundation.Metadata.ApiInformation, Windows.Foundation, ContentType=WindowsRuntime]::IsPropertyPresent("Windows.Graphics.Capture.GraphicsCaptureSession", "IsBorderRequired")
+            $dirty = [Windows.Foundation.Metadata.ApiInformation, Windows.Foundation, ContentType=WindowsRuntime]::IsPropertyPresent("Windows.Graphics.Capture.GraphicsCaptureSession", "DirtyRegionMode")
+            $cursor = [Windows.Foundation.Metadata.ApiInformation, Windows.Foundation, ContentType=WindowsRuntime]::IsPropertyPresent("Windows.Graphics.Capture.GraphicsCaptureSession", "IsCursorCaptureEnabled")
+            $ft = [Windows.Foundation.Metadata.ApiInformation, Windows.Foundation, ContentType=WindowsRuntime]::IsMethodPresent("Windows.Graphics.Capture.Direct3D11CaptureFramePool", "CreateFreeThreaded")
+            Write-Host "WGC IsBorderRequired=$border DirtyRegionMode=$dirty IsCursorCaptureEnabled=$cursor CreateFreeThreaded=$ft"
+          } catch {
+            Write-Host "WGC ApiInformation error: $_"
+          }
