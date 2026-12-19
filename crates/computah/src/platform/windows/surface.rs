@@ -1,41 +1,81 @@
-use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Variant::VARIANT;
-use windows::Win32::UI::Accessibility::*;
-use windows::Win32::UI::WindowsAndMessaging::{
-    CHILDID_SELF, CreateWindowExW, DefWindowProcW, DispatchMessageW, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, GWL_STYLE,
-    GetMessageW, GetWindowLongW, HWND_MESSAGE, IsIconic, IsWindowVisible, MSG, OBJID_CLIENT, OBJID_WINDOW, RegisterClassW,
-    SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_GETOBJECT, WNDCLASSW, WS_CAPTION,
-    WS_POPUP,
+#[cfg(windows)]
+use {
+    std::{collections::{HashMap, HashSet}, sync::OnceLock},
+    windows::{
+        Win32::{Foundation::{HWND, LPARAM, LRESULT, WPARAM}, System::Variant::VARIANT, UI::Accessibility::*},
+        Win32::UI::WindowsAndMessaging::{
+            CHILDID_SELF, CreateWindowExW, DefWindowProcW, DispatchMessageW, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW,
+            EnumChildWindows, GWL_STYLE, GetMessageW, GetWindowLongW, HWND_MESSAGE, IsIconic, IsWindowVisible, MSG,
+            OBJID_CLIENT, OBJID_WINDOW, RegisterClassW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW,
+            WINDOW_EX_STYLE, WINDOW_STYLE, WM_GETOBJECT, WNDCLASSW, WS_CAPTION, WS_POPUP,
+        },
+        core::{BOOL, Interface, PCWSTR, w},
+    },
+    crate::{
+        driver::DriverError, lease::WINDOW_MOVED_TOLERANCE_PT, platform::planner::WINDOWS_UIA_CACHE_SPEC,
+        protocol::{DeliveryMode, ObserveSurface, RootKind, WindowInfo}, receipt::RefusalCode, tree::AxTree,
+    },
+    super::{
+        contract::{CycleGuard, WindowElementIdTable},
+        logic::{
+            CHROMIUM_WARMUP_BACKOFF_MS, CHROMIUM_WARMUP_BUDGET_MS, chromium_needs_warmup, has_populated_document,
+            mark_nodes_disabled_when_window_disabled, select_fallback_observe_window, select_observe_window,
+        },
+        runtime_id,
+        uia::{CachedWinElement, Observer, TreeWalk, WindowRoot, belongs_to_window, cached_children, verify_window_root},
+        window::{self, owns_popup, pid_matches, uwp_core_window_pid, verified_hwnd},
+    },
 };
-use windows::core::{Interface, PCWSTR, w};
 
-use crate::driver::DriverError;
-use crate::lease::WINDOW_MOVED_TOLERANCE_PT;
-use crate::platform::planner::WINDOWS_UIA_CACHE_SPEC;
-use crate::protocol::{DeliveryMode, ObserveSurface, RootKind, WindowInfo};
-use crate::receipt::RefusalCode;
-use crate::tree::AxTree;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Host { Unknown, Native, Web }
 
-use super::contract::{CycleGuard, WindowElementIdTable};
-use super::logic::{
-    CHROMIUM_WARMUP_BACKOFF_MS, CHROMIUM_WARMUP_BUDGET_MS, chromium_needs_warmup, has_populated_document,
-    mark_nodes_disabled_when_window_disabled, select_fallback_observe_window, select_observe_window,
-};
-use super::runtime_id;
-use super::uia::{
-    CachedWinElement, TreeWalk, WindowRoot, belongs_to_window, cached_children,
-    element_from_handle_build_cache_resilient, is_disconnected_error, reset_uia, uia_with_cache, verify_window_root,
-};
-use super::window::{self, owns_popup, pid_matches, uwp_core_window_pid, verified_hwnd};
+impl Host {
+    fn include(self, class: &str) -> Self {
+        if self == Self::Web || class.starts_with("Chrome_") || class.starts_with("Mozilla")
+            || class == "Internet Explorer_Server"
+        {
+            Self::Web
+        } else if class.starts_with("WindowsForms10.")
+            || matches!(class, "#32770" | "Button" | "Edit" | "ListBox" | "ComboBox" | "SysListView32" | "SysTreeView32")
+        {
+            Self::Native
+        } else {
+            self
+        }
+    }
+}
 
+fn accept_prefetch(complete: bool, now: Instant, deadline: Instant) -> bool {
+    complete && now < deadline
+}
+
+// Look through nested HWNDs too: a native form can host a WebView2 renderer in another process.
+#[cfg(windows)]
+fn native_host(hwnd: HWND) -> bool {
+    extern "system" fn inspect(child: HWND, param: LPARAM) -> BOOL {
+        // SAFETY: EnumChildWindows invokes us synchronously with the stack-owned scan below.
+        let (host, remaining) = unsafe { &mut *(param.0 as *mut (Host, usize)) };
+        *host = host.include(&window::class_name(child));
+        *remaining -= 1;
+        BOOL::from(*host != Host::Web && *remaining != 0)
+    }
+    let mut scan = (Host::Unknown.include(&window::class_name(hwnd)), WINDOWS_UIA_CACHE_SPEC.max_nodes);
+    if !hwnd.0.is_null() && scan.0 != Host::Web {
+        // SAFETY: The scan outlives synchronous enumeration of this window's descendants.
+        let _enumerated = unsafe { EnumChildWindows(Some(hwnd), Some(inspect), LPARAM((&raw mut scan) as isize)) };
+    }
+    scan.0 == Host::Native && scan.1 != 0
+}
+
+#[cfg(windows)]
 fn unproven(message: impl Into<String>) -> DriverError {
     DriverError::refused(RefusalCode::SurfaceIdentityUnproven, message)
 }
 
+#[cfg(windows)]
 struct Search<'a> {
     surface: ObserveSurface,
     pid: u32,
@@ -46,13 +86,12 @@ struct Search<'a> {
     cycle: CycleGuard,
 }
 
+#[cfg(windows)]
 impl Search<'_> {
     fn matches(&self, el: &IUIAutomationElement, is_popup_root: bool, captionless: bool) -> bool {
         // SAFETY: All queried properties/patterns are included in the request.
         unsafe {
-            if !el.CachedProcessId().ok().is_some_and(|id| pid_matches(id as u32, self.pid, self.core_pid))
-                || !el.CachedIsOffscreen().is_ok_and(|offscreen| !offscreen.as_bool())
-            {
+            if !el.CachedIsOffscreen().is_ok_and(|offscreen| !offscreen.as_bool()) {
                 return false;
             }
             let role = el.CachedControlType().unwrap_or_default();
@@ -124,6 +163,11 @@ impl Search<'_> {
                 if !self.cycle.enter(runtime_id::cached(&el).as_deref()) {
                     continue;
                 }
+                // SAFETY: Only match or expand cached elements owned by the target.
+                let pid = unsafe { el.CachedProcessId() }.ok().and_then(|id| u32::try_from(id).ok());
+                if !pid.is_some_and(|p| pid_matches(p, self.pid, self.core_pid)) {
+                    continue;
+                }
                 // The leased top-level window is not itself a transient surface.
                 let eligible = !path.is_empty() || popup || self.surface == ObserveSurface::Focused;
                 if eligible && self.matches(&el, popup && path.is_empty(), captionless) {
@@ -135,14 +179,7 @@ impl Search<'_> {
                     }
                     found = Some((el, path));
                 } else {
-                    // SAFETY: The process ID was included in the cache request.
-                    if unsafe { el.CachedProcessId() }
-                        .ok()
-                        .and_then(|id| u32::try_from(id).ok())
-                        .is_some_and(|p| pid_matches(p, self.pid, self.core_pid))
-                    {
-                        expand.push((el, path));
-                    }
+                    expand.push((el, path));
                 }
             }
             // The menubar belongs to the shallowest matching level. A document's nested menu
@@ -155,7 +192,7 @@ impl Search<'_> {
                 if Instant::now() >= self.deadline || self.remaining == 0 {
                     return Err(unproven("UIA surface search exceeded its subtree budget"));
                 }
-                let children = cached_children(&el, cache, path.is_empty())
+                let children = cached_children(&el, (!path.is_empty()).then_some(cache))
                     .map_err(|_| unproven("could not read the UIA child cache"))?;
                 let Some((children, count)) = children else { continue };
                 if count > 0
@@ -181,13 +218,16 @@ impl Search<'_> {
     }
 }
 
+#[cfg(windows)]
 static THUMBNAIL_SIGNAL: OnceLock<Option<usize>> = OnceLock::new();
 
+#[cfg(windows)]
 unsafe extern "system" fn thumbnail_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     // SAFETY: Default handling for our own message-only window.
     unsafe { DefWindowProcW(hwnd, msg, w, l) }
 }
 
+#[cfg(windows)]
 /// A message-only window of the taskbar thumbnail class, on a thread that pumps it for the process lifetime.
 fn thumbnail_signal() -> Option<HWND> {
     let raw = THUMBNAIL_SIGNAL.get_or_init(|| {
@@ -233,6 +273,7 @@ fn thumbnail_signal() -> Option<HWND> {
     raw.map(|h| HWND(h as *mut _))
 }
 
+#[cfg(windows)]
 /// Chromium's Windows occlusion tracker hides a fully covered window's renderer, which then builds no
 /// web accessibility tree. It counts every window as visible while the taskbar's thumbnail view
 /// (`TaskListThumbnailWnd`) is shown, so a message-only window of that class announces a show. Nothing
@@ -244,6 +285,7 @@ pub(super) fn show_occluded_chromium_windows() {
     }
 }
 
+#[cfg(windows)]
 pub(super) fn hide_occluded_chromium_windows() {
     if let Some(hwnd) = THUMBNAIL_SIGNAL.get().copied().flatten().map(|h| HWND(h as *mut _)) {
         // SAFETY: Raises a WinEvent for our own live window.
@@ -251,6 +293,7 @@ pub(super) fn hide_occluded_chromium_windows() {
     }
 }
 
+#[cfg(windows)]
 /// Trigger Chromium / Edge / Electron / WebView2 lazy renderer UIA initialization via bounded
 /// `WM_GETOBJECT(OBJID_CLIENT)`, `LegacyIAccessiblePattern`, and a `ControlType == Document` probe.
 fn wake_chromium_accessibility(uia: &IUIAutomation, hwnd: HWND, pid: u32, root: &IUIAutomationElement) {
@@ -309,6 +352,7 @@ fn wake_chromium_accessibility(uia: &IUIAutomation, hwnd: HWND, pid: u32, root: 
     }
 }
 
+#[cfg(windows)]
 #[allow(clippy::too_many_arguments, reason = "explicit ID-table callbacks keep lock scope narrow during UIA walk")]
 pub(super) fn observe(
     pid: u32,
@@ -327,26 +371,31 @@ pub(super) fn observe(
     let initial_base_id = select_observe_window(&candidates, requested, explicit_window, surface)
         .or_else(|| (!explicit_window).then(|| windows.iter().find(|w| w.selectable).map(|w| w.window_id)).flatten())
         .ok_or_else(|| unproven("no visible, same-PID HWND for the requested surface"))?;
-    let (mut uia, mut cache) = uia_with_cache()?;
-    let deadline = Instant::now() + Duration::from_millis(if whole { 3000 } else { 1500 });
+    let mut observer = Observer::new()?;
+    let budget = Duration::from_millis(if whole { 3000 } else { 1500 });
+    let deadline = Instant::now() + budget;
+    let prefetch_deadline = deadline - budget / 2; // reserve the other half for a fresh incremental walk
 
-    let mut acquire_base = |wid: u64| -> Result<(&WindowInfo, HWND, IUIAutomationElement), DriverError> {
-        let win = windows
-            .iter()
-            .find(|w| w.window_id == wid)
+    let mut acquire_base = |wid| {
+        let win = windows.iter().find(|w| w.window_id == wid)
             .ok_or_else(|| unproven("no visible, same-PID HWND for the requested surface"))?;
         let hwnd = verified_hwnd(win.window_id, pid)?;
-        let root = element_from_handle_build_cache_resilient(&mut uia, &mut cache, hwnd)
-            .map_err(|_| unproven("could not read the same-PID UIA HWND subtree"))?;
-        if !verify_window_root(&uia, &root, hwnd, pid) {
-            return Err(unproven("UIA window root does not match the native HWND"));
+        if surface == ObserveSurface::Window && let Some(request) = &observer.subtree
+            && native_host(hwnd) && Instant::now() < prefetch_deadline
+            // SAFETY: Only full native windows get a fresh, single-call Control View subtree.
+            && let Ok(root) = unsafe { observer.uia.ElementFromHandleBuildCache(hwnd, request) }
+            && Instant::now() < prefetch_deadline && verify_window_root(&observer.uia, &root, hwnd, pid)
+        {
+            return Ok((win, hwnd, root, true));
         }
-        Ok((win, hwnd, root))
+        if Instant::now() >= deadline || !window::owned_by(hwnd, pid) {
+            return Err(unproven("UIA window unavailable within the observation deadline"));
+        }
+        Ok((win, hwnd, observer.root(hwnd, pid)?, false))
     };
 
-    // If an implicitly chosen HWND (e.g. a modal dialog closing mid-observe) invalidates during
-    // `ElementFromHandle`, retry once against the remaining visible windows via `select_default_window`.
-    let (base, base_hwnd, base_root) = match acquire_base(initial_base_id) {
+    // An implicit window (e.g. a closing modal) can disappear during acquisition.
+    let (base, base_hwnd, base_root, prefetched) = match acquire_base(initial_base_id) {
         Ok(acquired) => acquired,
         Err(first_err) => match select_fallback_observe_window(&candidates, initial_base_id, explicit_window, surface) {
             Some(fallback_id) => acquire_base(fallback_id)?,
@@ -355,34 +404,21 @@ pub(super) fn observe(
     };
     let focused = if surface == ObserveSurface::Focused {
         // SAFETY: Read-only UIA focus query, transparently reconnecting once if COM disconnected.
-        let el = match unsafe { uia.GetFocusedElement() } {
-            Ok(el) => el,
-            Err(err) if is_disconnected_error(&err) => {
-                uia = reset_uia()?;
-                cache = super::uia::build_cache_request(&uia)
-                    .map_err(|e| unproven(format!("could not rebuild UIA cache after reconnect: {e}")))?;
-                // SAFETY: Retries once with the freshly created COM UIA instance.
-                unsafe { uia.GetFocusedElement() }.map_err(|_| unproven("UIA focus is unavailable"))?
-            }
-            Err(_) => return Err(unproven("UIA focus is unavailable")),
-        };
+        let el = observer.read(|client| unsafe { client.uia.GetFocusedElement() })
+            .map_err(|_| unproven("UIA focus is unavailable"))?;
         let id = runtime_id::live(&el).ok_or_else(|| unproven("focused element has no stable UIA runtime identity"))?;
         Some((el, id))
     } else {
         None
     };
-    let base_core_pid = uwp_core_window_pid(base_hwnd);
     let mut search = Search {
-        surface,
-        pid,
-        core_pid: base_core_pid,
-        deadline,
+        surface, pid, core_pid: uwp_core_window_pid(base_hwnd), deadline,
         remaining: WINDOWS_UIA_CACHE_SPEC.max_nodes,
         focused_id: focused.as_ref().map(|(_, id)| id.as_slice()),
         cycle: CycleGuard::default(),
     };
-    let mut base_root = Some(base_root);
     let mut found = None;
+    let mut base_root = Some(base_root);
     for win in std::iter::once(base).chain(windows.iter().filter(|w| w.window_id != base.window_id)) {
         let popup = win.window_id != base.window_id;
         if popup && matches!(surface, ObserveSurface::Window | ObserveSurface::Menubar) {
@@ -392,43 +428,26 @@ pub(super) fn observe(
             return Err(unproven("UIA observation reached its deadline"));
         }
         let Ok(hwnd) = verified_hwnd(win.window_id, pid) else { continue };
-        if popup && !owns_popup(base_hwnd, hwnd, pid) {
-            continue;
-        }
-        if focused.as_ref().is_some_and(|(el, _)| !belongs_to_window(&uia, el, hwnd, pid)) {
-            continue;
-        }
-        let root = if !popup
-            && let Some(preloaded) = base_root.take()
+        if (popup && !owns_popup(base_hwnd, hwnd, pid))
+            || focused.as_ref().is_some_and(|(el, _)| !belongs_to_window(&observer.uia, el, hwnd, pid))
         {
-            preloaded
-        } else {
-            let root = match element_from_handle_build_cache_resilient(&mut uia, &mut cache, hwnd) {
-                Ok(root) => root,
-                Err(_) if popup => continue,
-                Err(_) => return Err(unproven("could not read the same-PID UIA HWND subtree")),
-            };
-            if !verify_window_root(&uia, &root, hwnd, pid) {
-                if popup {
-                    continue;
-                }
-                return Err(unproven("UIA window root does not match the native HWND"));
-            }
-            root
-        };
+            continue;
+        }
+        let root = if popup { observer.root(hwnd, pid).ok() } else { base_root.take() };
+        let Some(root) = root else { continue };
         let node = if surface == ObserveSurface::Window {
             Some((root, Vec::new()))
         } else {
             // SAFETY: Queries style for the verified HWND.
             let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
-            search.find(&cache, root, popup, (style & WS_POPUP.0) != 0 && (style & WS_CAPTION.0) == 0)?
+            search.find(&observer.children, root, popup, (style & WS_POPUP.0) != 0 && (style & WS_CAPTION.0) == 0)?
         };
         if let Some((el, path)) = node {
             let identity_ok = if path.is_empty() {
-                verify_window_root(&uia, &el, hwnd, pid)
+                verify_window_root(&observer.uia, &el, hwnd, pid)
             } else {
-                belongs_to_window(&uia, &el, hwnd, pid)
-                    || WindowRoot::new(&uia, hwnd, pid)
+                belongs_to_window(&observer.uia, &el, hwnd, pid)
+                    || WindowRoot::new(&observer.uia, hwnd, pid)
                         .and_then(|root| root.check(&el, None, DeliveryMode::Foreground))
                         .is_ok()
             };
@@ -442,11 +461,11 @@ pub(super) fn observe(
         }
     }
 
-    let (win, hwnd, el, mut path) =
+    let (win, hwnd, mut el, mut path) =
         found.ok_or_else(|| unproven(format!("could not prove HWND/PID identity for {surface:?}")))?;
     let root_children_cached = path.is_empty();
     if !root_children_cached {
-        WindowRoot::new(&uia, hwnd, pid).and_then(|root| root.check(&el, None, DeliveryMode::Foreground)).map_err(
+        WindowRoot::new(&observer.uia, hwnd, pid).and_then(|root| root.check(&el, None, DeliveryMode::Foreground)).map_err(
             |effect| {
                 DriverError::refused(
                     effect.refusal_code().unwrap_or(RefusalCode::SurfaceIdentityUnproven),
@@ -459,34 +478,38 @@ pub(super) fn observe(
     let mut id_table = take_id_table(table_key);
     let is_first_walk = id_table.is_empty();
     let core_pid = uwp_core_window_pid(hwnd);
-    let run_walk = |el: &IUIAutomationElement,
-                    cache: &IUIAutomationCacheRequest,
-                    id_table: &mut WindowElementIdTable,
-                    path: &mut Vec<i32>,
-                    cached_root: bool,
-                    dl: Instant| {
-        let mut walk = TreeWalk::new(cache, id_table, pid, core_pid, dl);
-        walk.visit(el, None, 0, path, cached_root)?;
-        let stalled = !walk.complete && Instant::now() >= dl; // cut short by a busy app, not a size cap
-        Some((walk.nodes, walk.metas, walk.used_ids, walk.complete, stalled))
+    let mut run_walk = |el: &IUIAutomationElement, refresh: Option<&IUIAutomationCacheRequest>,
+                        table: &mut WindowElementIdTable, dl: Instant| {
+        let mut walk = TreeWalk::new(refresh, table, pid, core_pid, dl);
+        walk.visit(el, &mut path, None, false);
+        let stalled = !walk.complete && Instant::now() >= dl;
+        (!walk.nodes.is_empty()).then_some((walk.nodes, walk.metas, walk.used_ids, walk.complete, stalled))
     };
     let is_chromium = window::is_chromium_or_webview_window(hwnd, pid);
     if is_chromium {
         show_occluded_chromium_windows();
     }
-    let Some((mut nodes, mut metas, mut used_ids, mut complete, mut stalled)) =
-        run_walk(&el, &cache, &mut id_table, &mut path, root_children_cached, deadline)
-    else {
+    let first = if prefetched {
+        run_walk(&el, None, &mut id_table, prefetch_deadline)
+            .filter(|walk| !is_chromium && accept_prefetch(walk.3, Instant::now(), prefetch_deadline))
+            .or_else(|| {
+                if Instant::now() >= deadline || !window::owned_by(hwnd, pid) {
+                    return None;
+                }
+                el = observer.root(hwnd, pid).ok()?;
+                run_walk(&el, Some(&observer.children), &mut id_table, deadline)
+            })
+    } else {
+        run_walk(&el, Some(&observer.children), &mut id_table, deadline)
+    };
+    let Some((mut nodes, mut metas, mut used_ids, mut complete, mut stalled)) = first else {
         put_id_table(table_key, id_table);
         return Err(unproven("UIA root could not be pinned to the selected window"));
     };
-    // Chromium / Edge / Electron / WebView2 lazily build their renderer UIA Document tree on the
-    // first accessibility client probe. When a Chromium window exposes only chrome/titlebar nodes
-    // without a populated web `document`, trigger an explicit UIA + WM_GETOBJECT(OBJID_CLIENT) wake
-    // and poll within a strict wall-clock budget so multi-Electron desktops expose full web trees.
+    // Chromium may expose only the titlebar until the renderer receives its first accessibility probe.
     if chromium_needs_warmup(is_first_walk, surface, root_children_cached, is_chromium, &nodes) {
         let warmup_deadline = Instant::now() + Duration::from_millis(CHROMIUM_WARMUP_BUDGET_MS);
-        wake_chromium_accessibility(&uia, hwnd, pid, &el);
+        wake_chromium_accessibility(&observer.uia, hwnd, pid, &el);
         for (attempt, &pause_ms) in CHROMIUM_WARMUP_BACKOFF_MS.iter().enumerate() {
             let remaining = warmup_deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() || super::desktop::screen_locked() || !window::owned_by(hwnd, pid) {
@@ -497,9 +520,8 @@ pub(super) fn observe(
                 break;
             }
             let retry_deadline = Instant::now() + Duration::from_secs(2);
-            if let Ok(fresh_root) = element_from_handle_build_cache_resilient(&mut uia, &mut cache, hwnd)
-                && verify_window_root(&uia, &fresh_root, hwnd, pid)
-                && let Some(walk) = run_walk(&fresh_root, &cache, &mut id_table, &mut Vec::new(), true, retry_deadline)
+            if let Ok(fresh_root) = observer.root(hwnd, pid)
+                && let Some(walk) = run_walk(&fresh_root, Some(&observer.children), &mut id_table, retry_deadline)
             {
                 let has_dom = has_populated_document(&walk.0);
                 if has_dom || walk.0.len() > nodes.len() {
@@ -510,7 +532,7 @@ pub(super) fn observe(
                 }
                 // Re-poke once mid-warmup in case the renderer child HWND appeared after launch.
                 if attempt == 1 && Instant::now() < warmup_deadline {
-                    wake_chromium_accessibility(&uia, hwnd, pid, &fresh_root);
+                    wake_chromium_accessibility(&observer.uia, hwnd, pid, &fresh_root);
                 }
             }
         }
@@ -520,9 +542,8 @@ pub(super) fn observe(
     while stalled && root_children_cached && Instant::now() < settle {
         std::thread::sleep(Duration::from_millis(50));
         let walk_deadline = (Instant::now() + Duration::from_millis(1500)).min(settle);
-        if let Ok(root) = element_from_handle_build_cache_resilient(&mut uia, &mut cache, hwnd)
-            && verify_window_root(&uia, &root, hwnd, pid)
-            && let Some(walk) = run_walk(&root, &cache, &mut id_table, &mut Vec::new(), true, walk_deadline)
+        if let Ok(root) = observer.root(hwnd, pid)
+            && let Some(walk) = run_walk(&root, Some(&observer.children), &mut id_table, walk_deadline)
             && (walk.3 || walk.0.len() >= nodes.len())
         {
             (nodes, metas, used_ids, complete, stalled) = walk;
@@ -548,7 +569,7 @@ pub(super) fn observe(
     }
     if let Some((_, id)) = focused {
         // SAFETY: Rechecks the UIA element that currently owns keyboard focus.
-        let now = unsafe { uia.GetFocusedElement() }.ok().and_then(|el| runtime_id::live(&el));
+        let now = unsafe { observer.uia.GetFocusedElement() }.ok().and_then(|el| runtime_id::live(&el));
         if now != Some(id) {
             return Err(unproven("focused element changed during observation"));
         }
@@ -581,4 +602,26 @@ pub(super) fn observe(
         },
         metas,
     ))
+}
+
+// Also runnable off Windows with rustc --edition=2024 --test surface.rs.
+#[test]
+fn prefetch_only_classic_windows_without_web_content() {
+    use Host::*;
+    let form = Unknown.include("WindowsForms10.Window.8.app.0.141b42a");
+    assert!(form == Native && Unknown.include("#32770") == Native);
+    assert!(Unknown.include("Custom").include("ListBox") == Native);
+    assert!(Unknown.include("Custom") == Unknown);
+    for class in ["Chrome_WidgetWin_1", "Chrome_RenderWidgetHostHWND", "MozillaWindowClass", "Internet Explorer_Server"] {
+        assert!(form.include(class).include("Button") == Web);
+    }
+}
+
+#[test]
+fn incomplete_or_late_cache_requires_a_bounded_retry() {
+    let now = Instant::now();
+    let limit = now + Duration::from_millis(1);
+    assert!(accept_prefetch(true, now, limit));
+    assert!(!accept_prefetch(false, now, limit));
+    assert!(!accept_prefetch(true, limit, limit));
 }
