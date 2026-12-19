@@ -824,6 +824,22 @@ fn check_live_element_probe(el: AXUIElementRef, mode: DeliveryMode) -> Result<St
 }
 
 pub(super) fn check_live_element(el: AXUIElementRef, mode: DeliveryMode) -> Result<String, ActionEffect> {
+    probe_live_element_with_retry(el, mode).map_err(PointProbeError::into_effect)
+}
+
+// The previous key can keep AppKit busy through both reads. Before sending anything else,
+// require fresh focus, window, identity and field checks. Never retry a refusal or a key.
+pub(super) fn check_background_typing_element(
+    el: AXUIElementRef,
+    recheck_recipient: impl FnOnce() -> Result<(), ActionEffect>,
+) -> Result<(), ActionEffect> {
+    match probe_live_element_with_retry(el, DeliveryMode::Background) {
+        Err(PointProbeError::Ax(_, K_AX_ERROR_CANNOT_COMPLETE)) => recheck_recipient(),
+        other => other.map(drop).map_err(PointProbeError::into_effect),
+    }
+}
+
+fn probe_live_element_with_retry(el: AXUIElementRef, mode: DeliveryMode) -> Result<String, PointProbeError> {
     match check_live_element_probe(el, mode) {
         Err(PointProbeError::Ax(_, K_AX_ERROR_CANNOT_COMPLETE)) => {
             // A busy app can briefly fail a live AX batch with kAXErrorCannotComplete (-25204)
@@ -831,9 +847,9 @@ pub(super) fn check_live_element(el: AXUIElementRef, mode: DeliveryMode) -> Resu
             // closed on any persistent error or security refusal.
             thread::sleep(LIVE_ELEMENT_RETRY_SETTLE);
             check_fence()?;
-            check_live_element_probe(el, mode).map_err(PointProbeError::into_effect)
+            check_live_element_probe(el, mode)
         }
-        other => other.map_err(PointProbeError::into_effect),
+        other => other,
     }
 }
 
