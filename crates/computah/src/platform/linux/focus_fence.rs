@@ -17,8 +17,8 @@
 //!
 //! Some window managers also raise the window they map (xfwm4 raises a modal dialog and its parent, fluxbox any new
 //! window), and none of them offers a hint that stops it. Right after the map, `lower_raised` restacks the app's
-//! windows the map put above the user's just below the user's window: under xfwm4 they were above it for a median
-//! 0.1 ms (up to 8 ms), measured. Windows that were above it before stay where they are. The contract (scenario
+//! windows the map put above the user's just below the user's window. The pre-action order distinguishes parents
+//! raised before the fence sees the creation from windows already above the user. The contract (scenario
 //! linux-bg-dialog-raised-over-user) is that none stays above for more than 20 ms. Fluxbox raises later and ignores
 //! the request; the backstop checks the stacking when it gives the focus back, and reports the raise, not fixed.
 //! Reacting to every stacking change instead made the fence lose the focus race (9 of 64 runs), so it does not.
@@ -57,7 +57,10 @@ pub(super) struct Arm {
     session: String,
     action: String,
     until: Instant,
-    recheck: Option<(u64, u32, Instant, u64)>,
+    prior: (u64, u32),
+    inputs: u64,
+    below: Vec<u64>,
+    recheck: Option<Instant>,
 }
 
 /// Focus notices waiting for their session's next receipt, each naming the action that caused it.
@@ -94,6 +97,19 @@ impl Notices {
         let (mine, rest) = std::mem::take(&mut self.pending).into_iter().partition(|n| n.0 == session);
         self.pending = rest;
         mine.into_iter().map(|(_, action, text): (String, String, String)| (action, text)).collect()
+    }
+}
+
+impl Arm {
+    fn exclude_map_raise(&self, w: u64, user: (u64, u32), inputs: u64, above: &mut Vec<u64>) -> bool {
+        // xfwm4 can finish mapping the dialog and raising its parents before we handle CreateNotify.
+        // Only undo a parent raise proven by the pre-action order for the same uninterrupted user.
+        if !above.contains(&w) {
+            return false;
+        }
+        let uninterrupted = self.prior == user && self.inputs == inputs;
+        above.retain(|&x| x != w && !(uninterrupted && self.below.contains(&x)));
+        true
     }
 }
 
@@ -165,15 +181,25 @@ impl FocusFence {
 
     /// Keep the windows `pid` opens from taking the focus for the next `ARMED_FOR`, on behalf of `action` in
     /// `session`. Returns the arm this replaces, for `restore`.
-    pub(super) fn arm(&self, pid: u32, session: &str, action: &str, prior_active: Option<(u64, u32)>) -> Option<Arm> {
+    pub(super) fn arm(&self, pid: u32, session: &str, action: &str, prior: (u64, u32), mut stack: Vec<u64>) -> Option<Arm> {
         let now = Instant::now();
-        let recheck = prior_active
-            .filter(|&(_, prior_pid)| prior_pid != pid)
-            .map(|(prior_xid, prior_pid)| {
-                (prior_xid, prior_pid, now + DELAYED_STEAL_WINDOW, self.inputs.load(Ordering::Acquire))
-            });
-        let arm = Arm { session: session.to_string(), action: action.to_string(), until: now + ARMED_FOR, recheck };
+        stack.truncate(stack.iter().position(|&w| w == prior.0).unwrap_or(0));
+        let arm = Arm {
+            session: session.to_string(), action: action.to_string(), until: now + ARMED_FOR,
+            prior, inputs: self.inputs.load(Ordering::Acquire), below: stack, recheck: Some(now + DELAYED_STEAL_WINDOW),
+        };
         self.shared.lock().ok()?.insert(pid, arm)
+    }
+
+    /// Extend the same guard after dispatch without sampling a stack the action may already have changed.
+    pub(super) fn renew(&self, pid: u32, session: &str, action: &str) {
+        if let Ok(mut arms) = self.shared.lock()
+            && let Some(arm) = arms.get_mut(&pid).filter(|a| a.session == session && a.action == action)
+        {
+            let now = Instant::now();
+            arm.until = now + ARMED_FOR;
+            arm.recheck = Some(now + DELAYED_STEAL_WINDOW);
+        }
     }
 
     /// Put back the arm `arm` replaced, after the action that armed it was refused.
@@ -231,10 +257,14 @@ fn run(conn: &XConn, wake: &OwnedFd, shared: &Mutex<Shared>, shared_inputs: &Ato
                     }
                     let before = conn.active_client_window().filter(|a| a.1 != pid);
                     conn.select_input(w, PROPERTY_CHANGE_MASK | STRUCTURE_NOTIFY_MASK);
-                    let above = before.map_or_else(Vec::new, |(user, _)| stacked_over(conn, user));
+                    let mut above = before.map_or_else(Vec::new, |(user, _)| stacked_over(conn, user));
+                    let mapped = before.is_some_and(|user| arm.exclude_map_raise(w, user, inputs, &mut above));
                     let (created, ours) = (Instant::now(), vec![w]);
-                    let (mapped, stacked, handled, back, below) = (false, false, false, None, None);
-                    let window = NewWindow { pid, arm, before, above, inputs, created, ours, mapped, stacked, handled, back, below };
+                    let (stacked, handled, back, below) = (false, false, None, None);
+                    let mut window = NewWindow { pid, arm, before, above, inputs, created, ours, mapped, stacked, handled, back, below };
+                    if mapped {
+                        lower_raised(conn, &mut window);
+                    }
                     fresh.insert(w, window);
                 }
                 FenceEvent::Touched(w) | FenceEvent::Mapped(w) => {
@@ -272,8 +302,8 @@ fn run(conn: &XConn, wake: &OwnedFd, shared: &Mutex<Shared>, shared_inputs: &Ato
                         } else if quiet {
                             let stolen = shared.lock().ok().and_then(|mut arms| {
                                 let arm = arms.get_mut(&pid)?;
-                                let (prior_xid, prior_pid, until, armed_inputs) = arm.recheck?;
-                                if Instant::now() <= until && armed_inputs == inputs {
+                                let (prior_xid, prior_pid) = arm.prior;
+                                if Instant::now() <= arm.recheck? && arm.inputs == inputs {
                                     arm.recheck = None;
                                     Some((arm.session.clone(), arm.action.clone(), prior_xid, prior_pid))
                                 } else {
@@ -434,6 +464,27 @@ fn lower_raised(conn: &XConn, f: &mut NewWindow) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_create_exempts_only_windows_that_were_already_above_the_user() {
+        let user = (10, 11);
+        let arm = Arm {
+            session: String::new(), action: String::new(), until: Instant::now(),
+            prior: user, inputs: 7, below: vec![20], recheck: None,
+        };
+        // 20 is the parent, 21 the new dialog, 22 an existing window that was already above.
+        let exempt = |active, inputs| {
+            let mut above = vec![20, 21, 22];
+            assert!(arm.exclude_map_raise(21, active, inputs, &mut above));
+            above
+        };
+        assert_eq!(exempt(user, 7), [22]);
+        assert_eq!(exempt(user, 8), [20, 22]);
+        assert_eq!(exempt((10, 12), 7), [20, 22]);
+        let mut early = vec![20, 22];
+        assert!(!arm.exclude_map_raise(21, user, 7, &mut early));
+        assert_eq!(early, [20, 22]);
+    }
 
     #[test]
     fn a_guard_that_cannot_open_its_display_does_not_start() {
