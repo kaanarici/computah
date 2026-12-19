@@ -72,6 +72,32 @@ static class Fixture {
     static int Main(string[] args) {
         string mode = args.Length > 0 ? args[0] : "list";
         Application.EnableVisualStyles();
+        if (mode == "reliability") {
+            var name = Process.GetCurrentProcess().ProcessName;
+            var pair = new Form[2];
+            foreach (var side in new[] { "A", "B" }) {
+                var form = Window("Fixture " + side);
+                pair[side == "A" ? 0 : 1] = form;
+                var panel = Stack(form);
+                var status = new Label { Text = "Count 0", AutoSize = true };
+                panel.Controls.Add(new Label { Text = name + " " + side, AutoSize = true });
+                panel.Controls.Add(status);
+                int count = 0;
+                foreach (var id in new[] { "0", "1" }) {
+                    string client = id;
+                    panel.Controls.Add(Btn("Mark " + client, (s, e) => {
+                        status.Text = "Count " + (++count);
+                        Console.WriteLine("EVENT " + side + " mark " + client);
+                    }));
+                }
+                form.KeyPreview = true;
+                form.KeyPress += (s, e) => { Console.WriteLine("EVENT " + side + " key " + e.KeyChar); e.Handled = true; };
+            }
+            pair[0].Show();
+            Ready(pair[1]);
+            Application.Run(pair[1]);
+            return 0;
+        }
         if (mode == "modal") {
             // A parent with a counter, then a modal dialog (ShowDialog disables the parent).
             var parent = Window("Fixture Parent");
