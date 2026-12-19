@@ -75,6 +75,8 @@ static class Fixture {
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
     [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr ptr);
 
+    [DllImport("kernel32.dll")] static extern bool QueryThreadCycleTime(IntPtr thread, out ulong cycles);
+
     static void Stats(int pid) {
         using (var process = Process.GetProcessById(pid)) {
             Console.WriteLine(process.TotalProcessorTime.Ticks);
@@ -83,7 +85,11 @@ static class Fixture {
                 if (handle == IntPtr.Zero) continue; // A short-lived capture thread may have exited.
                 IntPtr name;
                 if (GetThreadDescription(handle, out name) >= 0) {
-                    Console.WriteLine(Marshal.PtrToStringUni(name));
+                    string label = Marshal.PtrToStringUni(name);
+                    Console.WriteLine(label);
+                    ulong cycles;
+                    if (label != null && label.StartsWith("computah-") && QueryThreadCycleTime(handle, out cycles))
+                        Console.Error.WriteLine("watch-profile {0} {1} {2} {3} {4}", pid, process.TotalProcessorTime.Ticks, thread.Id, label, cycles);
                     LocalFree(name);
                 }
                 CloseHandle(handle);
