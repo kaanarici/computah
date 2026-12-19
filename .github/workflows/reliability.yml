@@ -1,0 +1,83 @@
+name: Reliability
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reliability-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  native:
+    # The private mirror has no free hosted runners.
+    if: ${{ !github.event.repository.private }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y xvfb dbus-x11 at-spi2-core libatk-adaptor python3-gi python3-gi-cairo gir1.2-gtk-3.0 openbox x11-utils xdotool
+      - name: Build driver and MCP
+        run: |
+          export CARGO_TARGET_DIR="$HOME/computah/target"
+          cargo build --locked --release
+          node -e 'console.log("CARGO_TARGET_DIR=" + require("path").join(require("os").homedir(), "computah", "target"))' >> "$GITHUB_ENV"
+          npm ci --prefix mcp
+          npm run build --prefix mcp
+          npm ci --prefix tests/trust
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tests/fixtures/windows/build.ps1
+      - if: runner.os == 'macOS'
+        name: Build AppKit fixtures and provision hosted runner accessibility permissions
+        run: |
+          tests/fixtures/macos/build.sh
+          swiftc -O tests/trust/mac-bystander.swift -o "$TMPDIR/computah-trust-mac-bystander"
+          db="/Library/Application Support/com.apple.TCC/TCC.db"
+          clients=("$CARGO_TARGET_DIR/release/computah" "$(command -v node)" "$TMPDIR/computah-trust-mac-bystander")
+          pid=$$
+          while [ "$pid" -gt 1 ]; do
+            clients+=("$(ps -o comm= -p "$pid")")
+            pid=$(ps -o ppid= -p "$pid" | tr -d ' ')
+          done
+          for client in "${clients[@]}"; do
+            for svc in kTCCServiceAccessibility kTCCServiceScreenCapture kTCCServicePostEvent kTCCServiceListenEvent; do
+              sudo sqlite3 "$db" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, indirect_object_identifier, flags, last_modified) VALUES ('$svc', '$client', 1, 2, 4, 1, 'UNUSED', 0, strftime('%s','now'));"
+            done
+          done
+          "$CARGO_TARGET_DIR/release/computah" --self-test
+      - name: Properties and counterexamples
+        run: npm run pbt --prefix tests/trust
+      - name: Real clients, repeated regressions and planted faults
+        run: |
+          driver=(node tests/trust/mbt-live.mjs --mode reliability)
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            node_dir=$(dirname "$(command -v node)")
+            export PATH="$node_dir:/usr/bin:$PATH"
+            driver=(scripts/linux-trust.sh --mode reliability)
+          fi
+          status=0
+          "${driver[@]}" --seed 20261215 --runs 10 || status=1
+          "${driver[@]}" --plant-fault=all --expect-fail || status=1
+          exit "$status"
