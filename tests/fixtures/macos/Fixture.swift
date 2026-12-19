@@ -174,6 +174,17 @@ case "shortcut":
     keep = [document]
     document.makeKeyAndOrderFront(nil)
     DispatchQueue.main.async { readyOnTop([document.windowNumber], "READY") { document.orderFrontRegardless() } }
+case "save-sheet":
+    let parent = window("Fixture Document", NSRect(x: 200, y: 220, width: 640, height: 440))
+    let panel = NSSavePanel()
+    keep = [parent, panel]
+    DispatchQueue.main.async {
+        parent.makeKeyAndOrderFront(nil)
+        panel.beginSheetModal(for: parent) { response in
+            print(response == .cancel ? "EVENT cancelled" : "EVENT saved"); fflush(stdout)
+        }
+        later(0.5) { print("READY"); fflush(stdout) }
+    }
 case "file-panel":
     let parent = window("Fixture Document", NSRect(x: 160, y: 180, width: 450, height: 200))
     parent.makeKeyAndOrderFront(nil)
@@ -223,6 +234,21 @@ case "popup":
     stack([NSTextField(labelWithString: "Popup item"), button("Pick Popup Item") { label.stringValue = "Picked: popup" }], in: popup)
     popup.orderFrontRegardless()
     keep = [main, popup]
+    print("READY"); fflush(stdout)
+case "replacement":
+    let w = window("Fixture Cart", NSRect(x: 180, y: 220, width: 420, height: 300))
+    func add(_ identity: String) -> NSButton {
+        button("Add") { print("EVENT \(identity)"); fflush(stdout) }
+    }
+    let replace = button("Replace") {
+        guard let panel = keep[0].contentView as? NSStackView else { return }
+        panel.arrangedSubviews[0].removeFromSuperview()
+        panel.insertArrangedSubview(add("replacement"), at: 0)
+        print("EVENT swapped"); fflush(stdout)
+    }
+    stack([add("original"), replace], in: w)
+    keep = [w]
+    w.orderFrontRegardless()
     print("READY"); fflush(stdout)
 case "list":
     // Five items whose order reverses on "Shuffle": an old handle to "Item B" must not click another item.

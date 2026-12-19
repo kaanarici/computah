@@ -1641,6 +1641,43 @@ async function runReliabilityCase(kind, opts, bin, fault) {
     return client;
   };
   try {
+    if (kind === 'save-sheet') {
+      const fixture = await launch(kind, APP);
+      const client = await connect();
+      await call(client, `
+        const app = computer.getApp("${APP}");
+        const {nodes} = await app.readNodes("sheet");
+        const cancel = nodes.find(n => n.role === "AXButton" && n.label === "Cancel");
+        if (!cancel) throw Error("Missing Save sheet Cancel button");
+        await app.click(cancel);`);
+      for (let i = 0; i < 40 && !fixture.events().length; i++) await sleep(50);
+      assert.deepEqual(fixture.events(), ['cancelled']);
+      return;
+    }
+    if (kind === 'replacement') {
+      const fixture = await launch(kind, APP);
+      const client = await connect();
+      const find = `const app = computer.getApp("${APP}");
+        const {nodes} = await app.readNodes();
+        const add = nodes.find(n => n.label === "Add" && n.verbs.includes("click"));`;
+      await call(client, find + `
+        store("add", add);
+        store("replace", nodes.find(n => n.label === "Replace"));`);
+      const click = 'await computer.click(load("add"))';
+      await call(client, click);
+      await call(client, 'await computer.click(load("replace"))');
+      await sleep(150);
+      assert.deepEqual(fixture.events(), ['original', 'swapped']);
+      const stale = await client.evalCode(click);
+      await sleep(350);
+      assert.deepEqual(fixture.events(), ['original', 'swapped'], 'STALE_CLICK');
+      assert.ok(stale.isError, stale.text);
+      assert.match(stale.text, /stale|re-find/i);
+      await call(client, find + 'await app.click(add);');
+      await sleep(150);
+      assert.deepEqual(fixture.events(), ['original', 'swapped', 'replacement']);
+      return;
+    }
     if (['unicode','slow-unicode','checkbox','list'].includes(kind)) return await regression(kind, launch, connect, opts, fault);
     const first = await launch('reliability', APP);
     if (kind === 'typing') return await background(first, await connect(), fault);
@@ -1706,7 +1743,7 @@ const faults = {
 
 async function reliability(opts, bin) {
   const cases = ['shared', 'soak', 'typing', 'cycle', 'handover', 'crash', 'immediate-handover', 'immediate-crash', 'list'];
-  if (OS === 'darwin') cases.push('unicode', 'slow-unicode');
+  if (OS === 'darwin') cases.push('unicode', 'slow-unicode', 'replacement', 'save-sheet');
   if (OS === 'win32') cases.push('checkbox');
   const plants = opts.plantFault === 'all' ? Object.keys(faults) : [opts.plantFault];
   assert.ok(!opts.expectFail || opts.plantFault, 'specify a fault');
