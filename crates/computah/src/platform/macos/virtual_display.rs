@@ -1,27 +1,24 @@
-//! Opt-in macOS CGVirtualDisplay support that adds an extra agent screen to the user's display arrangement.
-//!
-//! Safety & hygiene guarantees:
-//! - Dynamic Objective-C runtime class & selector probing (`responds_to_selector` before every call).
-//! - Clamped logical dimensions (`640..=3840` x `480..=2160`) to prevent runaway WindowServer memory.
-//! - Atomic session-only CoreGraphics configuration (`kCGConfigureForSession`) that explicitly
-//!   un-mirrors (`kCGNullDirectDisplay`) and places the display cleanly to the right of all
-//!   existing displays so it never overlaps or disturbs physical monitors.
-//! - Session-owned RAII lifetime: dropping the `VirtualDisplayRegistry` or calling `remove()`
-//!   releases the `CGVirtualDisplay` object so macOS tears down the display with zero leaks.
+//! An agent display gives windows separate coordinates on the logged-in desktop.
+//! The key app, menu bar, clipboard and input devices remain shared. Creation still
+//! requires the existing runtime-only CGVirtualDisplay. No private focus API is added.
+//! On client EOF the daemon returns windows moved via SetFrame before dropping the
+//! display. If the daemon itself is killed, WindowServer owns re-homing and the final
+//! frame is not guaranteed. Never move a window the person took to another screen.
 
 #![allow(unsafe_code, reason = "isolated macOS CoreGraphics CGVirtualDisplay Objective-C runtime FFI")]
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::driver::DriverError;
-use crate::protocol::DisplayInfo;
+use crate::protocol::{DisplayInfo, Rect, WindowOperation};
 
-use super::capture::list_displays;
+use super::capture::{find_window_by_id, list_displays};
 use super::cf_helpers::cf_string;
-use super::ffi::{CGSize, CfRef};
+use super::ffi::{CGDisplayCopyDisplayMode, CGGetDisplaysWithPoint, CGPoint, CGSize, CfRef};
 use super::objc_rt::{AutoreleasePool, objc_class, objc_msgSend, objc_sel, responds_to_selector};
 
 const MIN_WIDTH: u32 = 640;
@@ -35,6 +32,12 @@ const K_CG_CONFIGURE_FOR_SESSION: u32 = 1;
 unsafe extern "C" {
     fn CGBeginDisplayConfiguration(config: *mut *mut c_void) -> i32;
     fn CGConfigureDisplayOrigin(config: *mut c_void, display: u32, x: i32, y: i32) -> i32;
+    fn CGConfigureDisplayWithDisplayMode(
+        config: *mut c_void,
+        display: u32,
+        mode: *const c_void,
+        options: *const c_void,
+    ) -> i32;
     fn CGConfigureDisplayMirrorOfDisplay(config: *mut c_void, display: u32, master: u32) -> i32;
     fn CGCompleteDisplayConfiguration(config: *mut c_void, option: u32) -> i32;
     fn CGCancelDisplayConfiguration(config: *mut c_void) -> i32;
@@ -46,7 +49,58 @@ unsafe extern "C" {
 }
 
 struct OwnedVirtualDisplay {
+    id: u32,
     _handle: CfRef,
+}
+
+// SetFrame runs on the dispatch thread, while the connection owner can drop its display
+// on a different thread. Keep only actual moves, never an inventory of the user's windows.
+type SavedFrames = HashMap<(u32, u64), (CfRef, Rect)>;
+static MOVES: LazyLock<Mutex<HashMap<u32, SavedFrames>>> = LazyLock::new(Mutex::default);
+
+fn screen(rect: Rect) -> Option<u32> {
+    let (x, y) = rect.center();
+    let (mut id, mut count) = (0, 0);
+    // SAFETY: Both out-pointers are live and the display list is limited to one entry.
+    let rc = unsafe { CGGetDisplaysWithPoint(CGPoint { x, y }, 1, &raw mut id, &raw mut count) };
+    (rc == 0 && count == 1).then_some(id)
+}
+
+pub(super) fn record_move(pid: u32, id: u64, window: &CfRef, before: Option<Rect>, after: Option<Rect>) {
+    let (Some(from), Some(to)) = (before, after) else { return };
+    let mut moves = MOVES.lock().unwrap_or_else(|e| e.into_inner());
+    if moves.is_empty() {
+        return;
+    }
+    let (Some(src), Some(dst)) = (screen(from), screen(to)) else { return };
+    if src == dst {
+        return;
+    }
+    let saved = moves.get_mut(&src).and_then(|frames| frames.remove(&(pid, id)));
+    if let Some(frames) = moves.get_mut(&dst) {
+        frames.insert((pid, id), saved.unwrap_or_else(|| (window.clone(), from)));
+    }
+}
+
+impl Drop for OwnedVirtualDisplay {
+    fn drop(&mut self) {
+        // Do not hold MOVES across AX calls. The restore itself goes through SetFrame.
+        let saved = MOVES.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        let Some(frames) = saved.filter(|frames| !frames.is_empty()) else { return };
+        let _pool = AutoreleasePool::new();
+        if super::cf_helpers::query_session_security().0 {
+            return;
+        }
+        for ((pid, id), (window, bounds)) in frames {
+            if let Ok(Some(current)) = find_window_by_id(pid, id)
+                && screen(current.bounds) == Some(self.id)
+                && screen(bounds).is_some_and(|target| target != self.id)
+                && super::ax::element_window_id(window.as_ptr()) == Some(id)
+            {
+                let _ = super::verify::perform_window_op(pid, id, &WindowOperation::SetFrame { bounds });
+            }
+        }
+    }
 }
 
 /// Thread-safe registry of session-owned macOS virtual displays.
@@ -84,21 +138,21 @@ impl VirtualDisplayRegistry {
         let scale: u32 = if hi_dpi { 2 } else { 1 };
         let max_px_w = logical_w.saturating_mul(scale);
         let max_px_h = logical_h.saturating_mul(scale);
-        let display_name = name
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Computah Virtual Display");
-        let existing = list_displays().unwrap_or_default();
+        let display_name = name.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Computah Virtual Display");
+        // Serialize layout changes for concurrent clients of this daemon.
+        let mut guard = self.displays.lock().unwrap_or_else(|e| e.into_inner());
+        let existing = list_displays()?;
         let (origin_x, origin_y) = virtual_display_origin(&existing);
+        let modes = existing
+            .iter()
+            .map(|d| {
+                // SAFETY: Active display ID. Copy returns an owned mode.
+                (d, CfRef::from_owned(unsafe { CGDisplayCopyDisplayMode(d.display_id) }))
+            })
+            .collect::<Vec<_>>();
 
-        let (handle, display_id) = create_cg_virtual_display(
-            display_name,
-            logical_w,
-            logical_h,
-            max_px_w,
-            max_px_h,
-            hi_dpi,
-        )?;
+        let (handle, display_id) =
+            create_cg_virtual_display(display_name, logical_w, logical_h, max_px_w, max_px_h, hi_dpi)?;
 
         // Wait briefly (up to 1.5s) for WindowServer to publish the new display in `CGGetActiveDisplayList`.
         let mut published: Option<DisplayInfo> = None;
@@ -113,18 +167,35 @@ impl VirtualDisplayRegistry {
             std::thread::sleep(Duration::from_millis(40));
         }
 
-        // Only run an explicit session layout transaction when macOS defaulted to mirroring;
-        // avoiding an unnecessary `CGCompleteDisplayConfiguration` prevents WindowServer display
-        // churn and keeps in-process CoreGraphics display removal immediate.
-        // SAFETY: Pure read-only CoreGraphics display query for our newly created display ID.
-        if unsafe { CGDisplayMirrorsDisplay(display_id) } != K_CG_NULL_DIRECT_DISPLAY {
-            if let Err(err) = configure_session_display_layout(display_id, origin_x, origin_y) {
-                drop(handle);
-                return Err(err);
+        // A new hardware identity can make WindowServer reset the built-in panel to its
+        // default scaled resolution. Reapply changed modes in the same session transaction
+        // as the extension, never persisting them to the user's display preferences.
+        let current = list_displays()?;
+        let mut changes = Vec::new();
+        for (old, mode) in &modes {
+            let Some(now) = current.iter().find(|d| d.display_id == old.display_id) else {
+                return Err(DriverError::new("display disconnected while creating agent display"));
+            };
+            if now.bounds == old.bounds && now.scale == old.scale {
+                continue;
             }
-            published = list_displays()
-                .ok()
-                .and_then(|all| all.into_iter().find(|d| d.display_id == display_id));
+            // A virtual display can have no copyable mode. A shifted origin alone
+            // requires only CGConfigureDisplayOrigin, never a mode switch.
+            let resized = old.bounds.width != now.bounds.width
+                || old.bounds.height != now.bounds.height
+                || old.scale != now.scale;
+            let mode = if resized {
+                Some(mode.as_ref().ok_or_else(|| DriverError::new("could not preserve current display mode"))?)
+            } else {
+                None
+            };
+            changes.push((*old, mode));
+        }
+        // SAFETY: Pure read-only CoreGraphics query for the new display.
+        let mirrored = unsafe { CGDisplayMirrorsDisplay(display_id) } != K_CG_NULL_DIRECT_DISPLAY;
+        if mirrored || !changes.is_empty() {
+            configure_session_display_layout(display_id, origin_x, origin_y, &changes)?;
+            published = list_displays()?.into_iter().find(|d| d.display_id == display_id);
         }
 
         if hi_dpi && published.as_ref().is_some_and(|d| !is_hi_dpi(d)) {
@@ -144,38 +215,48 @@ impl VirtualDisplayRegistry {
         }
 
         if let Some(found) = published {
-            if let Ok(mut guard) = self.displays.lock() {
-                guard.insert(display_id, OwnedVirtualDisplay { _handle: handle });
+            let current = list_displays()?;
+            if found.is_main
+                || existing.iter().any(|old| {
+                    old.display_id == display_id
+                        || !current.iter().any(|now| {
+                            old.display_id == now.display_id
+                                && old.bounds == now.bounds
+                                && old.scale == now.scale
+                                && old.is_main == now.is_main
+                        })
+                })
+                || current.iter().any(|d| d.display_id != display_id && d.bounds.intersection(&found.bounds).is_some())
+            {
+                return Err(DriverError::new("WindowServer did not provide a separate virtual display"));
             }
+            MOVES.lock().unwrap_or_else(|e| e.into_inner()).insert(display_id, HashMap::new());
+            guard.insert(display_id, OwnedVirtualDisplay { id: display_id, _handle: handle });
             return Ok(found);
         }
 
         drop(handle);
-        Err(DriverError::new(format!(
-            "virtual display {display_id} was not published by WindowServer within 1500 ms"
-        )))
+        Err(DriverError::new(format!("virtual display {display_id} was not published by WindowServer within 1500 ms")))
     }
 
     pub(super) fn remove(&self, display_id: u32) -> bool {
-        let removed = self.displays.lock().ok().and_then(|mut g| g.remove(&display_id)).is_some();
-        if removed {
+        let mut guard = self.displays.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.remove(&display_id).is_some() {
             // Releasing the owned handle triggers async WindowServer teardown; wait briefly so
             // immediate `displays` calls reflect removal cleanly.
             let deadline = Instant::now() + Duration::from_millis(1_500);
             while Instant::now() < deadline {
                 if list_displays().is_ok_and(|all| all.iter().all(|d| d.display_id != display_id)) {
-                    break;
+                    return true;
                 }
                 std::thread::sleep(Duration::from_millis(40));
             }
         }
-        removed
+        false
     }
 
     pub(super) fn remove_all(&self) {
-        if let Ok(mut guard) = self.displays.lock() {
-            guard.clear();
-        }
+        self.displays.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 
@@ -191,7 +272,12 @@ fn hi_dpi_refusal(display: &DisplayInfo) -> String {
     )
 }
 
-fn configure_session_display_layout(display_id: u32, x: i32, y: i32) -> Result<(), DriverError> {
+fn configure_session_display_layout(
+    display_id: u32,
+    x: i32,
+    y: i32,
+    changes: &[(&DisplayInfo, Option<&CfRef>)],
+) -> Result<(), DriverError> {
     let mut cfg: *mut c_void = std::ptr::null_mut();
     // SAFETY: Standard CoreGraphics display configuration transaction scoped to the user session.
     unsafe {
@@ -200,12 +286,18 @@ fn configure_session_display_layout(display_id: u32, x: i32, y: i32) -> Result<(
             return Err(DriverError::new(format!("CGBeginDisplayConfiguration failed ({rc})")));
         }
         let m_rc = CGConfigureDisplayMirrorOfDisplay(cfg, display_id, K_CG_NULL_DIRECT_DISPLAY);
+        for (old, mode) in changes {
+            let id = old.display_id;
+            let rc = mode.map_or(0, |mode| CGConfigureDisplayWithDisplayMode(cfg, id, mode.as_ptr(), std::ptr::null()));
+            if rc != 0 || CGConfigureDisplayOrigin(cfg, id, old.bounds.x as i32, old.bounds.y as i32) != 0 {
+                let _ = CGCancelDisplayConfiguration(cfg);
+                return Err(DriverError::new(format!("could not preserve display {id} (mode={rc})")));
+            }
+        }
         let o_rc = CGConfigureDisplayOrigin(cfg, display_id, x, y);
         if m_rc != 0 || o_rc != 0 {
             let _ = CGCancelDisplayConfiguration(cfg);
-            return Err(DriverError::new(format!(
-                "CGConfigureDisplay layout failed (mirror={m_rc}, origin={o_rc})"
-            )));
+            return Err(DriverError::new(format!("CGConfigureDisplay layout failed (mirror={m_rc}, origin={o_rc})")));
         }
         let c_rc = CGCompleteDisplayConfiguration(cfg, K_CG_CONFIGURE_FOR_SESSION);
         if c_rc != 0 {
@@ -290,7 +382,11 @@ fn create_cg_virtual_display(
         msg_void_size(desc.as_mut_ptr(), sel_set_mm, CGSize { width: 527.0, height: 296.0 });
         msg_void_u32(desc.as_mut_ptr(), sel_set_vendor, 0xC0DE);
         msg_void_u32(desc.as_mut_ptr(), sel_set_product, 0x0001);
-        msg_void_u32(desc.as_mut_ptr(), sel_set_serial, 0x0001);
+        // WindowServer keys saved arrangements by vendor/product/serial. Distinguish
+        // simultaneous displays both in a shared daemon and in separate helpers.
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let serial = std::process::id() | (NEXT.fetch_add(1, Ordering::Relaxed) << 17);
+        msg_void_u32(desc.as_mut_ptr(), sel_set_serial, serial);
         if responds_to_selector(desc.as_mut_ptr(), sel_set_queue) {
             let queue = dispatch_get_global_queue(0, 0);
             if !queue.is_null() {
@@ -301,7 +397,8 @@ fn create_cg_virtual_display(
         let disp_alloc = msg_id(cls_disp, sel_alloc);
         let disp = CfRef::from_owned(msg_id_ptr(disp_alloc, sel_init_desc, desc.as_mut_ptr()).cast_const())
             .ok_or_else(|| DriverError::new("CGVirtualDisplay initWithDescriptor returned nil"))?;
-        if !responds_to_selector(disp.as_mut_ptr(), sel_apply) || !responds_to_selector(disp.as_mut_ptr(), sel_display_id)
+        if !responds_to_selector(disp.as_mut_ptr(), sel_apply)
+            || !responds_to_selector(disp.as_mut_ptr(), sel_display_id)
         {
             return Err(DriverError::new("CGVirtualDisplay missing applySettings:/displayID selectors"));
         }

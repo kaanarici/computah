@@ -46,6 +46,8 @@ class NativeOptions : Panel {
 }
 
 static class Fixture {
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool SetProp(IntPtr window, string property, IntPtr value);
     static Form Window(string title) {
         var f = new Form { Text = title, Width = 420, Height = 320, StartPosition = FormStartPosition.Manual, Location = new Point(200, 200) };
@@ -68,10 +70,112 @@ static class Fixture {
         f.Shown += (s, e) => { Console.WriteLine("READY"); Console.Out.Flush(); };
     }
 
+    [DllImport("kernel32.dll")] static extern IntPtr OpenThread(uint access, bool inherit, int id);
+    [DllImport("kernel32.dll")] static extern int GetThreadDescription(IntPtr thread, out IntPtr name);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr ptr);
+
+    static void Stats(int pid) {
+        using (var process = Process.GetProcessById(pid)) {
+            Console.WriteLine(process.TotalProcessorTime.Ticks);
+            foreach (ProcessThread thread in process.Threads) {
+                var handle = OpenThread(0x0800, false, thread.Id);
+                if (handle == IntPtr.Zero) continue; // A short-lived capture thread may have exited.
+                IntPtr name;
+                if (GetThreadDescription(handle, out name) >= 0) {
+                    Console.WriteLine(Marshal.PtrToStringUni(name));
+                    LocalFree(name);
+                }
+                CloseHandle(handle);
+            }
+        }
+    }
+
+    static void Mark(string name) {
+        Console.WriteLine(name);
+        Console.Out.Flush();
+    }
+
+    static void Watch() {
+        var doc = Window("Watch Document");
+        doc.BackColor = Color.Goldenrod;
+        doc.Controls.Add(new Label { Text = "Original", AutoSize = true });
+        var witness = Window("Bystander");
+        witness.Location = new Point(650, 100);
+        witness.Deactivate += (s, e) => Mark("lost");
+        doc.Activated += (s, e) => Mark("focused");
+        Form dialog = null;
+        doc.Shown += (s, e) => {
+            witness.Show();
+            witness.Activate();
+            Mark("READY");
+            new System.Threading.Thread(() => {
+                for (;;) {
+                    var cmd = Console.ReadLine();
+                    if (cmd == null) return;
+                    doc.BeginInvoke(new Action(() => {
+                        Mark(cmd);
+                        switch (cmd) {
+                            case "check": Mark(Form.ActiveForm == witness ? "active" : "inactive"); break;
+                            case "frame": doc.BackColor = Color.RoyalBlue; doc.Refresh(); break;
+                            case "other": witness.Text = "Other Document"; break;
+                            case "restore": doc.Text = "Watch Document"; break;
+                            case "title": doc.Text = "Revised Document"; break;
+                            case "bounds": doc.SetBounds(245, 230, 460, 340); break;
+                            case "focus": doc.Activate(); break;
+                            case "modal":
+                                dialog = Window("Review");
+                                dialog.ShowDialog(doc);
+                                dialog.Dispose();
+                                break;
+                            case "dismiss": dialog.Close(); break;
+                            case "hide": doc.Hide(); break;
+                            case "closing":
+                                doc.Hide();
+                                System.Threading.Thread.Sleep(35); // Widen the hide-to-destroy interval.
+                                doc.Close();
+                                break;
+                            case "closed": doc.Close(); break;
+                        }
+                    }));
+                }
+            }) { IsBackground = true }.Start();
+        };
+        Application.Run(doc);
+    }
+
     [STAThread]
     static int Main(string[] args) {
         string mode = args.Length > 0 ? args[0] : "list";
+        if (mode == "stats") { Stats(int.Parse(args[1])); return 0; }
         Application.EnableVisualStyles();
+        if (mode == "watch") { Watch(); return 0; }
+        if (mode == "reliability") {
+            var name = Process.GetCurrentProcess().ProcessName;
+            var pair = new Form[2];
+            foreach (var side in new[] { "A", "B" }) {
+                var form = Window("Fixture " + side);
+                pair[side == "A" ? 0 : 1] = form;
+                var panel = Stack(form);
+                var status = new Label { Text = "Count 0", AutoSize = true };
+                panel.Controls.Add(new Label { Text = name + " " + side, AutoSize = true });
+                panel.Controls.Add(status);
+                int count = 0;
+                foreach (var id in new[] { "0", "1" }) {
+                    string client = id;
+                    panel.Controls.Add(Btn("Mark " + client, (s, e) => {
+                        status.Text = "Count " + (++count);
+                        Console.WriteLine("EVENT " + side + " mark " + client);
+                    }));
+                }
+                form.KeyPreview = true;
+                form.KeyPress += (s, e) => { Console.WriteLine("EVENT " + side + " key " + e.KeyChar); e.Handled = true; };
+            }
+            pair[0].Show();
+            Ready(pair[1]);
+            Application.Run(pair[1]);
+            return 0;
+        }
         if (mode == "modal") {
             // A parent with a counter, then a modal dialog (ShowDialog disables the parent).
             var parent = Window("Fixture Parent");
@@ -199,7 +303,25 @@ static class Fixture {
                     box.Click += (src, change) => { clicks++; report(); };
                 }
                 report();
-                Console.WriteLine("READY"); Console.Out.Flush();
+                // Show/Activate can return before Windows gives the work window focus.
+                // Stop all activation attempts before the first agent action.
+                var setup = new Timer { Interval = 50 };
+                int attempts = 0;
+                setup.Tick += (src, tick) => {
+                    if (GetForegroundWindow() == user.Handle) {
+                        setup.Stop();
+                        Console.WriteLine("WORK " + user.Handle.ToInt64());
+                        Console.WriteLine("READY"); Console.Out.Flush();
+                    } else if (++attempts > 80) {
+                        Console.Error.WriteLine("Fixture Work did not take foreground");
+                        Environment.Exit(3);
+                    } else {
+                        // Same unassigned key release as the Windows bystander.
+                        keybd_event(0xE8, 0, 2, UIntPtr.Zero);
+                        user.Activate();
+                    }
+                };
+                setup.Start();
             };
             Application.Run(form);
             return 0;

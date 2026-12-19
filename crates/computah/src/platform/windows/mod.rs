@@ -19,6 +19,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
@@ -27,12 +28,13 @@ use windows::Win32::System::Threading::{
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, STARTF_USESHOWWINDOW,
     STARTUPINFOW,
 };
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, EnumWindows, GW_OWNER, GetForegroundWindow, GetMessageW, GetWindow, GetWindowTextW,
+    CallNextHookEx, EVENT_SYSTEM_FOREGROUND, EnumWindows, GW_OWNER, GetForegroundWindow, GetMessageW, GetWindow, GetWindowTextW,
     GetWindowThreadProcessId, HC_ACTION, HHOOK, IsIconic, IsWindowVisible, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
     PM_NOREMOVE, PeekMessageW, PostQuitMessage, PostThreadMessageW, SW_SHOWNOACTIVATE, SetForegroundWindow,
-    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WM_KEYDOWN, WM_NULL, WM_QUIT, WM_SYSKEYDOWN,
 };
 use windows::core::{BOOL, HRESULT, PCWSTR, PWSTR};
 
@@ -50,6 +52,7 @@ use crate::receipt::{ActionEffect, RefusalCode};
 use crate::tree::AxTree;
 
 use self::contract::WindowElementIdTable;
+use self::logic::FocusWatch;
 use self::uia::{CachedWinElement, UiaOp};
 
 type EscapeCallback = Arc<dyn Fn(String) + Send + Sync>;
@@ -160,6 +163,10 @@ extern "system" fn ll_keyboard_proc(n_code: i32, wparam: WPARAM, lparam: LPARAM)
 
 struct EscapeMonitor {
     state: Arc<EscapeHookState>,
+    pump: HookThread,
+}
+
+struct HookThread {
     thread_id: u32,
     thread: Option<JoinHandle<()>>,
 }
@@ -233,7 +240,7 @@ impl EscapeMonitor {
             .map_err(|err| DriverError::new(format!("failed to spawn Windows Escape monitor thread: {err}")))?;
 
         match rx.recv() {
-            Ok(Ok(thread_id)) => Ok(Self { state, thread_id, thread: Some(handle) }),
+            Ok(Ok(thread_id)) => Ok(Self { state, pump: HookThread { thread_id, thread: Some(handle) } }),
             Ok(Err(message)) => {
                 drop(handle.join());
                 Err(DriverError::refused(RefusalCode::BackgroundUnavailable, message))
@@ -257,11 +264,15 @@ impl EscapeMonitor {
             fence.revoke();
         }
     }
+}
 
+impl HookThread {
     fn stop(&mut self) {
         if let Some(handle) = self.thread.take() {
-            // SAFETY: Signals the dedicated Escape hook thread to exit its GetMessageW pump.
-            drop(unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) });
+            if !handle.is_finished() {
+                // SAFETY: The hook thread created a message queue before sending its ID.
+                drop(unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) });
+            }
             if thread::current().id() != handle.thread().id() {
                 drop(handle.join());
             }
@@ -269,9 +280,70 @@ impl EscapeMonitor {
     }
 }
 
-impl Drop for EscapeMonitor {
+impl Drop for HookThread {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+type Watches = Arc<Mutex<Vec<FocusWatch>>>;
+
+struct FocusGuard<'a> {
+    watches: Watches,
+    action: &'a str,
+    dispatched: bool,
+}
+
+impl Drop for FocusGuard<'_> {
+    fn drop(&mut self) {
+        FocusMonitor::check(&self.watches, Some((self.action, self.dispatched)));
+    }
+}
+
+struct FocusMonitor {
+    watches: Watches,
+    pump: HookThread,
+}
+
+// LockSetForegroundWindow belongs to the foreground process. This helper is a bystander.
+// WinEvents can reenter, so only wake the installer here and check live focus off the callback.
+extern "system" fn foreground_changed(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    // SAFETY: Out-of-context events run on our message thread. No pointers cross threads.
+    drop(unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_NULL, WPARAM(0), LPARAM(0)) });
+}
+
+impl FocusMonitor {
+    fn start() -> Option<Self> {
+        let watches = Watches::default();
+        let pending = Arc::clone(&watches);
+        let (tx, rx) = mpsc::sync_channel(1);
+        // SAFETY: A dedicated queue installs, pumps and removes its own out-of-context hook.
+        let thread = thread::Builder::new().name("computah-win-focus".into()).spawn(move || unsafe {
+            let mut msg = MSG::default();
+            let _queued = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+            let event = EVENT_SYSTEM_FOREGROUND;
+            let hook = SetWinEventHook(event, event, None, Some(foreground_changed), 0, 0, WINEVENT_OUTOFCONTEXT);
+            if hook.is_invalid() { return; }
+            if tx.send(GetCurrentThreadId()).is_ok() {
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    Self::check(&pending, None);
+                }
+            }
+            let _removed = UnhookWinEvent(hook);
+        }).ok()?;
+        Some(Self { watches, pump: HookThread { thread_id: rx.recv().ok()?, thread: Some(thread) } })
+    }
+
+    fn check(watches: &Watches, finished: Option<(&str, bool)>) {
+        let Ok(mut pending) = watches.lock() else { return };
+        if pending.is_empty() { return; }
+        let now = window::foreground();
+        let input = window::last_input();
+        if let Some(prior) = logic::check_focus(&mut pending, now, input, Instant::now(), finished)
+            && let (Some(current), Some(input)) = (now, input)
+        {
+            window::restore_background_foreground(current, prior, input);
+        }
     }
 }
 
@@ -288,10 +360,17 @@ struct ForegroundReservation {
 struct ForegroundSlot {
     generation: u64,
     active: Option<ForegroundReservation>,
+    background: Option<FocusMonitor>,
     retired: VecDeque<String>,
 }
 
 impl ForegroundSlot {
+    fn disarm(&self, pid: Option<u32>) {
+        if let Some(monitor) = &self.background && let Ok(mut pending) = monitor.watches.lock() {
+            pending.retain(|watch| pid.is_some_and(|p| watch.target.1 != p));
+        }
+    }
+
     fn retire(&mut self, foreground_id: &str) -> Option<ForegroundReservation> {
         if !self.retired.iter().any(|id| id == foreground_id) {
             if self.retired.len() >= 64 {
@@ -299,7 +378,9 @@ impl ForegroundSlot {
             }
             self.retired.push_back(foreground_id.to_string());
         }
-        if self.active.as_ref().is_some_and(|r| r.id == foreground_id) { self.active.take() } else { None }
+        if self.active.as_ref()?.id != foreground_id { return None; }
+        self.disarm(None);
+        self.active.take()
     }
 }
 
@@ -374,11 +455,6 @@ impl WindowsDriver {
 impl Drop for WindowsDriver {
     fn drop(&mut self) {
         surface::hide_occluded_chromium_windows();
-        if let Ok(mut guard) = self.foreground.lock()
-            && let Some(mut reservation) = guard.active.take()
-        {
-            reservation.escape_monitor.stop();
-        }
     }
 }
 
@@ -964,37 +1040,18 @@ impl SurfaceDriver for WindowsDriver {
                     .unwrap_or(false)
             }))
         };
-        // SAFETY: Read-only Win32 query of current foreground HWND and its owning PID.
-        let prev_fg: Option<(u64, u32)> = unsafe {
-            let fg = GetForegroundWindow();
-            let mut fg_pid = 0u32;
-            (!fg.0.is_null() && GetWindowThreadProcessId(fg, Some(&mut fg_pid)) != 0 && fg_pid != 0 && !is_target_pid(fg_pid, 0))
-                .then_some((fg.0 as usize as u64, fg_pid))
-        };
+        let prior = window::foreground().filter(|&(_, pid)| !is_target_pid(pid, 0)).zip(window::last_input());
         let spawned_pid = spawn_background_process(&logic::windows_open_documents_command(&base_cmd, paths))?;
-        if let Some((prev_id, prev_pid)) = prev_fg {
-            let wait_until = (std::time::Instant::now() + std::time::Duration::from_millis(350)).min(deadline);
-            while std::time::Instant::now() < wait_until && !shutting_down.load(Ordering::Acquire) && !desktop::screen_locked() {
-                let step = std::time::Duration::from_millis(25).min(wait_until.saturating_duration_since(std::time::Instant::now()));
-                if !step.is_zero() { thread::sleep(step); }
-                // SAFETY: Queries live foreground window and restores `prev_hwnd` only if the target app stole focus.
-                let done = unsafe {
-                    let now_fg = GetForegroundWindow();
-                    let mut now_pid = 0u32;
-                    if now_fg.0.is_null() || now_fg.0 as usize as u64 == prev_id || GetWindowThreadProcessId(now_fg, Some(&mut now_pid)) == 0 {
-                        false
-                    } else {
-                        if is_target_pid(now_pid, spawned_pid)
-                            && let Ok(prev_hwnd) = window::verified_hwnd(prev_id, prev_pid)
-                            && IsWindowVisible(prev_hwnd).as_bool()
-                            && !IsIconic(prev_hwnd).as_bool()
-                        {
-                            window::restore_background_foreground(now_fg, prev_hwnd);
-                        }
-                        true
+        if let Some((prior, input)) = prior {
+            let until = (Instant::now() + Duration::from_millis(350)).min(deadline);
+            while Instant::now() < until && !shutting_down.load(Ordering::Acquire) && !desktop::screen_locked() {
+                thread::sleep(Duration::from_millis(25).min(until.saturating_duration_since(Instant::now())));
+                if let Some(now) = window::foreground().filter(|&fg| fg != prior) {
+                    if is_target_pid(now.1, spawned_pid) {
+                        window::restore_background_foreground(now, prior, input);
                     }
-                };
-                if done { break; }
+                    break;
+                }
             }
         }
         Ok(())
@@ -1105,171 +1162,80 @@ impl SurfaceDriver for WindowsDriver {
         {
             return Err(DriverError::refused(RefusalCode::BlockedKeyChord, reason));
         }
-        if ctx.delivery_mode == DeliveryMode::Background {
-            match ctx.kind {
-                ActionKind::Paste { .. } => {
-                    return Err(DriverError::refused(
-                        RefusalCode::UnsupportedPlatform,
-                        "Windows paste is foreground-only",
-                    ));
-                }
-                ActionKind::TypeText { target: None, .. } => {
-                    return Err(DriverError::refused(
-                        RefusalCode::BackgroundUnavailable,
-                        "Windows type_text without a target element is foreground-only; pass an element ref or use set_value",
-                    ));
-                }
-                ActionKind::PressKey { chord, .. } if !contract::is_background_postable_key(chord) => {
-                    return Err(DriverError::refused(
-                        RefusalCode::BackgroundUnavailable,
-                        "action requires Windows foreground delivery",
-                    ));
-                }
-                ActionKind::Hover { .. }
-                | ActionKind::WindowOp { operation: WindowOperation::Raise | WindowOperation::Restore } => {
-                    return Err(DriverError::refused(
-                        RefusalCode::BackgroundUnavailable,
-                        "action requires Windows foreground delivery",
-                    ));
-                }
-                _ => {}
-            }
+        if ctx.delivery_mode != DeliveryMode::Background {
+            return Ok(());
         }
-        Ok(())
+        let foreground_only = "action requires Windows foreground delivery";
+        let reason = match ctx.kind {
+            ActionKind::Paste { .. } => {
+                return Err(DriverError::refused(RefusalCode::UnsupportedPlatform, "Windows paste is foreground-only"));
+            }
+            ActionKind::TypeText { target: None, .. } =>
+                "Windows type_text without a target element is foreground-only; pass an element ref or use set_value",
+            ActionKind::PressKey { chord, .. } if !contract::is_background_postable_key(chord) => foreground_only,
+            ActionKind::Hover { .. }
+            | ActionKind::WindowOp { operation: WindowOperation::Raise | WindowOperation::Restore } => foreground_only,
+            _ => return Ok(()),
+        };
+        Err(DriverError::refused(RefusalCode::BackgroundUnavailable, reason))
     }
 
     fn perform_action(&self, ctx: &ActionContext<'_>) -> ActionEffect {
         // Attach the foreground fence to our active Escape monitor so a physical Escape press
         // revokes the in-flight action immediately. Fail closed if no matching reservation is live.
         if let Some(fg_id) = ctx.fence.foreground_id() {
-            let attached = self.foreground.lock().ok().is_some_and(|slot| match slot.active.as_ref() {
-                Some(res) if res.id == fg_id => {
-                    res.escape_monitor.attach_fence(ctx.fence);
-                    true
+            if let Ok(slot) = self.foreground.lock()
+                && let Some(res) = slot.active.as_ref().filter(|r| r.id == fg_id)
+            {
+                if ctx.delivery_mode == DeliveryMode::Foreground {
+                    slot.disarm(None);
                 }
-                _ => false,
-            });
-            if !attached {
+                res.escape_monitor.attach_fence(ctx.fence);
+            } else {
                 ctx.fence.revoke();
             }
         }
-        let target_pid = ctx.lease.app.pid;
-        let target_core_pid = window::verified_hwnd(ctx.snapshot.window_id, target_pid)
-            .ok()
-            .and_then(window::uwp_core_window_pid);
-        let prior_fg = (ctx.delivery_mode == DeliveryMode::Background)
-            .then(|| {
-                // SAFETY: Read-only Win32 query of current foreground window and its owning PID.
-                unsafe {
-                    let fg = GetForegroundWindow();
-                    if fg.0.is_null() {
-                        return None;
-                    }
-                    let fg_id = fg.0 as usize as u64;
-                    let mut fg_pid = 0u32;
-                    (fg_id != ctx.snapshot.window_id
-                        && GetWindowThreadProcessId(fg, Some(&mut fg_pid)) != 0
-                        && !window::pid_matches(fg_pid, target_pid, target_core_pid))
-                    .then_some((fg_id, fg_pid))
-                }
-            })
-            .flatten();
+        let mut guard = match self.watch_background(ctx) {
+            Ok(guard) => guard,
+            Err(effect) => return effect,
+        };
         let effect = self.act(ctx).unwrap_or_else(|effect| effect);
-        if ctx.delivery_mode == DeliveryMode::Background
-            && let Some((prior_id, prior_pid)) = prior_fg
-        {
-            let check_and_restore = || -> bool {
-                // SAFETY: Queries live foreground window and restores `prior_hwnd` only if our
-                // background target stole foreground from `prior_fg`.
-                unsafe {
-                    let now_fg = GetForegroundWindow();
-                    let now = if now_fg.0.is_null() {
-                        None
-                    } else {
-                        let mut now_pid = 0u32;
-                        (GetWindowThreadProcessId(now_fg, Some(&mut now_pid)) != 0)
-                            .then_some((now_fg.0 as usize as u64, now_pid))
-                    };
-                    let prior_hwnd = window::verified_hwnd(prior_id, prior_pid).ok();
-                    let prior_valid = prior_hwnd
-                        .is_some_and(|h| IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool());
-                    if logic::should_restore_background_focus(
-                        true,
-                        Some((prior_id, prior_pid)),
-                        now,
-                        target_pid,
-                        target_core_pid,
-                        prior_valid,
-                    ) && let Some(prior_hwnd) = prior_hwnd
-                    {
-                        window::restore_background_foreground(now_fg, prior_hwnd);
-                        return true;
-                    }
-                    false
-                }
-            };
-            if !check_and_restore() && effect.refusal_code().is_none() {
-                // Async dialog dismissals or posted WM_COMMAND/UIA invokes can trigger
-                // SetForegroundWindow(owner_hwnd) a few milliseconds after returning.
-                thread::sleep(std::time::Duration::from_millis(25));
-                let _ = check_and_restore();
-            }
+        if let Some(guard) = &mut guard {
+            guard.dispatched = effect.refusal_code().is_none();
         }
         effect
     }
 
     fn enter_foreground(&self, foreground_id: &str, _reason: &str) -> Result<(), DriverError> {
         let cross_agent = CrossAgentForegroundLease::acquire_with_config(&self.foreground_lease_cfg, foreground_id)?;
-        // SAFETY: Gets the previous foreground HWND and its PID for conditional restoration.
-        let prior = unsafe {
-            let hwnd = GetForegroundWindow();
-            let mut pid = 0;
-            (GetWindowThreadProcessId(hwnd, Some(&mut pid)) != 0).then_some((hwnd.0 as usize as u64, pid))
-        };
         let on_escape = self.escape_callback.lock().ok().and_then(|g| g.clone());
         let escape_monitor = EscapeMonitor::start(foreground_id, Arc::clone(&self.escaped), on_escape)?;
-        let mut reservation = ForegroundReservation {
-            id: foreground_id.to_string(),
-            generation: 0,
-            prior,
-            activated: None,
-            escape_monitor,
-            _cross_agent: cross_agent,
-        };
-        let outcome = match self.foreground.lock() {
-            Ok(mut slot) => {
-                if slot.retired.iter().any(|id| id == foreground_id) {
-                    Err(reservation)
-                } else {
-                    slot.generation = slot.generation.saturating_add(1);
-                    reservation.generation = slot.generation;
-                    Ok(slot.active.replace(reservation))
-                }
-            }
-            Err(_) => Err(reservation),
-        };
-        match outcome {
-            Err(mut stale_self) => {
-                stale_self.escape_monitor.stop();
-                Err(DriverError::refused(
-                    RefusalCode::LeaseRevoked,
-                    format!("foreground reservation {foreground_id} was already retired before hook install"),
-                ))
-            }
-            Ok(replaced) => {
-                if let Some(mut stale) = replaced {
-                    stale.escape_monitor.stop();
-                }
-                Ok(())
-            }
+        let mut slot = self.foreground.lock().map_err(|_| DriverError::new("Windows foreground lock poisoned"))?;
+        if slot.retired.iter().any(|id| id == foreground_id) {
+            return Err(DriverError::refused(
+                RefusalCode::LeaseRevoked,
+                format!("foreground reservation {foreground_id} was already retired before hook install"),
+            ));
         }
+        slot.disarm(None);
+        slot.generation = slot.generation.saturating_add(1);
+        let reservation = ForegroundReservation {
+            id: foreground_id.to_string(), generation: slot.generation, prior: window::foreground(),
+            activated: None, escape_monitor, _cross_agent: cross_agent,
+        };
+        let stale = slot.active.replace(reservation);
+        drop(slot); // Joining the old hook must not hold the reservation lock.
+        drop(stale);
+        Ok(())
     }
 
     fn activate_foreground_app(&self, foreground_id: &str, pid: u32, window_id: Option<u64>) -> Result<(), &'static str> {
         let is_live = || {
             self.foreground.lock().ok().is_some_and(|slot| slot.active.as_ref().is_some_and(|r| r.id == foreground_id))
         };
-        if !is_live() {
+        if let Ok(slot) = self.foreground.lock() && slot.active.as_ref().is_some_and(|r| r.id == foreground_id) {
+            slot.disarm(None);
+        } else {
             return Err(FOREGROUND_KEPT);
         }
         let target_hwnd = match window_id {
@@ -1297,7 +1263,7 @@ impl SurfaceDriver for WindowsDriver {
     fn leave_foreground(&self, foreground_id: &str) {
         let owned = self.foreground.lock().ok().and_then(|mut slot| slot.retire(foreground_id));
         if let Some(mut reservation) = owned {
-            reservation.escape_monitor.stop();
+            reservation.escape_monitor.pump.stop();
             // Do not steal focus from a newer foreground reservation that activated while the old
             // monitor thread was joining.
             let superseded = self
@@ -1330,6 +1296,9 @@ impl SurfaceDriver for WindowsDriver {
     }
 
     fn on_app_unleased(&self, pid: u32) {
+        if let Ok(slot) = self.foreground.lock() {
+            slot.disarm(Some(pid));
+        }
         if let Ok(mut store) = self.element_id_tables.lock() {
             store.on_app_unleased(pid);
         }
@@ -1401,6 +1370,31 @@ impl SurfaceDriver for WindowsDriver {
 }
 
 impl WindowsDriver {
+    fn watch_background<'a>(&self, ctx: &ActionContext<'a>) -> Result<Option<FocusGuard<'a>>, ActionEffect> {
+        if ctx.delivery_mode != DeliveryMode::Background { return Ok(None); }
+        let unavailable = || ActionEffect::refused(RefusalCode::BackgroundUnavailable, "cannot monitor Windows foreground");
+        let target = (ctx.snapshot.window_id, ctx.lease.app.pid);
+        let hwnd = window::verified_hwnd(target.0, target.1).map_err(as_effect)?;
+        let core = window::uwp_core_window_pid(hwnd);
+        let mut slot = self.foreground.lock().map_err(|_| unavailable())?;
+        let input = window::last_input().ok_or_else(unavailable)?;
+        let Some(prior) = window::foreground() else { return Ok(None) };
+        if window::pid_matches(prior.1, target.1, core) {
+            return Ok(None);
+        }
+        if slot.background.as_ref().and_then(|m| m.pump.thread.as_ref()).is_none_or(JoinHandle::is_finished) {
+            slot.background = FocusMonitor::start();
+        }
+        let watches = &slot.background.as_ref().ok_or_else(unavailable)?.watches;
+        let mut pending = watches.lock().map_err(|_| unavailable())?;
+        pending.retain(|w| w.until.is_none_or(|end| Instant::now() < end));
+        pending.push(FocusWatch {
+            action: ctx.action_id.to_string(), prior, target, core, input,
+            fence: ctx.fence.clone(), until: None,
+        });
+        Ok(Some(FocusGuard { watches: Arc::clone(watches), action: ctx.action_id, dispatched: false }))
+    }
+
     fn act(&self, ctx: &ActionContext<'_>) -> Result<ActionEffect, ActionEffect> {
         ctx.fence.check()?;
         self.preflight_action(ctx).map_err(as_effect)?;
@@ -1468,6 +1462,13 @@ impl WindowsDriver {
         let uia = &uia;
 
         let dispatch = |op: UiaOp<'_>, element_id: u32| -> Result<ActionEffect, ActionEffect> {
+            if ctx.delivery_mode == DeliveryMode::Background
+                && matches!(op, UiaOp::Select | UiaOp::Check(_) | UiaOp::Toggle | UiaOp::SelectOption(_))
+                && window::is_chromium_or_webview_window(hwnd, pid)
+            {
+                return Err(ActionEffect::refused(RefusalCode::BackgroundUnavailable,
+                    "Chromium selection and toggle patterns can activate the window; use foreground()"));
+            }
             let element = uia::resolve_target(uia, hwnd, pid, primary.as_ref(), ctx.delivery_mode)?;
             let root = uia::WindowRoot::new(uia, hwnd, pid)?;
             let first = uia::dispatch(&root, &element, element_id, op, ctx.delivery_mode, ctx.fence);
@@ -1482,27 +1483,16 @@ impl WindowsDriver {
         // Stateful or explicitly named semantic actions do not map to keyboard/mouse input.
         match ctx.kind {
             ActionKind::SetChecked { target, checked } => return dispatch(UiaOp::Check(*checked), target.element_id),
-            ActionKind::SetExpanded { target, expanded } => {
-                return dispatch(UiaOp::Expand(*expanded), target.element_id);
-            }
+            ActionKind::SetExpanded { target, expanded } => return dispatch(UiaOp::Expand(*expanded), target.element_id),
             ActionKind::SelectText { target, text, prefix, suffix, mode } => {
-                return dispatch(
-                    UiaOp::SelectText {
-                        text,
-                        prefix: prefix.as_deref(),
-                        suffix: suffix.as_deref(),
-                        mode: *mode,
-                    },
-                    target.element_id,
-                );
+                let op = UiaOp::SelectText { text, prefix: prefix.as_deref(), suffix: suffix.as_deref(), mode: *mode };
+                return dispatch(op, target.element_id);
             }
             ActionKind::Drag { .. } if ctx.delivery_mode == DeliveryMode::Background && window::is_chromium_or_webview_window(hwnd, pid) => {
                 return Err(ActionEffect::refused(RefusalCode::BackgroundUnavailable, "Chromium drags can steal focus; use foreground()"));
             }
             ActionKind::SetValue { target, value } => return dispatch(UiaOp::SetValue(value), target.element_id),
-            ActionKind::TypeText { target: Some(target), text, .. }
-                if ctx.delivery_mode == DeliveryMode::Background =>
-            {
+            ActionKind::TypeText { target: Some(target), text, .. } if ctx.delivery_mode == DeliveryMode::Background => {
                 return dispatch(UiaOp::TypeTextBackground(text), target.element_id);
             }
             ActionKind::SelectOption { target, value } => {
@@ -1525,20 +1515,15 @@ impl WindowsDriver {
             // Chromium activates its window on UIA Invoke/Toggle/Select and on posted mouse input, so a
             // background click there is the element's accessible default action or a refusal.
             ActionKind::Click { button, click_count, modifiers, .. }
-                if ctx.delivery_mode == DeliveryMode::Background && window::is_chromium_window(hwnd) =>
+                if ctx.delivery_mode == DeliveryMode::Background && window::is_chromium_or_webview_window(hwnd, pid) =>
             {
-                return match (ctx.resolved_element, &primary) {
-                    (Some(el), Some(p))
-                        if *button == MouseButton::Left
-                            && *click_count == 1
-                            && modifiers.is_empty()
-                            && p.supports_legacy_action
-                            && !p.is_combo_box() =>
-                    {
-                        dispatch(UiaOp::Invoke, el.element_id)
-                    }
-                    _ => Err(ActionEffect::refused(RefusalCode::BackgroundUnavailable, uia::CHROMIUM_BACKGROUND_CLICK_HINT)),
-                };
+                if *button == MouseButton::Left && *click_count == 1 && modifiers.is_empty()
+                    && let (Some(el), Some(p)) = (ctx.resolved_element, &primary)
+                    && p.supports_legacy_action && !p.is_combo_box()
+                {
+                    return dispatch(UiaOp::Invoke, el.element_id);
+                }
+                return Err(ActionEffect::refused(RefusalCode::BackgroundUnavailable, uia::CHROMIUM_BACKGROUND_CLICK_HINT));
             }
             ActionKind::Click { button: MouseButton::Left, click_count: 1, modifiers, .. }
                 if ctx.delivery_mode == DeliveryMode::Background && modifiers.is_empty() =>
@@ -1550,14 +1535,10 @@ impl WindowsDriver {
                             "direct background click on a combo box requires foreground mode; use select(ref, optionLabel) to pick an option in the background",
                         ));
                     }
-                    if p.supports_select && !p.supports_toggle && !p.supports_invoke {
-                        return dispatch(UiaOp::Select, el.element_id);
-                    }
-                    if p.supports_legacy_action && !p.supports_toggle && !p.supports_invoke && !p.supports_select {
-                        return dispatch(UiaOp::Invoke, el.element_id);
-                    }
-                    if p.supports_expand && !p.supports_toggle && !p.supports_invoke && !p.supports_select {
-                        return dispatch(UiaOp::ExpandToggle, el.element_id);
+                    if !p.supports_toggle && !p.supports_invoke {
+                        if p.supports_select { return dispatch(UiaOp::Select, el.element_id); }
+                        if p.supports_legacy_action { return dispatch(UiaOp::Invoke, el.element_id); }
+                        if p.supports_expand { return dispatch(UiaOp::ExpandToggle, el.element_id); }
                     }
                 }
             }
@@ -1575,14 +1556,8 @@ impl WindowsDriver {
                     uia::find_scrollable_target(uia, &root, start.as_ref(), ctx.resolved_point, *direction)
                 {
                     let el_id = ctx.resolved_element.map_or(0, |e| e.element_id);
-                    return Ok(uia::dispatch(
-                        &root,
-                        &scrollable,
-                        el_id,
-                        UiaOp::Scroll(*direction, *amount),
-                        ctx.delivery_mode,
-                        ctx.fence,
-                    ));
+                    let op = UiaOp::Scroll(*direction, *amount);
+                    return Ok(uia::dispatch(&root, &scrollable, el_id, op, ctx.delivery_mode, ctx.fence));
                 }
             }
             _ => {}

@@ -4,10 +4,10 @@
 //! - Stdin: `{ "request_id": "req-1", "method": "<method>", "params": { ... } }`
 //! - Stdout success: `{ "type": "result", "request_id": "req-1", "ok": true, "result": <value> }`
 //! - Stdout error: `{ "type": "result", "request_id": "req-1", "ok": false, "error": { ... } }`
-//! - Stdout async event: `{ "type": "event", "event": "foreground_ended" | "lease_stopped" | "shutdown_ack", ... }`
+//! - Stdout async event: `{ "type": "event", "event": "foreground_ended" | "lease_stopped" | "window_changed" | "shutdown_ack", ... }`
 //! - Stdout protocol error: `{ "type": "protocol_error", "message": "..." }`
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -24,8 +24,8 @@ use crate::protocol::{
     ActRequest, AsyncEvent, CommandEnvelope, CreateDisplayRequest, DEFAULT_IDLE_EXIT_SECS, EndForegroundRequest,
     ForegroundRequest, HEARTBEAT_TIMEOUT_SECS, HealthReport, KeepaliveRequest, MAX_NDJSON_LINE_BYTES, ObserveRequest,
     PROTOCOL_VERSION, PreviewRequest, ProtocolError, ReadTextRequest, RemoveDisplayRequest, ServerMessage,
-    ShutdownResponse, StartRequest, StopRequest, UpdatePermissionsRequest, UpdatePermissionsResponse, WindowsRequest,
-    canonical_command_name,
+    ShutdownResponse, StartRequest, StopRequest, UpdatePermissionsRequest, UpdatePermissionsResponse, WatchRequest,
+    WindowChange, WindowsRequest, canonical_command_name,
 };
 use crate::receipt::RefusalCode;
 
@@ -35,10 +35,137 @@ const WRITER_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 const SHUTDOWN_IDLE_GRACE: Duration = Duration::from_millis(200);
+const MAX_WATCHES_PER_CONNECTION: usize = 8;
 const MAX_QUEUED_DATA_JOBS: usize = 16;
 const MAX_QUEUED_DATA_REPLIES: usize = 4;
 const MAX_QUEUED_CONTROL_REPLIES: usize = 256;
 const RESERVED_CRITICAL_CONTROL_SLOTS: usize = 32;
+
+// A slow socket must never block an OS callback. Coalesce by kind, so a stream of
+// frames cannot crowd out a sheet, closure or focus change.
+pub(crate) struct WindowSignals {
+    pending: Mutex<Option<BTreeSet<WindowChange>>>,
+    ready: Condvar,
+}
+
+impl WindowSignals {
+    pub(crate) fn notify(&self, change: WindowChange) {
+        if let Ok(mut pending) = self.pending.lock()
+            && let Some(changes) = pending.as_mut()
+            && changes.insert(change)
+        {
+            self.ready.notify_one();
+        }
+    }
+
+    fn next(&self) -> Option<WindowChange> {
+        let guard = self.pending.lock().ok()?;
+        let mut pending = self.ready.wait_while(guard, |p| p.as_ref().is_some_and(BTreeSet::is_empty)).ok()?;
+        pending.as_mut()?.pop_first()
+    }
+}
+
+struct LiveWatch {
+    window_id: u64,
+    signals: Arc<WindowSignals>,
+    relay: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for LiveWatch {
+    fn drop(&mut self) {
+        self.signals.pending.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.signals.ready.notify_one();
+        if let Some(relay) = self.relay.take() {
+            drop(relay.join());
+        }
+    }
+}
+
+type EventOutput = Arc<dyn Fn(AsyncEvent) + Send + Sync>;
+
+/// A connection owns its registrations, even when other clients share the same daemon and PID.
+struct Watches {
+    active: Mutex<HashMap<String, LiveWatch>>,
+    closed: AtomicBool,
+    output: EventOutput,
+}
+
+impl Watches {
+    fn new(output: EventOutput) -> Arc<Self> {
+        Arc::new(Self { active: Mutex::default(), closed: AtomicBool::new(false), output })
+    }
+
+    fn remove(&self, lease_id: &str) {
+        let removed = self.active.lock().unwrap_or_else(|e| e.into_inner()).remove(lease_id);
+        drop(removed);
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        let all = std::mem::take(&mut *self.active.lock().unwrap_or_else(|e| e.into_inner()));
+        drop(all);
+    }
+
+    fn prune(&self, engine: &ComputerEngine) {
+        let ids: Vec<_> = self.active.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect();
+        for lease_id in ids {
+            if engine.keepalive(&KeepaliveRequest {
+                lease_id: lease_id.clone(), generation: None, permission_fingerprint: None,
+            }).is_err() {
+                self.remove(&lease_id);
+            }
+        }
+    }
+
+    fn set(&self, engine: &ComputerEngine, req: WatchRequest, enable: bool) -> Result<bool, DriverError> {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if !enable {
+            if active.get(&req.lease_id).is_some_and(|w| w.window_id == req.window_id) {
+                drop(active.remove(&req.lease_id));
+            }
+            return Ok(false);
+        }
+        active.retain(|_, w| w.relay.as_ref().is_some_and(|r| !r.is_finished()));
+        if active.len() >= MAX_WATCHES_PER_CONNECTION && !active.contains_key(&req.lease_id) {
+            return Err(DriverError::new("too many watched windows on this connection"));
+        }
+        drop(active);
+        let lease = KeepaliveRequest {
+            lease_id: req.lease_id.clone(), generation: req.generation, permission_fingerprint: req.permission_fingerprint,
+        };
+        engine.keepalive(&lease)?;
+        if engine.permissions().screen_locked {
+            return Err(DriverError::refused(RefusalCode::ScreenLocked, "cannot watch a window while locked"));
+        }
+        let window = engine.list_windows(&WindowsRequest {
+            lease_id: Some(req.lease_id.clone()), ..WindowsRequest::default()
+        })?.into_iter().find(|w| w.window_id == req.window_id && w.selectable)
+            .ok_or_else(|| DriverError::refused(RefusalCode::WindowMoved, "watch requires a selectable leased window"))?;
+        let signals = Arc::new(WindowSignals { pending: Mutex::new(Some(BTreeSet::new())), ready: Condvar::new() });
+        let native = signals.attach(window.pid, req.window_id)?;
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if self.closed.load(Ordering::Acquire) {
+            return Err(DriverError::new("connection closed during watch"));
+        }
+        engine.keepalive(&lease)?;
+        drop(active.remove(&req.lease_id));
+        let queue = Arc::clone(&signals);
+        let output = Arc::clone(&self.output);
+        let lease_id = req.lease_id.clone();
+        let window_id = req.window_id;
+        let relay = thread::Builder::new().name("computah-watch".into()).spawn(move || {
+            let _native = native;
+            while let Some(change) = queue.next() {
+                output(AsyncEvent::WindowChanged { lease_id: lease_id.clone(), window_id, change });
+                if matches!(change, WindowChange::Closed | WindowChange::Unavailable) {
+                    break;
+                }
+            }
+        }).map_err(|e| DriverError::new(e.to_string()))?;
+        active.insert(req.lease_id, LiveWatch { window_id, signals, relay: Some(relay) });
+        Ok(true)
+    }
+}
 
 /// Stateful NDJSON command server driving a `ComputerEngine`.
 pub struct NdjsonServer {
@@ -172,9 +299,20 @@ impl NdjsonServer {
         }
     }
 
-    fn dispatch_guarded(&self, env: CommandEnvelope) -> (Vec<u8>, bool) {
-        let is_act = canonical_command_name(&env.method) == "act";
-        match catch_driver_panic(|| self.dispatch_request_to_bytes(&env.request_id, &env.method, env.params)) {
+    fn dispatch_guarded(&self, env: CommandEnvelope, watches: &Watches) -> (Vec<u8>, bool) {
+        let method = canonical_command_name(&env.method);
+        let is_act = method == "act";
+        match catch_driver_panic(|| {
+            if matches!(method, "watch" | "unwatch") {
+                let result = parse_payload(env.params).and_then(|req| watches.set(&self.engine, req, method == "watch"));
+                return (BytesSink(&env.request_id).result(result), false);
+            }
+            let reply = self.dispatch_request_to_bytes(&env.request_id, &env.method, env.params);
+            if matches!(method, "stop" | "start" | "update_permissions") {
+                watches.prune(&self.engine);
+            }
+            reply
+        }) {
             Ok(response) => response,
             Err(mut err) => {
                 if is_act {
@@ -264,7 +402,16 @@ impl NdjsonServer {
         })?;
 
         let sink_queue = Arc::clone(&output);
-        server.engine.set_event_sink(Arc::new(move |event| sink_queue.push_critical_event(encode_event_line(&event))));
+        let watch_queue = Arc::clone(&output);
+        let watches = Watches::new(Arc::new(move |event| watch_queue.push_change(encode_event_line(&event))));
+        let worker_watches = Arc::clone(&watches);
+        let sink_watches = Arc::clone(&watches);
+        server.engine.set_event_sink(Arc::new(move |event| {
+            if let AsyncEvent::LeaseStopped { lease_id, .. } = &event {
+                sink_watches.remove(lease_id);
+            }
+            sink_queue.push_critical_event(encode_event_line(&event));
+        }));
 
         let (data_tx, data_rx) = mpsc::sync_channel::<DataPlaneJob>(MAX_QUEUED_DATA_JOBS);
         let worker_server = Arc::clone(&server);
@@ -281,7 +428,7 @@ impl NdjsonServer {
                     ));
                     continue;
                 }
-                let (encoded, poisoned) = worker_server.dispatch_guarded(job.envelope);
+                let (encoded, poisoned) = worker_server.dispatch_guarded(job.envelope, &worker_watches);
                 worker_output.push_data(encoded);
                 if poisoned {
                     job.in_flight.0.request_stop(StopReason::InputFinished);
@@ -351,7 +498,7 @@ impl NdjsonServer {
                 } else if method == "shutdown" {
                     return Ok(Some(env.request_id));
                 } else {
-                    let (encoded, should_exit) = server.dispatch_guarded(env);
+                    let (encoded, should_exit) = server.dispatch_guarded(env, &watches);
                     output.push_control(encoded);
                     if should_exit {
                         break;
@@ -400,6 +547,7 @@ impl NdjsonServer {
             }
             _ => {}
         }
+        watches.close();
         output.close();
         let writer_result = writer_done.join(writer_handle, WRITER_JOIN_TIMEOUT, "writer").inspect_err(|_| {
             output.broken.store(true, Ordering::Release);
@@ -591,22 +739,32 @@ impl NdjsonServer {
                 let write_lock = Arc::new(Mutex::new(writer_stream));
                 let sink_leases = Arc::clone(&owned_leases);
                 let sink_writer = Arc::clone(&write_lock);
-                let sink_id = srv.engine.add_event_sink(Arc::new(move |event| {
-                    let relevant = match &event {
-                        AsyncEvent::ForegroundEnded { lease_id, .. } | AsyncEvent::LeaseStopped { lease_id, .. } => {
-                            sink_leases.lock().ok().is_some_and(|g| g.0.contains(lease_id))
-                        }
-                        AsyncEvent::ShutdownAck => true,
-                    };
-                    if !relevant {
-                        return;
-                    }
+                let send: EventOutput = Arc::new(move |event| {
                     let frame = encode_event_line(&event);
                     if let Ok(mut w) = sink_writer.lock()
                         && write_encoded_line(&mut *w, &frame).is_err()
                     {
                         drop(w.shutdown(std::net::Shutdown::Write));
                     }
+                });
+                let watches = Watches::new(Arc::clone(&send));
+                let worker_watches = Arc::clone(&watches);
+                let sink_watches = Arc::clone(&watches);
+                let sink_id = srv.engine.add_event_sink(Arc::new(move |event| {
+                    let relevant = match &event {
+                        AsyncEvent::ForegroundEnded { lease_id, .. } | AsyncEvent::LeaseStopped { lease_id, .. } => {
+                            sink_leases.lock().ok().is_some_and(|g| g.0.contains(lease_id))
+                        }
+                        AsyncEvent::WindowChanged { .. } => false, // delivered directly on the owning connection
+                        AsyncEvent::ShutdownAck => true,
+                    };
+                    if !relevant {
+                        return;
+                    }
+                    if let AsyncEvent::LeaseStopped { lease_id, .. } = &event {
+                        sink_watches.remove(lease_id);
+                    }
+                    send(event);
                 }));
 
                 let (data_tx, data_rx) = mpsc::sync_channel::<CommandEnvelope>(MAX_QUEUED_DATA_JOBS);
@@ -636,7 +794,7 @@ impl NdjsonServer {
                             continue;
                         }
                         let track_start = method == "start";
-                        let (frame, poisoned) = worker_srv.dispatch_guarded(env);
+                        let (frame, poisoned) = worker_srv.dispatch_guarded(env, &worker_watches);
                         if track_start
                             && let Ok(parsed) = serde_json::from_slice::<Value>(&frame)
                             && parsed.get("ok").and_then(Value::as_bool) == Some(true)
@@ -781,7 +939,7 @@ impl NdjsonServer {
                                 .and_then(|id| u32::try_from(id).ok())
                         })
                         .flatten();
-                    let (frame, poisoned) = srv.dispatch_guarded(env);
+                    let (frame, poisoned) = srv.dispatch_guarded(env, &watches);
                     if let Some(lid) = track_stop_id
                         && let Ok(mut g) = owned_leases.lock()
                     {
@@ -815,6 +973,7 @@ impl NdjsonServer {
                 // Mark connection closed and release this client's leases & displays first, then
                 // give its worker a bounded drain without disturbing healthy sibling clients.
                 srv.engine.remove_event_sink(sink_id);
+                watches.close();
                 close_and_release_owned_leases(&srv.engine, &owned_leases);
                 release_owned_displays(&srv.engine, &owned_displays);
                 drop(data_tx);
@@ -974,7 +1133,7 @@ fn check_socket_lease_ownership(
     }
     if matches!(
         method,
-        "observe" | "act" | "preview" | "foreground" | "windows" | "keepalive" | "stop" | "read_text"
+        "observe" | "act" | "preview" | "foreground" | "windows" | "keepalive" | "stop" | "read_text" | "watch" | "unwatch"
     ) && let Some(req_lid) = params.get("lease_id").and_then(Value::as_str)
         && !owned_leases.lock().ok().is_some_and(|g| g.0.contains(req_lid))
     {
@@ -1268,6 +1427,17 @@ impl WriterQueue {
         self.push_control_inner(frame, false);
     }
 
+    // At most one pending hint per kind/window. Never let repeated frames fill the RPC queue.
+    fn push_change(&self, frame: Vec<u8>) {
+        let mut frames = self.lock();
+        if !frames.closed && frames.control.len() < MAX_QUEUED_CONTROL_REPLIES / 2
+            && !frames.control.contains(&frame)
+        {
+            frames.control.push_back(frame);
+            self.changed.notify_all();
+        }
+    }
+
     fn push_critical_event(&self, frame: Vec<u8>) {
         self.push_control_inner(frame, true);
     }
@@ -1358,7 +1528,7 @@ fn catch_driver_panic<T>(dispatch: impl FnOnce() -> T) -> Result<T, DriverError>
 /// Control-plane methods (`health`, `status`, `keepalive`, `stop`, `end_foreground`,
 /// `update_permissions`, `shutdown`) execute immediately on the stdin reader thread.
 fn is_data_plane_method(canonical_method: &str) -> bool {
-    matches!(canonical_method, "apps" | "windows" | "start" | "observe" | "act" | "preview" | "foreground")
+    matches!(canonical_method, "apps" | "windows" | "watch" | "unwatch" | "start" | "observe" | "act" | "preview" | "foreground")
 }
 
 fn parse_envelope(line: &str) -> Result<CommandEnvelope, String> {

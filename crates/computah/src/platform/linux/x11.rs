@@ -14,14 +14,17 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_short, c_uchar, c_uint, c_ulong, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr::{self, NonNull};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::capture::{PixelFormat, decode_zpixmap_rgb};
 use super::xlib::*;
-use crate::protocol::Rect;
+use crate::driver::DriverError;
+use crate::protocol::{Rect, WindowChange};
+use crate::receipt::RefusalCode;
+use crate::server::WindowSignals;
 
 const MAX_REDIRECTED_WINDOWS: usize = 256;
 const PID_CACHE_TTL: Duration = Duration::from_millis(500);
@@ -166,6 +169,127 @@ struct Atoms {
     cm_selection: Atom,
 }
 
+// The helper selects one display at startup. Do not reread DISPLAY from a worker.
+pub(super) static WATCH_DISPLAY: OnceLock<(String, bool)> = OnceLock::new();
+
+struct WindowListener {
+    wake: OwnedFd,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Drop for WindowListener {
+    fn drop(&mut self) {
+        signal_wake_pipe(&self.wake);
+        if let Some(worker) = self.worker.take() {
+            drop(worker.join());
+        }
+    }
+}
+
+impl WindowSignals {
+    pub(crate) fn attach(self: &Arc<Self>, pid: u32, id: u64) -> Result<Box<dyn Send>, DriverError> {
+        let (display, xvfb) = WATCH_DISPLAY.get()
+            .ok_or_else(|| DriverError::refused(RefusalCode::UnsupportedPlatform, "watch requires X11 and XDamage"))?;
+        // Separate Display: selecting input here cannot overwrite the driver's capture/input masks.
+        let conn = XConn::open(display, *xvfb).map_err(DriverError::new)?;
+        if conn.peer_is_xvfb() != *xvfb || id > u64::from(u32::MAX) || conn.window_pid(id) != Some(pid) {
+            return Err(DriverError::refused(RefusalCode::SurfaceIdentityUnproven, "watch needs a verified X11 client"));
+        }
+        let Some(damage) = conn.libs.damage.as_ref().filter(|_| conn.damage_event_base.is_some()) else {
+            return Err(DriverError::refused(RefusalCode::UnsupportedPlatform, "XDamage unavailable"));
+        };
+        let (read, wake) = new_wake_pipe().ok_or_else(|| DriverError::new("cannot create X11 watch wake pipe"))?;
+        let mut handle = 0;
+        let top = conn.top_level(id).unwrap_or(id);
+        let attached = conn.trapped(|| {
+            // SAFETY: PID-verified client on a live Display. Only nonexclusive event masks are selected.
+            unsafe {
+                (conn.x().select_input)(conn.d(), conn.root, SUBSTRUCTURE_NOTIFY_MASK | PROPERTY_CHANGE_MASK);
+                (conn.x().select_input)(conn.d(), id, STRUCTURE_NOTIFY_MASK | FOCUS_CHANGE_MASK | PROPERTY_CHANGE_MASK);
+                handle = (damage.create)(conn.d(), id, XDAMAGE_REPORT_NON_EMPTY);
+            }
+        });
+        if !attached || handle == 0 {
+            return Err(DriverError::new("cannot subscribe to X11 window events"));
+        }
+        let queue = Arc::clone(self);
+        let worker = thread::Builder::new().name("computah-x11-watch".into()).spawn(move || {
+            let mut initial_damage = true;
+            let mut modal = None;
+            loop {
+                if conn.is_dead() {
+                    queue.notify(WindowChange::Unavailable);
+                    break;
+                }
+                // SAFETY: This thread exclusively owns the Display. XPending flushes outgoing requests.
+                let queued = unsafe { (conn.x().pending)(conn.d()) } > 0;
+                match conn.wait_readable_or_wake(read.as_raw_fd(), if queued { 0 } else { -1 }) {
+                    WaitOutcome::Woken => break,
+                    WaitOutcome::Dead => { queue.notify(WindowChange::Unavailable); break; }
+                    _ if !queued => continue,
+                    _ => {}
+                }
+                let mut event = XEvent { words: [0; 24] };
+                // SAFETY: XPending saw a queued event. XEvent is aligned and large enough for these
+                // Xlib structures. Each cast is selected by its discriminant.
+                unsafe {
+                    (conn.x().next_event)(conn.d(), &raw mut event);
+                    let words = event.words.as_ptr();
+                    match *words.cast::<c_int>() {
+                        kind if Some(kind) == conn.damage_event_base => {
+                            let ev = &*words.cast::<XDamageNotifyEvent>();
+                            if ev.damage == handle && ev.drawable == id {
+                                (damage.subtract)(conn.d(), handle, 0, 0);
+                                conn.flush();
+                                if !initial_damage { queue.notify(WindowChange::Frame); }
+                                initial_damage = false;
+                            }
+                        }
+                        DESTROY_NOTIFY | CONFIGURE_NOTIFY => {
+                            let ev = &*words.cast::<XStructureEvent>();
+                            if ev.window == id && ev.kind == DESTROY_NOTIFY {
+                                queue.notify(WindowChange::Closed);
+                                break;
+                            }
+                            if ev.kind == CONFIGURE_NOTIFY && (ev.window == id || ev.window == top) {
+                                queue.notify(WindowChange::Bounds);
+                            }
+                        }
+                        FOCUS_IN | 10 /* FocusOut */ => queue.notify(WindowChange::Focus),
+                        MAP_NOTIFY | PROPERTY_NOTIFY => {
+                            if *words.cast::<c_int>() == PROPERTY_NOTIFY {
+                                let ev = &*words.cast::<XPropertyEvent>();
+                                if ev.window == id && (ev.atom == XA_WM_NAME || ev.atom == conn.atoms.wm_name) {
+                                    queue.notify(WindowChange::Title);
+                                }
+                                if ev.window != conn.root || ev.atom != conn.atoms.client_list { continue; }
+                            }
+                            // Reparenting WMs map a frame rather than the client. Check only the
+                            // window-manager's client list on map/list notifications, never AT-SPI.
+                            let next = conn.client_ids().into_iter().find(|&w| {
+                                conn.is_same_pid_transient_dialog(w, id, top, pid)
+                                    && conn.geometry(w).is_some_and(|g| g.viewable)
+                            });
+                            if next.is_some() && next != modal { queue.notify(WindowChange::Modal); }
+                            modal = next;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // Closing the dedicated X connection unregisters the Damage resource and all masks.
+        }).map_err(|e| DriverError::new(e.to_string()))?;
+        Ok(Box::new(WindowListener { wake, worker: Some(worker) }))
+    }
+}
+
+/// Keep XIDs on the connection that observed them. A replacement display can reuse both IDs.
+struct ForegroundFocus {
+    id: String,
+    prior: (Window, u32),
+    target: (Window, u32),
+}
+
 /// Owned Xlib `Display*` (closed on drop when still live) plus probed extension support and per-display I/O error latch.
 pub(crate) struct XConn {
     libs: &'static XLibs,
@@ -185,6 +309,7 @@ pub(crate) struct XConn {
     redirected: HashMap<Window, Redirect>,
     /// Clients this connection hid; WMs drop withdrawn windows from `_NET_CLIENT_LIST`.
     hidden: HashMap<Window, Rect>,
+    foreground_focus: Option<ForegroundFocus>,
     pid_cache: RefCell<HashMap<Window, (u32, Instant)>>,
     #[cfg(test)]
     pid_queries: Cell<u64>,
@@ -314,6 +439,7 @@ impl XConn {
             allow_wm_pid_fallback: false,
             redirected: HashMap::new(),
             hidden: HashMap::new(),
+            foreground_focus: None,
             pid_cache: RefCell::new(HashMap::new()),
             #[cfg(test)]
             pid_queries: Cell::new(0),
@@ -1012,6 +1138,42 @@ impl XConn {
         Some((xid, pid))
     }
 
+    pub(super) fn viewable_by(&self, w: Window, pid: u32) -> bool {
+        self.window_pid(w) == Some(pid) && self.geometry(w).is_some_and(|g| g.viewable)
+    }
+
+    pub(super) fn remember_foreground_focus(&mut self, id: &str, target: (Window, u32)) {
+        // Renewing a reservation may change its target, but must not replace the user's window.
+        if let Some(saved) = self.foreground_focus.as_mut().filter(|s| s.id == id) {
+            saved.target = target;
+            return;
+        }
+        self.foreground_focus = self.active_client_window()
+            .filter(|&(w, _)| self.focus_within(w))
+            .map(|prior| ForegroundFocus { id: id.to_owned(), prior, target });
+    }
+
+    pub(super) fn restore_foreground_focus(&mut self, id: &str) {
+        let Some(saved) = self.foreground_focus.take_if(|s| s.id == id) else { return };
+        let ForegroundFocus { prior: (prior, pid), target, .. } = saved;
+        if (prior, pid) == target { return; }
+        // Recheck both owners even for leases shorter than the PID cache lifetime. Yield to a user switch.
+        self.evict_pid(prior);
+        self.evict_pid(target.0);
+        if !self.viewable_by(prior, pid) || self.active_client_window() != Some(target) || !self.focus_within(target.0) {
+            return;
+        }
+        if !self.has_wm() {
+            self.set_focus(prior);
+        } else if self.request_active(prior) {
+            // Let the WM process the request before the next agent can acquire the lock.
+            let deadline = Instant::now() + Duration::from_millis(100);
+            while Instant::now() < deadline && !self.focus_within(prior) {
+                thread::sleep(Duration::from_millis(4));
+            }
+        }
+    }
+
     fn client_ids(&self) -> Vec<Window> {
         let mut listed = self.longs(self.root, self.atoms.client_list, XA_WINDOW);
         if !listed.is_empty() {
@@ -1327,7 +1489,7 @@ impl XConn {
         // SAFETY: out-params are live locals; the Display is live.
         unsafe { (self.x().get_input_focus)(self.d(), &mut focus, &mut revert) };
         let outside = (!self.io_failed()).then(|| focus <= POINTER_ROOT || self.window_pid(focus) != Some(pid));
-        if outside == Some(true) && restamp && !self.modifiers().is_none_or(|m| m & (BUTTONS | SHORTCUT_MODIFIERS) != 0) {
+        if outside == Some(true) && restamp && self.modifiers().is_some_and(|m| m & (BUTTONS | SHORTCUT_MODIFIERS) == 0) {
             // SAFETY: live Display; BadWindow/BadMatch from a focus window that just went away is trapped.
             self.trapped(|| unsafe {
                 (self.x().set_input_focus)(self.d(), focus, revert, 0);
@@ -2372,7 +2534,7 @@ pub(crate) fn focus_is_owned_by_target(info: FocusOwnership, target_pid: u32) ->
     match info.focus_pid.or(info.focus_top_pid) {
         Some(p) => p == target_pid,
         None => {
-            !info.focus_transient_owner_pid.is_some_and(|p| p != target_pid)
+            info.focus_transient_owner_pid.is_none_or(|p| p == target_pid)
                 && (info.focus_transient_owner_pid == Some(target_pid) || info.focus_top_override_redirect)
         }
     }

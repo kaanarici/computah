@@ -15,6 +15,8 @@ export const HELPER_METHODS = [
   'remove_display',
   'apps',
   'windows',
+  'watch',
+  'unwatch',
   'start',
   'stop',
   'keepalive',
@@ -264,7 +266,11 @@ export type HelperRequest = {
   readonly params?: { readonly [key: string]: Json };
 };
 
-const PUSH_EVENTS = ['foreground_ended', 'lease_stopped', 'shutdown_ack'] as const;
+const WINDOW_CHANGES = ['modal', 'closed', 'unavailable', 'focus', 'bounds', 'title', 'frame'] as const;
+export type WindowChange = (typeof WINDOW_CHANGES)[number];
+const isWindowChange = memberOf(WINDOW_CHANGES);
+
+const PUSH_EVENTS = ['window_changed', 'foreground_ended', 'lease_stopped', 'shutdown_ack'] as const;
 
 export type HelperPushEventKind = (typeof PUSH_EVENTS)[number];
 
@@ -273,6 +279,8 @@ const isPushEvent = memberOf(PUSH_EVENTS);
 export type HelperPushEvent = {
   readonly type: 'event';
   readonly event: HelperPushEventKind;
+  readonly window_id?: WindowId;
+  readonly change?: WindowChange;
   readonly lease_id?: string;
   readonly foreground_id?: string;
   readonly reason?: string;
@@ -282,6 +290,11 @@ export function parseHelperPushEvent(raw: Json | undefined): HelperPushEvent | u
   const obj = asJsonObject(raw);
   if (!obj || obj.type !== 'event' || !isPushEvent(obj.event)) return undefined;
   const leaseId = readOptionalNonEmptyString(obj, 'lease_id');
+  if (obj.event === 'window_changed') {
+    const window_id = readWindowId(obj.window_id);
+    if (!leaseId || window_id === undefined || !isWindowChange(obj.change)) return undefined;
+    return { type: 'event', event: obj.event, lease_id: leaseId, window_id, change: obj.change };
+  }
   const foregroundId = readOptionalNonEmptyString(obj, 'foreground_id');
   const reason = readOptionalNonEmptyString(obj, 'reason');
   return {

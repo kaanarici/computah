@@ -160,6 +160,8 @@ jobs:
           npm run typecheck
           npm run build
           npm test
+      - name: Live window events on Xvfb and Openbox
+        run: COMPUTAH_BIN="$PWD/target/release/computah" scripts/linux-trust.sh --watch
       - name: Python SDK tests
         working-directory: sdk/python
         run: |
@@ -246,6 +248,14 @@ jobs:
           npm run typecheck
           npm run build
           npm test
+      - name: Live window events on WinForms
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          tests/fixtures/windows/build.ps1
+          $env:COMPUTAH_BIN = (Resolve-Path target/release/computah.exe).Path
+          node --test mcp/desktop/window-watch-desktop.test.ts
       - name: Python SDK tests
         working-directory: sdk/python
         shell: pwsh

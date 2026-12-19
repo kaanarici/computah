@@ -134,7 +134,35 @@ pub struct ProtocolError {
 pub enum AsyncEvent {
     LeaseStopped { lease_id: String, reason: String },
     ForegroundEnded { lease_id: String, foreground_id: String, reason: String },
+    WindowChanged {
+        lease_id: String,
+        #[serde(with = "window_id_wire")]
+        window_id: u64,
+        change: WindowChange,
+    },
     ShutdownAck,
+}
+
+/// Invalidation hints only. A change never grants input authority or exposes pixels or titles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowChange {
+    Modal,
+    Closed,
+    Unavailable,
+    Focus,
+    Bounds,
+    Title,
+    Frame,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WatchRequest {
+    pub lease_id: String,
+    #[serde(with = "window_id_wire")]
+    pub window_id: u64,
+    pub generation: Option<u64>,
+    pub permission_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

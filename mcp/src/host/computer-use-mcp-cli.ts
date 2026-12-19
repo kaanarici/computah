@@ -9,6 +9,7 @@ import {
   resolveInstalledHelperPathSync,
   shouldDisclaimHelper,
 } from '../features/computer-use/supervisor.ts';
+import { ensureNativeHelper, installRuntimeBinary } from './auto-install.ts';
 import { createComputerMcpServer } from './computer-use-mcp.ts';
 import {
   applyInstallConfig,
@@ -94,6 +95,7 @@ type CliArgs = {
   readonly json?: boolean;
   readonly installClient?: InstallClient;
   readonly uninstallClient?: InstallClient;
+  readonly installRuntime?: boolean;
   readonly applyInstall?: boolean;
   readonly evalCode?: string;
   readonly evalFile?: string;
@@ -136,6 +138,7 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
   let json = false;
   let installClient: InstallClient | undefined;
   let uninstallClient: InstallClient | undefined;
+  let installRuntime = false;
   let applyInstall = false;
   let evalMode = false;
   let evalCode: string | undefined;
@@ -158,7 +161,8 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
         throw new Error('uninstall requires one of: claude, claude-desktop, codex, cursor, opencode, antigravity');
       }
       uninstallClient = target;
-    } else if (arg === 'eval' && i === 0) {
+    } else if (arg === 'install-runtime' && i === 0) installRuntime = true;
+    else if (arg === 'eval' && i === 0) {
       evalMode = true;
     } else if (arg === '--' && evalMode && evalCode === undefined && evalFile === undefined) {
       const val = argv[++i];
@@ -229,7 +233,7 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
     } else if (arg === '--help' || arg === '-h') {
       process.stderr.write(
         [
-          'Usage: computah-driver [mcp|doctor|eval <code>|install <client>|uninstall <client>] [options]',
+          'Usage: computah-driver [mcp|doctor|eval <code>|install <client>|uninstall <client>|install-runtime] [options]',
           '',
           'Options:',
           '  --app <name|bundleId>   Allow a specific app (repeatable)',
@@ -249,6 +253,7 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
           '  eval <code> | -f <file> Run a one-shot QuickJS script against the `computer` API',
           '  install <client>        Print MCP config (claude, claude-desktop, codex, cursor, opencode, antigravity); --apply to write',
           '  uninstall <client>      Remove computah-driver MCP config from a client',
+          '  install-runtime         Download and verify the native computah binary into ~/.computah/runtime',
           '  --json                  Machine-readable JSON output for doctor/eval',
           '  --print-manifest        Print deterministic MCP manifest JSON',
         ].join('\n') + '\n',
@@ -288,6 +293,7 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
     ...(json ? { json: true } : {}),
     ...(installClient !== undefined ? { installClient } : {}),
     ...(uninstallClient !== undefined ? { uninstallClient } : {}),
+    ...(installRuntime ? { installRuntime: true } : {}),
     ...(applyInstall ? { applyInstall: true } : {}),
     ...(evalCode !== undefined ? { evalCode } : {}),
     ...(evalFile !== undefined ? { evalFile } : {}),
@@ -434,6 +440,8 @@ async function main() {
     process.stdout.write(`${applyUninstallConfig(args.uninstallClient)}\n`);
     return;
   }
+  if (args.installRuntime) { process.stdout.write(`${await installRuntimeBinary({ version: packageVersion() })}\n`); return; }
+  const helperPath = args.helperPath ?? (args.helperArgs || args.printManifest ? undefined : await ensureNativeHelper({ version: packageVersion() }).catch((e) => { process.stderr.write(`computah-driver auto-install: ${e instanceof Error ? e.message : String(e)}\n`); return undefined; }));
   if (args.installClient) {
     const installOpts = {
       ...(args.allowedApps ? { allowedApps: args.allowedApps } : {}),
@@ -441,8 +449,7 @@ async function main() {
       ...(args.allowHostApp ? { allowHostApp: true } : {}),
       ...(args.scrubCards ? { scrubCards: true } : {}),
     };
-    // Pin the driver the client will need: the explicit one, else whatever this machine resolves now.
-    const helper = args.helperArgs === undefined ? (args.helperPath ?? resolveInstalledHelperPathSync()) : undefined;
+    const helper = args.helperArgs === undefined ? (helperPath ?? resolveInstalledHelperPathSync()) : undefined;
     if (args.helperArgs === undefined && !helper) process.stderr.write(`Warning: ${MISSING_DRIVER_HINT}\n`);
     const launch = resolveInstallLaunch(realpathSync(fileURLToPath(import.meta.url)), helper, packageVersion());
     const launchOpts = installOptionsWithLaunch(installOpts, launch);
@@ -455,7 +462,7 @@ async function main() {
     return;
   }
   if (args.doctor) {
-    await runDoctor(args.helperPath, args.json === true);
+    await runDoctor(helperPath, args.json === true);
     return;
   }
   if (args.evalCode !== undefined || args.evalFile !== undefined || args.evalStdin) {
@@ -473,7 +480,7 @@ async function main() {
       ...(args.deniedApps !== undefined ? { deniedApps: args.deniedApps } : {}),
       ...(args.allowHostApp ? { allowHostApp: true } : {}),
       ...(args.scrubCards ? { scrubCards: true } : {}),
-      ...(args.helperPath !== undefined ? { helperPath: args.helperPath } : {}),
+      ...(helperPath !== undefined ? { helperPath } : {}),
       ...(args.helperArgs !== undefined ? { helperArgs: args.helperArgs } : {}),
     });
     try {
@@ -496,7 +503,7 @@ async function main() {
     ...(args.deniedApps !== undefined ? { deniedApps: args.deniedApps } : {}),
     ...(args.allowHostApp ? { allowHostApp: true } : {}),
     ...(args.scrubCards ? { scrubCards: true } : {}),
-    ...(args.helperPath !== undefined ? { helperPath: args.helperPath } : {}),
+    ...(helperPath !== undefined ? { helperPath } : {}),
     ...(args.helperArgs !== undefined ? { helperArgs: args.helperArgs } : {}),
   });
 

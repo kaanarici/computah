@@ -11,8 +11,9 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import GLib  # noqa: E402
 
-GLib.set_prgname("ComputahFixture")
-GLib.set_application_name("ComputahFixture")
+APP = sys.argv[2] if sys.argv[1:2] == ["reliability"] and len(sys.argv) > 2 else "ComputahFixture"
+GLib.set_prgname(APP)
+GLib.set_application_name(APP)
 from gi.repository import Gtk  # noqa: E402
 
 MODE = sys.argv[1] if len(sys.argv) > 1 else "list"
@@ -42,7 +43,30 @@ def orphan_check():
     return True
 
 
-if MODE == "insert":
+if MODE == "reliability":
+    def paired_window(side):
+        w, box = window("Fixture " + side)
+        count = Gtk.Label(label="Count 0")
+        box.add(Gtk.Label(label=f"{APP} {side}"))
+        box.add(count)
+        total = 0
+
+        def mark(_, client):
+            nonlocal total
+            total += 1
+            count.set_text(f"Count {total}")
+            print(f"EVENT {side} mark {client}", flush=True)
+
+        for client in ("0", "1"):
+            button = Gtk.Button(label=f"Mark {client}")
+            button.connect("clicked", mark, client)
+            box.add(button)
+        w.connect("key-press-event", lambda _, e: print(f"EVENT {side} key {e.string}", flush=True) or True)
+        w.show_all()
+        return w
+
+    pair = [paired_window(side) for side in ("A", "B")]
+elif MODE == "insert":
     # An entry whose text was set programmatically while another widget holds focus.
     w, box = window("Fixture Insert")
     other = Gtk.Entry()
@@ -54,6 +78,64 @@ if MODE == "insert":
     w.show_all()
     target.set_text("hello")
     other.grab_focus()
+elif MODE == "watch":
+    w, box = window("Watch Document")
+    canvas = Gtk.DrawingArea()
+    canvas.connect("draw", lambda _widget, cr: paint(cr))
+    blue = False
+
+    def paint(cr):
+        color = (0.1, 0.3, 0.9) if blue else (0.9, 0.7, 0.2)
+        cr.set_source_rgb(*color)
+        cr.paint()
+
+    box.pack_start(canvas, True, True, 0)
+    w.move(100, 100)
+    w.show_all()
+    witness = Gtk.Window(title="Bystander")
+    witness.move(650, 100)
+    witness.show_all()
+    witness.present()
+
+    def mark(name):
+        print(name, flush=True)
+
+    witness.connect("notify::is-active", lambda win, _: None if win.is_active() else mark("lost"))
+    w.connect("notify::is-active", lambda win, _: mark("focused") if win.is_active() else None)
+
+    def command(*_):
+        global blue, dialog
+        cmd = sys.stdin.readline().strip()
+        if not cmd:
+            Gtk.main_quit()
+            return False
+        mark(cmd)
+        if cmd == "check":
+            mark("active" if witness.is_active() else "inactive")
+        elif cmd == "frame":
+            blue = True
+            canvas.queue_draw()
+        elif cmd == "other":
+            witness.set_title("Other Document")
+        elif cmd == "restore":
+            w.set_title("Watch Document")
+        elif cmd == "title":
+            w.set_title("Revised Document")
+        elif cmd == "bounds":
+            w.move(145, 130)
+            w.resize(460, 340)
+        elif cmd == "focus":
+            w.present()
+        elif cmd == "modal":
+            dialog = Gtk.Dialog(title="Review", transient_for=w, modal=True)
+            dialog.show_all()
+        elif cmd == "dismiss":
+            dialog.destroy()
+        elif cmd == "closed":
+            w.destroy()
+        return True
+
+    GLib.io_add_watch(sys.stdin, GLib.IO_IN | GLib.IO_HUP, command)
 elif MODE == "list":
     # Five items whose order reverses on "Shuffle".
     w, box = window("Fixture List")

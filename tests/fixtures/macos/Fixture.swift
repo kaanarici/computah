@@ -92,6 +92,52 @@ Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in if getppid() 
 var keep: [NSWindow] = []
 
 switch mode {
+case "reliability":
+    let name = ProcessInfo.processInfo.processName
+    for side in ["A", "B"] {
+        let w = window("Fixture \(side)", NSRect(x: side == "A" ? 120 : 500, y: 280, width: 340, height: 220))
+        var count = 0
+        let status = NSTextField(labelWithString: "Count 0")
+        let marks = ["0", "1"].map { client in
+            button("Mark \(client)") {
+                count += 1
+                status.stringValue = "Count \(count)"
+                print("EVENT \(side) mark \(client)")
+                fflush(stdout)
+            }
+        }
+        stack([NSTextField(labelWithString: "\(name) \(side)"), status] + marks, in: w)
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            if event.window === w {
+                print("EVENT \(side) key \(event.charactersIgnoringModifiers ?? "")")
+                fflush(stdout)
+                return nil
+            }
+            return event
+        }
+        w.makeKeyAndOrderFront(nil)
+        keep.append(w)
+    }
+    app.activate(ignoringOtherApps: true)
+    var previous = -1
+    var ready = false
+    Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { _ in
+        let key = app.isActive ? app.keyWindow?.windowNumber ?? 0 : 0
+        if key != previous {
+            print("FOCUS \(key)")
+            fflush(stdout)
+            previous = key
+        }
+        if !ready {
+            if key == keep.last?.windowNumber {
+                print("READY"); fflush(stdout)
+                ready = true
+            } else {
+                keep.last?.makeKeyAndOrderFront(nil)
+                app.activate(ignoringOtherApps: true)
+            }
+        }
+    }
 case "editor":
     let document = window("Fixture Draft", NSRect(x: 180, y: 180, width: 440, height: 260))
     let inspector = window("Draft Details", NSRect(x: 200, y: 400, width: 320, height: 160))
@@ -256,12 +302,23 @@ case "advance":
     document.makeFirstResponder(heading)
     keep = [document]
     print("READY"); fflush(stdout)
-case "form":
+case "form", "slow-unicode", "wrong-text":
     // An empty "Name" field and an NSSecureTextField "Password"; the label polls the password's length, so it
     // counts text however it arrived (keys, AX value, paste).
     let w = window("Fixture Form", NSRect(x: 200, y: 300, width: 380, height: 200))
     let name = NSTextField(string: "")
     name.setAccessibilityLabel("Name")
+    if mode == "slow-unicode" || mode == "wrong-text" {
+        // Keep the app busy after the last key for longer than two 250 ms AX calls.
+        _ = NotificationCenter.default.addObserver(forName: NSControl.textDidChangeNotification, object: name, queue: nil) { _ in
+            guard let editor = name.currentEditor(), editor.string.hasSuffix("!") else { return }
+            if mode == "wrong-text" {
+                editor.replaceCharacters(in: NSRange(location: (editor.string as NSString).length - 1, length: 1), with: "?")
+            }
+            Thread.sleep(forTimeInterval: 0.65)
+            print("EVENT delayed"); fflush(stdout)
+        }
+    }
     let password = NSSecureTextField(string: "")
     password.setAccessibilityLabel("Password")
     password.placeholderString = "Secret here" // OCR finds the field for a coordinate click

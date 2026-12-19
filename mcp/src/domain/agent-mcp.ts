@@ -221,7 +221,11 @@ const reply = (res: ServerResponse, status: number, body?: unknown) =>
     else sendJson(res, status, body);
   });
 
-type HttpSession = { readonly target: Target; readonly close: () => Promise<void> };
+type HttpSession = {
+  readonly target: Target;
+  readonly close: () => Promise<void>;
+  readonly hasDisplay?: () => boolean;
+};
 const authorized = (req: IncomingMessage, token: string) => {
   const given = Buffer.from(req.headers.authorization ?? '');
   const want = Buffer.from(`Bearer ${token}`);
@@ -242,6 +246,7 @@ export function isAllowedLoopbackOrigin(origin: string | undefined): boolean {
 }
 
 export type PreviewFrameRequest = {
+  readonly displayId?: number;
   readonly app: string;
   readonly windowId?: number;
   readonly maxSide?: number;
@@ -257,7 +262,7 @@ export type PreviewFrameResult = {
 export type HttpOptions = {
   readonly port?: number;
   readonly token?: string;
-  readonly previewFrame?: (req: PreviewFrameRequest) => Promise<PreviewFrameResult>;
+  readonly previewFrame?: (req: PreviewFrameRequest, owner?: Target) => Promise<PreviewFrameResult>;
 };
 
 function decodeDataUrlBytes(dataUrl: string): { readonly mimeType: string; readonly bytes: Buffer } | undefined {
@@ -280,6 +285,12 @@ async function streamMjpegPreview(
     onFinished();
     return;
   }
+  const rawDisplay = url.searchParams.get('displayId');
+  if (rawDisplay !== null && !/^[1-9]\d{0,9}$/.test(rawDisplay)) {
+    sendJson(res, 400, { error: 'Invalid displayId.' });
+    onFinished();
+    return;
+  }
   const rawWin = url.searchParams.get('windowId');
   const windowId = rawWin && /^\d+$/.test(rawWin) ? Number(rawWin) : undefined;
   const clamp = (raw: string | null, fallback: number, min: number, max: number) => {
@@ -288,7 +299,8 @@ async function streamMjpegPreview(
   };
   const fps = clamp(url.searchParams.get('fps'), 2, 1, 5);
   const maxSide = clamp(url.searchParams.get('maxSide'), 960, 128, 1280);
-  const baseReq = { app, maxSide, ...(windowId !== undefined ? { windowId } : {}) };
+  const baseReq = { app, maxSide, ...(windowId !== undefined ? { windowId } : {}),
+    ...(rawDisplay !== null ? { displayId: Number(rawDisplay) } : {}) };
 
   let closed = false;
   let started = false;
@@ -373,7 +385,21 @@ export const serveHttp = (target: Target, open: () => HttpSession | undefined, o
     const port = options.port ?? 0;
     const sessions = new Map<string, HttpSession>();
     const closingSessions = new Set<Promise<void>>();
+    // POST responses close the TCP connection, so HTTP disconnect is DELETE or
+    // expiration of a display lease. Any MCP request (including ping) renews it.
+    const expiry = new Map<HttpSession, NodeJS.Timeout>();
+    const renew = (id: string, session: HttpSession) => {
+      clearTimeout(expiry.get(session));
+      expiry.delete(session);
+      if (sessions.get(id) !== session || !session.hasDisplay?.()) return;
+      expiry.set(session, setTimeout(() => {
+        sessions.delete(id);
+        void closeSession(session);
+      }, 5 * 60_000).unref());
+    };
     const closeSession = (session: HttpSession) => {
+      clearTimeout(expiry.get(session));
+      expiry.delete(session);
       const done = session.close().catch(() => undefined);
       closingSessions.add(done);
       void done.finally(() => closingSessions.delete(done));
@@ -394,9 +420,13 @@ export const serveHttp = (target: Target, open: () => HttpSession | undefined, o
             if (activePreviewStreams >= MAX_PREVIEW_STREAMS) {
               return sendJson(res, 429, { error: `too many concurrent preview streams (max ${MAX_PREVIEW_STREAMS})` });
             }
+            const id = req.headers['mcp-session-id'];
+            const owner = typeof id === 'string' ? sessions.get(id) : undefined;
+            if (id !== undefined && !owner) return sendJson(res, 403, { error: 'Unknown preview session.' });
             activePreviewStreams++;
             let released = false;
-            void streamMjpegPreview(req, res, options.previewFrame, () => closing, () => {
+            const ended = () => closing || (!!owner && sessions.get(String(id)) !== owner);
+            void streamMjpegPreview(req, res, frame => options.previewFrame!(frame, owner?.target), ended, () => {
               if (released) return;
               released = true;
               activePreviewStreams = Math.max(0, activePreviewStreams - 1);
@@ -443,12 +473,24 @@ export const serveHttp = (target: Target, open: () => HttpSession | undefined, o
               } else if (msg.method !== 'ping' && !active) {
                 return yield* failHttp(400, -32600, 'Mcp-Session-Id header required; call initialize first');
               }
+              if (active) renew(id, active);
               const body = yield* handle(active?.target ?? target, id, msg.method, msg.params, msg.id, closing).pipe(
                 Effect.map((result) => ({ jsonrpc: '2.0', id: msg.id, result })),
                 Effect.catch((e: RpcError) =>
                   Effect.succeed({ jsonrpc: '2.0', id: msg.id, error: { code: e.code, message: e.message } }),
                 ),
               );
+              if (active?.hasDisplay?.()) {
+                const session = active;
+                const disconnected = () => {
+                  if (res.writableFinished || sessions.get(id) !== session) return;
+                  sessions.delete(id);
+                  void closeSession(session);
+                };
+                if (res.destroyed) disconnected();
+                else res.once('close', disconnected);
+              }
+              if (active) renew(id, active);
               if (created) {
                 res.setHeader('Mcp-Session-Id', created.id);
                 created = undefined;
