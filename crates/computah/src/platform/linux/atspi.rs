@@ -940,28 +940,9 @@ pub(super) fn extents(conn: &Connection, o: &Obj) -> Option<Rect> {
 }
 
 pub(super) fn action_names(conn: &Connection, o: &Obj) -> Vec<String> {
-    let acts: Vec<(String, String, String)> =
-        call(conn, o, "org.a11y.atspi.Action", "GetActions", &()).unwrap_or_default();
-    if !acts.is_empty() {
-        // `at-spi2-atk` populates `GetActions()[i].0` from `atk_action_get_localized_name`, which
-        // Chromium/Electron leaves empty while still implementing `Action.GetName(i)`. Fall back
-        // to `GetName(i)` per blank slot while preserving exact action indices.
-        return acts
-            .into_iter()
-            .take(16)
-            .enumerate()
-            .map(|(idx, (localized, _, _))| {
-                if !localized.trim().is_empty() {
-                    localized
-                } else {
-                    i32::try_from(idx)
-                        .ok()
-                        .and_then(|i| call::<String>(conn, o, "org.a11y.atspi.Action", "GetName", &(i,)))
-                        .unwrap_or_default()
-                }
-            })
-            .collect();
-    }
+    // The GTK3 bridge on Ubuntu 22.04 can abort the target process while
+    // encoding GetActions. Read names by index instead, keeping blank slots
+    // so the chosen index still addresses the same action in DoAction.
     let n = prop::<i32>(conn, o, "org.a11y.atspi.Action", "NActions").unwrap_or(0).clamp(0, 16);
     (0..n)
         .map(|i| call::<String>(conn, o, "org.a11y.atspi.Action", "GetName", &(i,)).unwrap_or_default())
