@@ -17,9 +17,25 @@ gdbus call --session --dest org.freedesktop.portal.Desktop --object-path /org/fr
 gdbus call --session --dest org.gnome.ScreenSaver --object-path /org/gnome/ScreenSaver \
     --method org.gnome.ScreenSaver.GetActive
 dir=tests/e2e/wayland
+# Dismiss the startup overview before any test app exists. Keep a keyboard
+# on the headless seat so Mutter can give clients keyboard focus.
+/usr/bin/python3 - >"$HOME/seat.log" <<'PY' &
+import dbus, time
+bus = dbus.SessionBus()
+name = "org.gnome.Mutter.RemoteDesktop"
+remote = dbus.Interface(bus.get_object(name, "/org/gnome/Mutter/RemoteDesktop"), name)
+seat = dbus.Interface(bus.get_object(name, remote.CreateSession()), name + ".Session")
+seat.Start()
+seat.NotifyKeyboardKeysym(0xff1b, True)
+seat.NotifyKeyboardKeysym(0xff1b, False)
+time.sleep(.5)
+print("READY", flush=True)
+time.sleep(120)
+PY
+timeout 10 grep -m1 READY < <(tail -n+1 -F "$HOME/seat.log")
 /usr/bin/python3 "$dir/fixture.py" >"$HOME/gtk.log" &
 trap 'cat "$HOME/gtk.log"; kill $(jobs -pr) 2>/dev/null || true' EXIT
-timeout 10 bash -c 'until grep -q READY "$HOME/gtk.log"; do sleep .1; done'
+timeout 10 grep -m1 READY < <(tail -n+1 -F "$HOME/gtk.log")
 /usr/bin/python3 "$dir/consent.py" &
 consent=$!
 node mcp/dist/host/computer-use-mcp-cli.js eval --json -f "$dir/repl.js" | tee "$HOME/repl.json"

@@ -30,7 +30,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends gnome-shell gdm3 gjs xdg-desktop-portal-gnome \
             pipewire wireplumber libgl1-mesa-dri dbus-x11 at-spi2-core libatk-adaptor \
-            python3-gi python3-pyatspi gir1.2-gtk-3.0
+            python3-dbus python3-gi python3-pyatspi gir1.2-gtk-3.0
           sudo systemctl start gdm3
       - name: Exercise the real desktop
         run: |
