@@ -1,0 +1,47 @@
+name: Linux compatibility
+on:
+  workflow_dispatch:
+  push:
+    branches: [test/linux-compat-matrix]
+
+permissions:
+  contents: read
+
+jobs:
+  loader:
+    if: "!github.event.repository.private"
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x64
+            target: x86_64-unknown-linux-gnu
+            sha: 5770b56380bea7ca4fc82f8c74af1d596d9b452a0b4de589de4d9cff0d5c0c5c
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            target: aarch64-unknown-linux-gnu
+            sha: 4b055f240e04b29244a5bf30515ff02618c9277353f5aa061614935302feec86
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Inspect published 0.1.6 and record startup on older systems
+        run: |
+          curl -fsSL --retry 3 https://github.com/kaanarici/computah/releases/download/v0.1.6/computah-linux-${{ matrix.arch }}.tar.gz -o driver.tgz
+          echo "${{ matrix.sha }}  driver.tgz" | sha256sum -c -
+          tar xzf driver.tgz computah
+          objdump -T computah | grep GLIBC_2.39
+          readelf -WV computah | grep 'Name: GLIBC_'
+          for image in ubuntu:22.04 debian:12; do
+            tests/linux-compat/loader.sh "$image" "$PWD/computah" || echo "::warning::0.1.6 startup failed on $image"
+          done
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Verify rebuilt driver
+        run: |
+          scripts/build-linux-native.sh "${{ matrix.target }}"
+          for image in ubuntu:22.04 debian:12; do
+            tests/linux-compat/loader.sh "$image" "$PWD/target/${{ matrix.target }}/release/computah"
+          done
