@@ -55,8 +55,6 @@ if MODE == "insert":
     target.set_text("hello")
     other.grab_focus()
 elif MODE == "watch":
-    import time
-
     w, box = window("Watch Document")
     canvas = Gtk.DrawingArea()
     canvas.connect("draw", lambda _widget, cr: paint(cr))
@@ -76,7 +74,7 @@ elif MODE == "watch":
     witness.present()
 
     def mark(name):
-        print(name, time.time_ns() // 1_000_000, flush=True)
+        print(name, flush=True)
 
     witness.connect("notify::is-active", lambda win, _: None if win.is_active() else mark("lost"))
     w.connect("notify::is-active", lambda win, _: mark("focused") if win.is_active() else None)

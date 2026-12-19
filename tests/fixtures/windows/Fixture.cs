@@ -90,7 +90,7 @@ static class Fixture {
     }
 
     static void Mark(string name) {
-        Console.WriteLine("{0} {1}", name, (DateTime.UtcNow.Ticks - 621355968000000000L) / 10000);
+        Console.WriteLine(name);
         Console.Out.Flush();
     }
 

@@ -136,10 +136,9 @@ test('native window events reach a waiting agent', { timeout: 120_000 }, async t
         windows ? ['watch'] : [join(fixtures, 'linux/fixture.py'), 'watch'], { stdio: ['pipe', 'pipe', 'inherit'] });
       t.after(() => { child.stdin.end(); child.kill(); });
       const lines = createInterface({ input: child.stdout });
-      const marks = new Map<string, number>();
-      lines.on('line', line => {
-        const [name, ms] = line.split(' ');
-        marks.set(name, Number(ms));
+      const marks = new Set<string>();
+      lines.on('line', name => {
+        marks.add(name);
         lines.emit('mark-' + name);
       });
       const send = async (cmd: string, ack = cmd) => {
@@ -154,7 +153,7 @@ test('native window events reach a waiting agent', { timeout: 120_000 }, async t
       const helper = new HelperSupervisor({
         command: bin, args: ['--no-shared-daemon'],
         onHelperEvent: e => {
-          if (e.event === 'window_changed' && e.change && !times.has(e.change)) times.set(e.change, Date.now());
+          if (e.event === 'window_changed' && e.change && !times.has(e.change)) times.set(e.change, performance.now());
         },
       });
       const server = await createComputerMcpServer({ supervisor: helper, allowedApps: ['ComputahFixture'] });
@@ -193,17 +192,19 @@ test('native window events reach a waiting agent', { timeout: 120_000 }, async t
         const waiting = run(`for (let i=0;i<8;i++) {
           const changes = await app.changes({windowId:load("id"), timeoutMs:500});
           if (changes.includes("${name}") || changes.includes("unavailable")) return changes;
-        } return [];`).then(text => ({ text, at: Date.now() }));
+        } return [];`).then(text => ({ text, at: performance.now() }));
         await delay(50);
         // X11 can notify the driver before GTK dispatches either activation callback.
         // Require both independent witnesses, keeping them out of the timed agent path.
         const witnesses = name === 'focus' ? ['lost', 'focused'].map(mark =>
           once(lines, 'mark-' + mark, { signal: AbortSignal.timeout(1500) })) : [];
+        // One monotonic clock for both ends. Include the pipe hop to the UI thread
+        // rather than subtracting the fixture's wall clock from the Node clock.
+        const start = performance.now();
         const [result] = await Promise.all([waiting, send(name), ...witnesses]);
         assert.ok(JSON.parse(result.text).includes(name), name + ' missing: ' + result.text);
-        const start = marks.get(name)!;
         const push = times.get(name)! - start, agent = result.at - start;
-        t.diagnostic(name + ' push ' + push + ' ms agent ' + agent + ' ms');
+        t.diagnostic(name + ' push ' + push.toFixed(3) + ' ms agent ' + agent.toFixed(3) + ' ms');
         assert.ok(push >= 0 && agent >= push && agent < 150, name + ' ' + agent + ' ms');
         if (name === 'focus') assert.ok(marks.has('lost'), 'fixture did not change focus');
         samples.get(name)!.push(agent);
@@ -215,7 +216,7 @@ test('native window events reach a waiting agent', { timeout: 120_000 }, async t
     assert.equal(values.length, 6, kind + ' incomplete');
     values.sort((a, b) => a - b);
     const median = (values[2] + values[3]) / 2;
-    t.diagnostic(kind + ' agent median ' + median + ' ms, range ' + values[0] + '–' + values[5]);
+    t.diagnostic(kind + ' agent median ' + median.toFixed(3) + ' ms, range ' + values[0].toFixed(3) + '–' + values[5].toFixed(3));
     assert.ok(median <= 100, kind + ' median exceeded 100 ms');
   }
 });
