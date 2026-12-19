@@ -1641,6 +1641,19 @@ async function runReliabilityCase(kind, opts, bin, fault) {
     return client;
   };
   try {
+    if (kind === 'save-sheet') {
+      const fixture = await launch(kind, APP);
+      const client = await connect();
+      await call(client, `
+        const app = computer.getApp("${APP}");
+        const {nodes} = await app.readNodes("sheet");
+        const cancel = nodes.find(n => n.role === "AXButton" && n.label === "Cancel");
+        if (!cancel) throw Error("Missing Save sheet Cancel button");
+        await app.click(cancel);`);
+      for (let i = 0; i < 40 && !fixture.events().length; i++) await sleep(50);
+      assert.deepEqual(fixture.events(), ['cancelled']);
+      return;
+    }
     if (kind === 'replacement') {
       const fixture = await launch(kind, APP);
       const client = await connect();
@@ -1730,7 +1743,7 @@ const faults = {
 
 async function reliability(opts, bin) {
   const cases = ['shared', 'soak', 'typing', 'cycle', 'handover', 'crash', 'immediate-handover', 'immediate-crash', 'list'];
-  if (OS === 'darwin') cases.push('unicode', 'slow-unicode', 'replacement');
+  if (OS === 'darwin') cases.push('unicode', 'slow-unicode', 'replacement', 'save-sheet');
   if (OS === 'win32') cases.push('checkbox');
   const plants = opts.plantFault === 'all' ? Object.keys(faults) : [opts.plantFault];
   assert.ok(!opts.expectFail || opts.plantFault, 'specify a fault');

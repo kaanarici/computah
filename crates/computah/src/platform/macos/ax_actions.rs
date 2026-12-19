@@ -209,24 +209,29 @@ fn is_modal_role_or_subrole(el: AXUIElementRef) -> bool {
 
 /// True when `el` itself or any ancestor up to 16 hops is an `AXSheet` / `AXDialog` / modal alert.
 pub(super) fn is_element_in_modal(el: AXUIElementRef) -> bool {
-    if is_modal_role_or_subrole(el) {
-        return true;
-    }
+    is_modal_role_or_subrole(el) || modal_ancestor(el).is_some()
+}
+
+fn modal_ancestor(el: AXUIElementRef) -> Option<CfRef> {
     let deadline = Instant::now() + Duration::from_millis(60);
-    let mut cur = match copy_ax_parent(el, deadline) {
-        Ok(Some(parent)) => parent,
-        _ => return false,
-    };
+    let mut cur = copy_ax_parent(el, deadline).ok()??;
     for _ in 0..16 {
         if is_modal_role_or_subrole(cur.as_ptr()) {
-            return true;
+            return Some(cur);
         }
-        match copy_ax_parent(cur.as_ptr(), deadline) {
-            Ok(Some(parent)) => cur = parent,
-            _ => break,
-        }
+        cur = copy_ax_parent(cur.as_ptr(), deadline).ok()??;
     }
-    false
+    None
+}
+
+/// AppKit can give a Save panel's buttons a proxy window ID. The enclosing sheet's
+/// own ID identifies the observed surface; its AXWindow points to the document.
+pub(super) fn button_in_window(el: AXUIElementRef, pid: u32, window_id: u64) -> bool {
+    element_window_id(el) == Some(window_id)
+        || (ax_element_pid(el) == Some(pid) && modal_ancestor(el).is_some_and(|modal| {
+            ax_element_pid(modal.as_ptr()) == Some(pid)
+                && super::cf_helpers::ax_window_id(modal.as_ptr()) == Some(window_id)
+        }))
 }
 
 /// The app's window with `AXModal` set, as `(window id, title)`.

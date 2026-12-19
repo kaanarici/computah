@@ -174,6 +174,17 @@ case "shortcut":
     keep = [document]
     document.makeKeyAndOrderFront(nil)
     DispatchQueue.main.async { readyOnTop([document.windowNumber], "READY") { document.orderFrontRegardless() } }
+case "save-sheet":
+    let parent = window("Fixture Document", NSRect(x: 200, y: 220, width: 640, height: 440))
+    let panel = NSSavePanel()
+    keep = [parent, panel]
+    DispatchQueue.main.async {
+        parent.makeKeyAndOrderFront(nil)
+        panel.beginSheetModal(for: parent) { response in
+            print(response == .cancel ? "EVENT cancelled" : "EVENT saved"); fflush(stdout)
+        }
+        later(0.5) { print("READY"); fflush(stdout) }
+    }
 case "file-panel":
     let parent = window("Fixture Document", NSRect(x: 160, y: 180, width: 450, height: 200))
     parent.makeKeyAndOrderFront(nil)

@@ -22,7 +22,7 @@ use super::ax::{
     read_checked_state, read_element_bounds, rebind_stale_ax_element, set_ax_timeout_secs,
 };
 use super::ax_actions::{
-    action_definitely_unrun, check_element_not_occluded_by_modal, classify_scroll_readback,
+    action_definitely_unrun, button_in_window, check_element_not_occluded_by_modal, classify_scroll_readback,
     is_background_popup_trigger_role, is_element_in_modal, perform_ax_action_with_readback, perform_ax_set_value,
     perform_foreground_menu_press, perform_select_option, perform_select_text, perform_set_checked,
     perform_set_expanded, poll_toggle_or_selected_change, read_scroll_metric, try_select_via_parent_selected_children,
@@ -286,7 +286,7 @@ pub(super) fn dispatch_action(
     if matches!(ctx.kind, ActionKind::Click { .. })
         && ctx.resolved_element.is_some_and(|e| e.role == "AXButton")
         && ctx.snapshot.root_kind == crate::protocol::RootKind::Window
-        && ax_element.and_then(|el| super::ax::element_window_id(el.as_ptr())) != Some(window_id)
+        && !ax_element.is_some_and(|el| button_in_window(el.as_ptr(), pid, window_id))
     {
         return ActionEffect::refused(RefusalCode::StaleElement, "stale button, re-find it in its window");
     }
