@@ -86,8 +86,9 @@ function parseStringList(raw: Json | undefined): readonly string[] | undefined {
   return out.length > 0 ? out : undefined;
 }
 
-const parseVerbList = (raw: Json | undefined): readonly Verb[] | undefined =>
-  Array.isArray(raw) ? raw.filter((v): v is Verb => typeof v === 'string' && VALID_VERBS.has(v)) : undefined;
+// Older helpers omitted empty lists. A role alone never authorizes an action.
+const parseVerbList = (raw: Json | undefined): readonly Verb[] =>
+  Array.isArray(raw) ? raw.filter((v): v is Verb => typeof v === 'string' && VALID_VERBS.has(v)) : [];
 
 export function parseHelperApps(raw: Json): readonly AppInfo[] {
   if (!Array.isArray(raw)) return [];
@@ -102,17 +103,6 @@ export function parseHelperApps(raw: Json): readonly AppInfo[] {
       running: typeof entry.pid === 'number',
     };
   });
-}
-
-function defaultVerbsForRole(role: string, secure: boolean): readonly Verb[] {
-  const r = role.toLowerCase();
-  if (r.includes('textfield') || r.includes('textarea') || r.includes('searchfield') || r.includes('edit')) {
-    return secure ? ['click'] : ['click', 'type', 'press'];
-  }
-  if (r.includes('checkbox') || r.includes('switch') || r.includes('radio')) return ['click', 'check'];
-  if (r.includes('scroll')) return ['scroll'];
-  if (r.includes('disclosure') || r.includes('outline') || r.includes('row')) return ['click', 'expand', 'collapse'];
-  return ['click'];
 }
 
 export function parseDisplay(raw: Json | undefined): DisplayInfo | undefined {
@@ -166,7 +156,7 @@ function parseElement(raw: Json, pinBase: SnapshotPin | undefined): Node | undef
     role: entry.role,
     label: typeof entry.label === 'string' ? entry.label : '',
     depth: typeof entry.depth === 'number' ? entry.depth : 0,
-    verbs: parseVerbList(entry.verbs) ?? defaultVerbsForRole(entry.role, secure),
+    verbs: parseVerbList(entry.verbs),
     ...(secure ? { secure: true } : {}),
     ...(sensitive ? { sensitive: true } : {}),
     ...(!secure && !sensitive && typeof entry.value === 'string' ? { value: entry.value } : {}),

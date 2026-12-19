@@ -90,8 +90,7 @@ function validateStepFields(s: StepArgs, node?: Node): Refusal | undefined {
       (s.action === 'select' && node.verbs.includes('click') && isSelectableOptionRole(node.role)) ||
       (s.action === 'type' && s.mode === 'keys' && node.verbs.includes('press')) ||
       (s.action === 'paste' && node.verbs.includes('type')) ||
-      (s.action === 'select_text' && node.verbs.includes('type')) ||
-      (s.action === 'hover' && node.bounds !== undefined);
+      (s.action === 'select_text' && node.verbs.includes('type'));
     if (!allowed) {
       const hint =
         s.action === 'expand' && node.verbs.includes('select')
