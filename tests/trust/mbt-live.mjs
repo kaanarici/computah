@@ -1641,7 +1641,7 @@ async function runReliabilityCase(kind, opts, bin, fault) {
     return client;
   };
   try {
-    if (['unicode','checkbox','list'].includes(kind)) return await regression(kind, launch, connect, opts, fault);
+    if (['unicode','slow-unicode','checkbox','list'].includes(kind)) return await regression(kind, launch, connect, opts, fault);
     const first = await launch('reliability', APP);
     if (kind === 'typing') return await background(first, await connect(), fault);
     const other = kind === 'shared' ? first : await launch('reliability', 'ComputahCover');
@@ -1706,7 +1706,7 @@ const faults = {
 
 async function reliability(opts, bin) {
   const cases = ['shared', 'soak', 'typing', 'cycle', 'handover', 'crash', 'immediate-handover', 'immediate-crash', 'list'];
-  if (OS === 'darwin') cases.push('unicode');
+  if (OS === 'darwin') cases.push('unicode', 'slow-unicode');
   if (OS === 'win32') cases.push('checkbox');
   const plants = opts.plantFault === 'all' ? Object.keys(faults) : [opts.plantFault];
   assert.ok(!opts.expectFail || opts.plantFault, 'specify a fault');
@@ -1860,7 +1860,8 @@ async function listSequences(seed, attempts) {
 }
 
 async function regression(kind, launch, connect, opts, fault) {
-  const fixture = await launch({ unicode: fault === 'wrong-text' ? fault : 'form', checkbox: 'checks', list: 'list' }[kind], APP);
+  const mode = { unicode: 'form', 'slow-unicode': 'slow-unicode', checkbox: 'checks', list: 'list' }[kind];
+  const fixture = await launch(fault === 'wrong-text' ? fault : mode, APP);
   // The checkbox fixture supplies its own foreground window and activation counter.
   const witness = kind === 'checkbox' ? bench.startWitness() : createWitness(fixture.pid);
   try {
@@ -1885,7 +1886,7 @@ async function regression(kind, launch, connect, opts, fault) {
         }
         return;
       }
-      const id = kind === 'unicode' ? 'macos-background-unicode-typing' : 'windows-checkbox-background';
+      const id = kind === 'checkbox' ? 'windows-checkbox-background' : 'macos-background-unicode-typing';
       let script = readFileSync(join(ROOT, 'scenarios', id, 'repl.js'), 'utf8');
       if (fault === 'corrupt-unicode') script = script.replace('type(target, expected,', 'type(target, expected.slice(1),');
       if (fault === 'wrong-checkbox') script = script.replace('app.check(box, action)', 'app.check(box, !action)');
@@ -1895,6 +1896,7 @@ async function regression(kind, launch, connect, opts, fault) {
       assert.ok(match, 'SETUP: malformed scenario reply ' + r.text);
       const reply = JSON.parse(match[1]);
       if (reply.setupError) throw Error('SETUP: ' + reply.setupError);
+      if (kind === 'slow-unicode' || fault === 'wrong-text') assert.deepEqual(fixture.events(), ['delayed']);
       if (fault === 'wrong-text') {
         assert.equal(reply.observed.actual, 'Order ' + '東'.repeat(19) + '📦東京?');
         assert.match(reply.observed.error, /suspected_noop .*the text did not land as typed/);
