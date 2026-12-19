@@ -19,6 +19,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
+    env:
+      MACOS_SIGNING_ENABLED: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 != '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -73,6 +75,55 @@ jobs:
             OUT="$("$BIN" --self-test || true)"
             echo "$OUT" | grep -q '"protocol_version"'
           fi
+      - name: Sign and notarize macOS binary (opt-in)
+        if: runner.os == 'macOS' && env.MACOS_SIGNING_ENABLED == 'true'
+        shell: bash
+        env:
+          APPLE_DEVELOPER_ID_CERT_P12: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
+          APPLE_DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          APPLE_DEVELOPER_ID_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_IDENTITY }}
+          APPLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+          APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
+          APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${APPLE_DEVELOPER_ID_CERT_PASSWORD:?APPLE_DEVELOPER_ID_CERT_PASSWORD is required when APPLE_DEVELOPER_ID_CERT_P12 is set}"
+          : "${APPLE_DEVELOPER_ID_IDENTITY:?APPLE_DEVELOPER_ID_IDENTITY is required when APPLE_DEVELOPER_ID_CERT_P12 is set}"
+          : "${APPLE_NOTARY_APPLE_ID:?APPLE_NOTARY_APPLE_ID is required when APPLE_DEVELOPER_ID_CERT_P12 is set}"
+          : "${APPLE_NOTARY_TEAM_ID:?APPLE_NOTARY_TEAM_ID is required when APPLE_DEVELOPER_ID_CERT_P12 is set}"
+          : "${APPLE_NOTARY_PASSWORD:?APPLE_NOTARY_PASSWORD is required when APPLE_DEVELOPER_ID_CERT_P12 is set}"
+
+          CERT_PATH="$RUNNER_TEMP/developer-id.p12"
+          KEYCHAIN_PATH="$RUNNER_TEMP/computah-signing.keychain-db"
+          NOTARY_ZIP="$RUNNER_TEMP/computah-notary.zip"
+          KEYCHAIN_PASS="$(openssl rand -base64 32)"
+          BIN="./target/${{ matrix.target }}/release/${{ matrix.bin }}"
+
+          printf '%s' "$APPLE_DEVELOPER_ID_CERT_P12" | base64 --decode > "$CERT_PATH"
+          chmod 600 "$CERT_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$APPLE_DEVELOPER_ID_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+
+          codesign --force --options runtime --timestamp --sign "$APPLE_DEVELOPER_ID_IDENTITY" "$BIN"
+          codesign --verify --strict --verbose=2 "$BIN"
+
+          ditto -c -k --keepParent "$BIN" "$NOTARY_ZIP"
+          xcrun notarytool submit "$NOTARY_ZIP" \
+            --apple-id "$APPLE_NOTARY_APPLE_ID" \
+            --team-id "$APPLE_NOTARY_TEAM_ID" \
+            --password "$APPLE_NOTARY_PASSWORD" \
+            --wait
+      - name: Clean up ephemeral macOS signing keychain
+        if: always() && runner.os == 'macOS' && env.MACOS_SIGNING_ENABLED == 'true'
+        shell: bash
+        run: |
+          security delete-keychain "$RUNNER_TEMP/computah-signing.keychain-db" || true
+          rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/computah-notary.zip"
       - name: Package Unix archive
         if: runner.os != 'Windows'
         run: |
