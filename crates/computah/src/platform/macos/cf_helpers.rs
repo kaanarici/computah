@@ -111,22 +111,31 @@ pub(super) fn active_space_ids() -> Option<Vec<i64>> {
     (!out.is_empty()).then_some(out)
 }
 
+fn window_spaces(window_id: u64) -> Option<CfRef> {
+    let spis = optional_spis();
+    let (cid, copy) = (spis.sls_main_connection_id?, spis.sls_copy_spaces_for_windows?);
+    let num = i32::try_from(window_id).ok().and_then(cf_number_from_i32)?;
+    let ids = cf_array_from_refs(&[num.as_ptr()])?;
+    // Concurrent SLSCopySpacesForWindows calls can race in SLSWMBridgeDelegate and
+    // abort the shared daemon in objc_storeWeak. Serialize just the SPI call.
+    static LOOKUP: Mutex<()> = Mutex::new(());
+    let spaces = {
+        let _guard = LOOKUP.lock().ok()?;
+        // SAFETY: The all-Spaces mask and window ID array yield an owned CFArray or NULL.
+        CfRef::from_owned(unsafe { copy(cid(), 7, ids.as_ptr()) })?
+    };
+    // SAFETY: `spaces` is a live CF object.
+    (unsafe { CFGetTypeID(spaces.as_ptr()) == CFArrayGetTypeID() }).then_some(spaces)
+}
+
 /// `Some(true)` when `window_id` lives on at least one Space NOT in `active_spaces`, `Some(false)`
 /// when it belongs only to active Space(s) or no Space (i.e. closed/ordered-out on macOS 15–27),
 /// and `None` when the SkyLight SPI is unavailable.
 #[must_use]
 pub(super) fn window_is_on_inactive_space(window_id: u64, active_spaces: &[i64]) -> Option<bool> {
-    let spis = optional_spis();
-    let (cid, copy) = (spis.sls_main_connection_id?, spis.sls_copy_spaces_for_windows?);
-    let num = i32::try_from(window_id).ok().and_then(cf_number_from_i32)?;
-    let ids = cf_array_from_refs(&[num.as_ptr()])?;
-    // SAFETY: SkyLight SPI returning an owned CFArray of Space ID CFNumbers or NULL.
-    let spaces = CfRef::from_owned(unsafe { copy(cid(), 7, ids.as_ptr()) })?;
+    let spaces = window_spaces(window_id)?;
     // SAFETY: `spaces` is a live owned CFArrayRef.
     unsafe {
-        if CFGetTypeID(spaces.as_ptr()) != CFArrayGetTypeID() {
-            return None;
-        }
         let mut on_inactive = false;
         for i in 0..CFArrayGetCount(spaces.as_ptr()) {
             if let Some(sid) = cf_number_i64(CFArrayGetValueAtIndex(spaces.as_ptr(), i))
@@ -145,23 +154,8 @@ pub(super) fn window_is_on_inactive_space(window_id: u64, active_spaces: &[i64])
 /// `false` when the SPI is unavailable.
 #[must_use]
 pub(super) fn window_is_ordered_out(window_id: u64) -> bool {
-    let spis = optional_spis();
-    let (Some(cid), Some(copy)) = (spis.sls_main_connection_id, spis.sls_copy_spaces_for_windows) else {
-        return false;
-    };
-    let Some(num) = i32::try_from(window_id).ok().and_then(cf_number_from_i32) else {
-        return false;
-    };
-    let Some(ids) = cf_array_from_refs(&[num.as_ptr()]) else {
-        return false;
-    };
-    // SAFETY: SkyLight SPI taking the main connection, the all-Spaces mask (7) and a CFArray of
-    // CFNumber window ids; returns an owned CFArray of Space ids or NULL.
-    let Some(spaces) = CfRef::from_owned(unsafe { copy(cid(), 7, ids.as_ptr()) }) else {
-        return false;
-    };
-    // SAFETY: `spaces` is a live CFArrayRef.
-    unsafe { CFGetTypeID(spaces.as_ptr()) == CFArrayGetTypeID() && CFArrayGetCount(spaces.as_ptr()) == 0 }
+    // SAFETY: window_spaces returns only owned CFArrayRefs.
+    window_spaces(window_id).is_some_and(|spaces| unsafe { CFArrayGetCount(spaces.as_ptr()) == 0 })
 }
 
 /// Query the kernel-recorded responsible PID for `pid` (used to verify XPC view services such as

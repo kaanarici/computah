@@ -2302,6 +2302,7 @@ impl SurfaceDriver for LinuxDriver {
                 if !is_live() || c.window_pid(xid) != Some(pid) {
                     return Err(FOREGROUND_KEPT);
                 }
+                c.remember_foreground_focus(foreground_id, (xid, pid));
                 if c.minimized(xid) || !geometry.viewable {
                     let _ = c.map(xid);
                 }
@@ -2340,6 +2341,11 @@ impl SurfaceDriver for LinuxDriver {
     fn leave_foreground(&self, foreground_id: &str) {
         let owned = self.foreground.lock().ok().and_then(|mut slot| slot.retire(foreground_id));
         if let Some(mut guard) = owned {
+            if let Ok(mut conn) = self.x11.lock()
+                && let Some(c) = conn.as_mut()
+            {
+                c.restore_foreground_focus(foreground_id);
+            }
             guard.release();
         }
     }
@@ -2504,6 +2510,35 @@ mod tests {
             (0x20, "Mail - Sent".to_string(), r),
         ];
         assert_eq!(super::match_x11_window_by_title_prefix(&tie, "Mail"), None);
+    }
+
+    #[test]
+    fn foreground_returns_to_exact_window_unless_user_switched() -> Result<(), String> {
+        use super::{LinuxDriver, StartupEnv, SurfaceDriver, XConn, x11::test_xvfb::EphemeralXvfb};
+
+        let Some(xvfb) = EphemeralXvfb::start(true) else { return Ok(()) };
+        let mut env = StartupEnv::default();
+        env.linux.display = Some(xvfb.display.clone());
+        env.linux.xdg_session_type = Some("x11".into());
+        let driver = LinuxDriver::new(&env);
+        let c = XConn::open(&xvfb.display, true)?;
+        let prior = c.create_colored_window(10, 10, 80, 80, 0);
+        let target = c.create_colored_window(100, 10, 80, 80, 0);
+        let other = c.create_colored_window(190, 10, 80, 80, 0);
+        for (id, expected) in [("return", prior), ("switch", other)] {
+            assert!(c.set_focus(prior));
+            driver.enter_foreground(id, "test").map_err(|e| format!("{e:?}"))?;
+            for _ in 0..2 {
+                driver.activate_foreground_app(id, std::process::id(), Some(target))?;
+                assert!(c.focus_within(target));
+            }
+            if expected == other {
+                assert!(c.set_focus(other));
+            }
+            driver.leave_foreground(id);
+            assert_eq!(c.focus_top_level(), Some(expected));
+        }
+        Ok(())
     }
 
     fn with_dummy_bg_ctx(pid: u32, f: impl FnOnce(&crate::driver::ActionContext<'_>)) {
