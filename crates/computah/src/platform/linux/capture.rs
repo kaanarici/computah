@@ -1,12 +1,10 @@
 //! Occlusion-proof per-window capture: XComposite backing pixmaps on X11/Xvfb, mask-driven `ZPixmap`
-//! decoding, area-filter downscaling, and PNG encoding. Wayland capture is probed through the
-//! ScreenCast portal and refused until an authorized PipeWire stream exists; never a desktop crop.
+//! decoding, area-filter downscaling, and PNG encoding. Wayland reports authorized stream metadata only.
+//! A PipeWire node does not establish per-window pixel identity.
 
 use std::time::Duration;
 
-use zbus::blocking::Connection;
-
-use super::atspi::{Obj, prop};
+use super::wayland::{CONSENT_HINT, PortalSession};
 use super::x11::{Geometry, Redirect, XConn};
 use crate::driver::DriverError;
 use crate::lease::WINDOW_MOVED_TOLERANCE_PT;
@@ -399,27 +397,16 @@ fn composite_pixels(conn: &mut XConn, xid: u64, geo: &Geometry) -> Result<Vec<u8
     Ok(rgb)
 }
 
-/// Honest Wayland refusal: report what the ScreenCast portal offers, never substitute a desktop grab.
-pub(super) fn wayland_screencast_refusal(session: Option<&Connection>) -> DriverError {
-    let portal = Obj::new("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop");
-    let iface = "org.freedesktop.portal.ScreenCast";
-    let probe = session.and_then(|c| {
-        let version: u32 = prop(c, &portal, iface, "version")?;
-        let sources: u32 = prop(c, &portal, iface, "AvailableSourceTypes").unwrap_or(0);
-        Some((version, sources))
-    });
-    let detail = match probe {
-        Some((version, sources)) => format!(
-            "ScreenCast portal v{version} is present (source types {sources:#x}, window={}), but no user-authorized \
-             ScreenCast session or PipeWire stream is attached to this window",
-            sources & 2 != 0
+pub(super) fn wayland_screencast_refusal(session: Option<&PortalSession>) -> DriverError {
+    let detail = match session.map(PortalSession::streams) {
+        None => format!("no authorized ScreenCast stream. {CONSENT_HINT}"),
+        Some([]) => format!("no PipeWire stream was granted. {CONSENT_HINT}"),
+        Some([stream, ..]) => format!(
+            "ScreenCast PipeWire node {} (size {:?}, source_type {:?}) has no frame consumer or verified window binding",
+            stream.node_id, stream.size, stream.source_type
         ),
-        None => "the xdg-desktop-portal ScreenCast interface is unreachable on the session bus".to_string(),
     };
-    DriverError::refused(
-        RefusalCode::SurfaceIdentityUnproven,
-        format!("Wayland window capture refused: {detail}; computah never substitutes a cropped desktop grab"),
-    )
+    DriverError::refused(RefusalCode::SurfaceIdentityUnproven, format!("Wayland window capture refused: {detail}"))
 }
 
 #[cfg(test)]
