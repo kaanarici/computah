@@ -111,32 +111,34 @@ pub(super) fn active_space_ids() -> Option<Vec<i64>> {
     (!out.is_empty()).then_some(out)
 }
 
+fn window_spaces(window_id: u64) -> Option<CfRef> {
+    let spis = optional_spis();
+    let (cid, copy) = (spis.sls_main_connection_id?, spis.sls_copy_spaces_for_windows?);
+    let num = i32::try_from(window_id).ok().and_then(cf_number_from_i32)?;
+    let ids = cf_array_from_refs(&[num.as_ptr()])?;
+    // Concurrent SLSCopySpacesForWindows calls can race in SLSWMBridgeDelegate and
+    // abort the shared daemon in objc_storeWeak. Serialize just the SPI call.
+    static LOOKUP: Mutex<()> = Mutex::new(());
+    let spaces = {
+        let _guard = LOOKUP.lock().ok()?;
+        // SAFETY: The all-Spaces mask and window ID array yield an owned CFArray or NULL.
+        CfRef::from_owned(unsafe { copy(cid(), 7, ids.as_ptr()) })?
+    };
+    // SAFETY: `spaces` is a live CF object.
+    (unsafe { CFGetTypeID(spaces.as_ptr()) == CFArrayGetTypeID() }).then_some(spaces)
+}
+
 /// `Some(true)` when `window_id` lives on at least one Space NOT in `active_spaces`, `Some(false)`
 /// when it belongs only to active Space(s) or no Space (i.e. closed/ordered-out on macOS 15–27),
 /// and `None` when the SkyLight SPI is unavailable.
 #[must_use]
 pub(super) fn window_is_on_inactive_space(window_id: u64, active_spaces: &[i64]) -> Option<bool> {
-    let spis = optional_spis();
-    let (cid, copy) = (spis.sls_main_connection_id?, spis.sls_copy_spaces_for_windows?);
-    let num = i32::try_from(window_id).ok().and_then(cf_number_from_i32)?;
-    let ids = cf_array_from_refs(&[num.as_ptr()])?;
-    // SAFETY: SkyLight SPI returning an owned CFArray of Space ID CFNumbers or NULL.
-    let spaces = CfRef::from_owned(unsafe { copy(cid(), 7, ids.as_ptr()) })?;
+    let spaces = window_spaces(window_id)?;
     // SAFETY: `spaces` is a live owned CFArrayRef.
     unsafe {
-        if CFGetTypeID(spaces.as_ptr()) != CFArrayGetTypeID() {
-            return None;
-        }
-        let mut on_inactive = false;
-        for i in 0..CFArrayGetCount(spaces.as_ptr()) {
-            if let Some(sid) = cf_number_i64(CFArrayGetValueAtIndex(spaces.as_ptr(), i))
-                && !active_spaces.contains(&sid)
-            {
-                on_inactive = true;
-                break;
-            }
-        }
-        Some(on_inactive)
+        Some((0..CFArrayGetCount(spaces.as_ptr())).any(|i| {
+            cf_number_i64(CFArrayGetValueAtIndex(spaces.as_ptr(), i)).is_some_and(|id| !active_spaces.contains(&id))
+        }))
     }
 }
 
@@ -145,23 +147,8 @@ pub(super) fn window_is_on_inactive_space(window_id: u64, active_spaces: &[i64])
 /// `false` when the SPI is unavailable.
 #[must_use]
 pub(super) fn window_is_ordered_out(window_id: u64) -> bool {
-    let spis = optional_spis();
-    let (Some(cid), Some(copy)) = (spis.sls_main_connection_id, spis.sls_copy_spaces_for_windows) else {
-        return false;
-    };
-    let Some(num) = i32::try_from(window_id).ok().and_then(cf_number_from_i32) else {
-        return false;
-    };
-    let Some(ids) = cf_array_from_refs(&[num.as_ptr()]) else {
-        return false;
-    };
-    // SAFETY: SkyLight SPI taking the main connection, the all-Spaces mask (7) and a CFArray of
-    // CFNumber window ids; returns an owned CFArray of Space ids or NULL.
-    let Some(spaces) = CfRef::from_owned(unsafe { copy(cid(), 7, ids.as_ptr()) }) else {
-        return false;
-    };
-    // SAFETY: `spaces` is a live CFArrayRef.
-    unsafe { CFGetTypeID(spaces.as_ptr()) == CFArrayGetTypeID() && CFArrayGetCount(spaces.as_ptr()) == 0 }
+    // SAFETY: window_spaces returns only owned CFArrayRefs.
+    window_spaces(window_id).is_some_and(|spaces| unsafe { CFArrayGetCount(spaces.as_ptr()) == 0 })
 }
 
 /// Query the kernel-recorded responsible PID for `pid` (used to verify XPC view services such as
@@ -437,88 +424,36 @@ pub(super) fn cf_is_null(cf: CFTypeRef) -> bool {
     unsafe { CFGetTypeID(cf) == CFNullGetTypeID() }
 }
 
-/// Extract the wrapped `AXError` code when `cf` is an `AXValue` error sentinel from a batched read.
-#[must_use]
-pub(super) fn ax_error_code(cf: CFTypeRef) -> Option<i32> {
-    if cf.is_null() {
-        return None;
-    }
-    // SAFETY: Checks AXValue type ID and kind before reading the `i32` AXError payload.
-    unsafe {
-        if CFGetTypeID(cf) != AXValueGetTypeID() || AXValueGetType(cf) != K_AX_VALUE_AXERROR_TYPE {
-            return None;
+// Keep the AXValue tag paired with its C payload type for both reading and writing.
+macro_rules! ax_value {
+    ($read:ident, $ty:ty, $kind:ident $(, $create:ident)?) => {
+        #[must_use]
+        pub(super) fn $read(cf: CFTypeRef) -> Option<$ty> {
+            let mut value = <$ty>::default();
+            // SAFETY: Check both the CF type and AX tag before copying the matching payload.
+            unsafe {
+                (!cf.is_null() && CFGetTypeID(cf) == AXValueGetTypeID() && AXValueGetType(cf) == $kind
+                    && AXValueGetValue(cf, $kind, (&raw mut value).cast()) != 0).then_some(value)
+            }
         }
-        let mut code: i32 = 0;
-        (AXValueGetValue(cf, K_AX_VALUE_AXERROR_TYPE, (&raw mut code).cast()) != 0).then_some(code)
-    }
+        $(
+            #[must_use]
+            pub(super) fn $create(value: $ty) -> Option<CfRef> {
+                // SAFETY: AXValueCreate copies the matching stack payload.
+                CfRef::from_owned(unsafe { AXValueCreate($kind, (&raw const value).cast()) })
+            }
+        )?
+    };
 }
+
+ax_value!(ax_error_code, i32, K_AX_VALUE_AXERROR_TYPE);
+ax_value!(ax_value_point, CGPoint, K_AX_VALUE_CGPOINT_TYPE, ax_create_point);
+ax_value!(ax_value_size, CGSize, K_AX_VALUE_CGSIZE_TYPE, ax_create_size);
+ax_value!(ax_value_range, CFRange, K_AX_VALUE_CFRANGE_TYPE, ax_create_range);
 
 #[must_use]
 pub(super) fn ax_is_error_sentinel(cf: CFTypeRef) -> bool {
     cf_is_null(cf) || ax_error_code(cf).is_some()
-}
-
-#[must_use]
-pub(super) fn ax_value_point(cf: CFTypeRef) -> Option<CGPoint> {
-    if cf.is_null() {
-        return None;
-    }
-    // SAFETY: Verifies AXValue type equals CGPoint before reading into `pt`.
-    unsafe {
-        if CFGetTypeID(cf) != AXValueGetTypeID() || AXValueGetType(cf) != K_AX_VALUE_CGPOINT_TYPE {
-            return None;
-        }
-        let mut pt = CGPoint::default();
-        (AXValueGetValue(cf, K_AX_VALUE_CGPOINT_TYPE, (&raw mut pt).cast()) != 0).then_some(pt)
-    }
-}
-
-#[must_use]
-pub(super) fn ax_value_size(cf: CFTypeRef) -> Option<CGSize> {
-    if cf.is_null() {
-        return None;
-    }
-    // SAFETY: Verifies AXValue type equals CGSize before reading into `sz`.
-    unsafe {
-        if CFGetTypeID(cf) != AXValueGetTypeID() || AXValueGetType(cf) != K_AX_VALUE_CGSIZE_TYPE {
-            return None;
-        }
-        let mut sz = CGSize::default();
-        (AXValueGetValue(cf, K_AX_VALUE_CGSIZE_TYPE, (&raw mut sz).cast()) != 0).then_some(sz)
-    }
-}
-
-#[must_use]
-pub(super) fn ax_value_range(cf: CFTypeRef) -> Option<CFRange> {
-    if cf.is_null() {
-        return None;
-    }
-    // SAFETY: Verifies AXValue type equals CFRange before reading into `range`.
-    unsafe {
-        if CFGetTypeID(cf) != AXValueGetTypeID() || AXValueGetType(cf) != K_AX_VALUE_CFRANGE_TYPE {
-            return None;
-        }
-        let mut range = CFRange::default();
-        (AXValueGetValue(cf, K_AX_VALUE_CFRANGE_TYPE, (&raw mut range).cast()) != 0).then_some(range)
-    }
-}
-
-#[must_use]
-pub(super) fn ax_create_range(range: CFRange) -> Option<CfRef> {
-    // SAFETY: `range` is a valid stack CFRange matching K_AX_VALUE_CFRANGE_TYPE.
-    CfRef::from_owned(unsafe { AXValueCreate(K_AX_VALUE_CFRANGE_TYPE, (&raw const range).cast()) })
-}
-
-#[must_use]
-pub(super) fn ax_create_point(pt: CGPoint) -> Option<CfRef> {
-    // SAFETY: `pt` is a valid stack CGPoint matching K_AX_VALUE_CGPOINT_TYPE.
-    CfRef::from_owned(unsafe { AXValueCreate(K_AX_VALUE_CGPOINT_TYPE, (&raw const pt).cast()) })
-}
-
-#[must_use]
-pub(super) fn ax_create_size(sz: CGSize) -> Option<CfRef> {
-    // SAFETY: `sz` is a valid stack CGSize matching K_AX_VALUE_CGSIZE_TYPE.
-    CfRef::from_owned(unsafe { AXValueCreate(K_AX_VALUE_CGSIZE_TYPE, (&raw const sz).cast()) })
 }
 
 pub(super) fn workspace_pids(front_only: bool) -> Option<Vec<u32>> {

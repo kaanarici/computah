@@ -6,10 +6,11 @@
 
 #![allow(unsafe_code, reason = "isolated macOS Quartz HID event tap & cursor FFI")]
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -26,8 +27,9 @@ use super::ffi::{
     CFMachPortCreateRunLoopSource, CFMachPortInvalidate, CFRelease, CFRunLoopAddSource, CFRunLoopGetCurrent,
     CFRunLoopRemoveSource, CFRunLoopRunInMode, CFRunLoopStop, CGAssociateMouseAndMouseCursorPosition, CGEventCreate,
     CGEventCreateKeyboardEvent, CGEventGetIntegerValueField, CGEventGetLocation, CGEventRef,
-    CGEventSetIntegerValueField, CGEventSourceButtonState, CGEventSourceCreate, CGEventSourceSecondsSinceLastEventType,
-    CGEventTapCreate, CGEventTapEnable, CGPoint, CGWarpMouseCursorPosition, CfRef, K_CG_ANY_INPUT_EVENT_TYPE,
+    CGEventSetIntegerValueField, CGEventSourceButtonState, CGEventSourceCounterForEventType, CGEventSourceCreate,
+    CGEventSourceSecondsSinceLastEventType, CGEventTapCreate, CGEventTapEnable, CGPoint, CGWarpMouseCursorPosition,
+    CfRef, K_CG_ANY_INPUT_EVENT_TYPE,
     COMPUTAH_SYNTHETIC_EVENT_MAGIC, K_CG_EVENT_KEY_DOWN, K_CG_EVENT_KEY_UP,
     K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, K_CG_EVENT_SOURCE_STATE_HID_SYSTEM,
     K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, K_CG_EVENT_SOURCE_USER_DATA, K_CG_EVENT_TARGET_UNIX_PROCESS_ID,
@@ -39,6 +41,7 @@ use super::tap_list::{new_tap_keeps_keyboard_events, tap_ids_before};
 
 const ESCAPE_KEYCODE: i64 = 0x35;
 const KEYBOARD_QUIET_SECS: f64 = 0.5;
+const KEY_EVENTS: [u32; 2] = [K_CG_EVENT_KEY_DOWN, K_CG_EVENT_KEY_UP];
 /// Exact 24-type HID event mask covering mouse, keyboard, scroll, tablet, gesture, magnify, swipe, rotate, pressure.
 const FOREGROUND_HID_EVENTS_MASK: u64 = 0x0000_0005_efdc_1cfe;
 /// After Escape KEY_DOWN the tap stays up only to swallow the paired KEY_UP, for at most this long.
@@ -83,39 +86,66 @@ pub(super) struct ForegroundGuard {
     fences: Arc<Mutex<EscapeFences>>,
     last_non_self_hid_ms: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
-    cross_agent: Option<CrossAgentForegroundLease>,
+    _cross_agent: CrossAgentForegroundLease,
 }
 
+// Quartz counts foreground posts as activity even in the HID state table. Carry the
+// expected session counters from one foreground tap to the next in the shared driver.
+// Only keys actually observed with our PID and stamp advance the expected counts.
+#[derive(Clone, Copy, Default)]
+struct KeyboardHistory {
+    expected: [u32; 2],
+    last_agent: Option<Instant>,
+    last_other: Option<Instant>,
+}
+
+static LAST_KEYBOARD: Mutex<Option<KeyboardHistory>> = Mutex::new(None);
+
+impl KeyboardHistory {
+    fn observe(&mut self, event_type: u32, agent: bool) {
+        let Some(index) = KEY_EVENTS.iter().position(|&kind| kind == event_type) else { return };
+        if agent {
+            self.expected[index] = self.expected[index].wrapping_add(1);
+            self.last_agent = Some(Instant::now());
+        } else {
+            // A human key can be swallowed by the lock before Quartz updates its clocks.
+            self.last_other = Some(Instant::now());
+        }
+    }
+
+    fn check(&self, now: Instant, counts: [u32; 2], down: f64, up: f64) -> Result<(), DriverError> {
+        let age = |at| now.saturating_duration_since(at).as_secs_f64();
+        // Repeats may reset an idle clock without advancing a counter. Never excuse
+        // an event newer than the tap's last stamped key, or a swallowed user key.
+        let agent = self.last_agent.map_or(f64::INFINITY, age);
+        let quiet = down >= KEYBOARD_QUIET_SECS && up >= KEYBOARD_QUIET_SECS;
+        let ours = self.expected == counts && agent < KEYBOARD_QUIET_SECS && down >= agent && up >= agent;
+        if (quiet || ours) && self.last_other.is_none_or(|at| age(at) >= KEYBOARD_QUIET_SECS) {
+            return Ok(());
+        }
+        Err(DriverError::refused(RefusalCode::UserActive, "wait for typing to stop before taking foreground control"))
+    }
+}
+
+#[derive(Default)]
 struct TapContext {
+    keyboard: Cell<KeyboardHistory>,
     self_pid: i64,
     foreground_id: String,
     escaped: EscapeLatch,
     fences: Arc<Mutex<EscapeFences>>,
     stop_flag: Arc<AtomicBool>,
     tap_port: AtomicUsize,
-    /// Milliseconds (since `drain_epoch`) at which Escape KEY_DOWN arrived; `0` = not draining.
-    escape_down_at_ms: AtomicU64,
-    escape_up_seen: AtomicBool,
+    escape_down: Cell<Option<Instant>>,
+    escape_up_seen: Cell<bool>,
     /// Epoch ms of the most recent non-self HID event observed by this foreground tap (`0` = none).
     last_non_self_hid_ms: Arc<AtomicU64>,
     on_escape: Option<EscapeCallback>,
 }
 
-fn drain_epoch() -> Instant {
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    *EPOCH.get_or_init(Instant::now)
-}
-
-fn now_drain_ms() -> u64 {
-    u64::try_from(drain_epoch().elapsed().as_millis()).unwrap_or(u64::MAX).max(1)
-}
-
 impl TapContext {
     fn draining(&self) -> bool {
-        let down_at = self.escape_down_at_ms.load(Ordering::Acquire);
-        down_at != 0
-            && !self.escape_up_seen.load(Ordering::Acquire)
-            && now_drain_ms().saturating_sub(down_at) < ESCAPE_DRAIN_WINDOW.as_millis() as u64
+        !self.escape_up_seen.get() && self.escape_down.get().is_some_and(|at| at.elapsed() < ESCAPE_DRAIN_WINDOW)
     }
 }
 
@@ -153,20 +183,23 @@ extern "C" fn foreground_hid_tap_cb(
             CGEventGetIntegerValueField(event, K_CG_EVENT_TARGET_UNIX_PROCESS_ID),
         )
     };
+    let mut keyboard = ctx.keyboard.get();
+    keyboard.observe(event_type, source_pid == ctx.self_pid && user_data == COMPUTAH_SYNTHETIC_EVENT_MAGIC);
+    ctx.keyboard.set(keyboard);
     // Allow our own process's stamped events, and pass through targeted background events from
     // sibling `computah` agents without mistaking them for human input or Escape.
     if source_pid == ctx.self_pid || (user_data == COMPUTAH_SYNTHETIC_EVENT_MAGIC && target_pid != 0) {
         return event;
     }
     ctx.last_non_self_hid_ms.store(now_epoch_ms(), Ordering::Release);
-    let is_escape = (event_type == K_CG_EVENT_KEY_DOWN || event_type == K_CG_EVENT_KEY_UP)
+    let is_escape = KEY_EVENTS.contains(&event_type)
         // SAFETY: `event` is a keyboard CGEventRef.
         && unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) } == ESCAPE_KEYCODE;
 
     // Escape already revoked control: only the paired Escape KEY_UP is still swallowed.
-    if ctx.escape_down_at_ms.load(Ordering::Acquire) != 0 {
+    if ctx.escape_down.get().is_some() {
         if is_escape && event_type == K_CG_EVENT_KEY_UP && ctx.draining() {
-            ctx.escape_up_seen.store(true, Ordering::Release);
+            ctx.escape_up_seen.set(true);
             return ptr::null_mut();
         }
         return event;
@@ -178,7 +211,7 @@ extern "C" fn foreground_hid_tap_cb(
         if let Ok(mut fences) = ctx.fences.lock() {
             fences.trip_all();
         }
-        ctx.escape_down_at_ms.store(now_drain_ms(), Ordering::Release);
+        ctx.escape_down.set(Some(Instant::now()));
         if let Ok(mut latch) = ctx.escaped.lock() {
             *latch = Some(ctx.foreground_id.clone());
         }
@@ -215,14 +248,8 @@ pub fn test_hid_tap_sequence(self_pid: i64, events: &[(u32, u16, i64)]) -> Optio
     let ctx = Box::new(TapContext {
         self_pid,
         foreground_id: "fg-test".to_string(),
-        escaped: Arc::default(),
         fences: Arc::new(Mutex::new(fences)),
-        stop_flag: Arc::new(AtomicBool::new(false)),
-        tap_port: AtomicUsize::new(0),
-        escape_down_at_ms: AtomicU64::new(0),
-        escape_up_seen: AtomicBool::new(false),
-        last_non_self_hid_ms: Arc::new(AtomicU64::new(0)),
-        on_escape: None,
+        ..TapContext::default()
     });
     let ctx_ptr: *mut TapContext = (&raw const *ctx).cast_mut();
     // SAFETY: Allocates real Quartz keyboard CGEvents and invokes `foreground_hid_tap_cb` directly
@@ -251,15 +278,17 @@ pub fn test_hid_tap_sequence(self_pid: i64, events: &[(u32, u16, i64)]) -> Optio
     Some(results)
 }
 
-fn keyboard_handover(down_secs: f64, up_secs: f64) -> Result<(), DriverError> {
-    if down_secs >= KEYBOARD_QUIET_SECS && up_secs >= KEYBOARD_QUIET_SECS {
-        return Ok(());
-    }
-    Err(DriverError::refused(RefusalCode::UserActive, "wait for typing to stop before taking foreground control"))
-}
-
-pub(super) fn require_quiet_keyboard() -> Result<(), DriverError> {
-    keyboard_handover(session_idle_secs(K_CG_EVENT_KEY_DOWN), session_idle_secs(K_CG_EVENT_KEY_UP))
+fn require_quiet_keyboard() -> Result<KeyboardHistory, DriverError> {
+    let history = LAST_KEYBOARD.lock().ok().and_then(|h| *h).unwrap_or_default();
+    let now = Instant::now();
+    let down = session_idle_secs(K_CG_EVENT_KEY_DOWN);
+    let up = session_idle_secs(K_CG_EVENT_KEY_UP);
+    let counts = KEY_EVENTS.map(|kind| {
+        // SAFETY: Pure read of the WindowServer session event counter.
+        unsafe { CGEventSourceCounterForEventType(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, kind) }
+    });
+    history.check(now, counts, down, up)?;
+    Ok(KeyboardHistory { expected: counts, ..history })
 }
 
 impl ForegroundGuard {
@@ -270,44 +299,34 @@ impl ForegroundGuard {
         cross_agent: CrossAgentForegroundLease,
     ) -> Result<Self, DriverError> {
         let saved_cursor = Arc::new(Mutex::new(current_cursor_location_point()));
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let run_loop: Arc<Mutex<Option<CfRef>>> = Arc::new(Mutex::new(None));
-        let fences: Arc<Mutex<EscapeFences>> = Arc::default();
-        let last_non_self_hid_ms = Arc::new(AtomicU64::new(0));
+        let run_loop: Arc<Mutex<Option<CfRef>>> = Arc::default();
         let (sender, ready) = mpsc::channel();
         let signal = move |result| drop(sender.send(result));
-
-        let fences_clone = Arc::clone(&fences);
-        let non_self_hid_clone = Arc::clone(&last_non_self_hid_ms);
-        let foreground_id = foreground_id.to_string();
-        let stop_clone = Arc::clone(&stop_flag);
+        let tap_ctx = Box::new(TapContext {
+            self_pid: i64::from(std::process::id()),
+            foreground_id: foreground_id.to_owned(),
+            escaped,
+            on_escape,
+            ..TapContext::default()
+        });
+        let fences = Arc::clone(&tap_ctx.fences);
+        let last_non_self_hid_ms = Arc::clone(&tap_ctx.last_non_self_hid_ms);
+        let stop_flag = Arc::clone(&tap_ctx.stop_flag);
         let rl_clone = Arc::clone(&run_loop);
         let cursor_clone = Arc::clone(&saved_cursor);
-        let self_pid = i64::from(std::process::id());
         let denied = |msg: &str| DriverError::refused(RefusalCode::PermissionDenied, msg);
 
         let handle = thread::Builder::new()
             .name("computah-hid-tap".to_string())
             .spawn(move || {
-                let tap_ctx = Box::new(TapContext {
-                    self_pid,
-                    foreground_id,
-                    escaped,
-                    fences: fences_clone,
-                    stop_flag: Arc::clone(&stop_clone),
-                    tap_port: AtomicUsize::new(0),
-                    escape_down_at_ms: AtomicU64::new(0),
-                    escape_up_seen: AtomicBool::new(false),
-                    last_non_self_hid_ms: non_self_hid_clone,
-                    on_escape,
-                });
-                let ctx_ptr: *mut TapContext = (&raw const *tap_ctx).cast_mut();
                 let Some(taps_before) = tap_ids_before() else {
                     return signal(Err(denied("CGGetEventTapList failed before creating HID event tap")));
                 };
-                if let Err(err) = require_quiet_keyboard() {
-                    return signal(Err(err));
+                match require_quiet_keyboard() {
+                    Ok(history) => tap_ctx.keyboard.set(history),
+                    Err(err) => return signal(Err(err)),
                 }
+                let ctx_ptr: *mut TapContext = (&raw const *tap_ctx).cast_mut();
                 // SAFETY: `ctx_ptr` stays pinned until after `CFMachPortInvalidate` below.
                 let tap = unsafe {
                     CGEventTapCreate(
@@ -357,7 +376,7 @@ impl ForegroundGuard {
                     CFRunLoopAddSource(rl, src, kCFRunLoopDefaultMode);
                     CGEventTapEnable(tap, 1);
                     signal(Ok(()));
-                    while !stop_clone.load(Ordering::Acquire) || tap_ctx.draining() {
+                    while !tap_ctx.stop_flag.load(Ordering::Acquire) || tap_ctx.draining() {
                         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, 0);
                     }
                     CGEventTapEnable(tap, 0);
@@ -370,7 +389,10 @@ impl ForegroundGuard {
                     CFRelease(src.cast());
                     CFRelease(tap.cast());
                 }
-                if tap_ctx.escape_down_at_ms.load(Ordering::Acquire) != 0 {
+                if let Ok(mut history) = LAST_KEYBOARD.lock() {
+                    *history = Some(tap_ctx.keyboard.get());
+                }
+                if tap_ctx.escape_down.get().is_some() {
                     restore_saved_cursor(&cursor_clone);
                 }
                 drop(tap_ctx);
@@ -393,7 +415,7 @@ impl ForegroundGuard {
             fences,
             last_non_self_hid_ms,
             thread: Some(handle),
-            cross_agent: Some(cross_agent),
+            _cross_agent: cross_agent,
         })
     }
 
@@ -413,26 +435,24 @@ impl ForegroundGuard {
         }
     }
 
-    pub(super) fn release(&mut self) {
+    pub(super) fn stop_tap(&mut self) {
+        let Some(handle) = self.thread.take() else { return };
         self.stop_flag.store(true, Ordering::Release);
         let retained_rl = self.run_loop.lock().ok().and_then(|mut guard| guard.take());
         if let Some(rl) = retained_rl {
             // SAFETY: `rl` is a CFRetain-owned CFRunLoopRef; stopping it cannot UAF.
             unsafe { CFRunLoopStop(rl.as_mut_ptr()) };
         }
-        if let Some(handle) = self.thread.take()
-            && handle.thread().id() != thread::current().id()
-        {
+        if handle.thread().id() != thread::current().id() {
             drop(handle.join());
         }
         restore_saved_cursor(&self.saved_cursor);
-        self.cross_agent = None;
     }
 }
 
 impl Drop for ForegroundGuard {
     fn drop(&mut self) {
-        self.release();
+        self.stop_tap();
     }
 }
 
@@ -531,14 +551,38 @@ fn current_cursor_location_point() -> Option<CGPoint> {
 
 #[cfg(test)]
 mod tests {
-    use super::{RefusalCode, classify_hid_activity, keyboard_handover};
+    use super::*;
+
+    #[test]
+    fn only_accounted_agent_keys_bypass_the_quiet_period() {
+        let mut keys = KeyboardHistory { expected: [10, 7], ..KeyboardHistory::default() };
+        keys.observe(K_CG_EVENT_KEY_DOWN, true);
+        keys.observe(K_CG_EVENT_KEY_UP, true);
+        let now = Instant::now() + Duration::from_millis(100);
+        assert!(keys.check(now, [11, 8], 0.12, 0.11).is_ok());
+
+        // An extra down or up, or a newer repeat that did not advance either counter.
+        for (counts, down, up) in [([12, 8], 0.12, 0.11), ([11, 9], 0.12, 0.11), ([11, 8], 0.04, 0.11)] {
+            let refusal = keys.check(now, counts, down, up).err().and_then(|err| err.refusal);
+            assert_eq!(refusal, Some(RefusalCode::UserActive));
+        }
+
+        // A swallowed user key still blocks even if another agent key follows it.
+        keys.observe(K_CG_EVENT_KEY_DOWN, false);
+        keys.observe(K_CG_EVENT_KEY_DOWN, true);
+        let now = Instant::now();
+        let refusal = keys.check(now, [12, 8], 0.02, 0.1).err().and_then(|err| err.refusal);
+        assert_eq!(refusal, Some(RefusalCode::UserActive));
+        assert!(keys.check(now + Duration::from_secs(1), [12, 8], 1.02, 1.1).is_ok());
+    }
 
     #[test]
     fn recent_press_or_release_blocks_foreground_until_quiet() {
+        let handover = |down, up| KeyboardHistory::default().check(Instant::now(), [0; 2], down, up);
         for (down, up) in [(0.12, 1.0), (1.0, 0.12)] {
-            assert_eq!(keyboard_handover(down, up).err().and_then(|err| err.refusal), Some(RefusalCode::UserActive));
+            assert_eq!(handover(down, up).err().and_then(|err| err.refusal), Some(RefusalCode::UserActive));
         }
-        assert!(keyboard_handover(0.6, 0.5).is_ok());
+        assert!(handover(0.6, 0.5).is_ok());
     }
 
     #[test]

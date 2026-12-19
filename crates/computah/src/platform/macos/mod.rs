@@ -274,11 +274,7 @@ impl ForegroundSlot {
             }
             self.retired.push_back(foreground_id.to_string());
         }
-        if self.active.as_ref().is_some_and(|(id, _)| id == foreground_id) {
-            self.active.take().map(|(_, guard)| guard)
-        } else {
-            None
-        }
+        self.active.take_if(|(id, _)| id == foreground_id).map(|(_, guard)| guard)
     }
 }
 
@@ -1040,42 +1036,26 @@ impl SurfaceDriver for MacOsDriver {
 
     fn enter_foreground(&self, foreground_id: &str, _reason: &str) -> Result<(), DriverError> {
         focus::stop_idle_sessions();
-        let user_pid = frontmost_application_pid().filter(|&p| p != std::process::id());
         let cross_agent = CrossAgentForegroundLease::acquire_with_config(&self.foreground_lease_cfg, foreground_id)?;
+        let user_pid = frontmost_application_pid().filter(|&p| p != std::process::id());
         let on_escape = self.escape_callback.lock().ok().and_then(|g| g.clone());
         let guard = ForegroundGuard::engage(foreground_id, Arc::clone(&self.escaped), on_escape, cross_agent)?;
-        let outcome = match self.foreground.lock() {
-            Ok(mut slot) => {
-                if slot.retired.iter().any(|id| id == foreground_id) {
-                    Err(guard)
-                } else {
-                    FOREGROUND_HELD.store(true, Ordering::Release);
-                    if let Some(user_pid) = user_pid {
-                        slot.return_focus =
-                            Some(ReturnFocus { foreground_id: foreground_id.to_string(), user_pid, target_pid: None });
-                    }
-                    Ok(slot.active.replace((foreground_id.to_string(), guard)))
-                }
-            }
-            Err(_) => Err(guard),
-        };
-        match outcome {
-            // This reservation was already retired while its tap was starting: dispose without
-            // displacing any newer reservation's installed tap.
-            Err(mut stale_self) => {
-                stale_self.release();
-                Err(DriverError::refused(
+        let replaced = {
+            // A reservation retired during tap startup must never displace a newer tap.
+            let mut slot = self.foreground.lock().ok()
+                .filter(|slot| !slot.retired.iter().any(|id| id == foreground_id))
+                .ok_or_else(|| DriverError::refused(
                     RefusalCode::LeaseRevoked,
                     format!("foreground reservation {foreground_id} was already retired before tap install"),
-                ))
-            }
-            Ok(replaced) => {
-                if let Some((_, mut stale)) = replaced {
-                    stale.release();
-                }
-                Ok(())
-            }
-        }
+                ))?;
+            FOREGROUND_HELD.store(true, Ordering::Release);
+            slot.return_focus = user_pid.map(|user_pid| ReturnFocus {
+                foreground_id: foreground_id.to_string(), user_pid, target_pid: None,
+            });
+            slot.active.replace((foreground_id.to_string(), guard))
+        };
+        drop(replaced);
+        Ok(())
     }
 
     fn activate_foreground_app(&self, foreground_id: &str, pid: u32, window_id: Option<u64>) -> Result<(), &'static str> {
@@ -1099,7 +1079,7 @@ impl SurfaceDriver for MacOsDriver {
     /// Tear down only the native lock owned by `foreground_id`; any other id is a no-op, so a late
     /// release for an old reservation can never drop a newer tap (and an unowned tap never lingers).
     fn leave_foreground(&self, foreground_id: &str) {
-        let (owned, return_focus) = self.foreground.lock().map_or((None, None), |mut slot| {
+        let (mut owned, return_focus) = self.foreground.lock().map_or((None, None), |mut slot| {
             let owned = slot.retire(foreground_id);
             if slot.active.is_none() {
                 FOREGROUND_HELD.store(false, Ordering::Release);
@@ -1107,8 +1087,9 @@ impl SurfaceDriver for MacOsDriver {
             let ret = slot.return_focus.take_if(|r| r.foreground_id == foreground_id);
             (owned, ret)
         });
-        if let Some(mut guard) = owned {
-            guard.release();
+        // Stop filtering user input now, but keep the cross-agent lock until focus is restored.
+        if let Some(guard) = &mut owned {
+            guard.stop_tap();
         }
         // Hand focus back only while the app we activated is still frontmost: if the user switched
         // elsewhere meanwhile, their choice wins.

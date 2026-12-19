@@ -1,92 +1,109 @@
-use std::ffi::c_void;
-use std::mem::size_of;
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::ptr::NonNull;
+use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-    GdiFlush, HBITMAP, HDC, HGDIOBJ, SelectObject,
+#[cfg(windows)]
+use {
+    super::{desktop, window, logic::{
+        MAX_CAPTURE_OVERLAYS, UNPAINTED_BGRA, composite_bgra_overlay, is_overlay_popup_candidate,
+    }},
+    crate::{driver::DriverError, lease::WINDOW_MOVED_TOLERANCE_PT, protocol::Rect, receipt::RefusalCode},
+    crate::platform::{planner::{WgcCaptureDecision, plan_windows_capture}, png},
+    std::{ffi::c_void, mem::{MaybeUninit, size_of}, panic::{AssertUnwindSafe, catch_unwind}},
+    windows::{core::BOOL, Win32::{
+        Foundation::{HWND, LPARAM, WPARAM},
+        Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+            DeleteDC, DeleteObject, GdiFlush, HBITMAP, HDC, HGDIOBJ, SelectObject},
+        UI::WindowsAndMessaging::{EnumWindows, IsHungAppWindow, IsIconic, IsWindowVisible, PW_RENDERFULLCONTENT,
+            SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_NULL, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP},
+    }},
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, IsHungAppWindow, IsIconic, IsWindowVisible, PW_RENDERFULLCONTENT, SMTO_ABORTIFHUNG, SMTO_BLOCK,
-    SendMessageTimeoutW, WM_NULL,
-};
-use windows::core::BOOL;
 
-use crate::driver::DriverError;
-use crate::lease::WINDOW_MOVED_TOLERANCE_PT;
-use crate::platform::planner::{WgcCaptureDecision, plan_windows_capture};
-use crate::protocol::Rect;
-use crate::receipt::RefusalCode;
-
-use super::logic::{MAX_CAPTURE_OVERLAYS, UNPAINTED_BGRA, composite_bgra_overlay, is_overlay_popup_candidate};
-use super::{desktop, window};
-use crate::platform::png;
-
-const RESPONSIVE_PROBE_TIMEOUT_MS: u32 = 500;
-const OVERLAY_RESPONSIVE_PROBE_TIMEOUT_MS: u32 = 200;
-const BASE_PRINT_WINDOW_TIMEOUT: Duration = Duration::from_secs(2);
-const OVERLAY_PRINT_WINDOW_TIMEOUT: Duration = Duration::from_millis(600);
-
-#[repr(transparent)]
-struct PrintWindowFlags(u32);
-
-#[link(name = "user32")]
-unsafe extern "system" {
-    // windows-rs exposes this under Win32_Storage_Xps, not the Win32 UI features used here.
-    fn PrintWindow(hwnd: HWND, dc: HDC, flags: PrintWindowFlags) -> BOOL;
+// Unknown classes may be composited. Only known GDI hosts get plain PrintWindow first.
+fn print_modes(class: &str, full: u32, composited: impl FnOnce() -> bool) -> [u32; 2] {
+    let classic = class.starts_with("WindowsForms")
+        || matches!(class, "#32770" | "#32768" | "ComboLBox" | "Notepad" | "wxWindowNR");
+    if classic && !composited() { [0, full] } else { [full, 0] }
 }
 
-/// Guard synchronous `PrintWindow` against hung or freshly-frozen windows:
-/// `IsHungAppWindow` only flips after ~5 s, so we also probe with a bounded `WM_NULL`.
+// Ignore alpha (undefined on GDI output) and unpainted corners when checking for uniform RGB.
+fn usable(pixels: &mut [[u8; 4]], sentinel: [u8; 4], overlay: bool) -> bool {
+    let Some(first) = pixels.iter().find(|p| **p != sentinel).copied() else { return false };
+    let varied = pixels.iter().any(|p| *p != sentinel && p[..3] != first[..3]);
+    if varied && !overlay {
+        pixels.iter_mut().filter(|p| **p == sentinel).for_each(|p| p.fill(0));
+    }
+    varied
+}
+
+fn on_worker<T: Send + 'static>(timeout: Duration, paint: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    type Job = Box<dyn FnOnce() + Send>;
+    static WORKER: Mutex<Option<mpsc::Sender<Job>>> = Mutex::new(None);
+    // Only callers lock. Never queue paints behind a stuck HWND or join an abandoned thread.
+    let mut worker = WORKER.lock().map_err(|_| "PrintWindow worker lock poisoned")?;
+    let sender = if let Some(sender) = worker.as_ref() {
+        sender
+    } else {
+        let (tx, jobs) = mpsc::channel::<Job>();
+        std::thread::Builder::new().name("computah-win-capture".into())
+            .spawn(move || jobs.into_iter().for_each(|job| job()))
+            .map_err(|e| format!("failed to spawn PrintWindow worker: {e}"))?;
+        worker.insert(tx)
+    };
+    let (tx, rx) = mpsc::sync_channel(1);
+    // A failed send also drops the reply sender, so recv_timeout reports Disconnected.
+    drop(sender.send(Box::new(move || drop(tx.send(paint())))));
+    rx.recv_timeout(timeout).map_err(|err| {
+        *worker = None;
+        match err {
+            mpsc::RecvTimeoutError::Timeout => format!("PrintWindow timed out after {}ms", timeout.as_millis()),
+            mpsc::RecvTimeoutError::Disconnected => "PrintWindow worker terminated unexpectedly".into(),
+        }
+    })
+}
+
+#[cfg(windows)]
+#[link(name = "user32")]
+unsafe extern "system" {
+    // windows-rs exposes this under Win32_Storage_Xps.
+    fn PrintWindow(hwnd: HWND, dc: HDC, flags: u32) -> BOOL;
+}
+
+#[cfg(windows)]
 fn ensure_responsive(hwnd: HWND, timeout_ms: u32) -> Result<(), DriverError> {
-    // SAFETY: Read-only hang check and bounded WM_NULL probe on the verified HWND.
+    // SAFETY: IsHungAppWindow can lag a fresh freeze. Keep the shorter bounded WM_NULL probe.
     unsafe {
         if IsHungAppWindow(hwnd).as_bool() {
             return Err(unavailable("target window is not responding"));
         }
-        let mut response: usize = 0;
-        let ok = SendMessageTimeoutW(
-            hwnd,
-            WM_NULL,
-            WPARAM(0),
-            LPARAM(0),
-            SMTO_ABORTIFHUNG | SMTO_BLOCK,
-            timeout_ms,
-            Some(&mut response),
-        );
-        if ok.0 == 0 {
+        let flags = SMTO_ABORTIFHUNG | SMTO_BLOCK;
+        if SendMessageTimeoutW(hwnd, WM_NULL, WPARAM(0), LPARAM(0), flags, timeout_ms, None).0 == 0 {
             return Err(unavailable(format!("target window did not respond to WM_NULL within {timeout_ms}ms")));
         }
     }
     Ok(())
 }
 
+#[cfg(windows)]
 struct Dib {
     dc: HDC,
     bitmap: HBITMAP,
     previous: Option<HGDIOBJ>,
-    bytes: Option<NonNull<u8>>,
-    len: usize,
 }
 
+#[cfg(windows)]
 impl Dib {
-    fn new(width: u32, height: u32) -> Result<Self, DriverError> {
-        const MAX_DIB_BYTES: usize = 128 * 1024 * 1024;
-        let len = u64::from(width).checked_mul(u64::from(height)).and_then(|n| n.checked_mul(4));
-        let len = len
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|n| (1..=MAX_DIB_BYTES).contains(n))
-            .ok_or_else(|| unavailable("window pixel buffer exceeds capture limits"))?;
-        let width = i32::try_from(width).map_err(|_| unavailable("invalid capture width"))?;
-        let height = i32::try_from(height).map_err(|_| unavailable("invalid capture height"))?;
+    fn paint(hwnd: HWND, width: u32, height: u32, flags: u32, overlay: bool) -> Result<Option<Vec<u8>>, DriverError> {
+        // Two u32 dimensions fit in u64. This cap also bounds both positive dimensions to i32.
+        let count = u64::from(width) * u64::from(height);
+        if !(1..=128 * 1024 * 1024 / 4).contains(&count) {
+            return Err(unavailable("window pixel buffer exceeds capture limits"));
+        }
+        let len = count as usize * 4;
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                biHeight: -height,
+                biWidth: width as i32,
+                biHeight: -(height as i32),
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -99,54 +116,35 @@ impl Dib {
         if dc.is_invalid() {
             return Err(unavailable("CreateCompatibleDC failed"));
         }
-        let mut dib = Self { dc, bitmap: HBITMAP::default(), previous: None, bytes: None, len };
+        let mut dib = Self { dc, bitmap: HBITMAP::default(), previous: None };
         let mut raw: *mut c_void = std::ptr::null_mut();
         // SAFETY: Valid header describes a top-down BI_RGB bitmap. GDI owns the returned storage.
         dib.bitmap = unsafe { CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut raw, None, 0) }
             .map_err(|e| unavailable(format!("CreateDIBSection failed: {e}")))?;
-        dib.bytes = NonNull::new(raw.cast());
-        let pixels = dib.bytes.ok_or_else(|| unavailable("CreateDIBSection returned no pixel buffer"))?;
-        // SAFETY: No GDI operation uses the freshly allocated DIB yet. Initialize before creating slices.
-        unsafe { pixels.as_ptr().write_bytes(0, len) };
+        if raw.is_null() {
+            return Err(unavailable("CreateDIBSection returned no pixel buffer"));
+        }
+        let raw = raw.cast::<MaybeUninit<[u8; 4]>>();
+        // SAFETY: Initialize all len bytes once, before GDI selection or any reads.
+        unsafe { std::slice::from_raw_parts_mut(raw, len / 4) }.fill(MaybeUninit::new(UNPAINTED_BGRA));
         // SAFETY: Both handles are owned by dib and have not been selected before.
         let previous = unsafe { SelectObject(dc, HGDIOBJ(dib.bitmap.0)) };
         if previous.is_invalid() {
             return Err(unavailable("SelectObject failed"));
         }
         dib.previous = Some(previous);
-        Ok(dib)
-    }
-
-    fn paint(&mut self, hwnd: HWND, flags: PrintWindowFlags, preserve_unpainted: bool) -> Result<bool, DriverError> {
-        for pixel in self.pixels_mut()?.as_chunks_mut::<4>().0 {
-            *pixel = UNPAINTED_BGRA;
-        }
         // SAFETY: PrintWindow paints synchronously into the selected DIB. Flush before CPU access.
-        let (printed, flushed) = unsafe { (PrintWindow(hwnd, self.dc, flags), GdiFlush()) };
+        let (printed, flushed) = unsafe { (PrintWindow(hwnd, dc, flags), GdiFlush()) };
         if !flushed.as_bool() {
             return Err(unavailable("GdiFlush failed after PrintWindow"));
         }
-        let mut painted = false;
-        for pixel in self.pixels_mut()?.as_chunks_mut::<4>().0 {
-            if *pixel == UNPAINTED_BGRA {
-                if !preserve_unpainted {
-                    pixel.fill(0);
-                }
-            } else {
-                painted = true;
-            }
-        }
-        Ok(printed.as_bool() && painted)
-    }
-
-    fn pixels_mut(&mut self) -> Result<&mut [u8], DriverError> {
-        let bytes = self.bytes.ok_or_else(|| unavailable("missing DIB pixels"))?;
-        // SAFETY: The private DIB buffer was initialized before selection. Prior GDI writes were
-        // flushed, and the borrowed slice cannot outlive the selected bitmap.
-        Ok(unsafe { std::slice::from_raw_parts_mut(bytes.as_ptr(), self.len) })
+        // SAFETY: The private DIB was initialized before selection and all GDI writes are flushed.
+        let pixels = unsafe { std::slice::from_raw_parts_mut(raw.cast::<u8>(), len) };
+        Ok((printed.as_bool() && usable(pixels.as_chunks_mut::<4>().0, UNPAINTED_BGRA, overlay)).then(|| pixels.to_vec()))
     }
 }
 
+#[cfg(windows)]
 impl Drop for Dib {
     fn drop(&mut self) {
         // SAFETY: Restore the stock bitmap, destroy our DC (which also deselects on restore failure),
@@ -163,58 +161,57 @@ impl Drop for Dib {
     }
 }
 
+#[cfg(windows)]
 fn unavailable(message: impl Into<String>) -> DriverError {
     DriverError::refused(RefusalCode::BackgroundUnavailable, message)
 }
 
+#[cfg(windows)]
 fn paint_window_bounded(
-    hwnd: HWND,
-    width: u32,
-    height: u32,
-    flags: PrintWindowFlags,
-    preserve_unpainted: bool,
-    timeout: Duration,
-) -> Result<Option<Vec<u8>>, DriverError> {
-    let raw_hwnd = hwnd.0 as usize;
-    let raw_flags = flags.0;
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    std::thread::Builder::new()
-        .name("computah-win-capture".to_string())
-        .spawn(move || {
-            let hwnd = HWND(raw_hwnd as *mut c_void);
-            let res = (|| -> Result<Option<Vec<u8>>, DriverError> {
-                let mut dib = Dib::new(width, height)?;
-                let painted = dib.paint(hwnd, PrintWindowFlags(raw_flags), preserve_unpainted)?;
-                if painted {
-                    Ok(Some(dib.pixels_mut()?.to_vec()))
-                } else {
-                    Ok(None)
-                }
-            })();
-            drop(tx.send(res));
-        })
-        .map_err(|err| unavailable(format!("failed to spawn PrintWindow worker: {err}")))?;
-    match rx.recv_timeout(timeout) {
-        Ok(res) => res,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(unavailable(format!(
-            "PrintWindow timed out after {}ms (target window stopped responding)",
-            timeout.as_millis()
-        ))),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            Err(unavailable("PrintWindow worker terminated unexpectedly"))
+    hwnd: HWND, pid: u32, (w, h): (u32, u32), overlay: bool, validate: impl Fn() -> Result<Rect, DriverError>,
+) -> Result<(Vec<u8>, Rect), DriverError> {
+    let raw = hwnd.0 as usize;
+    let timeout = if overlay { Duration::from_millis(600) } else { Duration::from_secs(2) };
+    let modes = print_modes(&window::class_name(hwnd), PW_RENDERFULLCONTENT, || {
+        window::window_styles(hwnd).1 & (WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP).0 != 0
+            || window::find_chromium_render_child(hwnd, pid).is_some()
+    });
+    for flags in modes {
+        let pixels = on_worker(timeout, move || Dib::paint(HWND(raw as *mut c_void), w, h, flags, overlay))
+            .map_err(unavailable)??;
+        let bounds = validate()?;
+        if let Some(pixels) = pixels {
+            return Ok((pixels, bounds));
         }
     }
+    Err(unavailable("neither PrintWindow mode painted the target window"))
 }
 
-/// Enumerate visible, non-cloaked, non-protected, same-PID / owned popup windows stacked above
-/// `base_hwnd` in bottom-to-top painter's order.
-fn enumerate_overlay_popups(base_hwnd: HWND, pid: u32, base_bounds: Rect) -> Vec<(HWND, Rect)> {
+#[cfg(windows)]
+fn visible(hwnd: HWND) -> bool {
+    // SAFETY: Read-only state queries on the candidate HWND.
+    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+}
+
+#[cfg(windows)]
+fn popup_bounds(hwnd: HWND, pid: u32, core_pid: Option<u32>) -> Option<Rect> {
+    if !visible(hwnd) || !window::owned_by_frame_or_core(hwnd, pid, core_pid)
+        || window::is_cloaked(hwnd) || window::display_affinity_protected(hwnd)
+    {
+        return None;
+    }
+    window::bounds(hwnd)
+}
+
+// Enumerate above the base, then composite the topmost eligible popups in painter's order.
+#[cfg(windows)]
+fn composite_popups(base_hwnd: HWND, pid: u32, base_bounds: Rect, base_pixels: &mut [u8], base_size: (u32, u32)) {
     struct OverlayEnumCtx {
         base_hwnd: HWND,
         pid: u32,
         core_pid: Option<u32>,
         base_bounds: Rect,
-        overlays: Vec<(HWND, Rect)>,
+        overlays: Vec<HWND>,
     }
 
     extern "system" fn enum_proc(cur: HWND, lparam: LPARAM) -> BOOL {
@@ -222,128 +219,56 @@ fn enumerate_overlay_popups(base_hwnd: HWND, pid: u32, base_bounds: Rect) -> Vec
             // SAFETY: `lparam` points to stack-owned `OverlayEnumCtx` alive during `EnumWindows`.
             let ctx = unsafe { &mut *(lparam.0 as *mut OverlayEnumCtx) };
             if cur == ctx.base_hwnd {
-                // Stop once we reach the base window so only windows stacked ABOVE it are included.
                 return BOOL(0);
             }
-            // SAFETY: Read-only visibility and iconic checks on the enumerated HWND.
-            if unsafe { !IsWindowVisible(cur).as_bool() || IsIconic(cur).as_bool() } {
-                return BOOL(1);
-            }
-            // Strictly enforce same-PID / UWP-core-PID and skip cloaked or capture-protected windows.
-            if !window::owned_by_frame_or_core(cur, ctx.pid, ctx.core_pid)
-                || window::is_cloaked(cur)
-                || window::display_affinity_protected(cur)
-            {
-                return BOOL(1);
-            }
-            let Some(ov_bounds) = window::bounds(cur) else {
-                return BOOL(1);
-            };
+            let Some(ov_bounds) = popup_bounds(cur, ctx.pid, ctx.core_pid) else { return BOOL(1) };
             let is_owned = window::owns_popup(ctx.base_hwnd, cur, ctx.pid);
             let cls = window::class_name(cur);
             let (style, ex_style) = window::window_styles(cur);
             if is_overlay_popup_candidate(is_owned, &cls, style, ex_style, ctx.base_bounds, ov_bounds) {
-                ctx.overlays.push((cur, ov_bounds));
+                ctx.overlays.push(cur);
             }
-            BOOL(1)
+            BOOL::from(ctx.overlays.len() < MAX_CAPTURE_OVERLAYS)
         }))
         .unwrap_or(BOOL(0))
     }
 
-    let mut ctx = OverlayEnumCtx {
-        base_hwnd,
-        pid,
-        core_pid: window::uwp_core_window_pid(base_hwnd),
-        base_bounds,
-        overlays: Vec::new(),
-    };
+    let core_pid = window::uwp_core_window_pid(base_hwnd);
+    let mut ctx = OverlayEnumCtx { base_hwnd, pid, core_pid, base_bounds, overlays: Vec::new() };
     // SAFETY: Synchronous `EnumWindows` invoking `enum_proc` with stack-pinned `&mut ctx`.
     let _done = unsafe { EnumWindows(Some(enum_proc), LPARAM((&raw mut ctx) as isize)) };
-    ctx.overlays.truncate(MAX_CAPTURE_OVERLAYS);
-    // `EnumWindows` returns top-to-bottom; reverse into bottom-to-top painter's order.
-    ctx.overlays.reverse();
-    ctx.overlays
-}
-
-fn composite_popups(base_hwnd: HWND, pid: u32, base_bounds: Rect, base_pixels: &mut [u8], base_size: (u32, u32)) {
-    let core_pid = window::uwp_core_window_pid(base_hwnd);
-    for (ov_hwnd, ov_bounds) in enumerate_overlay_popups(base_hwnd, pid, base_bounds) {
-        // Re-verify ownership, visibility, protection, and responsiveness immediately before paint.
-        // SAFETY: Read-only Win32 visibility and iconic checks on the verified same-PID HWND.
-        let hidden_or_iconic = unsafe { !IsWindowVisible(ov_hwnd).as_bool() || IsIconic(ov_hwnd).as_bool() };
-        if !window::owned_by_frame_or_core(ov_hwnd, pid, core_pid)
-            || window::is_cloaked(ov_hwnd)
-            || window::display_affinity_protected(ov_hwnd)
-            || hidden_or_iconic
-            || ensure_responsive(ov_hwnd, OVERLAY_RESPONSIVE_PROBE_TIMEOUT_MS).is_err()
+    for popup in ctx.overlays.into_iter().rev() {
+        let validate = || popup_bounds(popup, pid, core_pid).ok_or_else(|| unavailable("popup unavailable"));
+        let Ok(live) = validate() else { continue };
+        let size = (live.width as u32, live.height as u32);
+        if ensure_responsive(popup, 200).is_ok()
+            && let Ok((pixels, bounds)) = paint_window_bounded(popup, pid, size, true, validate)
         {
-            continue;
-        }
-        let ow = ov_bounds.width.round().max(0.0) as u32;
-        let oh = ov_bounds.height.round().max(0.0) as u32;
-        if ow == 0 || oh == 0 {
-            continue;
-        }
-        let mut ov_pixels = match paint_window_bounded(
-            ov_hwnd,
-            ow,
-            oh,
-            PrintWindowFlags(PW_RENDERFULLCONTENT),
-            true,
-            OVERLAY_PRINT_WINDOW_TIMEOUT,
-        ) {
-            Ok(Some(px)) => Some(px),
-            Ok(None) => paint_window_bounded(ov_hwnd, ow, oh, PrintWindowFlags(0), true, OVERLAY_PRINT_WINDOW_TIMEOUT)
-                .ok()
-                .flatten(),
-            Err(_) => None,
-        };
-        if let Some(ov_pixels) = ov_pixels.take()
-            && window::owned_by_frame_or_core(ov_hwnd, pid, core_pid)
-            && !window::display_affinity_protected(ov_hwnd)
-            && let Some(live_bounds) = window::bounds(ov_hwnd)
-        {
-            let _written =
-                composite_bgra_overlay(base_pixels, base_size, base_bounds, &ov_pixels, (ow, oh), live_bounds);
+            let _written = composite_bgra_overlay(base_pixels, base_size, base_bounds, &pixels, size, bounds);
         }
     }
 }
 
+#[cfg(windows)]
 pub(super) fn capture(pid: u32, id: u64, max_side: u32, region: Option<Rect>) -> Result<png::WindowCapture, DriverError> {
     desktop::require_unlocked()?;
     let _physical_pixels = window::PhysicalPixels::enter()?;
     let hwnd = window::verified_hwnd(id, pid)?;
-    // SAFETY: Read-only state queries for the verified handle.
-    if unsafe { IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() } {
+    if !visible(hwnd) {
         return Err(unavailable("capture requires a visible, non-minimized HWND"));
     }
-    ensure_responsive(hwnd, RESPONSIVE_PROBE_TIMEOUT_MS)?;
+    ensure_responsive(hwnd, 500)?;
     let before = window::bounds(hwnd).ok_or_else(|| unavailable("GetWindowRect failed before capture"))?;
     let (sw, sh) = (before.width as u32, before.height as u32);
     let validate = || -> Result<Rect, DriverError> {
         desktop::require_unlocked()?;
         let moved = || DriverError::refused(RefusalCode::WindowMoved, "HWND changed during PrintWindow capture");
         window::verified_hwnd(id, pid).map_err(|_| moved())?;
-        // SAFETY: Win32 read-only queries on the target window.
-        if unsafe { IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() } {
-            return Err(moved());
-        }
-        let after = window::bounds(hwnd).ok_or_else(moved)?;
-        if before.moved_beyond(&after, WINDOW_MOVED_TOLERANCE_PT) {
-            return Err(moved());
-        }
-        Ok(after)
+        window::bounds(hwnd)
+            .filter(|after| visible(hwnd) && !before.moved_beyond(after, WINDOW_MOVED_TOLERANCE_PT))
+            .ok_or_else(moved)
     };
-    let mut pixels =
-        paint_window_bounded(hwnd, sw, sh, PrintWindowFlags(PW_RENDERFULLCONTENT), false, BASE_PRINT_WINDOW_TIMEOUT)?;
-    validate()?;
-    if pixels.is_none() {
-        pixels = paint_window_bounded(hwnd, sw, sh, PrintWindowFlags(0), false, BASE_PRINT_WINDOW_TIMEOUT)?;
-        validate()?;
-    }
-    let Some(mut pixels) = pixels else {
-        return Err(unavailable("neither PrintWindow mode painted the target window"));
-    };
+    let (mut pixels, _) = paint_window_bounded(hwnd, pid, (sw, sh), false, validate)?;
     composite_popups(hwnd, pid, before, &mut pixels, (sw, sh));
     let after = validate()?;
     let WgcCaptureDecision::PrintWindowFallback { target_w, target_h } =
@@ -360,4 +285,42 @@ pub(super) fn capture(pid: u32, id: u64, max_side: u32, region: Option<Rect>) ->
     })?;
     validate()?;
     Ok(shot)
+}
+
+// Also runnable on non-Windows hosts with rustc --edition=2024 --test capture.rs.
+#[test]
+fn gdi_first_only_for_classic_windows() {
+    for class in ["WindowsForms10.Window.8.app.0.123", "#32770", "Notepad"] {
+        assert_eq!(print_modes(class, 2, || false), [0, 2]);
+        assert_eq!(print_modes(class, 2, || true), [2, 0]);
+    }
+    for class in ["Chrome_WidgetWin_1", "ApplicationFrameWindow", "Windows.UI.Core.CoreWindow",
+                  "MozillaWindowClass", "WinUIDesktopWin32WindowClass", "HwndWrapper[app]", ""] {
+        assert_eq!(print_modes(class, 2, || false), [2, 0]);
+    }
+}
+
+#[test]
+fn blank_paints_need_fallback() {
+    let gap = [1, 254, 3, 173];
+    assert!(!usable(&mut [gap; 4], gap, false));
+    assert!(!usable(&mut [[0; 4]; 4], gap, false));
+    assert!(!usable(&mut [gap, [7; 4], [7, 7, 7, 0]], gap, false));
+    let mut frame = [gap, [0; 4], [1, 0, 0, 0]];
+    assert!(usable(&mut frame, gap, true));
+    assert_eq!(frame[0], gap);
+    assert!(usable(&mut frame, gap, false));
+    assert_eq!(frame[0], [0; 4]);
+}
+
+#[test]
+fn worker_reused_until_timeout() -> Result<(), String> {
+    let id = || on_worker(Duration::from_secs(1), || std::thread::current().id());
+    let first = id()?;
+    assert_eq!(id()?, first);
+    let (release, blocked) = mpsc::channel::<()>();
+    let result = on_worker(Duration::from_millis(50), move || blocked.recv_timeout(Duration::from_secs(5)));
+    assert!(result.is_err_and(|e| e.contains("timed out")));
+    assert_ne!(id()?, first);
+    release.send(()).map_err(|e| e.to_string())
 }

@@ -8,8 +8,6 @@
 //! same-PID X11 XID with matching title/geometry. A window without a proven XID never reaches
 //! pixel capture, XTest, or window operations; Wayland refuses honestly.
 
-#![cfg(target_os = "linux")]
-
 pub mod atspi;
 pub mod capture;
 mod focus_fence;
@@ -24,7 +22,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -229,7 +227,7 @@ struct LinuxForegroundGuard {
     done: Arc<(Mutex<bool>, Condvar)>,
     fences: Arc<Mutex<EscapeFences>>,
     thread: Option<JoinHandle<()>>,
-    cross_agent: Option<CrossAgentForegroundLease>,
+    _cross_agent: CrossAgentForegroundLease,
 }
 
 impl LinuxForegroundGuard {
@@ -242,40 +240,30 @@ impl LinuxForegroundGuard {
         on_escape: Option<EscapeCallback>,
         cross_agent: CrossAgentForegroundLease,
     ) -> Result<Self, DriverError> {
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let done = Arc::new((Mutex::new(false), Condvar::new()));
-        let fences: Arc<Mutex<EscapeFences>> = Arc::default();
-        let Some(display) = x_display.map(ToString::to_string) else {
-            return Ok(Self {
-                stop_flag,
-                wake_write: None,
-                done,
-                fences,
-                thread: None,
-                cross_agent: Some(cross_agent),
-            });
+        let mut guard = Self {
+            stop_flag: Arc::default(),
+            wake_write: None,
+            done: Arc::default(),
+            fences: Arc::default(),
+            thread: None,
+            _cross_agent: cross_agent,
         };
+        let Some(display) = x_display.map(str::to_owned) else { return Ok(guard) };
         let (wake_read, wake_write) = new_wake_pipe().ok_or_else(|| {
             DriverError::refused(RefusalCode::BackgroundUnavailable, "failed to create Escape monitor wake pipe")
         })?;
 
-        let ready = Arc::new((Mutex::new(None::<Result<(), String>>), Condvar::new()));
-        let ready_clone = Arc::clone(&ready);
-        let stop_clone = Arc::clone(&stop_flag);
-        let done_clone = Arc::clone(&done);
-        let fences_clone = Arc::clone(&fences);
+        let (sender, ready) = mpsc::channel();
+        let stop_clone = Arc::clone(&guard.stop_flag);
+        let done_clone = Arc::clone(&guard.done);
+        let fences_clone = Arc::clone(&guard.fences);
         let fg_id = foreground_id.to_string();
 
         let handle = thread::Builder::new()
             .name("computah-x11-esc".to_string())
             .spawn(move || {
                 let _done_signal = DoneSignal(done_clone);
-                let signal_ready = |res: Result<(), String>| {
-                    if let Ok(mut g) = ready_clone.0.lock() {
-                        *g = Some(res);
-                        ready_clone.1.notify_all();
-                    }
-                };
+                let signal_ready = |res| drop(sender.send(res));
                 let conn = match XConn::open(&display, false) {
                     Ok(c) => c,
                     Err(err) => {
@@ -302,24 +290,17 @@ impl LinuxForegroundGuard {
                 let wake_fd = wake_read.as_raw_fd();
                 let mut prev_pressed = !xi2_raw && conn.key_is_pressed(esc_code);
                 while !stop_clone.load(Ordering::Acquire) && !conn.is_dead() {
+                    match conn.wait_readable_or_wake(wake_fd, if xi2_raw { 50 } else { 10 }) {
+                        WaitOutcome::Woken | WaitOutcome::Dead => break,
+                        WaitOutcome::Readable | WaitOutcome::Timeout => {}
+                    }
                     let triggered = if xi2_raw {
-                        match conn.wait_readable_or_wake(wake_fd, 50) {
-                            WaitOutcome::Woken | WaitOutcome::Dead => break,
-                            WaitOutcome::Readable | WaitOutcome::Timeout => conn
-                                .poll_raw_key_presses()
-                                .into_iter()
-                                .any(|kc| kc == esc_code && !escape_gate.consume_raw_escape()),
-                        }
+                        conn.poll_raw_key_presses().into_iter().any(|kc| kc == esc_code && !escape_gate.consume_raw_escape())
                     } else {
-                        match conn.wait_readable_or_wake(wake_fd, 10) {
-                            WaitOutcome::Woken | WaitOutcome::Dead => break,
-                            WaitOutcome::Readable | WaitOutcome::Timeout => {
-                                let now_pressed = conn.key_is_pressed(esc_code);
-                                let edge = now_pressed && !prev_pressed && !escape_gate.is_poll_suppressed();
-                                prev_pressed = now_pressed;
-                                edge
-                            }
-                        }
+                        let pressed = conn.key_is_pressed(esc_code);
+                        let edge = pressed && !prev_pressed && !escape_gate.is_poll_suppressed();
+                        prev_pressed = pressed;
+                        edge
                     };
                     if triggered {
                         if let Ok(mut f) = fences_clone.lock() {
@@ -345,29 +326,12 @@ impl LinuxForegroundGuard {
                 )
             })?;
 
-        let mut guard = Self {
-            stop_flag,
-            wake_write: Some(wake_write),
-            done,
-            fences,
-            thread: Some(handle),
-            cross_agent: Some(cross_agent),
-        };
-        let (lock, cvar) = &*ready;
-        let start_result = lock
-            .lock()
-            .ok()
-            .and_then(|g| {
-                cvar.wait_timeout_while(g, MONITOR_READY_TIMEOUT, |v| v.is_none()).ok().and_then(|(mut g, _)| g.take())
-            })
-            .unwrap_or_else(|| Err("timed out waiting for Escape monitor readiness".to_string()));
-        match start_result {
-            Ok(()) => Ok(guard),
-            Err(reason) => {
-                guard.release();
-                Err(DriverError::refused(RefusalCode::BackgroundUnavailable, reason))
-            }
-        }
+        guard.wake_write = Some(wake_write);
+        guard.thread = Some(handle);
+        ready.recv_timeout(MONITOR_READY_TIMEOUT)
+            .unwrap_or_else(|_| Err("timed out waiting for Escape monitor readiness".to_string()))
+            .map_err(|reason| DriverError::refused(RefusalCode::BackgroundUnavailable, reason))?;
+        Ok(guard)
     }
 
     fn attach_fence(&self, fence: &RevocationFence) {
@@ -379,16 +343,12 @@ impl LinuxForegroundGuard {
             _ => fence.revoke(),
         }
     }
-
-    fn release(&mut self) {
-        stop_wake_thread(&self.stop_flag, &mut self.wake_write, &self.done, &mut self.thread, MONITOR_STOP_TIMEOUT);
-        self.cross_agent = None;
-    }
 }
 
 impl Drop for LinuxForegroundGuard {
     fn drop(&mut self) {
-        self.release();
+        // Stop monitoring before the OS releases the cross-agent lock.
+        stop_wake_thread(&self.stop_flag, &mut self.wake_write, &self.done, &mut self.thread, MONITOR_STOP_TIMEOUT);
     }
 }
 
@@ -406,11 +366,7 @@ impl ForegroundSlot {
             }
             self.retired.push_back(foreground_id.to_string());
         }
-        if self.active.as_ref().is_some_and(|(id, _)| id == foreground_id) {
-            self.active.take().map(|(_, guard)| guard)
-        } else {
-            None
-        }
+        self.active.take_if(|(id, _)| id == foreground_id).map(|(_, guard)| guard)
     }
 }
 
@@ -441,10 +397,8 @@ pub struct LinuxDriver {
 
 impl Drop for LinuxDriver {
     fn drop(&mut self) {
-        if let Ok(mut fg) = self.foreground.lock()
-            && let Some((_, mut guard)) = fg.active.take()
-        {
-            guard.release();
+        if let Ok(fg) = self.foreground.get_mut() {
+            drop(fg.active.take());
         }
         if let Ok(mut clip) = self.clipboard_restore.lock()
             && let Some(mut holder) = clip.take()
@@ -1203,7 +1157,7 @@ impl LinuxDriver {
                         _ => return None,
                     };
                     let took = "the app took the keyboard focus during this background action";
-                    if c.window_pid(prior_xid) != Some(prior_pid) || !c.geometry(prior_xid).is_some_and(|g| g.viewable) {
+                    if !c.viewable_by(prior_xid, prior_pid) {
                         return Some((thief, format!("{took}; window {prior_xid}, which had it, is gone")));
                     }
                     c.request_active(prior_xid);
@@ -1345,7 +1299,7 @@ impl LinuxDriver {
                     if !stolen {
                         return false;
                     }
-                    if c.window_pid(prev_xid) == Some(prev_pid) && c.geometry(prev_xid).is_some_and(|g| g.viewable) {
+                    if c.viewable_by(prev_xid, prev_pid) {
                         c.request_active(prev_xid);
                         if !c.has_wm() {
                             c.set_focus(prev_xid);
@@ -2240,31 +2194,17 @@ impl SurfaceDriver for LinuxDriver {
             on_escape,
             cross_agent,
         )?;
-        let outcome = match self.foreground.lock() {
-            Ok(mut slot) => {
-                if slot.retired.iter().any(|id| id == foreground_id) {
-                    Err(guard)
-                } else {
-                    Ok(slot.active.replace((foreground_id.to_string(), guard)))
-                }
-            }
-            Err(_) => Err(guard),
-        };
-        match outcome {
-            Err(mut stale_self) => {
-                stale_self.release();
-                Err(DriverError::refused(
+        let replaced = {
+            let mut slot = self.foreground.lock().ok()
+                .filter(|slot| !slot.retired.iter().any(|id| id == foreground_id))
+                .ok_or_else(|| DriverError::refused(
                     RefusalCode::LeaseRevoked,
                     format!("foreground reservation {foreground_id} was already retired before lock install"),
-                ))
-            }
-            Ok(replaced) => {
-                if let Some((_, mut stale)) = replaced {
-                    stale.release();
-                }
-                Ok(())
-            }
-        }
+                ))?;
+            slot.active.replace((foreground_id.to_string(), guard))
+        };
+        drop(replaced);
+        Ok(())
     }
 
     fn activate_foreground_app(&self, foreground_id: &str, pid: u32, window_id: Option<u64>) -> Result<(), &'static str> {
@@ -2302,6 +2242,7 @@ impl SurfaceDriver for LinuxDriver {
                 if !is_live() || c.window_pid(xid) != Some(pid) {
                     return Err(FOREGROUND_KEPT);
                 }
+                c.remember_foreground_focus(foreground_id, (xid, pid));
                 if c.minimized(xid) || !geometry.viewable {
                     let _ = c.map(xid);
                 }
@@ -2339,8 +2280,11 @@ impl SurfaceDriver for LinuxDriver {
 
     fn leave_foreground(&self, foreground_id: &str) {
         let owned = self.foreground.lock().ok().and_then(|mut slot| slot.retire(foreground_id));
-        if let Some(mut guard) = owned {
-            guard.release();
+        if let Some(_guard) = owned
+            && let Ok(mut conn) = self.x11.lock()
+            && let Some(c) = conn.as_mut()
+        {
+            c.restore_foreground_focus(foreground_id);
         }
     }
 
@@ -2504,6 +2448,33 @@ mod tests {
             (0x20, "Mail - Sent".to_string(), r),
         ];
         assert_eq!(super::match_x11_window_by_title_prefix(&tie, "Mail"), None);
+    }
+
+    #[test]
+    fn foreground_returns_to_exact_window_unless_user_switched() -> Result<(), String> {
+        use super::{LinuxDriver, StartupEnv, SurfaceDriver, XConn, x11::test_xvfb::EphemeralXvfb};
+
+        let Some(xvfb) = EphemeralXvfb::start(true) else { return Ok(()) };
+        let mut env = StartupEnv::default();
+        env.linux.display = Some(xvfb.display.clone());
+        env.linux.xdg_session_type = Some("x11".into());
+        let driver = LinuxDriver::new(&env);
+        let c = XConn::open(&xvfb.display, true)?;
+        let [prior, target, other] = [10, 100, 190].map(|x| c.create_colored_window(x, 10, 80, 80, 0));
+        for (id, expected) in [("return", prior), ("switch", other)] {
+            assert!(c.set_focus(prior));
+            driver.enter_foreground(id, "test").map_err(|e| format!("{e:?}"))?;
+            for _ in 0..2 {
+                driver.activate_foreground_app(id, std::process::id(), Some(target))?;
+                assert!(c.focus_within(target));
+            }
+            if expected == other {
+                assert!(c.set_focus(other));
+            }
+            driver.leave_foreground(id);
+            assert_eq!(c.focus_top_level(), Some(expected));
+        }
+        Ok(())
     }
 
     fn with_dummy_bg_ctx(pid: u32, f: impl FnOnce(&crate::driver::ActionContext<'_>)) {

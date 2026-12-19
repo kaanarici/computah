@@ -1,6 +1,6 @@
 use computah::platform::foreground_lease::{ForegroundNow, foreground_held};
 use computah::policy;
-use computah::{ActionEffect, AxFlags, AxNode, ObserveSurface, ReadbackEvidence, Rect, WindowInfo};
+use computah::{ActionEffect, AxFlags, AxNode, ObserveSurface, ReadbackEvidence, Rect, RevocationFence, WindowInfo};
 
 mod protocol {
     pub use computah::{AppInfo, ObserveSurface, Rect, WindowInfo};
@@ -35,16 +35,8 @@ use logic::{
 
 fn win(window_id: u64, pid: u32, title: &str, layer: i32, focused: bool, bounds: Rect) -> WindowInfo {
     WindowInfo {
-        window_id,
-        pid,
-        title: title.to_string(),
-        bounds,
-        focused,
-        selectable: true,
-        minimized: false,
-        off_space: false,
-        on_screen: true,
-        layer,
+        window_id, pid, title: title.to_string(), bounds, focused, layer,
+        selectable: true, minimized: false, off_space: false, on_screen: true,
     }
 }
 
@@ -74,14 +66,8 @@ fn cand(
     is_writable_value: bool,
 ) -> RebindCandidate {
     RebindCandidate {
-        control_type,
-        name: name.to_string(),
-        automation_id: automation_id.to_string(),
-        bounds,
-        is_password,
-        is_offscreen,
-        is_input_role,
-        is_writable_value,
+        control_type, name: name.to_string(), automation_id: automation_id.to_string(), bounds,
+        is_password, is_offscreen, is_input_role, is_writable_value,
     }
 }
 
@@ -116,9 +102,7 @@ fn ax_node(id: u32, role: &str, children: Vec<u32>) -> AxNode {
     }
 }
 
-// ============================================================================
 // 1. Generic runtime disambiguation & Windows app identity
-// ============================================================================
 
 #[test]
 fn generic_runtime_hosts_disambiguate_single_and_multi_instance_by_pid_and_title() {
@@ -221,9 +205,7 @@ fn generic_runtime_hosts_disambiguate_single_and_multi_instance_by_pid_and_title
     assert!(policy::blocked_app_reason("keepassxc.exe#5001").is_some());
 }
 
-// ============================================================================
 // 2. Popup overlay classification & BGRA composition math/clipping
-// ============================================================================
 
 #[test]
 fn overlay_popup_classifier_includes_popups_and_excludes_sibling_main_windows() {
@@ -327,22 +309,13 @@ fn bgra_overlay_compositor_handles_gdi_clipping_negative_offsets_alpha_and_dpi()
     assert_eq!(blended[3], 255);
 }
 
-// ============================================================================
 // 3. Owned modal/floating dialog surfacing (`layer == 1`) & noise filtering
-// ============================================================================
 
 fn candidate_from_style(window_id: u64, info: WindowStyleInfo<'_>, enabled: bool, z_index: usize) -> WindowCandidate {
     let (is_dialog_like, is_noise_strip) = classify_window_style(info);
     WindowCandidate {
-        window_id,
-        layer: info.layer,
-        selectable: true,
-        focused: info.focused,
-        enabled,
-        owner_disabled: info.owner_disabled,
-        is_dialog_like,
-        is_noise_strip,
-        z_index,
+        window_id, layer: info.layer, selectable: true, focused: info.focused, enabled,
+        owner_disabled: info.owner_disabled, is_dialog_like, is_noise_strip, z_index,
     }
 }
 
@@ -544,9 +517,7 @@ fn owned_modal_dialogs_surface_over_obscured_parents_while_filtering_ghosts_and_
     assert!(!is_tiny_ghost_window(false, "", rect(0.0, 0.0, 1.0, 1.0)));
 }
 
-// ============================================================================
 // 4. UIA stale-element rebind & fail-closed security invariants
-// ============================================================================
 
 #[test]
 fn stale_element_rebind_matches_role_name_bounds_and_fails_closed_on_security_or_ambiguity() {
@@ -630,9 +601,7 @@ fn stale_element_rebind_matches_role_name_bounds_and_fails_closed_on_security_or
     assert_eq!(select_rebind_candidate(&unlabeled_target, &named_hijack), None);
 }
 
-// ============================================================================
 // 5. Chromium warm-up, ComboBox matching, & ValuePattern background TypeText
-// ============================================================================
 
 #[test]
 fn chromium_warmup_triggers_on_bare_chrome_shell_and_stops_once_document_populates() {
@@ -706,9 +675,7 @@ fn splice_char_range_handles_unicode_selection_and_rejects_out_of_bounds() {
     assert_eq!(splice_char_range("hello", 0, 6, "x"), None);
 }
 
-// ============================================================================
 // 6. Modal dismissal fallback, owned-modal HWND matching, viewport & type_text
-// ============================================================================
 
 #[test]
 fn observe_window_falls_back_after_modal_dismissal_and_stays_strict_when_explicit() {
@@ -1060,6 +1027,52 @@ fn ancestor_chain_walks_parents_and_stops_at_loops_and_unknown_pids() {
     assert_eq!(chain[2].exe, None, "a process that cannot be opened keeps its snapshot name");
     assert_eq!(ancestor_chain(20, |pid| (pid == 20).then(|| (99, "a.exe".into())), path).len(), 1, "dead parent ends the chain");
     assert!(ancestor_chain(99, table, path).is_empty());
+}
+
+#[test]
+fn background_focus_distinguishes_dialogs_shared_frames_and_renderers() {
+    let restore = |prior, now, target, core| {
+        logic::should_restore_background_focus(true, Some((1, prior)), Some((2, now)), (3, target), core, true)
+    };
+    assert!(!restore(0, 20, 20, None));
+    assert!(!restore(10, 0, 20, Some(0)));
+    assert!(!restore(10, 20, 0, Some(20)));
+    assert!(!restore(10, 20, 20, Some(21)), "another app shares the UWP host");
+    assert!(restore(10, 21, 20, Some(21)), "hosted app took foreground");
+    assert!(restore(10, 20, 20, None), "dismissed dialog activated its owner");
+    assert!(logic::is_chromium_class("Chrome_WidgetWin_1"));
+    assert!(logic::is_chromium_class("chrome_renderwidgethosthwnd"));
+    assert!(!logic::is_chromium_class("ChromeSettings"));
+    for framework in ["WinUI3", "WinUI 3", "Microsoft.UI.Xaml", "Windows.UI.Xaml"] {
+        assert!(logic::is_uwp_or_winui3_target("Host", Some(framework), None), "{framework}");
+    }
+}
+
+#[test]
+fn delayed_focus_watch_yields_to_input_expiry_refusal_and_unrelated_windows() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let (prior, target) = ((1, 10), (2, 20));
+    let run = |dispatched, first, input, delay, revoke| {
+        let fence = RevocationFence::for_foreground("background override");
+        let mut pending = vec![logic::FocusWatch {
+            action: "click".into(), prior, target, core: None, input: 7, fence: fence.clone(), until: None,
+        }];
+        assert_eq!(logic::check_focus(&mut pending, Some(prior), Some(7), start, Some(("click", dispatched))), None);
+        assert_eq!(logic::check_focus(&mut pending, first, Some(input), start, None), None);
+        if revoke { fence.revoke(); }
+        let later = start + Duration::from_millis(delay);
+        let restore = logic::check_focus(&mut pending, Some(target), Some(7), later, None);
+        assert!(pending.is_empty());
+        restore
+    };
+    assert_eq!(run(true, None, 7, 40, false), Some(prior));
+    assert_eq!(run(true, Some(prior), 7, 249, false), Some(prior));
+    assert_eq!(run(true, Some(prior), 7, 250, false), None);
+    assert_eq!(run(true, Some((3, 30)), 7, 1, false), None);
+    assert_eq!(run(true, None, 8, 1, false), None);
+    assert_eq!(run(false, None, 7, 1, false), None);
+    assert_eq!(run(true, None, 7, 1, true), None);
 }
 
 #[test]
