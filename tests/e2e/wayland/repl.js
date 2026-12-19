@@ -9,14 +9,14 @@ try {
 } catch (e) { result.atspi = String(e); }
 try {
   result.foreground = String(await app.foreground());
-  try {
-    result.press = String(await app.press('F8'));
-    await app.wait(300);
-    result.key = (await app.find({ label: 'Received F8' })).length === 1;
-  } catch (e) { result.key = String(e); }
-  try {
-    result.screenshot = String(await app.screenshot());
-  } catch (e) { result.screenshot = String(e); }
-  await app.endForeground();
 } catch (e) { result.foregroundError = String(e); }
+try {
+  result.press = String(await app.press('F8'));
+  await app.wait(300);
+  result.key = (await app.find({ label: 'Received F8' })).length === 1;
+} catch (e) { result.key = String(e); }
+try {
+  result.screenshot = String(await app.screenshot());
+} catch (e) { result.screenshot = String(e); }
+if (result.foreground !== undefined) await app.endForeground();
 return result;

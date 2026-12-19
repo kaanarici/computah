@@ -1,3 +1,4 @@
+import os
 import gi
 
 gi.require_version("Gdk", "3.0")
@@ -7,7 +8,7 @@ from gi.repository import Gdk, GLib, Gtk
 GLib.set_prgname("ComputahFixture")
 GLib.set_application_name("ComputahFixture")
 window = Gtk.Window(title="ComputahFixture")
-assert Gdk.Display.get_default().get_name() == "wayland-0"
+assert Gdk.Display.get_default().get_name() == os.environ["WAYLAND_DISPLAY"]
 window.set_default_size(540, 300)
 box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
 button = Gtk.Button(label="Arm")

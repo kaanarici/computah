@@ -1,0 +1,52 @@
+name: Experiment - Wayland desktops
+on:
+  push:
+    branches: [exp/v02-wayland-kde-wlroots]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  portal:
+    if: ${{ !github.event.repository.private }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - desktop: sway
+            packages: sway xdg-desktop-portal-wlr
+          - desktop: KDE
+            packages: kwin-wayland qtwayland5 xdg-desktop-portal-kde
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+      - name: Build the native driver and QuickJS repl
+        run: |
+          export CARGO_TARGET_DIR="$HOME/computah/target"
+          cargo build --locked
+          echo "COMPUTAH_BIN=$CARGO_TARGET_DIR/debug/computah" >> "$GITHUB_ENV"
+          cd mcp
+          npm ci --no-audit --no-fund
+          npm run build
+      - name: Install compositor and portal
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ${{ matrix.packages }} \
+            xdg-desktop-portal pipewire wireplumber libgl1-mesa-dri dbus-x11 at-spi2-core libatk-adaptor \
+            gstreamer1.0-pipewire gstreamer1.0-tools gstreamer1.0-plugins-good python3-pyatspi gir1.2-gtk-3.0
+          dpkg-query -W ${{ matrix.packages }} xdg-desktop-portal
+      - name: Exercise the native Wayland fixture
+        env:
+          XDG_CURRENT_DESKTOP: ${{ matrix.desktop }}
+        run: |
+          HOME=$(mktemp -d)
+          XDG_RUNTIME_DIR=$(mktemp -d)
+          export HOME XDG_RUNTIME_DIR
+          export CODEX_HOME="$HOME/.codex" CLAUDE_CONFIG_DIR="$HOME/.claude"
+          unset DISPLAY WAYLAND_DISPLAY
+          timeout 120 dbus-run-session -- bash tests/e2e/wayland/desktops.sh
