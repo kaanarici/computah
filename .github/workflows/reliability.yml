@@ -50,7 +50,6 @@ jobs:
       - name: Build driver and MCP
         run: |
           export CARGO_TARGET_DIR="$HOME/computah/target"
-          export COMPUTAH_TRACE_AX="$RUNNER_TEMP/readback.log"
           cargo build --locked --release
           node -e 'console.log("CARGO_TARGET_DIR=" + require("path").join(require("os").homedir(), "computah", "target"))' >> "$GITHUB_ENV"
           npm ci --prefix mcp
@@ -89,12 +88,10 @@ jobs:
       - name: Unicode typing, wrong text and background scenarios
         if: inputs.unicode
         run: |
-          export COMPUTAH_TRACE_AX="$RUNNER_TEMP/readback.log"
-          touch "$COMPUTAH_TRACE_AX"
-          trap 'cat "$COMPUTAH_TRACE_AX"' EXIT
           export COMPUTAH_BIN="$CARGO_TARGET_DIR/release/computah"
           driver=(node tests/trust/mbt-live.mjs --mode reliability)
           status=0
+          "${driver[@]}" --case unicode --runs 50 || status=1
           "${driver[@]}" --case slow-unicode --runs 1 || status=1
           "${driver[@]}" --plant-fault=wrong-text --expect-fail || status=1
           passed=0

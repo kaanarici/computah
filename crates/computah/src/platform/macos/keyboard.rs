@@ -483,37 +483,18 @@ pub(super) fn post_unicode_text_acquired(
     if let (Some((el, summary)), Some(kept), false) = (readback_target, kept, navigated) {
         let want = TextWant::Inserted { kept, text };
         let equiv = |s: &str| before_val.as_deref() != Some(s) && values_format_equivalent(text, s);
-        let began = Instant::now();
-        let mut trace = Vec::new();
         let after = poll_typed_value(
             || {
                 // An inline autocomplete suggestion stays selected after the caret; it is offered, not typed.
-                let raw = super::ax_filters::copy_ax_raw(el.as_ptr(), "AXValue");
-                let rc = match &raw { Err(code) => *code, Ok(None) => 1, Ok(Some(_)) => 0 };
-                let value = raw.ok().flatten().and_then(|v| super::cf_helpers::cf_string_to_rust(v.as_ptr()));
-                trace.push((began.elapsed().as_millis(), rc, value.is_some()));
-                let value = value?;
+                let raw = super::ax_filters::copy_ax_raw(el.as_ptr(), "AXValue")?;
+                let Some(value) = raw.and_then(|v| super::cf_helpers::cf_string_to_rust(v.as_ptr())) else {
+                    return Ok(None);
+                };
                 let offered = copy_ax_string(el.as_ptr(), "AXSelectedText").unwrap_or_default();
-                Some(value.strip_suffix(offered.as_str()).unwrap_or(&value).to_owned())
+                Ok(Some(value.strip_suffix(offered.as_str()).unwrap_or(&value).to_owned()))
             },
             |s| want.holds(s) || equiv(s),
         );
-        if trace.iter().any(|t| !t.2) && let Some(path) = option_env!("COMPUTAH_TRACE_AX") {
-            use std::io::Write;
-            let elapsed = began.elapsed().as_millis();
-            let focused = super::verify::keyboard_focus(pid, mode);
-            let same = focused.as_ref().map(|v| super::verify::same_element(el, v));
-            let live = super::ax_filters::copy_ax_raw(el.as_ptr(), "AXRole").map(|v| v.is_some());
-            let recovered_at = (0..10).find_map(|_| {
-                if check_fence().is_err() { return None; }
-                if copy_ax_string(el.as_ptr(), "AXValue").is_some() { return Some(began.elapsed().as_millis()); }
-                thread::sleep(Duration::from_millis(50));
-                None
-            });
-            if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-                let _ = writeln!(log, "readback trace {trace:?} elapsed={elapsed} same={same:?} role={live:?} recovered_at={recovered_at:?} fence={}", check_fence().is_ok());
-            }
-        }
         if let Some(ref observed) = after
             && equiv(observed)
         {
@@ -569,12 +550,25 @@ pub(super) fn post_unicode_text_acquired(
     ActionEffect::unverifiable("keys sent; verify the text in a screenshot")
 }
 
-fn poll_typed_value(mut read: impl FnMut() -> Option<String>, matches: impl Fn(&str) -> bool) -> Option<String> {
-    let deadline = Instant::now() + Duration::from_millis(400);
+fn poll_typed_value(
+    mut read: impl FnMut() -> Result<Option<String>, i32>,
+    matches: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let start = Instant::now();
+    let mut deadline = start + Duration::from_millis(400);
     loop {
-        let sample = read();
-        // AXValue can briefly disappear while AppKit processes the last key. Retry only the read.
-        if sample.as_deref().is_some_and(&matches) || Instant::now() >= deadline || check_fence().is_err() {
+        check_fence().ok()?;
+        let sample = match read() {
+            Ok(value) => value,
+            // A busy AppKit field can time out twice (250 ms each) on the last key.
+            // Give that same handle one second total, without sending any more keys.
+            Err(super::ffi::K_AX_ERROR_CANNOT_COMPLETE) => {
+                deadline = start + Duration::from_secs(1);
+                None
+            }
+            Err(_) => return None,
+        };
+        if sample.as_deref().is_some_and(&matches) || Instant::now() >= deadline {
             return sample;
         }
         thread::sleep(Duration::from_millis(25));
@@ -968,15 +962,19 @@ mod tests {
     fn typed_value_retries_missing_and_incomplete_samples() {
         let text = "Order 東📦東京!";
         let want = super::TextWant::Inserted { kept: 0, text };
-        let mut samples = [None, Some("Order 東"), None, Some(text)].into_iter();
-        let after = super::poll_typed_value(|| samples.next().flatten().map(str::to_owned), |s| want.holds(s));
+        let timeout = Err(super::super::ffi::K_AX_ERROR_CANNOT_COMPLETE);
+        let mut samples = [timeout, Ok(Some("Order 東")), Ok(None), Ok(Some(text))].into_iter();
+        let after = super::poll_typed_value(
+            || samples.next().unwrap_or(Ok(None)).map(|v| v.map(str::to_owned)),
+            |s| want.holds(s),
+        );
         assert_eq!(after.as_deref(), Some(text));
     }
 
     #[test]
     fn typed_value_stays_unverifiable_when_never_readable() {
         let want = super::TextWant::Inserted { kept: 0, text: "東📦" };
-        let after = super::poll_typed_value(|| None, |s| want.holds(s));
+        let after = super::poll_typed_value(|| Ok(None), |s| want.holds(s));
         assert!(matches!(
             super::text_readback(1, &want, Some(""), after),
             super::ActionEffect::Unverifiable { delivery_uncertain: true, .. }
