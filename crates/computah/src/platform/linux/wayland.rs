@@ -341,6 +341,30 @@ mod native {
             self.notify(POINTER, "NotifyPointerMotionAbsolute", &(&self.handle, Options::new(), node, x, y))
         }
     }
+
+    // Independent transport check. A selected stream alone cannot prove the leased window.
+    #[test]
+    #[ignore = "requires the disposable GNOME session in tests/e2e/wayland"]
+    fn live_portal_transport() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use std::os::fd::OwnedFd as StdFd;
+        use std::process::Command;
+
+        let mut session = PortalSession::start(None)?;
+        let [stream] = session.streams() else { return Err("expected one ScreenCast stream".into()) };
+        println!("ScreenCast {stream:?}");
+        assert_eq!(stream.source_type, Some(2));
+        let path = format!("path={}", stream.node_id);
+        let fd = StdFd::from(session.pipewire.take().ok_or("missing PipeWire fd")?);
+        let status = Command::new("gst-launch-1.0")
+            .args(["-q", "pipewiresrc", "fd=0", &path, "num-buffers=1", "!", "videoconvert",
+                "!", "pngenc", "!", "filesink", "location=window.png"])
+            .stdin(fd).status()?;
+        assert!(status.success(), "ScreenCast frame reader: {status}");
+        let eis = StdFd::from(session.connect_to_eis()?);
+        let status = Command::new("./send-key").stdin(eis).status()?;
+        assert!(status.success(), "libei sender: {status}");
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]

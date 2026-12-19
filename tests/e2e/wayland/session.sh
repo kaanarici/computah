@@ -40,6 +40,21 @@ timeout 10 grep -m1 READY < <(tail -n+1 -F "$HOME/gtk.log")
 consent=$!
 node mcp/dist/host/computer-use-mcp-cli.js eval --json -f "$dir/repl.js" | tee "$HOME/repl.json"
 wait "$consent"
+# A separate, unpersisted session distinguishes backend support from REPL support.
+# Read only the portal fd, then use the exclusive EIS handoff for a different key.
+/usr/bin/python3 "$dir/consent.py" &
+consent=$!
+(cd "$RUNNER_TEMP" && timeout 25 "$PORTAL_TEST" live_portal_transport --ignored --nocapture)
+wait "$consent"
+/usr/bin/python3 - "$RUNNER_TEMP/window.png" <<'PY'
+from PIL import Image
+import sys
+im = Image.open(sys.argv[1]).convert("RGB")
+green = sum(1 for r, g, b in im.getdata() if abs(r-33)+abs(g-196)+abs(b-123) < 10)
+assert green > 50000, f"missing GTK Received F8 panel, {green} matching pixels"
+print(f"ScreenCast frame {im.size} shows GTK Received F8 panel ({green} pixels)")
+PY
+grep -qx 'GTK received F9' "$HOME/gtk.log"
 grep -qx 'GTK clicked' "$HOME/gtk.log"
 grep -qx 'GTK received F8' "$HOME/gtk.log"
 jq -e '.ok and .images == 1 and (.text | fromjson | .atspi == true and .key == true)' "$HOME/repl.json"
