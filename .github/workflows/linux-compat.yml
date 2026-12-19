@@ -45,3 +45,57 @@ jobs:
           for image in ubuntu:22.04 debian:12; do
             tests/linux-compat/loader.sh "$image" "$PWD/target/${{ matrix.target }}/release/computah"
           done
+
+  x11:
+    if: "!github.event.repository.private"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['ubuntu:22.04', 'ubuntu:24.04', 'debian:12', 'fedora:latest', 'archlinux:latest', 'opensuse/tumbleweed:latest']
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      # Main at v0.1.6 predates the reliability cases. Use only the harness
+      # and fixture from the candidate, with the same driver and MCP as trust.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: 82da8184e73c03ccc7d6e3217902b5891830c573
+          path: reliability
+          sparse-checkout: |
+            tests/trust
+            tests/fixtures/linux
+            scripts
+            bench
+            scenarios
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - name: Prepare published x64 driver, MCP and fixtures
+        run: |
+          curl -fsSL --retry 3 https://github.com/kaanarici/computah/releases/download/v0.1.6/computah-linux-x64.tar.gz -o driver.tgz
+          echo '5770b56380bea7ca4fc82f8c74af1d596d9b452a0b4de589de4d9cff0d5c0c5c  driver.tgz' | sha256sum -c -
+          mkdir -p target/release
+          tar xzf driver.tgz -C target/release computah
+          npm ci --prefix mcp
+          npm run build --prefix mcp
+          npm ci --prefix tests/trust
+          npm ci --prefix reliability/tests/trust
+          ln -s ../mcp reliability/mcp
+          npm ci --prefix tests/fixtures/electron
+          (cd tests/fixtures/electron && node -e "require('electron')")
+      - name: Test X11 desktops and run regression suites
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          set -o pipefail
+          docker run --rm --init --shm-size=1g -v "$PWD:/src" -w /src \
+            -v "$(command -v node):/usr/local/bin/node:ro" "$IMAGE" \
+            bash tests/linux-compat/run.sh 2>&1 | tee "$RUNNER_TEMP/x11.log"
+      - name: Report results
+        if: always()
+        run: |
+          grep '^RESULT ' "$RUNNER_TEMP/x11.log" | sed 's/^/- /' >> "$GITHUB_STEP_SUMMARY"
