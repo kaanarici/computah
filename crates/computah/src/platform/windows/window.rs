@@ -750,7 +750,10 @@ mod watch {
     use crate::driver::DriverError;
     use crate::platform::windows::capture;
     use crate::protocol::WindowChange;
+    use crate::receipt::RefusalCode;
     use crate::server::WindowSignals;
+
+    const FRAME_INTERVAL: Duration = Duration::from_millis(60);
 
     struct Target {
         window: HWND,
@@ -849,7 +852,7 @@ mod watch {
             };
             let mut last = sample()?;
             listener.frames = Some(thread::Builder::new().name("computah-frame-watch".into()).spawn(move || {
-                while cancelled.recv_timeout(Duration::from_millis(60)) == Err(mpsc::RecvTimeoutError::Timeout) {
+                while cancelled.recv_timeout(FRAME_INTERVAL) == Err(mpsc::RecvTimeoutError::Timeout) {
                     match sample() {
                         Ok(digest) => {
                             if last != digest {
@@ -857,8 +860,17 @@ mod watch {
                                 changes.notify(WindowChange::Frame);
                             }
                         }
-                        Err(err) if err.refusal == Some(crate::receipt::RefusalCode::WindowMoved) => continue,
-                        Err(_) => {
+                        Err(err) if err.refusal == Some(RefusalCode::WindowMoved) => continue,
+                        Err(err) => {
+                            // A closing HWND can stop painting before EVENT_OBJECT_DESTROY.
+                            // Keep the hook armed for one interval before ending the watch as
+                            // unavailable. Destroy and unwatch both wake this wait immediately.
+                            if err.refusal == Some(RefusalCode::BackgroundUnavailable)
+                                && verified_hwnd(id, pid).is_ok()
+                                && cancelled.recv_timeout(FRAME_INTERVAL) != Err(mpsc::RecvTimeoutError::Timeout)
+                            {
+                                break;
+                            }
                             changes.notify(if verified_hwnd(id, pid).is_ok() {
                                 WindowChange::Unavailable
                             } else {

@@ -127,6 +127,12 @@ static class Fixture {
                                 dialog.Dispose();
                                 break;
                             case "dismiss": dialog.Close(); break;
+                            case "hide": doc.Hide(); break;
+                            case "closing":
+                                doc.Hide();
+                                System.Threading.Thread.Sleep(35); // Widen the hide-to-destroy interval.
+                                doc.Close();
+                                break;
                             case "closed": doc.Close(); break;
                         }
                     }));
