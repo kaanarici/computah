@@ -50,6 +50,7 @@ jobs:
       - name: Build driver and MCP
         run: |
           export CARGO_TARGET_DIR="$HOME/computah/target"
+          export COMPUTAH_TRACE_AX="$RUNNER_TEMP/readback.log"
           cargo build --locked --release
           node -e 'console.log("CARGO_TARGET_DIR=" + require("path").join(require("os").homedir(), "computah", "target"))' >> "$GITHUB_ENV"
           npm ci --prefix mcp

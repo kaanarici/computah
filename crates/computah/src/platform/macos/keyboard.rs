@@ -498,7 +498,7 @@ pub(super) fn post_unicode_text_acquired(
             },
             |s| want.holds(s) || equiv(s),
         );
-        if trace.iter().any(|t| !t.2) && let Some(path) = std::env::var_os("COMPUTAH_TRACE_AX") {
+        if trace.iter().any(|t| !t.2) && let Some(path) = option_env!("COMPUTAH_TRACE_AX") {
             use std::io::Write;
             let elapsed = began.elapsed().as_millis();
             let focused = super::verify::keyboard_focus(pid, mode);
