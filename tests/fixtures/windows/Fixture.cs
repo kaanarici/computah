@@ -115,6 +115,8 @@ static class Fixture {
                         switch (cmd) {
                             case "check": Mark(Form.ActiveForm == witness ? "active" : "inactive"); break;
                             case "frame": doc.BackColor = Color.RoyalBlue; doc.Refresh(); break;
+                            case "other": witness.Text = "Other Document"; break;
+                            case "restore": doc.Text = "Watch Document"; break;
                             case "title": doc.Text = "Revised Document"; break;
                             case "bounds": doc.SetBounds(245, 230, 460, 340); break;
                             case "focus": doc.Activate(); break;

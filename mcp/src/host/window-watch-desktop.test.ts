@@ -52,7 +52,7 @@ async function idle(pid: number, watched: boolean) {
   return (after.ticks - before.ticks) * 100_000 / (hz * (after.at - before.at));
 }
 
-function client(input: Readable, output: Writable, sibling = false) {
+function client(input: Readable, output: Writable, onChange?: (kind: string) => void) {
   const lines = createInterface({ input })[Symbol.asyncIterator]();
   let seq = 0;
   return async (method: string, params: object) => {
@@ -63,7 +63,10 @@ function client(input: Readable, output: Writable, sibling = false) {
       assert.ok(!line.done, 'daemon exited during ' + method);
       const msg = JSON.parse(line.value);
       if (msg.type === 'event') {
-        assert.ok(!sibling || msg.event !== 'window_changed', 'event leaked to sibling');
+        if (msg.event === 'window_changed') {
+          assert.ok(onChange, 'event leaked to sibling');
+          onChange(msg.change);
+        }
         continue;
       }
       assert.equal(msg.request_id, request_id);
@@ -73,7 +76,7 @@ function client(input: Readable, output: Writable, sibling = false) {
   };
 }
 
-async function disconnect(t: TestContext, pid: number) {
+async function disconnect(t: TestContext, pid: number, send: (cmd: string) => Promise<void>) {
   const path = join(mkdtempSync(join(tmpdir(), 'watch-')), 'driver.sock');
   const driver = spawn(bin, windows ? ['--no-shared-daemon'] : ['--serve-socket', path],
     { stdio: ['pipe', 'pipe', 'inherit'] });
@@ -85,7 +88,8 @@ async function disconnect(t: TestContext, pid: number) {
   const owner = windows ? undefined : connect(path);
   const sibling = windows ? undefined : connect(path);
   t.after(() => { owner?.destroy(); sibling?.destroy(); });
-  const call = client(owner ?? driver.stdout, owner ?? driver.stdin);
+  const events = new Set<string>();
+  const call = client(owner ?? driver.stdout, owner ?? driver.stdin, kind => events.add(kind));
   const lease = await call('start', { pid, session_id: 'watch-test' });
   assert.equal(lease.app.pid, pid);
   const params = { lease_id: lease.lease_id };
@@ -94,13 +98,22 @@ async function disconnect(t: TestContext, pid: number) {
   assert.ok(win, JSON.stringify(wins));
   assert.equal(await call('watch', { ...params, window_id: win.window_id }), true);
   assert.deepEqual(stats(driver.pid!).workers, expected);
+  // Prove the connection receives pushes before dropping it with a live watch.
+  await send('title');
+  await delay(200);
+  await call('health', {});
+  assert.ok(events.has('title'), 'owner missed title before disconnect');
   if (owner && sibling) {
-    const health = client(sibling, sibling, true);
+    const health = client(sibling, sibling);
     assert.equal((await health('health', {})).active_leases, 1);
     owner.destroy();
-    for (let i = 0; i < 80 && stats(driver.pid!).workers.length; i++) await delay(25);
-    assert.deepEqual(stats(driver.pid!).workers, []);
+    // The daemon joins observers before releasing the lease. Wait for both.
+    for (let i = 0; i < 80; i++) {
+      if (!(await health('health', {})).active_leases && !stats(driver.pid!).workers.length) break;
+      await delay(25);
+    }
     assert.equal((await health('health', {})).active_leases, 0);
+    assert.deepEqual(stats(driver.pid!).workers, []);
     sibling.destroy();
     driver.kill();
   } else {
@@ -109,11 +122,14 @@ async function disconnect(t: TestContext, pid: number) {
     driver.stdin.end();
     assert.deepEqual(await exited, [0, null]);
   }
+  await send('restore');
 }
 
 test('native window events reach a waiting agent', { timeout: 120_000 }, async t => {
   assert.ok(bin && existsSync(bin));
   assert.ok(windows || process.platform === 'linux');
+  const kinds = ['frame', 'title', 'bounds', 'focus', 'modal', 'closed'];
+  const samples = new Map(kinds.map(kind => [kind, [] as number[]]));
   for (let n = 1; n <= 6; n++) {
     await t.test('desktop ' + n, { timeout: 20_000 }, async t => {
       const child = spawn(windows ? exe : '/usr/bin/python3',
@@ -133,7 +149,7 @@ test('native window events reach a waiting agent', { timeout: 120_000 }, async t
       };
       await once(lines, 'mark-READY', { signal: AbortSignal.timeout(5000) });
       await send('check', 'active');
-      if (n === 1) await disconnect(t, child.pid!);
+      if (n === 1) await disconnect(t, child.pid!, send);
       const times = new Map<string, number>();
       const helper = new HelperSupervisor({
         command: bin, args: ['--no-shared-daemon'],
@@ -163,7 +179,9 @@ test('native window events reach a waiting agent', { timeout: 120_000 }, async t
       const after = await idle(helper.pid!, true);
       t.diagnostic('driver idle % of one core unwatched ' + before.toFixed(3) + ' watched ' + after.toFixed(3));
       assert.equal(await run('return await app.changes({timeoutMs:350})'), '[]');
-      for (const name of ['frame', 'title', 'bounds', 'focus', 'modal', 'closed']) {
+      await send('other');
+      assert.equal(await run('return await app.changes({timeoutMs:250})'), '[]', 'sibling window leaked changes');
+      for (const name of kinds) {
         if (name === 'closed') await send('dismiss');
         await delay(250);
         await run('return await app.changes()');
@@ -185,8 +203,16 @@ test('native window events reach a waiting agent', { timeout: 120_000 }, async t
         t.diagnostic(name + ' push ' + push + ' ms agent ' + agent + ' ms');
         assert.ok(push >= 0 && agent >= push && agent < 150, name + ' ' + agent + ' ms');
         if (name === 'focus') assert.ok(marks.has('lost'), 'fixture did not change focus');
+        samples.get(name)!.push(agent);
       }
       assert.deepEqual(stats(helper.pid!).workers, []);
     });
+  }
+  for (const [kind, values] of samples) {
+    assert.equal(values.length, 6, kind + ' incomplete');
+    values.sort((a, b) => a - b);
+    const median = (values[2] + values[3]) / 2;
+    t.diagnostic(kind + ' agent median ' + median + ' ms, range ' + values[0] + '–' + values[5]);
+    assert.ok(median <= 100, kind + ' median exceeded 100 ms');
   }
 });

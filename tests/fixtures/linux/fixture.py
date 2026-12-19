@@ -63,7 +63,8 @@ elif MODE == "watch":
     blue = False
 
     def paint(cr):
-        cr.set_source_rgb(0.1, 0.3, 0.9) if blue else cr.set_source_rgb(0.9, 0.7, 0.2)
+        color = (0.1, 0.3, 0.9) if blue else (0.9, 0.7, 0.2)
+        cr.set_source_rgb(*color)
         cr.paint()
 
     box.pack_start(canvas, True, True, 0)
@@ -91,6 +92,10 @@ elif MODE == "watch":
         elif cmd == "frame":
             blue = True
             canvas.queue_draw()
+        elif cmd == "other":
+            witness.set_title("Other Document")
+        elif cmd == "restore":
+            w.set_title("Watch Document")
         elif cmd == "title":
             w.set_title("Revised Document")
         elif cmd == "bounds":
