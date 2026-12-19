@@ -250,7 +250,9 @@ fn composite_popups(base_hwnd: HWND, pid: u32, base_bounds: Rect, base_pixels: &
 }
 
 #[cfg(windows)]
-pub(super) fn capture(pid: u32, id: u64, max_side: u32, region: Option<Rect>) -> Result<png::WindowCapture, DriverError> {
+fn with_window_pixels<T>(
+    pid: u32, id: u64, consume: impl FnOnce(Rect, Rect, &mut [u8]) -> Result<T, DriverError>,
+) -> Result<T, DriverError> {
     desktop::require_unlocked()?;
     let _physical_pixels = window::PhysicalPixels::enter()?;
     let hwnd = window::verified_hwnd(id, pid)?;
@@ -271,23 +273,62 @@ pub(super) fn capture(pid: u32, id: u64, max_side: u32, region: Option<Rect>) ->
     let (mut pixels, _) = paint_window_bounded(hwnd, pid, (sw, sh), false, validate)?;
     composite_popups(hwnd, pid, before, &mut pixels, (sw, sh));
     let after = validate()?;
-    let WgcCaptureDecision::PrintWindowFallback { target_w, target_h } =
-        plan_windows_capture(before, after, false, false, sw, sh, max_side)
-            .map_err(|code| DriverError::refused(code, "PrintWindow capture validation failed"))?
-    else {
-        return Err(unavailable("unexpected capture backend"));
-    };
-    let (encoded, target_w, target_h) = png::fit_bgra(&pixels, (sw, sh), (target_w, target_h), png::PNG_BUDGET)
-        .ok_or_else(|| unavailable("PNG encoding failed within the screenshot budget"))?;
-    let full = (target_w, target_h);
-    let shot = png::window_capture(id, before, "print_window", full, region, Some(encoded), || {
-        png::rgb_from_bgra(&pixels, (sw, sh), full)
-    })?;
+    let result = consume(before, after, &mut pixels)?;
     validate()?;
-    Ok(shot)
+    Ok(result)
+}
+
+// GDI can leave alpha undefined. Include every RGB byte, even changes too small
+// to survive averaging into a thumbnail. No screenshot is kept between samples.
+fn rgb_digest(pixels: &mut [u8]) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel[3] = 0;
+    }
+    let mut digest = DefaultHasher::new();
+    digest.write(pixels);
+    digest.finish()
+}
+
+#[cfg(windows)]
+pub(super) fn frame_digest(pid: u32, id: u64) -> Result<u64, DriverError> {
+    with_window_pixels(pid, id, |_, _, pixels| Ok(rgb_digest(pixels)))
+}
+
+#[cfg(windows)]
+pub(super) fn capture(pid: u32, id: u64, max_side: u32, region: Option<Rect>) -> Result<png::WindowCapture, DriverError> {
+    with_window_pixels(pid, id, |before, after, pixels| {
+        let (sw, sh) = (before.width as u32, before.height as u32);
+        let WgcCaptureDecision::PrintWindowFallback { target_w, target_h } =
+            plan_windows_capture(before, after, false, false, sw, sh, max_side)
+                .map_err(|code| DriverError::refused(code, "PrintWindow capture validation failed"))?
+        else {
+            return Err(unavailable("unexpected capture backend"));
+        };
+        let (encoded, target_w, target_h) = png::fit_bgra(pixels, (sw, sh), (target_w, target_h), png::PNG_BUDGET)
+            .ok_or_else(|| unavailable("PNG encoding failed within the screenshot budget"))?;
+        let full = (target_w, target_h);
+        png::window_capture(id, before, "print_window", full, region, Some(encoded), || {
+            png::rgb_from_bgra(pixels, (sw, sh), full)
+        })
+    })
 }
 
 // Also runnable on non-Windows hosts with rustc --edition=2024 --test capture.rs.
+#[test]
+fn watch_detects_one_rgb_step_but_ignores_undefined_alpha() {
+    let mut pixels = vec![0; 420 * 320 * 4];
+    let last = pixels.len() - 4;
+    let plain = rgb_digest(&mut pixels);
+    pixels[last + 3] = 255;
+    assert_eq!(rgb_digest(&mut pixels), plain);
+    for channel in 0..3 {
+        pixels[last + channel] = 1;
+        assert_ne!(rgb_digest(&mut pixels), plain);
+        pixels[last + channel] = 0;
+    }
+}
+
 #[test]
 fn gdi_first_only_for_classic_windows() {
     for class in ["WindowsForms10.Window.8.app.0.123", "#32770", "Notepad"] {

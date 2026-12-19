@@ -209,7 +209,7 @@ test('native window events reach a waiting agent', { timeout: 120_000 }, async t
         assert.ok(JSON.parse(result.text).includes(name), name + ' missing: ' + result.text);
         const push = times.get(name)! - start, agent = result.at - start;
         t.diagnostic(name + ' push ' + push.toFixed(3) + ' ms agent ' + agent.toFixed(3) + ' ms');
-        assert.ok(push >= 0 && agent >= push && agent < 150, name + ' ' + agent + ' ms');
+        assert.ok(push >= 0 && agent >= push && agent < 100, name + ' ' + agent + ' ms');
         if (name === 'focus') assert.ok(marks.has('lost'), 'fixture did not change focus');
         samples.get(name)!.push(agent);
       }

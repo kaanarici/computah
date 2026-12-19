@@ -727,7 +727,6 @@ pub(super) fn perform(hwnd: HWND, ctx: &ActionContext<'_>, op: &WindowOperation)
 // Keep them independent of frame sampling so an unresponsive application cannot delay a modal.
 mod watch {
     use std::cell::{Cell, OnceCell};
-    use std::hash::{DefaultHasher, Hash, Hasher};
     use std::sync::{Arc, mpsc};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
@@ -839,13 +838,9 @@ mod watch {
             let (stop, cancelled) = mpsc::channel();
             let mut listener = Listener { hook_thread: Some(hook_thread), thread_id, stop, frames: None };
             let changes = Arc::clone(self);
-            // WinEvents don't cover canvas paints. Sample the existing bounded, PID-validated
-            // PrintWindow path, never the accessibility tree. Retain only a digest.
-            let sample = move || {
-                let mut digest = DefaultHasher::new();
-                capture::capture(pid, id, 128, None)?.0.data_url.hash(&mut digest);
-                Ok::<_, DriverError>(digest.finish())
-            };
+            // WinEvents miss canvas-only repaints. Keep the bounded sample independent
+            // of the hook pump, without scaling, encoding or transporting a screenshot.
+            let sample = move || capture::frame_digest(pid, id);
             let mut last = sample()?;
             listener.frames = Some(thread::Builder::new().name("computah-frame-watch".into()).spawn(move || {
                 while cancelled.recv_timeout(FRAME_INTERVAL) == Err(mpsc::RecvTimeoutError::Timeout) {
