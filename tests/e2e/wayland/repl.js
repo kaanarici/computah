@@ -17,6 +17,11 @@ try {
 } catch (e) { result.key = String(e); }
 try {
   result.screenshot = String(await app.screenshot());
-} catch (e) { result.screenshot = String(e); }
+} catch (e) {
+  result.screenshot = String(e);
+  // No calibrated screenshot. A coordinate click must not be sent.
+  try { result.point = String(await app.click({ x: 100, y: 25 })); }
+  catch (error) { result.point = String(error); }
+}
 if (result.foreground !== undefined) await app.endForeground();
 return result;

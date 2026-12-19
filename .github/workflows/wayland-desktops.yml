@@ -8,6 +8,7 @@ permissions:
 jobs:
   portal:
     if: ${{ !github.event.repository.private }}
+    name: Experiment / ${{ matrix.desktop }}
     strategy:
       fail-fast: false
       matrix:
@@ -15,7 +16,7 @@ jobs:
           - desktop: sway
             packages: sway xdg-desktop-portal-wlr
           - desktop: KDE
-            packages: kwin-wayland qtwayland5 xdg-desktop-portal-kde
+            packages: kwin-wayland qtwayland5 libei-dev xdg-desktop-portal-kde
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -30,6 +31,11 @@ jobs:
           export CARGO_TARGET_DIR="$HOME/computah/target"
           cargo build --locked
           echo "COMPUTAH_BIN=$CARGO_TARGET_DIR/debug/computah" >> "$GITHUB_ENV"
+          if [[ "${{ matrix.desktop }}" == KDE ]]; then
+            cargo test --locked --test wayland_portal --no-run --message-format=json > "$RUNNER_TEMP/build.jsonl"
+            test_bin=$(jq -er 'select(.target.name == "wayland_portal" and .executable != null) | .executable' "$RUNNER_TEMP/build.jsonl")
+            echo "PORTAL_TEST=$test_bin" >> "$GITHUB_ENV"
+          fi
           cd mcp
           npm ci --no-audit --no-fund
           npm run build
@@ -40,6 +46,9 @@ jobs:
             xdg-desktop-portal pipewire wireplumber libgl1-mesa-dri dbus-x11 at-spi2-core libatk-adaptor \
             gstreamer1.0-pipewire gstreamer1.0-tools gstreamer1.0-plugins-good python3-pyatspi gir1.2-gtk-3.0
           dpkg-query -W ${{ matrix.packages }} xdg-desktop-portal
+      - name: Build independent libei sender
+        if: matrix.desktop == 'KDE'
+        run: gcc -Wall -Werror tests/e2e/wayland/send-key.c -lei -o "$RUNNER_TEMP/send-key"
       - name: Exercise the native Wayland fixture
         env:
           XDG_CURRENT_DESKTOP: ${{ matrix.desktop }}

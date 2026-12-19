@@ -49,20 +49,40 @@ echo "RemoteDesktop version"
 if [[ $backend == kde ]]; then
     portal RemoteDesktop version
 else
-    if portal RemoteDesktop version; then exit 1; fi
+    if error=$(portal RemoteDesktop version 2>&1); then exit 1; fi
+    grep 'No such interface .*org.freedesktop.portal.RemoteDesktop' <<<"$error"
 fi
-busctl --user --address="$DBUS_SESSION_BUS_ADDRESS" list | grep -E 'ScreenSaver|portal' || true
+busctl --address="$DBUS_SESSION_BUS_ADDRESS" list --acquired | grep -E 'ScreenSaver|portal'
 dir=tests/e2e/wayland
 /usr/bin/python3 "$dir/fixture.py" >"$HOME/gtk.log" &
 timeout 10 grep -m1 READY < <(tail -n+1 -F "$HOME/gtk.log")
 node mcp/dist/host/computer-use-mcp-cli.js eval --json -f "$dir/repl.js" | tee "$HOME/repl.json"
-jq -e '.ok and .images == 0 and (.text | fromjson | .screenshot | test("unproven|locked|portal"; "i"))' "$HOME/repl.json"
-grep -qx 'GTK clicked' "$HOME/gtk.log"
-jq -e '.text | fromjson | .atspi == true' "$HOME/repl.json"
+jq -e '.ok and .images == 0' "$HOME/repl.json"
+jq -r '.text' "$HOME/repl.json" >"$HOME/checks.json"
 if [[ $backend == kde ]]; then
+    jq -e '(.screenshot | contains("surface_identity_unproven")) and
+           (.point | contains("calibrated screenshot"))' "$HOME/checks.json"
     grep -qx 'GTK received F8' "$HOME/gtk.log"
-    jq -e '.text | fromjson | .key == true' "$HOME/repl.json"
+    jq -e '.key == true and .foreground != null' "$HOME/checks.json"
 else
-    jq -e '.text | fromjson | .foregroundError | test("portal|locked"; "i")' "$HOME/repl.json"
+    jq -e '(.foregroundError | contains("RemoteDesktop")) and
+           (.key | contains("screen_locked")) and (.screenshot | contains("screen_locked")) and
+           (.point | test("screen_locked|calibrated screenshot"))' "$HOME/checks.json"
     if grep -qx 'GTK received F8' "$HOME/gtk.log"; then exit 1; fi
+    # Keep this separate from the driver's result. A healthy GTK bridge alone
+    # cannot establish that Computah could observe or operate the window.
+    cp "$HOME/gtk.log" "$HOME/before-control.log"
+    /usr/bin/python3 "$dir/atspi-control.py"
+    timeout 5 grep -m1 -x 'GTK clicked' < <(tail -n+1 -F "$HOME/gtk.log")
+    echo 'Independent AT-SPI control clicked Arm'
+    grep -qx 'GTK clicked' "$HOME/before-control.log" || {
+        echo '::error::Computah did not deliver the AT-SPI action'
+        exit 1
+    }
+fi
+grep -qx 'GTK clicked' "$HOME/gtk.log"
+jq -e '.atspi == true' "$HOME/checks.json"
+if [[ $backend == kde ]]; then
+    (cd "$RUNNER_TEMP" && timeout 25 "$PORTAL_TEST" --exact live_eis_transport --ignored --nocapture)
+    grep -qx 'GTK received F9' "$HOME/gtk.log"
 fi

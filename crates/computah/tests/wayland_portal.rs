@@ -402,3 +402,20 @@ mod linux {
         Ok(())
     }
 }
+
+// The GNOME transport test requires a window stream. Probe EIS independently
+// on desktops that only grant a monitor in a combined session.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires the disposable Wayland session and send-key helper"]
+fn live_eis_transport() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::fd::OwnedFd;
+    use std::process::Command;
+
+    let mut session = wayland::PortalSession::start(None)?;
+    println!("Combined session streams: {:?}", session.streams());
+    let fd = OwnedFd::from(session.connect_to_eis()?);
+    let status = Command::new("./send-key").stdin(fd).status()?;
+    assert!(status.success(), "libei sender: {status}");
+    Ok(())
+}
