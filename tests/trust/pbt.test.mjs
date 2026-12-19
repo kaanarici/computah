@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { checkEvents, checkSoak } from './mbt-live.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -475,4 +476,38 @@ test('Lifecycle: HelperSupervisor.shutdown still SIGKILLs a wedged helper despit
     alive = false;
   }
   assert.equal(alive, false, `wedged helper pid ${helperPid} survived shutdown during concurrent request`);
+});
+
+test('PBT: native event checks admit interleaving but reject missing, duplicate, foreign and misrouted input', () => {
+  checkProperty({ seed: 20261219, maxRuns: 100 },
+    gen.array(gen.bool(), {minLength: 2, maxLength: 80}),
+    order => {
+      const events = order.map((left, i) => (left ? 'A mark 0 ' : 'B mark 1 ') + i);
+      const grouped = [...events.filter(e => e.startsWith('A')), ...events.filter(e => e.startsWith('B'))];
+      checkEvents(events, grouped, 'ROUTING');
+      const [first, ...rest] = events;
+      for (const corrupted of [
+        rest, [first, ...events], ['A key z', ...rest],
+        [(first[0] === 'A' ? 'B' : 'A') + first.slice(1), ...rest],
+      ]) assert.throws(() => checkEvents(corrupted, grouped, 'ROUTING'), /ROUTING/);
+    });
+});
+
+test('PBT: soak rejects growth in either process, lost calls, latency drift and helper replacement', () => {
+  checkProperty({seed: 20261220, maxRuns: 40}, gen.int({min: 0, max: 3}), gen.int({min: 10, max: 500}),
+    (index, baseline) => {
+      const times = [Array(200).fill(baseline), Array(200).fill(baseline)];
+      const samples = Array.from({length: 10}, () => Array.from({length: 4}, (_, pid) => ({pid: pid + 1, rss: 80, handles: 12})));
+      checkSoak(times, samples);
+      const last = samples.at(-1)[index];
+      for (const [field, delta, reason] of [['rss', 129, /RSS_GROWTH/], ['handles', 65, /HANDLE_GROWTH/], ['pid', 100, /process churn/]]) {
+        last[field] += delta;
+        assert.throws(() => checkSoak(times, samples), reason);
+        last[field] -= delta;
+      }
+      times[index % 2].fill(2 * baseline + 51, 150);
+      assert.throws(() => checkSoak(times, samples), /LATENCY_DRIFT/);
+      times[index % 2].pop();
+      assert.throws(() => checkSoak(times, samples), /incomplete calls/);
+    });
 });
