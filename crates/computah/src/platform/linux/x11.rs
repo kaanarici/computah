@@ -1021,6 +1021,10 @@ impl XConn {
         Some((xid, pid))
     }
 
+    pub(super) fn viewable_by(&self, w: Window, pid: u32) -> bool {
+        self.window_pid(w) == Some(pid) && self.geometry(w).is_some_and(|g| g.viewable)
+    }
+
     pub(super) fn remember_foreground_focus(&mut self, id: &str, target: (Window, u32)) {
         // Renewing a reservation may change its target, but must not replace the user's window.
         if let Some(saved) = self.foreground_focus.as_mut().filter(|s| s.id == id) {
@@ -1034,18 +1038,12 @@ impl XConn {
 
     pub(super) fn restore_foreground_focus(&mut self, id: &str) {
         let Some(saved) = self.foreground_focus.take_if(|s| s.id == id) else { return };
-        let (prior, pid) = saved.prior;
-        if saved.prior == saved.target {
-            return;
-        }
+        let ForegroundFocus { prior: (prior, pid), target, .. } = saved;
+        if (prior, pid) == target { return; }
         // Recheck both owners even for leases shorter than the PID cache lifetime. Yield to a user switch.
         self.evict_pid(prior);
-        self.evict_pid(saved.target.0);
-        if self.window_pid(prior) != Some(pid)
-            || !self.geometry(prior).is_some_and(|g| g.viewable)
-            || self.active_client_window() != Some(saved.target)
-            || !self.focus_within(saved.target.0)
-        {
+        self.evict_pid(target.0);
+        if !self.viewable_by(prior, pid) || self.active_client_window() != Some(target) || !self.focus_within(target.0) {
             return;
         }
         if !self.has_wm() {
@@ -1374,7 +1372,7 @@ impl XConn {
         // SAFETY: out-params are live locals; the Display is live.
         unsafe { (self.x().get_input_focus)(self.d(), &mut focus, &mut revert) };
         let outside = (!self.io_failed()).then(|| focus <= POINTER_ROOT || self.window_pid(focus) != Some(pid));
-        if outside == Some(true) && restamp && !self.modifiers().is_none_or(|m| m & (BUTTONS | SHORTCUT_MODIFIERS) != 0) {
+        if outside == Some(true) && restamp && self.modifiers().is_some_and(|m| m & (BUTTONS | SHORTCUT_MODIFIERS) == 0) {
             // SAFETY: live Display; BadWindow/BadMatch from a focus window that just went away is trapped.
             self.trapped(|| unsafe {
                 (self.x().set_input_focus)(self.d(), focus, revert, 0);
@@ -2419,7 +2417,7 @@ pub(crate) fn focus_is_owned_by_target(info: FocusOwnership, target_pid: u32) ->
     match info.focus_pid.or(info.focus_top_pid) {
         Some(p) => p == target_pid,
         None => {
-            !info.focus_transient_owner_pid.is_some_and(|p| p != target_pid)
+            info.focus_transient_owner_pid.is_none_or(|p| p == target_pid)
                 && (info.focus_transient_owner_pid == Some(target_pid) || info.focus_top_override_redirect)
         }
     }
