@@ -43,31 +43,28 @@ use super::window::{
     pid_matches, rect_from_raw, uwp_core_window_pid, window_styles,
 };
 
-struct Apartment {
-    should_uninit: bool,
-}
+struct Apartment;
 
 impl Drop for Apartment {
     fn drop(&mut self) {
-        if self.should_uninit {
-            // SAFETY: Balances only S_OK/S_FALSE from CoInitializeEx on this thread.
-            unsafe { CoUninitialize() };
-        }
+        // SAFETY: Constructed only for S_OK/S_FALSE from CoInitializeEx on this thread.
+        unsafe { CoUninitialize() };
     }
 }
 
 struct ThreadUiaState {
-    // Field drop order is guaranteed in Rust: `client` drops BEFORE `_apartment` calls `CoUninitialize`.
+    // Release requests and client before CoUninitialize, including at thread exit.
+    observer: Option<Observer>,
     client: Option<IUIAutomation>,
     _apartment: Apartment,
 }
 
 fn init_thread_mta() -> Result<Apartment, DriverError> {
     // SAFETY: Initializes COM MTA once for the lifetime of this thread. Reconnects only replace
-    // `client` and never drop `_apartment`, so live COM interfaces stay valid across reconnects.
+    // the client and requests, leaving the apartment alive for outstanding COM interfaces.
     let status = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     if matches!(status, S_OK | S_FALSE) {
-        Ok(Apartment { should_uninit: true })
+        Ok(Apartment)
     } else {
         // Fail closed on `RPC_E_CHANGED_MODE` (STA thread) or any other COM init failure
         // instead of running UIA on an STA thread where re-entrant calls can deadlock.
@@ -100,28 +97,12 @@ pub(super) fn cached_uia() -> Result<IUIAutomation, DriverError> {
     THREAD_UIA_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
         if guard.is_none() {
-            *guard = Some(ThreadUiaState { client: None, _apartment: init_thread_mta()? });
+            *guard = Some(ThreadUiaState { observer: None, client: None, _apartment: init_thread_mta()? });
         }
         let state = guard.as_mut().ok_or_else(|| DriverError::new("UIA TLS state missing"))?;
         if let Some(uia) = state.client.as_ref() {
             return Ok(uia.clone());
         }
-        let created = create_uia_instance()?;
-        state.client = Some(created.clone());
-        Ok(created)
-    })
-}
-
-/// Drops ONLY this thread's cached `IUIAutomation` client (keeping COM MTA initialized for any
-/// live interfaces on this thread) and constructs a fresh `CUIAutomation8`.
-pub(super) fn reset_uia() -> Result<IUIAutomation, DriverError> {
-    THREAD_UIA_STATE.with(|slot| {
-        let mut guard = slot.borrow_mut();
-        if guard.is_none() {
-            *guard = Some(ThreadUiaState { client: None, _apartment: init_thread_mta()? });
-        }
-        let state = guard.as_mut().ok_or_else(|| DriverError::new("UIA TLS state missing"))?;
-        state.client = None;
         let created = create_uia_instance()?;
         state.client = Some(created.clone());
         Ok(created)
@@ -135,12 +116,13 @@ pub(super) fn invalidate_uia() {
         if let Ok(mut guard) = slot.try_borrow_mut()
             && let Some(state) = guard.as_mut()
         {
+            state.observer = None;
             state.client = None;
         }
     });
 }
 
-pub(super) fn build_cache_request(uia: &IUIAutomation) -> windows::core::Result<IUIAutomationCacheRequest> {
+fn build_cache_request(uia: &IUIAutomation) -> windows::core::Result<IUIAutomationCacheRequest> {
     // SAFETY: Sets the cache filter to match the live path walker's Control View.
     unsafe {
         let request = uia.CreateCacheRequest()?;
@@ -150,15 +132,13 @@ pub(super) fn build_cache_request(uia: &IUIAutomation) -> windows::core::Result<
             request.AddProperty(UIA_PROPERTY_ID(id))?;
         }
         for id in [
+            UIA_RuntimeIdPropertyId, // 30000. The shared list starts at BoundingRectangle (30001).
             UIA_AcceleratorKeyPropertyId,
             UIA_AriaRolePropertyId,
             UIA_IsDialogPropertyId,
-            UIA_ExpandCollapseExpandCollapseStatePropertyId,
             UIA_LegacyIAccessibleDefaultActionPropertyId,
-            UIA_LegacyIAccessibleRolePropertyId,
             UIA_LegacyIAccessibleStatePropertyId,
             UIA_LegacyIAccessibleValuePropertyId,
-            UIA_WindowIsModalPropertyId,
         ] {
             request.AddProperty(id)?;
         }
@@ -171,45 +151,78 @@ pub(super) fn build_cache_request(uia: &IUIAutomation) -> windows::core::Result<
     }
 }
 
-/// Obtains a live persistent `IUIAutomation` and a full perception `IUIAutomationCacheRequest`,
-/// transparently reconnecting once if COM/UIA reports a disconnected server.
-pub(super) fn uia_with_cache() -> Result<(IUIAutomation, IUIAutomationCacheRequest), DriverError> {
-    let uia = cached_uia()?;
-    match build_cache_request(&uia) {
-        Ok(cache) => Ok((uia, cache)),
-        Err(err) if is_disconnected_error(&err) => {
-            let fresh = reset_uia()?;
-            let cache = build_cache_request(&fresh).map_err(os_error)?;
-            Ok((fresh, cache))
+/// Immutable request templates belong to this thread's client. Never retain elements between reads.
+#[derive(Clone)]
+pub(super) struct Observer {
+    pub(super) uia: IUIAutomation,
+    pub(super) children: IUIAutomationCacheRequest,
+    pub(super) subtree: Option<IUIAutomationCacheRequest>,
+}
+
+impl Observer {
+    pub(super) fn new() -> Result<Self, DriverError> {
+        if let Some(observer) = THREAD_UIA_STATE.with_borrow(|s| s.as_ref()?.observer.clone()) {
+            return Ok(observer);
         }
-        Err(err) => Err(os_error(err)),
+        let mut uia = cached_uia()?;
+        let children = match build_cache_request(&uia) {
+            Err(err) if is_disconnected_error(&err) => {
+                invalidate_uia();
+                uia = cached_uia()?;
+                build_cache_request(&uia).map_err(os_error)?
+            }
+            result => result.map_err(os_error)?,
+        };
+        // SAFETY: COM Clone makes an independent request. Rust clone would mutate both scopes.
+        let subtree = unsafe { children.Clone().ok().filter(|req| req.SetTreeScope(TreeScope_Subtree).is_ok()) };
+        let observer = Self { uia, children, subtree };
+        THREAD_UIA_STATE.with_borrow_mut(|s| {
+            if let Some(state) = s {
+                state.observer = Some(observer.clone());
+            }
+        });
+        Ok(observer)
+    }
+
+    pub(super) fn read<T>(&mut self, query: impl Fn(&Self) -> windows::core::Result<T>) -> Result<T, DriverError> {
+        match query(self) {
+            Err(err) if is_disconnected_error(&err) => {
+                invalidate_uia();
+                *self = Self::new()?;
+                query(self).map_err(os_error)
+            }
+            result => result.map_err(os_error),
+        }
+    }
+
+    pub(super) fn root(&mut self, hwnd: HWND, pid: u32) -> Result<IUIAutomationElement, DriverError> {
+        // SAFETY: Read-only Control View request on the verified HWND.
+        let root = self.read(|client| unsafe { client.uia.ElementFromHandleBuildCache(hwnd, &client.children) })
+            .map_err(|_| DriverError::refused(RefusalCode::SurfaceIdentityUnproven, "could not read the UIA HWND subtree"))?;
+        if !verify_window_root(&self.uia, &root, hwnd, pid) {
+            return Err(DriverError::refused(RefusalCode::SurfaceIdentityUnproven, "UIA window root does not match the native HWND"));
+        }
+        Ok(root)
     }
 }
 
-/// Calls `ElementFromHandleBuildCache`, transparently recreating the thread-local UIA instance
-/// once if COM reports a disconnected/dead RPC server.
-pub(super) fn element_from_handle_build_cache_resilient(
-    uia: &mut IUIAutomation,
-    cache: &mut IUIAutomationCacheRequest,
-    hwnd: HWND,
-) -> windows::core::Result<IUIAutomationElement> {
-    // SAFETY: Requests cache under the verified HWND without activation.
-    match unsafe { uia.ElementFromHandleBuildCache(hwnd, &*cache) } {
-        Ok(el) => Ok(el),
-        Err(err) if is_disconnected_error(&err) => {
-            let Ok(fresh_uia) = reset_uia() else { return Err(err) };
-            let fresh_cache = build_cache_request(&fresh_uia)?;
-            *uia = fresh_uia;
-            *cache = fresh_cache;
-            // SAFETY: Retries once with the freshly created COM UIA instance.
-            unsafe { uia.ElementFromHandleBuildCache(hwnd, &*cache) }
-        }
-        Err(err) => Err(err),
+#[test]
+fn observer_reuses_independent_request_scopes_until_reconnect() -> Result<(), DriverError> {
+    let first = Observer::new()?;
+    let second = Observer::new()?;
+    assert_eq!(first.children, second.children);
+    assert_eq!(first.subtree, second.subtree);
+    // SAFETY: Both request objects were created in this test thread's MTA.
+    unsafe {
+        assert_eq!(first.children.TreeScope().map_err(os_error)?.0, TreeScope_Element.0 | TreeScope_Children.0);
+        assert_eq!(first.subtree.and_then(|req| req.TreeScope().ok()), Some(TreeScope_Subtree));
     }
+    invalidate_uia();
+    assert_ne!(first.children, Observer::new()?.children);
+    Ok(())
 }
 
-/// Calls `ElementFromHandle`, transparently recreating the thread-local UIA instance once on COM
-/// disconnect.
+/// Retry a handle lookup once on disconnect.
 pub(super) fn element_from_handle_resilient(
     uia: &mut IUIAutomation,
     hwnd: HWND,
@@ -218,7 +231,8 @@ pub(super) fn element_from_handle_resilient(
     match unsafe { uia.ElementFromHandle(hwnd) } {
         Ok(el) => Ok(el),
         Err(err) if is_disconnected_error(&err) => {
-            let Ok(fresh) = reset_uia() else { return Err(err) };
+            invalidate_uia();
+            let Ok(fresh) = cached_uia() else { return Err(err) };
             *uia = fresh;
             // SAFETY: Retries once with the freshly created COM UIA instance.
             unsafe { uia.ElementFromHandle(hwnd) }
@@ -1127,7 +1141,7 @@ fn find_by_runtime_id_or_rebind_bounded_walk(
             if depth >= WINDOWS_UIA_CACHE_SPEC.max_depth {
                 continue;
             }
-            let Ok(Some((children, count))) = cached_children(&el, &cache, has_children_cached) else {
+            let Ok(Some((children, count))) = cached_children(&el, (!has_children_cached).then_some(&cache)) else {
                 continue;
             };
             for i in 0..count {
@@ -1947,7 +1961,7 @@ fn find_option_in_subtree(
                 return (None, saw_any_option);
             }
             remaining -= 1;
-            let Ok(Some((children, count))) = cached_children(&node, &cache, false) else {
+            let Ok(Some((children, count))) = cached_children(&node, Some(&cache)) else {
                 continue;
             };
             for i in 0..count {
@@ -2593,7 +2607,7 @@ pub(super) fn dispatch(
 }
 
 pub(super) struct TreeWalk<'a> {
-    cache: &'a IUIAutomationCacheRequest,
+    refresh: Option<&'a IUIAutomationCacheRequest>,
     id_table: &'a mut WindowElementIdTable,
     cycle: CycleGuard,
     pid: u32,
@@ -2607,50 +2621,23 @@ pub(super) struct TreeWalk<'a> {
 
 impl<'a> TreeWalk<'a> {
     pub(super) fn new(
-        cache: &'a IUIAutomationCacheRequest,
+        refresh: Option<&'a IUIAutomationCacheRequest>,
         id_table: &'a mut WindowElementIdTable,
         pid: u32,
         core_pid: Option<u32>,
         deadline: Instant,
     ) -> Self {
         Self {
-            cache,
-            id_table,
-            cycle: CycleGuard::default(),
-            pid,
-            core_pid,
-            deadline,
-            nodes: Vec::new(),
-            metas: HashMap::new(),
-            used_ids: HashSet::new(),
-            complete: true,
+            refresh, id_table, pid, core_pid, deadline, cycle: CycleGuard::default(),
+            nodes: Vec::new(), metas: HashMap::new(), used_ids: HashSet::new(), complete: true,
         }
     }
 
     pub(super) fn visit(
-        &mut self,
-        el: &IUIAutomationElement,
-        parent_id: Option<u32>,
-        depth: usize,
-        path: &mut Vec<i32>,
-        children_cached: bool,
-    ) -> Option<u32> {
-        let mut out = Vec::with_capacity(1);
-        self.visit_into(el, parent_id, depth, path, children_cached, false, &mut out);
-        out.into_iter().next()
-    }
-
-    #[allow(clippy::too_many_arguments, reason = "internal recursive UIA walker state")]
-    fn visit_into(
-        &mut self,
-        el: &IUIAutomationElement,
-        parent_id: Option<u32>,
-        depth: usize,
-        path: &mut Vec<i32>,
-        children_cached: bool,
-        in_web_doc: bool,
-        out_ids: &mut Vec<u32>,
+        &mut self, el: &IUIAutomationElement, path: &mut Vec<i32>, parent: Option<usize>, in_web_doc: bool,
     ) {
+        // The emitted parent skips flattened DOM wrappers. The Control View path never skips them.
+        let depth = parent.map_or(0, |i| self.nodes[i].depth + 1);
         if self.nodes.len() >= WINDOWS_UIA_CACHE_SPEC.max_nodes
             || depth > WINDOWS_UIA_CACHE_SPEC.max_depth
             || path.len() > WINDOWS_UIA_CACHE_SPEC.max_depth * 2
@@ -2660,7 +2647,7 @@ impl<'a> TreeWalk<'a> {
             return;
         }
         // SAFETY: Reads only element data prefetched by the bounded cache request.
-        let (emitted, protected, control_type) = unsafe {
+        let (next_parent, protected, control_type) = unsafe {
             if !el.CachedProcessId().ok().is_some_and(|v| pid_matches(v as u32, self.pid, self.core_pid)) {
                 self.complete = false;
                 return;
@@ -2673,6 +2660,11 @@ impl<'a> TreeWalk<'a> {
             let label = name.as_deref().map_or_else(String::new, |name| plain_label(name, 120));
             let role = el.CachedControlType().ok();
             let control_type = role.unwrap_or_default();
+            // A Document in an otherwise native host must use the bounded incremental walk.
+            if self.refresh.is_none() && control_type == UIA_DocumentControlTypeId {
+                self.complete = false;
+                return;
+            }
             let secure = !el.CachedIsPassword().is_ok_and(|p| !p.as_bool());
             let enabled = el.CachedIsEnabled().is_ok_and(|b| b.as_bool());
             let offscreen = !el.CachedIsOffscreen().is_ok_and(|b| !b.as_bool());
@@ -2694,9 +2686,8 @@ impl<'a> TreeWalk<'a> {
                 .ok();
             let read_only = value.as_ref().and_then(|p| p.CachedIsReadOnly().ok());
             let legacy_state = legacy.as_ref().and_then(|p| p.CachedState().ok());
-            let legacy_writable = legacy.is_some()
-                && (input_role(control_type) || control_type == UIA_DocumentControlTypeId)
-                && legacy_state.is_some_and(|st| (st & STATE_SYSTEM_READONLY) == 0);
+            let legacy_input = input_role(control_type) || control_type == UIA_DocumentControlTypeId;
+            let legacy_writable = legacy_input && legacy_state.is_some_and(|st| (st & STATE_SYSTEM_READONLY) == 0);
             let sensitive = role.is_none()
                 || name.as_deref().is_none_or(|name| {
                     is_sensitive_field_label(name)
@@ -2715,20 +2706,9 @@ impl<'a> TreeWalk<'a> {
             let value_text = if protected {
                 None
             } else {
-                value
-                    .as_ref()
-                    .and_then(|p| p.CachedValue().ok())
+                value.as_ref().and_then(|p| p.CachedValue().ok())
+                    .or_else(|| legacy.as_ref().filter(|_| legacy_input).and_then(|p| p.CachedValue().ok()))
                     .map(|b| plain_label(&b.to_string(), 256))
-                    .or_else(|| {
-                        (input_role(control_type) || control_type == UIA_DocumentControlTypeId)
-                            .then(|| {
-                                legacy
-                                    .as_ref()
-                                    .and_then(|p| p.CachedValue().ok())
-                                    .map(|b| plain_label(&b.to_string(), 256))
-                            })
-                            .flatten()
-                    })
             };
             let selected = select.as_ref().is_some_and(|p| p.CachedIsSelected().is_ok_and(|v| v.as_bool()));
             let checked = toggle.as_ref().and_then(|p| p.CachedToggleState().ok()).and_then(toggle_state);
@@ -2737,30 +2717,12 @@ impl<'a> TreeWalk<'a> {
             });
             // Collapse unlabeled, non-interactive DOM layout wrappers (and leaf static-text nodes
             // whose text already equals their parent's label) inside web documents.
-            let plain_flags = !protected
-                && !focused
-                && !settable
-                && !scroll
-                && !selected
-                && checked.is_none()
-                && expanded.is_none()
-                && !invoke
-                && !supports_legacy_action
-                && toggle.is_none()
-                && select.is_none()
-                && shortcut.is_none();
-            let dup_parent_text = in_web_doc
-                && control_type == UIA_TextControlTypeId
-                && plain_flags
-                && !label.is_empty()
-                && value_text.as_deref().is_none_or(|s| s.trim().is_empty() || s.trim() == label.trim())
-                && parent_id.is_some_and(|pid| {
-                    self.nodes
-                        .iter()
-                        .rev()
-                        .find(|n| n.id == pid)
-                        .is_some_and(|p| p.label.trim() == label.trim())
-                });
+            let plain_flags = !protected && !focused && !settable && !scroll && !selected
+                && checked.is_none() && expanded.is_none() && !invoke && !supports_legacy_action
+                && toggle.is_none() && select.is_none() && shortcut.is_none();
+            let dup_parent_text = in_web_doc && plain_flags && control_type == UIA_TextControlTypeId && !label.is_empty()
+                && parent.is_some_and(|i| self.nodes[i].label.trim() == label.trim())
+                && value_text.as_deref().is_none_or(|s| s.trim().is_empty() || s.trim() == label.trim());
             let skippable_web_wrapper = in_web_doc
                 && plain_flags
                 && ((is_web_structural_control(control_type)
@@ -2768,18 +2730,16 @@ impl<'a> TreeWalk<'a> {
                     && value_text.as_deref().is_none_or(|s| s.trim().is_empty()))
                     || dup_parent_text);
             if skippable_web_wrapper {
-                (None, false, control_type)
+                (parent, false, control_type)
             } else {
                 let id = self.id_table.id_for(cached_rid.as_deref(), &mut self.used_ids);
                 let index = self.nodes.len();
-                let runtime_id = cached_rid.unwrap_or_default();
                 let automation_id = el.CachedAutomationId().ok().map(|s| s.to_string()).unwrap_or_default();
                 let secondary_actions = [("invoke", invoke || supports_legacy_action), ("select", select.is_some())]
                     .into_iter()
                     .filter(|&(_, supported)| supported && !protected)
                     .map(|(name, _)| name.to_string())
                     .collect();
-                let full_name = name.as_deref().map_or_else(String::new, |s| plain_label(s, 256));
                 self.metas.insert(
                     id,
                     CachedWinElement {
@@ -2792,17 +2752,20 @@ impl<'a> TreeWalk<'a> {
                         supports_expand: !protected && expand.is_some(),
                         supports_legacy_action: !protected && supports_legacy_action,
                         supports_legacy_value: !protected && supports_legacy_value,
-                        runtime_id,
+                        runtime_id: cached_rid.unwrap_or_default(),
                         control_type,
                         automation_id,
-                        name: full_name,
                         bounds,
                         path: path.clone(),
+                        name: name.as_deref().map_or_else(String::new, |s| plain_label(s, 256)),
                     },
                 );
+                if let Some(i) = parent {
+                    self.nodes[i].children.push(id);
+                }
                 self.nodes.push(AxNode {
                     id,
-                    parent_id,
+                    parent_id: parent.map(|i| self.nodes[i].id),
                     depth,
                     label,
                     bounds,
@@ -2825,13 +2788,10 @@ impl<'a> TreeWalk<'a> {
                         ..AxFlags::default()
                     },
                 });
-                (Some((id, index)), protected, control_type)
+                (Some(index), protected, control_type)
             }
         };
 
-        if let Some((id, _)) = emitted {
-            out_ids.push(id);
-        }
         if protected || is_uia_leaf_control(control_type) {
             return;
         }
@@ -2839,7 +2799,8 @@ impl<'a> TreeWalk<'a> {
             self.complete = false;
             return;
         }
-        let (children, count) = match cached_children(el, self.cache, children_cached) {
+        let refresh = if path.is_empty() { None } else { self.refresh };
+        let (children, count) = match cached_children(el, refresh) {
             Ok(Some(result)) => result,
             Ok(None) => return,
             Err(err) => {
@@ -2850,19 +2811,17 @@ impl<'a> TreeWalk<'a> {
                 return;
             }
         };
-        let (next_parent, next_depth) = match emitted {
-            Some((id, _)) => (Some(id), depth + 1),
-            None => (parent_id, depth),
-        };
-        if (next_depth > WINDOWS_UIA_CACHE_SPEC.max_depth || path.len() >= WINDOWS_UIA_CACHE_SPEC.max_depth * 2)
-            && count > 0
+        if count > 0 && (path.len() >= WINDOWS_UIA_CACHE_SPEC.max_depth * 2
+            || next_parent.is_some_and(|i| self.nodes[i].depth >= WINDOWS_UIA_CACHE_SPEC.max_depth))
         {
             self.complete = false;
             return;
         }
         let child_in_web = in_web_doc || control_type == UIA_DocumentControlTypeId;
-        let mut child_ids = Vec::new();
         for child in 0..count {
+            if self.refresh.is_none() && !self.complete {
+                break;
+            }
             if Instant::now() >= self.deadline || self.nodes.len() >= WINDOWS_UIA_CACHE_SPEC.max_nodes {
                 self.complete = false;
                 break;
@@ -2870,37 +2829,23 @@ impl<'a> TreeWalk<'a> {
             // SAFETY: Child index is within the cached array length.
             if let Ok(element) = unsafe { children.GetElement(child) } {
                 path.push(child);
-                if emitted.is_some() {
-                    self.visit_into(&element, next_parent, next_depth, path, false, child_in_web, &mut child_ids);
-                } else {
-                    self.visit_into(&element, next_parent, next_depth, path, false, child_in_web, out_ids);
-                }
+                self.visit(&element, path, next_parent, child_in_web);
                 path.pop();
             } else {
                 self.complete = false;
             }
-        }
-        if let Some((_, index)) = emitted {
-            self.nodes[index].children = child_ids;
         }
     }
 }
 
 pub(super) fn cached_children(
     el: &IUIAutomationElement,
-    cache: &IUIAutomationCacheRequest,
-    children_cached: bool,
+    refresh: Option<&IUIAutomationCacheRequest>,
 ) -> windows::core::Result<Option<(IUIAutomationElementArray, i32)>> {
-    // SAFETY: A refreshed cache contains only the element and its immediate children. Distinguish
-    // a successful null child array (no children) from a COM error before wrapping the interface.
+    // SAFETY: Prefetched descendants need only local reads. A successful null array means a leaf.
     unsafe {
-        let updated;
-        let source = if children_cached {
-            el
-        } else {
-            updated = el.BuildUpdatedCache(cache)?;
-            &updated
-        };
+        let updated = refresh.map(|request| el.BuildUpdatedCache(request)).transpose()?;
+        let source = updated.as_ref().unwrap_or(el);
         let mut raw = std::ptr::null_mut();
         (source.vtable().GetCachedChildren)(source.as_raw(), &mut raw).ok()?;
         if raw.is_null() {
