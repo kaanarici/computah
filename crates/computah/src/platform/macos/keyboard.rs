@@ -483,21 +483,15 @@ pub(super) fn post_unicode_text_acquired(
     if let (Some((el, summary)), Some(kept), false) = (readback_target, kept, navigated) {
         let want = TextWant::Inserted { kept, text };
         let equiv = |s: &str| before_val.as_deref() != Some(s) && values_format_equivalent(text, s);
-        let deadline = Instant::now() + Duration::from_millis(400);
-        let after = loop {
-            // An inline autocomplete suggestion stays selected after the caret; it is offered, not typed.
-            let sample = copy_ax_string(el.as_ptr(), "AXValue").map(|v| {
+        let after = poll_typed_value(
+            || {
+                // An inline autocomplete suggestion stays selected after the caret; it is offered, not typed.
+                let value = copy_ax_string(el.as_ptr(), "AXValue")?;
                 let offered = copy_ax_string(el.as_ptr(), "AXSelectedText").unwrap_or_default();
-                v.strip_suffix(offered.as_str()).map_or(v.clone(), str::to_string)
-            });
-            if sample.as_deref().is_none_or(|s| want.holds(s) || equiv(s))
-                || Instant::now() >= deadline
-                || check_fence().is_err()
-            {
-                break sample;
-            }
-            thread::sleep(Duration::from_millis(25));
-        };
+                Some(value.strip_suffix(offered.as_str()).unwrap_or(&value).to_owned())
+            },
+            |s| want.holds(s) || equiv(s),
+        );
         if let Some(ref observed) = after
             && equiv(observed)
         {
@@ -551,6 +545,18 @@ pub(super) fn post_unicode_text_acquired(
         };
     }
     ActionEffect::unverifiable("keys sent; verify the text in a screenshot")
+}
+
+fn poll_typed_value(mut read: impl FnMut() -> Option<String>, matches: impl Fn(&str) -> bool) -> Option<String> {
+    let deadline = Instant::now() + Duration::from_millis(400);
+    loop {
+        let sample = read();
+        // AXValue can briefly disappear while AppKit processes the last key. Retry only the read.
+        if sample.as_deref().is_some_and(&matches) || Instant::now() >= deadline || check_fence().is_err() {
+            return sample;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
 }
 
 /// How many characters of the field's `value` typing at the caret keeps: all but its selection.
@@ -934,6 +940,25 @@ mod tests {
             assert_eq!(got & MODIFIER_MASK, explicit, "explicit requested modifiers must be preserved");
         }
         Ok(())
+    }
+
+    #[test]
+    fn typed_value_retries_missing_and_incomplete_samples() {
+        let text = "Order 東📦東京!";
+        let want = super::TextWant::Inserted { kept: 0, text };
+        let mut samples = [None, Some("Order 東"), None, Some(text)].into_iter();
+        let after = super::poll_typed_value(|| samples.next().flatten().map(str::to_owned), |s| want.holds(s));
+        assert_eq!(after.as_deref(), Some(text));
+    }
+
+    #[test]
+    fn typed_value_stays_unverifiable_when_never_readable() {
+        let want = super::TextWant::Inserted { kept: 0, text: "東📦" };
+        let after = super::poll_typed_value(|| None, |s| want.holds(s));
+        assert!(matches!(
+            super::text_readback(1, &want, Some(""), after),
+            super::ActionEffect::Unverifiable { delivery_uncertain: true, .. }
+        ));
     }
 
     #[test]
