@@ -1,0 +1,39 @@
+{
+  "brand": "Computah",
+  "version": "0.1.6",
+  "baseVersion": "v0.1.5",
+  "candVersion": "v0.1.6",
+  "context": "Paired AB/BA vs v0.1.5 · Apple M5 Pro & Linux X11 · p50",
+  "headline1": "5× faster tool calls. 3× faster startup.",
+  "headline2": "Faster background clicks, zero focus steals.",
+  "groups": [
+    {
+      "title": "MCP server",
+      "note": "QuickJS VM snapshots and a bundled CLI skip 625 ESM loads",
+      "rows": [
+        { "label": "Per-call repl", "sub": "macOS", "base": 7.06, "cand": 1.39, "baseText": "7.06 ms", "candText": "1.39 ms", "speedup": "5.1×" },
+        { "label": "Cold initialize", "sub": "Linux", "base": 157.21, "cand": 48.34, "baseText": "157.2 ms", "candText": "48.3 ms", "speedup": "3.3×" },
+        { "label": "Cold initialize", "sub": "macOS", "base": 158.05, "cand": 54.43, "baseText": "158.1 ms", "candText": "54.4 ms", "speedup": "2.9×" }
+      ]
+    },
+    {
+      "title": "Linux X11",
+      "note": "Async focus fence, D-Bus PID cache, isolated X11 errors",
+      "rows": [
+        { "label": "Background click", "sub": "verified", "base": 63.38, "cand": 26.18, "baseText": "63.4 ms", "candText": "26.2 ms", "speedup": "2.4×" },
+        { "label": "screenshot()", "sub": "MCP repl", "base": 25.35, "cand": 15.61, "baseText": "25.4 ms", "candText": "15.6 ms", "speedup": "1.6×" },
+        { "label": "readNodes()", "sub": "MCP repl", "base": 23.69, "cand": 15.09, "baseText": "23.7 ms", "candText": "15.1 ms", "speedup": "1.6×" }
+      ]
+    },
+    {
+      "title": "macOS",
+      "note": "SkyLight Z-order guard cuts dropdown flash to 4 ms max",
+      "rows": [
+        { "label": "Dropdown raise", "sub": "VM A/B avg", "base": 6.05, "cand": 2.20, "baseText": "6.05 ms", "candText": "2.20 ms", "speedup": "2.8×" }
+      ]
+    }
+  ],
+  "footerCmd": "npx computah-driver",
+  "footerRepo": "github.com/kaanarici/computah",
+  "footerNote": "Interleaved AB/BA medians (6 rounds, 0/6 slower, 50 Hz witness pass, 0 focus steals). Native macOS binary stays 2.55 MB."
+}

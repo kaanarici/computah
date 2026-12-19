@@ -44,7 +44,7 @@ export function verifyReceipt(r, label) {
   const side = r.sides?.base;
   if (r.schema !== 'computah.perf/v1' || r.suite !== 'paired' || !side) return [`${label}: not a computah.perf/v1 paired receipt`];
   if (r.sha256 !== receiptHash(r)) errs.push(`${label}: sha256 mismatch (receipt was edited by hand)`);
-  if (!r.machine?.kind || r.machine.kind === 'local') errs.push(`${label}: machine.kind "${r.machine?.kind}" is not a perf machine`);
+  if (!r.machine?.kind || /^local(?:$|[-_])/i.test(r.machine.kind)) errs.push(`${label}: machine.kind "${r.machine?.kind}" is not a perf machine`);
   try {
     git('cat-file', '-e', `${side.git?.sha}^{commit}`);
   } catch {
