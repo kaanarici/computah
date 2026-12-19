@@ -32,7 +32,7 @@ use super::ax_filters::CheckedState;
 use super::cf_helpers::{cf_string, frontmost_application_pid, optional_spis};
 use super::fence::check_fence;
 use super::ffi::{
-    AXUIElementPerformAction, CGEventCreateCopy, CGEventCreateMouseEvent, CGEventGetIntegerValueField, CGEventPost,
+    AXUIElementPerformAction, CFEqual, CGEventCreateCopy, CGEventCreateMouseEvent, CGEventGetIntegerValueField, CGEventPost,
     CGEventPostToPid, CGEventRef, CGEventSetFlags, CGEventSetIntegerValueField, CGEventSetLocation,
     CGEventSourceCreate, CGPoint, CfRef, K_AX_ERROR_SUCCESS, K_CG_EVENT_FLAG_MASK_COMMAND, K_CG_EVENT_LEFT_MOUSE_DOWN,
     K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_EVENT_LEFT_MOUSE_UP, K_CG_EVENT_MOUSE_ENTERED, K_CG_EVENT_MOUSE_MOVED,
@@ -190,7 +190,7 @@ fn resolve_live_or_rebind(
     match check_live_element(el.as_ptr(), mode) {
         Ok(role) => Ok((el.clone(), role)),
         Err(eff) if eff.refusal_code() == Some(RefusalCode::StaleElement) => {
-            match try_mid_dispatch_rebind(pid, window_id, win_bounds, explicit_pt, None, summary, mode)? {
+            match try_mid_dispatch_rebind(pid, window_id, win_bounds, explicit_pt, None, summary.map(|s| (s, el)), mode)? {
                 Some((fresh, role)) => Ok((fresh, role)),
                 None => Err(eff),
             }
@@ -208,10 +208,10 @@ fn try_mid_dispatch_rebind(
     win_bounds: Rect,
     explicit_pt: Option<(f64, f64)>,
     live_bounds: Option<Rect>,
-    summary: Option<&ElementSummary>,
+    target: Option<(&ElementSummary, &CfRef)>,
     mode: DeliveryMode,
 ) -> Result<Option<(CfRef, String)>, ActionEffect> {
-    let Some(summary) = summary else {
+    let Some((summary, original)) = target else {
         return Ok(None);
     };
     let expected_bounds = summary.bounds.or(live_bounds);
@@ -225,6 +225,11 @@ fn try_mid_dispatch_rebind(
         let rebound =
             rebind_stale_ax_element(pid, window_id, pt, expected_bounds, &summary.role, &summary.label, mode)?;
         if let Some((ref fresh, _)) = rebound {
+            // A matching label and position can locate a button, but only AX can prove identity.
+            // SAFETY: Both AX objects are retained for the duration of this comparison.
+            if summary.role == "AXButton" && unsafe { CFEqual(original.as_ptr(), fresh.as_ptr()) == 0 } {
+                return Err(ActionEffect::refused(RefusalCode::StaleElement, "stale button, re-find it before clicking"));
+            }
             set_ax_timeout_secs(fresh.as_ptr(), 0.25);
             return Ok(rebound);
         }
@@ -278,6 +283,13 @@ pub(super) fn dispatch_action(
         Err(effect) => return effect,
     };
     let ax_element = primary_owned.as_ref().map(|(handle, _)| handle);
+    if matches!(ctx.kind, ActionKind::Click { .. })
+        && ctx.resolved_element.is_some_and(|e| e.role == "AXButton")
+        && ctx.snapshot.root_kind == crate::protocol::RootKind::Window
+        && ax_element.and_then(|el| super::ax::element_window_id(el.as_ptr())) != Some(window_id)
+    {
+        return ActionEffect::refused(RefusalCode::StaleElement, "stale button, re-find it in its window");
+    }
     let live_primary_role = primary_owned.as_ref().map(|(_, role)| role.as_str());
     let secondary_ax_element = secondary_owned.as_ref().map(|(handle, _)| handle);
 
@@ -308,7 +320,8 @@ pub(super) fn dispatch_action(
     let rebind_primary_once = || {
         if primary.is_some_and(|item| item.table_stamp.is_some()) { return Ok(None); }
         try_mid_dispatch_rebind(
-            pid, window_id, win_bounds, ctx.resolved_point, live_primary_bounds, ctx.resolved_element, mode,
+            pid, window_id, win_bounds, ctx.resolved_point, live_primary_bounds,
+            ctx.resolved_element.zip(ax_element), mode,
         )
     };
 
