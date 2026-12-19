@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+[[ -z ${DISPLAY:-} && -z ${WAYLAND_DISPLAY:-} && ! -e "$XDG_RUNTIME_DIR/wayland-0" ]]
+: "${PORTAL_TEST:?run in the isolated CI session}"
 export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=GNOME WAYLAND_DISPLAY=wayland-0
 export LIBGL_ALWAYS_SOFTWARE=1 GSETTINGS_BACKEND=keyfile GDK_BACKEND=wayland
 export GTK_A11Y=atspi NO_AT_BRIDGE=0
@@ -9,6 +11,7 @@ gsettings set org.gnome.shell welcome-dialog-last-shown-version 46.0
 pipewire &
 wireplumber &
 gnome-shell --headless --wayland --virtual-monitor 1280x800 --no-x11 --sm-disable &
+export TEST_SHELL_PID=$!
 gdbus wait --session --timeout 25 org.gnome.Shell
 gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
     --method org.freedesktop.DBus.Properties.Set org.a11y.Status IsEnabled '<true>'
@@ -19,19 +22,7 @@ gdbus call --session --dest org.gnome.ScreenSaver --object-path /org/gnome/Scree
 dir=tests/e2e/wayland
 # Dismiss the startup overview before any test app exists. Keep a keyboard
 # on the headless seat so Mutter can give clients keyboard focus.
-/usr/bin/python3 - >"$HOME/seat.log" <<'PY' &
-import dbus, time
-bus = dbus.SessionBus()
-name = "org.gnome.Mutter.RemoteDesktop"
-remote = dbus.Interface(bus.get_object(name, "/org/gnome/Mutter/RemoteDesktop"), name)
-seat = dbus.Interface(bus.get_object(name, remote.CreateSession()), name + ".Session")
-seat.Start()
-seat.NotifyKeyboardKeysym(0xff1b, True)
-seat.NotifyKeyboardKeysym(0xff1b, False)
-time.sleep(.5)
-print("READY", flush=True)
-time.sleep(120)
-PY
+/usr/bin/python3 "$dir/seat.py" >"$HOME/seat.log" &
 timeout 10 grep -m1 READY < <(tail -n+1 -F "$HOME/seat.log")
 /usr/bin/python3 "$dir/fixture.py" >"$HOME/gtk.log" &
 trap 'cat "$HOME/gtk.log"; kill $(jobs -pr) 2>/dev/null || true' EXIT
@@ -57,4 +48,8 @@ PY
 grep -qx 'GTK received F9' "$HOME/gtk.log"
 grep -qx 'GTK clicked' "$HOME/gtk.log"
 grep -qx 'GTK received F8' "$HOME/gtk.log"
-jq -e '.ok and .images == 1 and (.text | fromjson | .atspi == true and .key == true)' "$HOME/repl.json"
+jq -e '.ok and (.text | fromjson | .atspi == true and .key == true)' "$HOME/repl.json"
+if ! jq -e '.images == 1' "$HOME/repl.json"; then
+    jq -r '"::error::REPL screenshot failed — " + (.text | fromjson | .screenshot | split("\n")[0])' "$HOME/repl.json"
+    exit 1
+fi

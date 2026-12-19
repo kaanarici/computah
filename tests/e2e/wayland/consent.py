@@ -1,6 +1,6 @@
 """Operate only GNOME's Remote Desktop dialog on the test session's AT-SPI bus."""
 import time
-import dbus
+from seat import test_keyboard
 import pyatspi as spi
 
 
@@ -24,6 +24,7 @@ def find(role, name):
     raise RuntimeError(f"GNOME Remote Desktop dialog missing {role} {name}")
 
 
+seat = test_keyboard()
 interaction = find("check box", "Allow Remote Interaction")
 if not interaction.getState().contains(spi.STATE_CHECKED):
     assert interaction.queryAction().doAction(0)
@@ -31,11 +32,6 @@ assert find("page tab", "Application Window").queryAction().doAction(0)
 item = find("list item", "ComputahFixture")
 # GTK4 exposes no AT-SPI action on this list item. Navigate the dialog with
 # Mutter's virtual keyboard, and only select the named, focused fixture.
-bus = dbus.SessionBus()
-name = "org.gnome.Mutter.RemoteDesktop"
-remote = dbus.Interface(bus.get_object(name, "/org/gnome/Mutter/RemoteDesktop"), name)
-seat = dbus.Interface(bus.get_object(name, remote.CreateSession()), name + ".Session")
-seat.Start()
 
 
 def press(keysym):
