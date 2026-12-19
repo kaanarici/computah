@@ -17,7 +17,7 @@
 
 ---
 
-> **Alpha (`0.1.7`):** APIs, wire schemas and defaults may change. macOS binaries are unsigned and not notarized. macOS `arm64` is the primary tested platform.
+> **Alpha (`0.1.8`):** APIs, wire schemas and defaults may change. macOS binaries are unsigned and not notarized. macOS `arm64` is the primary tested platform.
 
 `computah` lets AI agents read accessibility trees, click, type, scroll, select text, arrange windows across monitors, and capture window screenshots even when other windows cover them. Most actions run in the background without moving your pointer or changing your active window; some apps and controls need focus (see [Background limits](#background-limits)).
 
@@ -91,7 +91,7 @@ Give your agent [SKILL.md](SKILL.md) as its operating guide. `computah-driver --
 
 ### Offline installation
 
-Transfer the matching [0.1.7 release archive](https://github.com/kaanarici/computah/releases/tag/v0.1.7) and [SHA256SUMS.txt](https://github.com/kaanarici/computah/releases/download/v0.1.7/SHA256SUMS.txt) with the CLI and its dependencies. Choose `computah-{darwin,linux}-{arm64,x64}.tar.gz` or `computah-win32-{arm64,x64}.zip`. Verify the archive's SHA-256 against its entry, then extract the executable into `~/.computah/runtime` or extract it elsewhere and set `COMPUTAH_BIN` to its absolute path. Set `COMPUTAH_NO_AUTO_DOWNLOAD=1` and run the locally installed `computah-driver doctor` to check setup.
+Transfer the matching [0.1.8 release archive](https://github.com/kaanarici/computah/releases/tag/v0.1.8) and [SHA256SUMS.txt](https://github.com/kaanarici/computah/releases/download/v0.1.8/SHA256SUMS.txt) with the CLI and its dependencies. Choose `computah-{darwin,linux}-{arm64,x64}.tar.gz` or `computah-win32-{arm64,x64}.zip`. Verify the archive's SHA-256 against its entry, then extract the executable into `~/.computah/runtime` or extract it elsewhere and set `COMPUTAH_BIN` to its absolute path. Set `COMPUTAH_NO_AUTO_DOWNLOAD=1` and run the locally installed `computah-driver doctor` to check setup.
 
 ### Build from source
 
