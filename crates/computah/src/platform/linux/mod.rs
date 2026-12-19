@@ -1,20 +1,19 @@
 //! Native Linux `SurfaceDriver`: AT-SPI2 semantics over cached `zbus::blocking` connections, plus
 //! runtime-loaded X11 (XComposite per-window capture, XTest input, EWMH window operations,
 //! `XSetIOErrorExitHandler` disconnect survival, foreground Escape abort, and lossless clipboard
-//! paste) for X11 and verified Xvfb, with Wayland portal capability probing.
+//! paste) for X11 and verified Xvfb, with consent-scoped Wayland portal input.
 //!
 //! Window identity: X11 clients come from `_NET_CLIENT_LIST` pinned to their server-verified PID
 //! (`XResQueryClientIds` / verified-Xvfb `_NET_WM_PID`), and each AT-SPI2 window is bound to the
 //! same-PID X11 XID with matching title/geometry. A window without a proven XID never reaches
-//! pixel capture, XTest, or window operations; Wayland refuses honestly.
-
-#![cfg(target_os = "linux")]
+//! X11 capture, XTest, or window operations. Wayland uses the live AT-SPI2 identity.
 
 pub mod atspi;
 pub mod capture;
 mod focus_fence;
 pub mod identity;
 pub mod input;
+pub mod wayland;
 pub mod window;
 mod x11;
 mod xlib;
@@ -224,6 +223,7 @@ impl EscapeFences {
 /// never self-aborts and normal app Escape is never consumed), waits for monitor readiness before
 /// succeeding, and shuts down within a bounded timeout via a wake pipe.
 struct LinuxForegroundGuard {
+    portal: Option<Arc<wayland::PortalSession>>,
     stop_flag: Arc<AtomicBool>,
     wake_write: Option<OwnedFd>,
     done: Arc<(Mutex<bool>, Condvar)>,
@@ -253,6 +253,7 @@ impl LinuxForegroundGuard {
                 fences,
                 thread: None,
                 cross_agent: Some(cross_agent),
+                portal: None,
             });
         };
         let (wake_read, wake_write) = new_wake_pipe().ok_or_else(|| {
@@ -352,6 +353,7 @@ impl LinuxForegroundGuard {
             fences,
             thread: Some(handle),
             cross_agent: Some(cross_agent),
+            portal: None,
         };
         let (lock, cvar) = &*ready;
         let start_result = lock
@@ -382,6 +384,10 @@ impl LinuxForegroundGuard {
 
     fn release(&mut self) {
         stop_wake_thread(&self.stop_flag, &mut self.wake_write, &self.done, &mut self.thread, MONITOR_STOP_TIMEOUT);
+        if self.portal.is_some() && let Ok(mut fences) = self.fences.lock() {
+            fences.trip_all();
+        }
+        self.portal = None;
         self.cross_agent = None;
     }
 }
@@ -417,6 +423,7 @@ impl ForegroundSlot {
 pub struct LinuxDriver {
     backend: LinuxDisplayBackend,
     portals: PortalCapabilities,
+    portal_store: Option<wayland::TokenStore>,
     home_dir: Option<PathBuf>,
     foreground_lease_cfg: ForegroundLeaseConfig,
     dbus: DbusPool,
@@ -491,6 +498,7 @@ impl LinuxDriver {
         Self {
             backend,
             portals,
+            portal_store: wayland::TokenStore::at_startup(env),
             home_dir: env.home_dir.clone(),
             foreground_lease_cfg: env.foreground_lease_config(),
             dbus,
@@ -931,6 +939,12 @@ impl LinuxDriver {
     fn proven_xid(&self, surface: Option<&LinuxWindowSurface>, pid: u32) -> Option<u64> {
         let xid = surface.filter(|s| s.pid == pid)?.compositor_window_id?;
         (self.with_x(|c| c.window_pid(xid)) == Some(Some(pid))).then_some(xid)
+    }
+
+    fn portal_session(&self, foreground_id: Option<&str>) -> Option<Arc<wayland::PortalSession>> {
+        let slot = self.foreground.lock().ok()?;
+        let (id, guard) = slot.active.as_ref()?;
+        guard.portal.clone().filter(|p| foreground_id.is_none_or(|fg| fg == id) && p.active())
     }
 
     fn attach_foreground_fence(&self, fence: &RevocationFence) {
@@ -1827,8 +1841,16 @@ impl SurfaceDriver for LinuxDriver {
         &self, pid: u32, window_id: u64, max_side: u32, _: f64, _: bool, region: Option<Rect>,
     ) -> Result<crate::platform::png::WindowCapture, DriverError> {
         let live_xvfb = self.is_live_xvfb();
+        let wayland = matches!(self.backend, LinuxDisplayBackend::Wayland { .. });
         if self.screen_locked(live_xvfb) {
-            return Err(DriverError::refused(RefusalCode::ScreenLocked, "Linux desktop session is locked or unproven"));
+            let message = "Linux desktop session is locked or unproven";
+            return Err(DriverError::refused(RefusalCode::ScreenLocked, if wayland {
+                format!("{message}. Unlock the desktop. {}", wayland::CONSENT_HINT)
+            } else { message.into() }));
+        }
+        if wayland {
+            // No XID or stream metadata can establish a per-window pixel source.
+            return Err(capture::wayland_screencast_refusal(self.portal_session(None).as_deref()));
         }
         let surface = self.surface(window_id).or_else(|| {
             self.collect_windows(Some(pid));
@@ -1851,7 +1873,7 @@ impl SurfaceDriver for LinuxDriver {
                 "Linux window capture refused: surface identity is unproven (never fakes a cropped desktop capture)",
             )),
             Ok(LinuxCaptureMethod::WaylandScreenCastPortal { .. }) => {
-                Err(capture::wayland_screencast_refusal(self.dbus.session().ok().as_ref()))
+                Err(capture::wayland_screencast_refusal(None))
             }
             Ok(LinuxCaptureMethod::HeadlessFramebuffer { compositor: VirtualCompositor::WestonHeadless, .. }) => {
                 Err(DriverError::refused(
@@ -2044,6 +2066,9 @@ impl SurfaceDriver for LinuxDriver {
                     point_hit_name = Some(atspi::name(conn, &hit.obj));
                     resolved_ref = Some(hit);
                 }
+                Ok(None) if matches!(self.backend, LinuxDisplayBackend::Wayland { .. }) => {
+                    return ActionEffect::refused(RefusalCode::BackgroundUnavailable, wayland::CONSENT_HINT);
+                }
                 Ok(None) if !allow_headless_virtual_background_input(self.is_owned_virtual_display()) => {
                     return ActionEffect::refused(
                         RefusalCode::BackgroundUnavailable,
@@ -2106,7 +2131,11 @@ impl SurfaceDriver for LinuxDriver {
                 return effect;
             }
         }
-        let identity = if xid.is_some() || semantic.is_some() {
+        let wayland_input = matches!(self.backend, LinuxDisplayBackend::Wayland { .. }) && wayland::is_input(ctx.kind);
+        let wayland_window = a11y.as_ref().zip(surface.as_ref().and_then(|s| s.atspi.as_ref()))
+            .filter(|(conn, win)| wayland_input && derive_surface_id(pid, &win.bus, &win.path) == ctx.snapshot.window_id
+                && atspi::bus_pid(conn, &win.bus) == Some(pid));
+        let identity = if xid.is_some() || semantic.is_some() || wayland_window.is_some() {
             LinuxSurfaceIdentity::Verified {
                 pid,
                 window_id: xid.unwrap_or(ctx.snapshot.window_id),
@@ -2133,8 +2162,18 @@ impl SurfaceDriver for LinuxDriver {
         }
         let element_id = ctx.resolved_element.map_or(0, |e| e.element_id);
         match (plan, semantic) {
+            // The shared planner knows libei, but v1/v2 Notify* also works without libei.
+            // Keep semantic actions and policy refusals ahead of native input.
+            (LinuxDispatchPlan::WaylandLibeiPortal { .. }, _)
+            | (LinuxDispatchPlan::Refuse { code: RefusalCode::BackgroundUnavailable, .. }, _)
+                if wayland_input && ctx.delivery_mode == DeliveryMode::Foreground =>
+                self.wayland_input(ctx, wayland_window, resolved_ref.as_ref()),
+            (LinuxDispatchPlan::Refuse { code: RefusalCode::BackgroundUnavailable, .. }, _) if wayland_input =>
+                ActionEffect::refused(RefusalCode::BackgroundUnavailable, wayland::CONSENT_HINT),
+            (LinuxDispatchPlan::Refuse { code: RefusalCode::SurfaceIdentityUnproven, reason }, _) if wayland_input =>
+                ActionEffect::refused(RefusalCode::SurfaceIdentityUnproven, format!("{reason}. {}", wayland::CONSENT_HINT)),
             (LinuxDispatchPlan::Refuse { code, reason }, _) => ActionEffect::refused(code, reason),
-            (LinuxDispatchPlan::BackgroundAtSpiAction { .. }, Some((_, node))) if Self::calc_action(ctx, node) =>
+            (LinuxDispatchPlan::BackgroundAtSpiAction { .. }, Some((_, node))) if xid.is_some() && Self::calc_action(ctx, node) =>
                 self.xtest(ctx, xid, semantic),
             (LinuxDispatchPlan::BackgroundAtSpiAction { action_name, .. }, Some((conn, node))) => {
                 let obj = &node.obj;
@@ -2154,7 +2193,9 @@ impl SurfaceDriver for LinuxDriver {
                         return ActionEffect::refused(RefusalCode::StaleElement,
                             "GTK dialog control is hidden or moved; use its keyboard shortcut in foreground mode");
                     }
-                    return self.xtest(ctx, xid, semantic);
+                    if xid.is_some() {
+                        return self.xtest(ctx, xid, semantic);
+                    }
                 }
                 let eff = input::invoke_action(conn, obj, action_name.as_deref(), element_id, allow_popup, ctx.fence);
                 match point_hit_name {
@@ -2187,8 +2228,9 @@ impl SurfaceDriver for LinuxDriver {
                 }
             }
             (LinuxDispatchPlan::X11VerifiedPointer { .. }, semantic) => self.xtest(ctx, xid, semantic),
-            (LinuxDispatchPlan::HeadlessVirtualInput { compositor: VirtualCompositor::WestonHeadless, .. }, _)
-            | (LinuxDispatchPlan::WaylandLibeiPortal { .. }, _) => ActionEffect::refused(
+            (LinuxDispatchPlan::WaylandLibeiPortal { .. }, _) =>
+                ActionEffect::refused(RefusalCode::BackgroundUnavailable, wayland::CONSENT_HINT),
+            (LinuxDispatchPlan::HeadlessVirtualInput { compositor: VirtualCompositor::WestonHeadless, .. }, _) => ActionEffect::refused(
                 RefusalCode::BackgroundUnavailable,
                 "no libei/RemoteDesktop virtual-input stream is attached to this Wayland session",
             ),
@@ -2221,17 +2263,18 @@ impl SurfaceDriver for LinuxDriver {
             &backend,
             LinuxDisplayBackend::HeadlessVirtual { .. }
                 | LinuxDisplayBackend::X11 { .. }
-                | LinuxDisplayBackend::Wayland { has_libei: true, has_remote_desktop_portal: true, .. }
+                | LinuxDisplayBackend::Wayland { has_remote_desktop_portal: true, has_screencast_portal: true, .. }
         );
         if !supported {
             return Err(DriverError::refused(
                 RefusalCode::SurfaceIdentityUnproven,
-                "Linux foreground control requires Xvfb, verified X11, or Wayland RemoteDesktop+libei portal",
+                if matches!(backend, LinuxDisplayBackend::Wayland { .. }) { wayland::CONSENT_HINT }
+                else { "Linux foreground control requires Xvfb, verified X11, or Wayland RemoteDesktop" },
             ));
         }
         let cross_agent = CrossAgentForegroundLease::acquire_with_config(&self.foreground_lease_cfg, foreground_id)?;
         let on_escape = self.escape_callback.lock().ok().and_then(|g| g.clone());
-        let guard = LinuxForegroundGuard::engage(
+        let mut guard = LinuxForegroundGuard::engage(
             foreground_id,
             self.x_display.as_deref(),
             self.started_as_xvfb,
@@ -2240,6 +2283,12 @@ impl SurfaceDriver for LinuxDriver {
             on_escape,
             cross_agent,
         )?;
+        if matches!(backend, LinuxDisplayBackend::Wayland { .. }) {
+            let session = wayland::PortalSession::start(self.portal_store.as_ref()).map_err(|err| {
+                DriverError::refused(RefusalCode::PermissionDenied, format!("Wayland portal failed ({err}). {}", wayland::CONSENT_HINT))
+            })?;
+            guard.portal = Some(Arc::new(session));
+        }
         let outcome = match self.foreground.lock() {
             Ok(mut slot) => {
                 if slot.retired.iter().any(|id| id == foreground_id) {
@@ -2281,6 +2330,12 @@ impl SurfaceDriver for LinuxDriver {
             && let Some(fence) = slot.as_ref()
         {
             fence.disarm(pid);
+        }
+        if matches!(self.backend, LinuxDisplayBackend::Wayland { .. }) {
+            return (self.portal_session(Some(foreground_id)).is_some()
+                && self.collect_windows(Some(pid)).iter().any(|w| w.focused && w.viewable && !w.minimized
+                    && window_id.is_none_or(|id| w.window_id == id)))
+                .then_some(()).ok_or("focus the target Wayland window and grant portal consent before foreground input");
         }
         if self.x_display.is_none() {
             return Ok(());
