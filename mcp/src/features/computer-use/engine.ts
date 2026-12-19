@@ -8,7 +8,7 @@ import {
   Driver,
   DriverError,
   type AppInfo,
-  type AppWindow,
+  type AppWindow, type ElementPin,
   type CallMeta,
   type Node,
   type OcrBox,
@@ -70,6 +70,9 @@ function nativeRefusal(e: DriverError, app: string, what = 'This field'): Refusa
                 : { code: 'failed', params: { message: why } };
   return native ? { ...block, native } : block;
 }
+
+const stale = { code: 'failed', native: 'stale_element', params: { message: 'stale, re-find' } };
+type SavedApp = { app: AppInfo; pid: number; windowId: WindowId; pins: Map<string, ElementPin> };
 
 class Revoked extends Data.TaggedError('Revoked')<{}> {}
 
@@ -583,6 +586,8 @@ function runSteps(
         }
         failure = scrub(`step ${done + 1} (${s.what}) failed: ${r.failure.message}`);
         const nativeCode = r.failure instanceof DriverError ? r.failure.code : undefined;
+        if (effectiveStep.strictIdentity && /^(stale_element|stale_snapshot|window_moved|app_identity_changed|surface_identity_unproven)$/.test(nativeCode ?? ''))
+          return refuse(stale);
         if (nativeCode === 'background_unavailable' && !rt.activeForeground) {
           failure += '\nBackground delivery unavailable. Try an actionable element ref. Only if taking focus is allowed, use await app.foreground(), read fresh refs, and release with await app.endForeground() in finally.';
         }
@@ -783,6 +788,7 @@ export function createComputerEngine(
           deniedAppsInFlight = undefined;
         }));
 
+  const saved = new Map<string, SavedApp>();
   const sessionKeyFor = (appId: string) => `${rt.sessionPrefix}:${normalizeAppId(appId)}`;
 
   const ok = (r: ToolResult): ToolResult => r;
@@ -805,7 +811,10 @@ export function createComputerEngine(
           return yield* fail('invalid', { message: 'Input needs a ref, not a matcher. Use app.find(), verify one match and pass that node.' });
         }
         const foreground = rt.activeForeground;
-        const { app, steps, readTextTarget } = yield* planCall(
+        const handle = p.handle === undefined ? undefined : saved.get(p.handle);
+        if (p.handle !== undefined && (!handle || !['click', 'type', 'check', 'read'].includes(p.action)))
+          return yield* Effect.fail(stale);
+        const { app, steps, readTextTarget } = handle ? { app: handle.app, steps: [], readTextTarget: undefined } : yield* planCall(
           {
             reads: rt.reads,
             activeForegroundApp: foreground?.bundleId,
@@ -822,6 +831,7 @@ export function createComputerEngine(
           const matchesApp = (app: AppInfo) => matches({ bundleId: app.id, displayName: app.name });
           const owned = () => rt.supervisor?.activeLeases().filter(lease =>
             lease.sessionKey.startsWith(`${rt.sessionPrefix}:`) && matches(lease)) ?? [];
+          for (const [id, entry] of saved) if (matchesApp(entry.app)) saved.delete(id);
           const leases = owned();
           releaseFilter = matchesApp;
           stopping.add(matchesApp);
@@ -950,6 +960,54 @@ export function createComputerEngine(
           return rt.catalog.canDispatch(app) && !stops.some(matches => matches(app)) && !native?.stopped && (native?.generation ?? 0) === nativeGeneration;
         });
         if (!(yield* allowed)) return yield* fail('revoked', { app: app.name });
+
+        if (p.action === 'keep') {
+          const refs = Object.entries(p.refs ?? {});
+          if (!refs.length || refs.length > 32) return yield* fail('invalid', { message: 'Keep 1–32 named elements.' });
+          const pins = new Map<string, ElementPin>();
+          let entry: SavedApp | undefined;
+          for (const [name, ref] of refs) {
+            const hit = ref.startsWith('@') && rt.reads.resolve(ref);
+            if (!name || !hit || !hit.node.pin?.elementToken || hit.node.pin.generation === undefined ||
+                !hit.read.pid || !hit.read.windowId || hit.read.surface !== 'window' || hit.read.app.id !== app.id ||
+                hit.node.secure || hit.node.sensitive || (p.windowId && !sameWindowId(p.windowId, hit.read.windowId)))
+              return yield* Effect.fail(stale);
+            entry ??= { app, pid: hit.read.pid, windowId: hit.read.windowId, pins };
+            if (entry.pid !== hit.read.pid || !sameWindowId(entry.windowId, hit.read.windowId) ||
+                (pins.size && pins.values().next().value?.leaseId !== hit.node.pin.leaseId)) return yield* Effect.fail(stale);
+            pins.set(name, hit.node.pin);
+          }
+          const id = randomBytes(16).toString('hex');
+          if (saved.size >= 64) saved.delete(saved.keys().next().value!);
+          saved.set(id, entry!);
+          return ok({ text: 'Saved.', details: { handle: id } });
+        }
+
+        if (handle) {
+          const pin = handle.pins.get(p.ref ?? '');
+          if (!pin) return yield* Effect.fail(stale);
+          const { windowId } = handle;
+          const liveMeta = { sessionKey, windowId, requiredLease: pin.leaseId, disableDiffing: true, recordBaseline: false };
+          const live = yield* useDriver(rt, d => d.read(app.id, 'window', liveMeta), allowed).pipe(
+            Effect.mapError(e => e instanceof Revoked ? { code: 'revoked', params: { app: app.name } } :
+              nativeRefusal(e, app.name).code === 'failed' ? stale : nativeRefusal(e, app.name)));
+          const matches = live.nodes.filter(n => n.pin?.elementId === pin.elementId);
+          const node = matches[0];
+          if (live.pid !== handle.pid || !sameWindowId(live.windowId, windowId) || live.rootKind === 'menu' ||
+              live.leaseId !== pin.leaseId || live.generation !== pin.generation || matches.length !== 1 ||
+              !node?.pin || node.pin.elementToken !== pin.elementToken || node.secure || node.sensitive)
+            return yield* Effect.fail(stale);
+          // Plan against this exact observation only. Never put a silent refresh in bare-ref history.
+          const reads = new ObservationHistory(s => rt.scrubber.scrub(s));
+          const { details } = reads.record(app, { ...live, nodes: [node] });
+          if (p.action === 'read') return ok({ text: 'Read.', details: Array.isArray(details.nodes) ? details.nodes[0] : null });
+          const fresh = yield* planCall({ reads, resolveApp: () => Effect.succeed(app) }, {
+            action: p.action, ref: `@${details.readId}:e1`, windowId, text: p.text, checked: p.checked, mode: 'value',
+          });
+          const target = fresh.steps[0]!;
+          const strict = { ...target, step: { ...target.step, strictIdentity: true } };
+          return yield* runSteps(rt, callId, app, [strict], liveMeta, allowed, { windowId, readback: 'none' });
+        }
 
         const failed = (e: DriverError | Revoked): Refusal => {
           rt.catalog.invalidate();

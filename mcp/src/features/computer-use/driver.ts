@@ -38,27 +38,10 @@ export type Rect = {
 };
 export type MouseButton = 'left' | 'right' | 'middle';
 export type TreeOutputMode = 'full' | 'diff' | 'unchanged' | 'full_fallback' | 'query_projection';
-export type Verb =
-  | 'click'
-  | 'hover'
-  | 'drag'
-  | 'type'
-  | 'paste'
-  | 'press'
-  | 'select'
-  | 'select_text'
-  | 'check'
-  | 'scroll'
-  | 'secondary_action'
-  | 'expand'
-  | 'collapse'
-  | 'set_frame';
+export type Verb = import('./schema.ts').StepArgs['action'];
 
 /** Pinned snapshot/element identity returned by a helper read so stale refs genuinely fail closed against Rust. */
-export type ElementPin = {
-  readonly leaseId: string;
-  readonly snapshotId: string;
-  readonly generation?: number;
+export type ElementPin = SnapshotPin & {
   readonly elementId: number;
   readonly elementToken: string;
 };
@@ -85,16 +68,13 @@ export type Node = {
   readonly secondaryActions?: readonly string[];
   readonly pin?: ElementPin;
 };
-export type OcrBox = {
+export type OcrBox = Rect & {
   readonly text: string;
-  readonly x: number;
-  readonly y: number;
-  readonly width: number;
-  readonly height: number;
   readonly cx: number;
   readonly cy: number;
 };
 export type Tree = {
+  readonly pid?: number;
   readonly title: string;
   readonly windowId?: WindowId;
   readonly nodes: readonly Node[];
@@ -137,6 +117,7 @@ export type ReadTextResult = {
 };
 export type Permissions = { readonly accessibility: Permission; readonly screen: Permission };
 export type Step = {
+  readonly strictIdentity?: boolean;
   readonly verb: Verb;
   readonly node?: string;
   readonly value?: string;
@@ -161,6 +142,7 @@ export type Step = {
   readonly nodeSecondaryActions?: readonly string[];
 };
 export type CallMeta = {
+  readonly requiredLease?: string;
   readonly sessionKey?: string;
   readonly recordBaseline?: boolean;
   readonly query?: string;

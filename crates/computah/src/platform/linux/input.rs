@@ -433,7 +433,7 @@ pub fn pick_best_rebind_candidate(
 /// Dispatch-time re-check of the live node: requires a LIVE numeric `GetRole` response (failing
 /// closed if `GetRole` fails or returns `ROLE_PASSWORD_TEXT` / any password role), rejects
 /// `DEFUNCT`/`STALE` nodes, requires `ENABLED|SENSITIVE`, and refuses sensitive labels on editable targets.
-fn live_guard(conn: &Connection, o: &Obj, editable: bool) -> Result<(String, StateSet), ActionEffect> {
+pub(super) fn live_guard(conn: &Connection, o: &Obj, editable: bool) -> Result<(String, StateSet), ActionEffect> {
     let (role_id, role) = atspi::live_role(conn, o)
         .ok_or_else(|| refused(RefusalCode::StaleElement, "target AT-SPI2 node failed live GetRole verification"))?;
     if role_id == atspi::ROLE_PASSWORD_TEXT || is_password_node(&role, false) {

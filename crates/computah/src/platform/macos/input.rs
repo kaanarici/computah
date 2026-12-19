@@ -254,7 +254,16 @@ pub(super) fn dispatch_action(
     // safely rebind once (verifying PID, window, security policy, role, label, bounds) before failing closed.
     let text_stamp = primary.and_then(|item| item.text_stamp);
     let resolve = |item: &super::ax::RetainedElement, point, summary| {
-        let (live, role) = resolve_live_or_rebind(pid, window_id, win_bounds, &item.handle, point, summary, mode)?;
+        let (live, role) = if ctx.strict_identity {
+            set_ax_timeout_secs(item.handle.as_ptr(), 0.25);
+            let role = check_live_element(item.handle.as_ptr(), mode)?;
+            if super::ax::element_window_id(item.handle.as_ptr()) != Some(window_id) {
+                return Err(ActionEffect::refused(RefusalCode::StaleElement, "saved control left its window"));
+            }
+            (item.handle.clone(), role)
+        } else {
+            resolve_live_or_rebind(pid, window_id, win_bounds, &item.handle, point, summary, mode)?
+        };
         if let Some(expected) = item.table_stamp {
             let table = match role.as_str() {
                 "AXTextField" => super::ax_filters::copy_ax_ui_element(live.as_ptr(), "AXParent")
@@ -306,7 +315,7 @@ pub(super) fn dispatch_action(
     }
 
     let rebind_primary_once = || {
-        if primary.is_some_and(|item| item.table_stamp.is_some()) { return Ok(None); }
+        if ctx.strict_identity || primary.is_some_and(|item| item.table_stamp.is_some()) { return Ok(None); }
         try_mid_dispatch_rebind(
             pid, window_id, win_bounds, ctx.resolved_point, live_primary_bounds, ctx.resolved_element, mode,
         )
@@ -344,7 +353,7 @@ pub(super) fn dispatch_action(
                     Err(sec_eff) => return sec_eff,
                 }
             }
-            if matches!(ax_effect, ActionEffect::SuspectedNoop { .. })
+            if !ctx.strict_identity && matches!(ax_effect, ActionEffect::SuspectedNoop { .. })
                 && let Some(summary) = ctx.resolved_element
             {
                 return fallback_set_value_via_keys(
@@ -404,7 +413,7 @@ pub(super) fn dispatch_action(
                     Err(sec_eff) => return sec_eff,
                 }
             }
-            if matches!(eff, ActionEffect::SuspectedNoop { .. })
+            if !ctx.strict_identity && matches!(eff, ActionEffect::SuspectedNoop { .. })
                 && let (Some(pt), Some(summary)) = (point(ctx.resolved_point, Some(&active_el)), ctx.resolved_element)
                 && matches!(read_checked_state(active_el.as_ptr()), Some(CheckedState::Checked | CheckedState::Unchecked))
             {
@@ -535,7 +544,7 @@ pub(super) fn dispatch_action(
                                 || summary.role.contains("CheckBox")
                                 || matches!(summary.role.as_str(), "AXTab" | "AXTabButton"))
                             && point(ctx.resolved_point, active_el.as_ref()).is_some();
-                        if !toggle_or_tab_noop {
+                        if ctx.strict_identity || !toggle_or_tab_noop {
                             return effect;
                         }
                     } else if let Some(ref cur_el) = active_el && primary.is_none_or(|item| item.table_stamp.is_none()) {
@@ -585,6 +594,13 @@ pub(super) fn dispatch_action(
                         }
                     }
                 }
+            }
+            if ctx.strict_identity {
+                return if active_el.is_none() {
+                    ActionEffect::refused(RefusalCode::StaleElement, "saved AX control disappeared")
+                } else {
+                    ActionEffect::refused(RefusalCode::BackgroundUnavailable, "saved controls require an AX action")
+                };
             }
             let Some(pt) = point(ctx.resolved_point, active_el.as_ref()) else {
                 return ActionEffect::refused(

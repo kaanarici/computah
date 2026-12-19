@@ -13,6 +13,11 @@ use super::validate::{elapsed_ms, refuse, validate_action_targets};
 
 impl ComputerEngine {
     pub fn act(&self, req: &ActRequest) -> ActionReceipt {
+        self.act_with_identity(req, false)
+    }
+
+    pub(crate) fn act_with_identity(&self, req: &ActRequest, strict_identity: bool) -> ActionReceipt {
+        use crate::protocol::{ActionKind, ActionTarget, MouseButton};
         self.inner.touch_activity();
         let started = Instant::now();
         let req_mode = req.delivery_mode.unwrap_or(DeliveryMode::Background);
@@ -87,6 +92,18 @@ impl ComputerEngine {
             Err(_) => return fail(RefusalCode::LeaseRevoked, "lease lock poisoned".to_string()),
         };
 
+        if strict_identity {
+            let supported = match &req.kind {
+                ActionKind::Click { target: ActionTarget::Element(_), button: MouseButton::Left, click_count: 1, modifiers } => modifiers.is_empty(),
+                ActionKind::SetValue { .. } | ActionKind::SetChecked { .. } => true,
+                _ => false,
+            };
+            if !supported || mode != DeliveryMode::Background || snapshot.surface != ObserveSurface::Window
+                || snapshot.root_kind != crate::protocol::RootKind::Window || resolved.element.is_none()
+            {
+                return fail(RefusalCode::InvalidAction, "saved controls require a background semantic action".into());
+            }
+        }
         let uses_point_target = (resolved.point.is_some() && resolved.element.is_none())
             || (resolved.secondary_point.is_some() && resolved.secondary_element.is_none());
         if !(snapshot.surface == ObserveSurface::Menubar && snapshot.window_id == 0) {
@@ -162,6 +179,7 @@ impl ComputerEngine {
         };
 
         let ctx = ActionContext {
+            strict_identity,
             lease: &lease,
             snapshot: &snapshot,
             delivery_mode: mode,

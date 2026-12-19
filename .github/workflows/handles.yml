@@ -1,0 +1,84 @@
+name: Saved handles experiment
+on:
+  push:
+    branches: [exp/v02-persistent-handles]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: ${{ !github.event.repository.private }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: bb1ace96363f2f54adb6698adcd74c2a092eb2ff
+          path: before
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y xvfb xauth dbus-x11 at-spi2-core libatk-adaptor python3-gi python3-gi-cairo gir1.2-gtk-3.0 openbox
+      - name: Build both release drivers and MCP hosts
+        run: |
+          export CARGO_TARGET_DIR="$HOME/computah/target"
+          node -e 'console.log("CARGO_TARGET_DIR=" + require("path").join(require("os").homedir(), "computah", "target"))' >> "$GITHUB_ENV"
+          ext=""
+          if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
+          cargo build --locked --release --manifest-path before/Cargo.toml
+          cp "$CARGO_TARGET_DIR/release/computah$ext" "$CARGO_TARGET_DIR/release/before$ext"
+          cargo clean -p computah --release
+          cargo build --locked --release
+          ! cmp -s "$CARGO_TARGET_DIR/release/computah$ext" "$CARGO_TARGET_DIR/release/before$ext" || exit 1
+          for dir in before/mcp mcp; do
+            npm ci --prefix "$dir"
+            npm run build --prefix "$dir"
+          done
+          node --test mcp/test/saved-handles.test.mjs
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tests/fixtures/windows/build.ps1
+      - if: runner.os == 'macOS'
+        name: Build fixture and grant hosted runner accessibility
+        run: |
+          tests/fixtures/macos/build.sh
+          db="/Library/Application Support/com.apple.TCC/TCC.db"
+          clients=("$CARGO_TARGET_DIR/release/computah" "$CARGO_TARGET_DIR/release/before" "$(command -v node)")
+          pid=$$
+          while [ "$pid" -gt 1 ]; do
+            clients+=("$(ps -o comm= -p "$pid")")
+            pid=$(ps -o ppid= -p "$pid" | tr -d ' ')
+          done
+          for client in "${clients[@]}"; do
+            for svc in kTCCServiceAccessibility kTCCServiceScreenCapture kTCCServicePostEvent kTCCServiceListenEvent; do
+              sudo sqlite3 "$db" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, indirect_object_identifier, flags, last_modified) VALUES ('$svc', '$client', 1, 2, 4, 1, 'UNUSED', 0, strftime('%s','now'));"
+            done
+          done
+      - name: Native fault injections and interleaved workflow measurements
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            export GTK_MODULES=gail:atk-bridge NO_AT_BRIDGE=0 GDK_BACKEND=x11
+            unset WAYLAND_DISPLAY
+            dbus-run-session -- xvfb-run -a bash -ec '
+              openbox >/tmp/openbox.log 2>&1 &
+              /usr/libexec/at-spi-bus-launcher --launch-immediately >/tmp/atspi.log 2>&1 &
+              sleep 1
+              node tests/handles/live.mjs
+            '
+          else
+            node tests/handles/live.mjs
+          fi

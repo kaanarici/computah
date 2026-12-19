@@ -850,6 +850,18 @@ impl LinuxDriver {
                 "AT-SPI2 password field cannot be automated",
             ));
         }
+        if ctx.strict_identity {
+            input::live_guard(conn, &cached.obj, editable)?;
+            let mut current = cached.obj.clone();
+            for _ in 0..128 {
+                if current == *win {
+                    return Ok(cached.clone());
+                }
+                let Some(parent) = atspi::parent(conn, &current) else { break };
+                current = parent;
+            }
+            return Err(ActionEffect::refused(RefusalCode::StaleElement, "saved control left its window"));
+        }
         let expected_role = ctx
             .resolved_element
             .map(|e| e.role.as_str())
@@ -1968,6 +1980,9 @@ impl SurfaceDriver for LinuxDriver {
             }
             _ => None,
         };
+        if ctx.strict_identity && resolved_ref.is_none() {
+            return ActionEffect::refused(RefusalCode::StaleElement, "saved control is no longer attached");
+        }
         let mut point_hit_name: Option<Option<String>> = None;
         // Background coordinate click (`click(x, y)`): hit-test the live AT-SPI2 tree (and
         // retained snapshot bounds) so plain left clicks on actionable web/GTK/Qt controls work
@@ -2086,6 +2101,12 @@ impl SurfaceDriver for LinuxDriver {
             return eff;
         }
         let element_id = ctx.resolved_element.map_or(0, |e| e.element_id);
+        if ctx.strict_identity && (!matches!(plan, LinuxDispatchPlan::BackgroundAtSpiAction { .. }
+            | LinuxDispatchPlan::BackgroundAtSpiSetValue { .. } | LinuxDispatchPlan::Refuse { .. })
+            || semantic.is_some_and(|(_, r)| Self::calc_action(ctx, r)))
+        {
+            return ActionEffect::refused(RefusalCode::BackgroundUnavailable, "saved controls require AT-SPI");
+        }
         match (plan, semantic) {
             (LinuxDispatchPlan::Refuse { code, reason }, _) => ActionEffect::refused(code, reason),
             (LinuxDispatchPlan::BackgroundAtSpiAction { .. }, Some((_, node))) if Self::calc_action(ctx, node) =>
@@ -2098,7 +2119,7 @@ impl SurfaceDriver for LinuxDriver {
                     && let Some(app) = surface.as_ref().and_then(|surface| surface.atspi_app.as_ref())
                     && atspi::prop::<String>(conn, app, "org.a11y.atspi.Application", "ToolkitName").as_deref() == Some("gtk")
                 {
-                    if !allow_popup || action_name.is_some() {
+                    if ctx.strict_identity || !allow_popup || action_name.is_some() {
                         return ActionEffect::refused(RefusalCode::BackgroundUnavailable,
                             "a GTK dialog can block accessibility; use foreground() and its shortcut or visible button");
                     }
@@ -2488,7 +2509,7 @@ mod tests {
         let rendered = RenderedTree { markdown: String::new(), lines: Vec::new(), line_by_id: HashMap::new(), root_children: Vec::new(), focused_id: None, total_nodes: 0, shown_nodes: 0, truncated: false, traversal_complete: true };
         let snapshot = SnapshotRecord { snapshot_id: "s".into(), lease_id: "l1".into(), generation: 1, surface: ObserveSurface::Window, root_kind: RootKind::Window, window_id: 1, window_bounds: Rect { x: 0.0, y: 0.0, width: 100.0, height: 100.0 }, scale_x: 1.0, scale_y: 1.0, image_width: None, image_height: None, resized_after_capture: false, observed_at_ms: 0, elements: HashMap::new(), rendered };
         let (fence, kind) = (RevocationFence::new(), ActionKind::Click { target: ActionTarget::Element(ElementTarget { element_id: 1, element_token: String::new() }), button: MouseButton::Left, click_count: 1, modifiers: Vec::new() });
-        let ctx = ActionContext { lease: &lease, snapshot: &snapshot, delivery_mode: DeliveryMode::Background, kind: &kind, resolved_element: None, resolved_point: None, secondary_element: None, secondary_point: None, fence: &fence, action_id: "a1" };
+        let ctx = ActionContext { strict_identity: false, lease: &lease, snapshot: &snapshot, delivery_mode: DeliveryMode::Background, kind: &kind, resolved_element: None, resolved_point: None, secondary_element: None, secondary_point: None, fence: &fence, action_id: "a1" };
         f(&ctx);
     }
 

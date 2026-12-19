@@ -74,6 +74,48 @@ static class Fixture {
     static int Main(string[] args) {
         string mode = args.Length > 0 ? args[0] : "list";
         Application.EnableVisualStyles();
+        if (mode == "handles") {
+            int count = 0;
+            Form cart = null;
+            FlowLayoutPanel panel = null;
+            Label status = null;
+            Func<string, Button> item = title => Btn(title, (s, e) => {
+                count += title == "Add" ? 1 : title == "Remove" ? -1 : 0;
+                status.Text = "Items " + count;
+                Console.WriteLine("EVENT " + title + " " + count);
+            });
+            Action show = () => {
+                cart = Window("Fixture Cart");
+                panel = Stack(cart);
+                status = new Label { AutoSize = true, Text = "Items " + count };
+                panel.Controls.Add(status);
+                foreach (string title in new[] { "Add", "Remove", "Checkout" }) panel.Controls.Add(item(title));
+                cart.Show();
+            };
+            show();
+            var reader = new System.Threading.Thread(() => {
+                string command;
+                while ((command = Console.ReadLine()) != null) {
+                    cart.Invoke(new Action(() => {
+                        if (command == "reopen") {
+                            cart.Close();
+                            show();
+                        } else if (command == "replace") {
+                            panel.Controls[1].Dispose();
+                            var next = item("Add");
+                            panel.Controls.Add(next);
+                            panel.Controls.SetChildIndex(next, 1);
+                        }
+                        Console.WriteLine("DONE " + command);
+                    }));
+                }
+            });
+            reader.IsBackground = true;
+            reader.Start();
+            Console.WriteLine("READY");
+            Application.Run();
+            return 0;
+        }
         if (mode == "reliability") {
             var name = Process.GetCurrentProcess().ProcessName;
             var pair = new Form[2];

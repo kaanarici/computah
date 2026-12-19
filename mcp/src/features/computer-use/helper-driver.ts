@@ -45,7 +45,7 @@ export function makeHelperDriver(supervisor: HelperSupervisor): Layer.Layer<Driv
   const observeBase = (targetApp: string, meta?: CallMeta) => ({
     targetApp,
     sessionKey: sessionFor(targetApp, meta),
-    ensureLease: true,
+    ensureLease: !meta?.requiredLease, requiredLease: meta?.requiredLease,
     ...(meta?.windowId !== undefined ? { windowId: meta.windowId } : {}),
   });
 
@@ -107,6 +107,7 @@ export function makeHelperDriver(supervisor: HelperSupervisor): Layer.Layer<Driv
     act: (targetApp, step: Step, meta) =>
       toEffect(async () => {
         const receipt = await supervisor.act({
+          strictIdentity: step.strictIdentity,
           targetApp,
           sessionKey: sessionFor(targetApp, meta),
           params: { ...pinnedActParams(step), ...(meta?.actionId ? { tool_call_id: meta.actionId } : {}) },

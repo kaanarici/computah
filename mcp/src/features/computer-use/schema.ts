@@ -3,20 +3,8 @@ import { normalizeToolSchema, type JsonSchema } from '../../contracts/json.ts';
 import { readWindowId } from './protocol.ts';
 
 export const VERBS = [
-  'click',
-  'hover',
-  'drag',
-  'type',
-  'paste',
-  'press',
-  'select',
-  'select_text',
-  'check',
-  'scroll',
-  'secondary_action',
-  'expand',
-  'collapse',
-  'set_frame',
+  'click', 'hover', 'drag', 'type', 'paste', 'press', 'select', 'select_text', 'check',
+  'scroll', 'secondary_action', 'expand', 'collapse', 'set_frame',
 ] as const;
 
 const PointSchema = Schema.Struct({ x: Schema.Finite, y: Schema.Finite });
@@ -53,10 +41,7 @@ export const Expectation = Schema.Union([
     'Verify a single action in the same window using its readback. Text can be present or absent. Checked needs a unique exact label. Optional settle timeout in ms (750 default, 0 means read once).',
 });
 
-export const StepArgs = Schema.Struct({
-  action: Schema.Literals(VERBS),
-  ref: Schema.optionalKey(Schema.String),
-  app: Schema.optionalKey(Schema.String),
+const actionFields = {
   text: Schema.optionalKey(Schema.String),
   key: Schema.optionalKey(Schema.String),
   value: Schema.optionalKey(Schema.String),
@@ -76,6 +61,13 @@ export const StepArgs = Schema.Struct({
   point: Schema.optionalKey(PointSchema),
   toRef: Schema.optionalKey(Schema.String),
   toPoint: Schema.optionalKey(PointSchema),
+};
+
+export const StepArgs = Schema.Struct({
+  action: Schema.Literals(VERBS),
+  ref: Schema.optionalKey(Schema.String),
+  app: Schema.optionalKey(Schema.String),
+  ...actionFields,
 });
 
 export const Params = Schema.Struct({
@@ -88,6 +80,7 @@ export const Params = Schema.Struct({
     'windows',
     'read',
     'read_text',
+    'keep',
     ...VERBS,
     'batch',
     'wait',
@@ -98,6 +91,8 @@ export const Params = Schema.Struct({
     'stop',
   ]),
   app: Schema.optionalKey(Schema.String),
+  handle: Schema.optionalKey(Schema.String),
+  refs: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
   surface: Schema.optionalKey(Schema.Literals(['window', 'focused', 'menubar', 'menu', 'sheet', 'popover', 'alert'])),
   disableDiffing: Schema.optionalKey(Schema.Boolean),
   emit: Schema.optionalKey(Schema.Boolean),
@@ -116,25 +111,7 @@ export const Params = Schema.Struct({
   ),
   query: Schema.optionalKey(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(300))),
   ref: Schema.optionalKey(Schema.String),
-  text: Schema.optionalKey(Schema.String),
-  key: Schema.optionalKey(Schema.String),
-  value: Schema.optionalKey(Schema.String),
-  checked: Schema.optionalKey(Schema.Boolean),
-  direction: Schema.optionalKey(Schema.Literals(['up', 'down', 'left', 'right'])),
-  amount: Schema.optionalKey(Schema.Finite),
-  button: Schema.optionalKey(Schema.Literals(['left', 'right', 'middle'])),
-  clicks: Schema.optionalKey(Schema.Literals([1, 2, 3])),
-  modifiers: Schema.optionalKey(ModifiersSchema),
-  mode: Schema.optionalKey(Schema.Literals(['value', 'keys'])),
-  newlineMode: Schema.optionalKey(Schema.Literals(['enter', 'shift_enter'])),
-  selectionMode: Schema.optionalKey(SelectionModeSchema),
-  prefix: Schema.optionalKey(Schema.String),
-  suffix: Schema.optionalKey(Schema.String),
-  bounds: Schema.optionalKey(RectSchema),
-  actionName: Schema.optionalKey(Schema.String),
-  point: Schema.optionalKey(PointSchema),
-  toRef: Schema.optionalKey(Schema.String),
-  toPoint: Schema.optionalKey(PointSchema),
+  ...actionFields,
   steps: Schema.optionalKey(Schema.Array(StepArgs).check(Schema.isMaxLength(10))),
   readback: Schema.optionalKey(
     Schema.Literals(['none', 'diff', 'full']).annotate({

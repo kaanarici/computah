@@ -789,6 +789,13 @@ const { computer } = (function (__tools) {
         id: appId,
         windowId,
         ...createSurface(appId, windowId),
+        async keep(key, nodes) {
+          if (!nonEmptyStr(key) || !isPlainObj(nodes)) throw new TypeError("keep(key, {name: node, ...})");
+          const refs = Object.fromEntries(Object.entries(nodes).map(([name, node]) =>
+            [name, requiredTarget(node, "keep", windowId)]));
+          const { details } = await __computerStructured({ action: "keep", app: appId, windowId, refs, emit: false });
+          store("computer.saved:" + key, details.handle);
+        },
         waitFor(text, waitOpts) {
           if (!nonEmptyStr(text)) throw new TypeError("waitFor needs non-empty text.");
           return readStructured(bindWindow(mergeOpts({ action: "wait", app: appId, text, readback: "full" }, waitOpts), windowId));
@@ -812,6 +819,16 @@ const { computer } = (function (__tools) {
       },
       listApps: (opts) => list({ action: "apps", installed: opts?.installed === true }),
       getApp: makeAppHandle,
+      saved(key) {
+        const handle = load("computer.saved:" + key);
+        if (!nonEmptyStr(handle)) throw new Error("stale, re-find");
+        return freezeNamespace({
+          click: (ref) => callComputer({ action: "click", handle, ref }),
+          type: (ref, text) => callComputer({ action: "type", handle, ref, text }),
+          check: (ref, checked) => callComputer({ action: "check", handle, ref, checked }),
+          read: async (ref) => (await __computerStructured({ action: "read", handle, ref, emit: false })).details,
+        }, "computer.saved");
+      },
       parseNodes,
       ...createSurface(null),
     },

@@ -197,6 +197,7 @@ export function parseHelperTree(raw: Json): Tree {
   const nodes = Array.isArray(obj?.elements) ? mapDefined(obj.elements, (item) => parseElement(item, pinBase)) : [];
 
   return {
+    ...(validCount(obj?.pid) && obj.pid > 0 ? { pid: obj.pid } : {}),
     title: typeof obj?.title === 'string' ? obj.title : '',
     nodes,
     ...(windowId !== undefined ? { windowId } : {}),

@@ -136,7 +136,7 @@ class AsyncMutex {
 }
 
 function rpcDeliveryError(method: HelperMethod, message: string): DriverError {
-  return new DriverError({ message, ...(method === 'act' ? { code: 'action_delivery_unknown' } : {}) });
+  return new DriverError({ message, ...(method === 'act' || method === 'act_pinned' ? { code: 'action_delivery_unknown' } : {}) });
 }
 
 function isDataLaneMethod(method: HelperMethod): boolean {
@@ -146,7 +146,7 @@ function isDataLaneMethod(method: HelperMethod): boolean {
     method === 'windows' ||
     method === 'start' ||
     method === 'observe' ||
-    method === 'act' ||
+    method === 'act' || method === 'act_pinned' ||
     method === 'preview' ||
     method === 'foreground'
   );
@@ -903,6 +903,7 @@ export class HelperSupervisor {
     readonly region?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
     readonly windowId?: WindowId;
     readonly ensureLease?: boolean;
+    readonly requiredLease?: string;
   }): Promise<Json> {
     return this.#sessionMutex(options.sessionKey).run(async () => {
       const leaseOpts: LeaseOptions = {
@@ -910,6 +911,8 @@ export class HelperSupervisor {
         sessionKey: options.sessionKey,
       };
       let lease = await this.#authorizedLeaseLocked(leaseOpts, options.ensureLease === true);
+      if (options.requiredLease && lease?.leaseId !== options.requiredLease)
+        throw new DriverError({ code: 'stale_snapshot', message: 'Saved lease ended.' });
       this.#usedAppSession = true;
       const surface = options.surface ?? 'window';
       const sendObserve = (active: ActiveLease | undefined, forceFull: boolean) =>
@@ -1005,6 +1008,7 @@ export class HelperSupervisor {
    * Rejects `confirmed` without evidence and `partial` without `delivered_count`.
    */
   async act(options: {
+    readonly strictIdentity?: boolean;
     readonly targetApp: string;
     readonly sessionKey: string;
     readonly params: { readonly [key: string]: Json };
@@ -1014,7 +1018,7 @@ export class HelperSupervisor {
       const lease = this.#findLease(options.sessionKey);
       let reply: Json;
       try {
-        reply = await this.#sendRaw('act', {
+        reply = await this.#sendRaw(options.strictIdentity ? 'act_pinned' : 'act', {
           ...(lease && options.params.lease_id === undefined ? { lease_id: lease.leaseId } : {}),
           ...(lease?.generation !== undefined && options.params.generation === undefined
             ? { generation: lease.generation }

@@ -15,7 +15,7 @@ export type Read = {
   readonly nativeScaleY?: number;
   /** Bounds of the read that first set this calibration; inherited calibration never drifts past them. */
   readonly calibratedOriginBounds?: Rect;
-} & Pick<Tree, 'bounds' | 'scaleX' | 'scaleY' | 'imageWidth' | 'imageHeight' | 'windowId' | 'outputMode'>;
+} & Pick<Tree, 'pid' | 'bounds' | 'scaleX' | 'scaleY' | 'imageWidth' | 'imageHeight' | 'windowId' | 'outputMode'>;
 
 export function sameWindowId(a: WindowId | undefined, b: WindowId | undefined): boolean {
   if (a === undefined && b === undefined) return true;
@@ -249,7 +249,7 @@ export class ObservationHistory {
     const partial = !tree.bounds || tree.traversalComplete === false || outputMode === 'query_projection'
       || outputMode === 'diff' || outputMode === 'unchanged';
     const bare = surface === 'window' && windowId !== undefined && (partial ? !!prior?.bare : isBareWindowTree(tree));
-    const read = { app, surface, nodes, snapshotPin, windowId, outputMode, bare, ...geometry(tree, prior) };
+    const read = { app, pid: tree.pid, surface, nodes, snapshotPin, windowId, outputMode, bare, ...geometry(tree, prior) };
     this.#reads.set(id, read);
     this.#trim(normalizeAppId(app.id), windowId);
     return renderTree(id, app, surface, tree, nodes, this.#scrub);

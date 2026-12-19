@@ -556,6 +556,7 @@ pub struct CapturedImage {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ObserveResponse {
+    pub pid: u32,
     pub snapshot_id: String,
     pub lease_id: String,
     pub generation: u64,

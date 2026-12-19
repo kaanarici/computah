@@ -92,6 +92,40 @@ Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in if getppid() 
 var keep: [NSWindow] = []
 
 switch mode {
+case "handles":
+    var count = 0
+    var status = NSTextField(labelWithString: "Items 0")
+    func item(_ title: String) -> NSButton {
+        button(title) {
+            count += title == "Add" ? 1 : title == "Remove" ? -1 : 0
+            status.stringValue = "Items \(count)"
+            print("EVENT \(title) \(count)"); fflush(stdout)
+        }
+    }
+    func show() {
+        let w = window("Fixture Cart", NSRect(x: 180, y: 220, width: 420, height: 300))
+        status = NSTextField(labelWithString: "Items \(count)")
+        stack([status, item("Add"), item("Remove"), item("Checkout")], in: w)
+        keep = [w]
+        w.makeKeyAndOrderFront(nil)
+    }
+    show()
+    app.activate(ignoringOtherApps: true)
+    DispatchQueue.global().async {
+        while let command = readLine() {
+            DispatchQueue.main.sync {
+                if command == "reopen" {
+                    keep[0].close()
+                    show()
+                } else if command == "replace", let panel = keep[0].contentView as? NSStackView {
+                    panel.arrangedSubviews[1].removeFromSuperview()
+                    panel.insertArrangedSubview(item("Add"), at: 1)
+                }
+                print("DONE \(command)"); fflush(stdout)
+            }
+        }
+    }
+    print("READY"); fflush(stdout)
 case "reliability":
     let name = ProcessInfo.processInfo.processName
     for side in ["A", "B"] {

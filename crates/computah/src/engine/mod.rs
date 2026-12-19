@@ -753,6 +753,7 @@ impl ComputerEngine {
         }
 
         Ok(ObserveResponse {
+            pid: lease.app.pid,
             snapshot_id: snapshot.snapshot_id.clone(),
             lease_id: lease.lease_id,
             generation: lease.generation,

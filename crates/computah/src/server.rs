@@ -141,7 +141,10 @@ impl NdjsonServer {
             "keepalive" => (sink.result(parse_payload::<KeepaliveRequest>(params).and_then(|req| self.engine.keepalive(&req))), false),
             "observe" => (sink.result(parse_payload::<ObserveRequest>(params).and_then(|req| self.engine.observe(&req))), false),
             "read_text" => (sink.result(parse_payload::<ReadTextRequest>(params).and_then(|req| self.engine.read_text(&req))), false),
-            "act" => (sink.result(parse_payload::<ActRequest>(params).map(|req| self.engine.act(&req))), false),
+            "act" | "act_pinned" => (
+                sink.result(parse_payload::<ActRequest>(params).map(|req| self.engine.act_with_identity(&req, method == "act_pinned"))),
+                false,
+            ),
             "preview" => (sink.result(parse_payload::<PreviewRequest>(params).and_then(|req| self.engine.preview(&req))), false),
             "foreground" => (sink.result(parse_payload::<ForegroundRequest>(params).and_then(|req| self.engine.foreground(&req))), false),
             "end_foreground" => (sink.result(parse_or_default::<EndForegroundRequest>(params).and_then(|req| self.engine.end_foreground(&req))), false),
@@ -173,7 +176,7 @@ impl NdjsonServer {
     }
 
     fn dispatch_guarded(&self, env: CommandEnvelope) -> (Vec<u8>, bool) {
-        let is_act = canonical_command_name(&env.method) == "act";
+        let is_act = matches!(canonical_command_name(&env.method), "act" | "act_pinned");
         match catch_driver_panic(|| self.dispatch_request_to_bytes(&env.request_id, &env.method, env.params)) {
             Ok(response) => response,
             Err(mut err) => {
@@ -974,7 +977,7 @@ fn check_socket_lease_ownership(
     }
     if matches!(
         method,
-        "observe" | "act" | "preview" | "foreground" | "windows" | "keepalive" | "stop" | "read_text"
+        "observe" | "act" | "act_pinned" | "preview" | "foreground" | "windows" | "keepalive" | "stop" | "read_text"
     ) && let Some(req_lid) = params.get("lease_id").and_then(Value::as_str)
         && !owned_leases.lock().ok().is_some_and(|g| g.0.contains(req_lid))
     {
@@ -1358,7 +1361,7 @@ fn catch_driver_panic<T>(dispatch: impl FnOnce() -> T) -> Result<T, DriverError>
 /// Control-plane methods (`health`, `status`, `keepalive`, `stop`, `end_foreground`,
 /// `update_permissions`, `shutdown`) execute immediately on the stdin reader thread.
 fn is_data_plane_method(canonical_method: &str) -> bool {
-    matches!(canonical_method, "apps" | "windows" | "start" | "observe" | "act" | "preview" | "foreground")
+    matches!(canonical_method, "apps" | "windows" | "start" | "observe" | "act" | "act_pinned" | "preview" | "foreground")
 }
 
 fn parse_envelope(line: &str) -> Result<CommandEnvelope, String> {

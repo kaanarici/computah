@@ -37,6 +37,7 @@ const MCP_COMPUTER_TOOL_DESCRIPTION =
 const REPL_TOOL_DESCRIPTION = [
   'Sandboxed QuickJS `repl` (fresh scope; top-level `await`, `return`, `console.log`, `store(k,v)` / `load(k)`).',
   'Discover: `computer.listApps({ installed?: true })` → `[{id,name,running}]`; `computer.listDisplays()`; `const app = computer.getApp(id, { windowId? })`.',
+  'Reuse across calls: await app.keep("form", {save: node}); later const form = computer.saved("form"); await form.click("save"). Also read(name), type(name,text), check(name,bool). Same window, background semantic controls only. On "stale, re-find", inspect and keep fresh nodes.',
   'Windows: `app.open({ paths? })` launches or opens files in background; `app.listWindows()` → `[{id,title,focused,minimized,bounds}]`.',
   'Inspect: `app.read(surface?, opts?)` → AX tree (diffed after 1st read; `disableDiffing:true` full, `emit:false` quiet, `query`, `whole`, `windowId`; surfaces: `window`, `menubar`, `menu`, `sheet`, `popover`, `alert`, `focused`).',
   '`app.readNodes(surface?, opts?)` → `{text,nodes,title,windowId}`; `app.find(matcher, surface?, opts?)` → `Node[]`; `app.waitFor(text, opts?)`; `app.text(ref)` / `textPage(ref,{from,length})`.',

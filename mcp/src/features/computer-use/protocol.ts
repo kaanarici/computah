@@ -9,23 +9,9 @@ export type ForegroundState = {
 
 /** Exact NDJSON stdio RPC methods spoken by the `computah` helper. */
 export const HELPER_METHODS = [
-  'status',
-  'displays',
-  'create_display',
-  'remove_display',
-  'apps',
-  'windows',
-  'start',
-  'stop',
-  'keepalive',
-  'observe',
-  'read_text',
-  'act',
-  'preview',
-  'foreground',
-  'end_foreground',
-  'health',
-  'shutdown',
+  'status', 'displays', 'create_display', 'remove_display', 'apps', 'windows',
+  'start', 'stop', 'keepalive', 'observe', 'read_text', 'act', 'act_pinned',
+  'preview', 'foreground', 'end_foreground', 'health', 'shutdown',
 ] as const;
 
 export type HelperMethod = (typeof HELPER_METHODS)[number];
@@ -97,37 +83,13 @@ const REFUSAL_CODES = [
 type RefusalCode = (typeof REFUSAL_CODES)[number];
 const isRefusalCode = memberOf(REFUSAL_CODES);
 
+type ReceiptInfo = { readonly snapshot_id?: string; readonly summary?: string };
 export type ActionReceipt =
-  | {
-      readonly effect: 'confirmed';
-      readonly evidence: ReceiptEvidence;
-      readonly snapshot_id?: string;
-      readonly summary?: string;
-    }
-  | {
-      readonly effect: 'partial';
-      readonly delivered_count: number;
-      readonly total_count?: number;
-      readonly snapshot_id?: string;
-      readonly summary?: string;
-    }
-  | {
-      readonly effect: 'unverifiable';
-      readonly snapshot_id?: string;
-      readonly summary?: string;
-      readonly deliveryUncertain?: true;
-    }
-  | {
-      readonly effect: 'suspected_noop';
-      readonly snapshot_id?: string;
-      readonly summary?: string;
-    }
-  | {
-      readonly effect: 'refused';
-      readonly reason: string;
-      readonly code?: RefusalCode;
-      readonly snapshot_id?: string;
-    };
+  | (ReceiptInfo & { readonly effect: 'confirmed'; readonly evidence: ReceiptEvidence })
+  | (ReceiptInfo & { readonly effect: 'partial'; readonly delivered_count: number; readonly total_count?: number })
+  | (ReceiptInfo & { readonly effect: 'unverifiable'; readonly deliveryUncertain?: true })
+  | (ReceiptInfo & { readonly effect: 'suspected_noop' })
+  | { readonly effect: 'refused'; readonly reason: string; readonly code?: RefusalCode; readonly snapshot_id?: string };
 
 type ReceiptValidationResult =
   | { readonly ok: true; readonly receipt: ActionReceipt }

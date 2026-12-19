@@ -107,6 +107,8 @@ impl RevocationFence {
 
 /// Verified, snapshot-pinned action context handed to a `SurfaceDriver`.
 pub struct ActionContext<'a> {
+    /// Saved refs require the original native object. No heuristic rebind or point fallback.
+    pub strict_identity: bool,
     pub lease: &'a LeaseRecord,
     pub snapshot: &'a SnapshotRecord,
     pub delivery_mode: DeliveryMode,

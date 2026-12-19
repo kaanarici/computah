@@ -1434,6 +1434,9 @@ impl WindowsDriver {
             let want_label = logic::normalize_uia_name(&summary.label);
             let result = self.element_metas.lock().ok().and_then(|metas| {
                 let exact = metas.get(&ctx.snapshot.snapshot_id).map(|snap| &snap.elements);
+                if ctx.strict_identity {
+                    return exact?.get(&summary.element_id).cloned();
+                }
                 let same_window = metas
                     .iter()
                     .filter(|(slot, snap)| {
@@ -1470,9 +1473,12 @@ impl WindowsDriver {
                     "Chromium selection and toggle patterns can activate the window; use foreground()"));
             }
             let element = uia::resolve_target(uia, hwnd, pid, primary.as_ref(), ctx.delivery_mode)?;
+            if ctx.strict_identity && !primary.as_ref().is_some_and(|p| p.matches_runtime_id(&element)) {
+                return Err(ActionEffect::refused(RefusalCode::StaleElement, "saved UIA runtime ID changed"));
+            }
             let root = uia::WindowRoot::new(uia, hwnd, pid)?;
             let first = uia::dispatch(&root, &element, element_id, op, ctx.delivery_mode, ctx.fence);
-            if logic::should_retry_rebind_after_check(uia::classify_check_error(&first), false)
+            if !ctx.strict_identity && logic::should_retry_rebind_after_check(uia::classify_check_error(&first), false)
                 && let Ok(rebound) = uia::rebind_target(uia, hwnd, pid, primary.as_ref(), ctx.delivery_mode)
             {
                 return Ok(uia::dispatch(&root, &rebound, element_id, op, ctx.delivery_mode, ctx.fence));
@@ -1534,6 +1540,10 @@ impl WindowsDriver {
                             RefusalCode::BackgroundUnavailable,
                             "direct background click on a combo box requires foreground mode; use select(ref, optionLabel) to pick an option in the background",
                         ));
+                    }
+                    if ctx.strict_identity {
+                        let op = if p.supports_toggle { UiaOp::Toggle } else { UiaOp::Invoke };
+                        return dispatch(op, el.element_id);
                     }
                     if !p.supports_toggle && !p.supports_invoke {
                         if p.supports_select { return dispatch(UiaOp::Select, el.element_id); }

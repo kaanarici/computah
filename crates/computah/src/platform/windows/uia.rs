@@ -265,6 +265,10 @@ pub(super) struct CachedWinElement {
 }
 
 impl CachedWinElement {
+    pub(super) fn matches_runtime_id(&self, el: &IUIAutomationElement) -> bool {
+        !self.runtime_id.is_empty() && runtime_id::live(el).as_deref() == Some(self.runtime_id.as_slice())
+    }
+
     pub(super) fn is_combo_box(&self) -> bool {
         self.control_type == UIA_ComboBoxControlTypeId
     }

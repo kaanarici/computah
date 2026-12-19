@@ -355,7 +355,7 @@ export function planCall(ctx: PlanContext, p: Params) {
     }
     if (
       p.action === 'open' ||
-      p.action === 'windows' ||
+      p.action === 'windows' || p.action === 'keep' ||
       p.action === 'read' ||
       p.action === 'wait' ||
       p.action === 'screenshot' ||

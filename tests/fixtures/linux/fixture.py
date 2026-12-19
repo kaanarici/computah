@@ -43,7 +43,46 @@ def orphan_check():
     return True
 
 
-if MODE == "reliability":
+if MODE == "handles":
+    count = 0
+
+    def mark(_, title):
+        global count
+        count += {"Add": 1, "Remove": -1, "Checkout": 0}[title]
+        status.set_text(f"Items {count}")
+        print(f"EVENT {title} {count}", flush=True)
+
+    def show():
+        global w, box, status
+        w, box = window("Fixture Cart", False)
+        status = Gtk.Label(label=f"Items {count}")
+        box.add(status)
+        for title in ["Add", "Remove", "Checkout"]:
+            button = Gtk.Button(label=title)
+            button.connect("clicked", mark, title)
+            box.add(button)
+        w.show_all()
+
+    def command(*_):
+        line = sys.stdin.readline().strip()
+        if line == "reopen":
+            w.destroy()
+            show()
+        elif line == "replace":
+            box.get_children()[1].destroy()
+            button = Gtk.Button(label="Add")
+            button.connect("clicked", mark, "Add")
+            box.add(button)
+            box.reorder_child(button, 1)
+            button.show()
+        else:
+            return False
+        print("DONE", line, flush=True)
+        return True
+
+    show()
+    GLib.io_add_watch(sys.stdin, GLib.IO_IN, command)
+elif MODE == "reliability":
     def paired_window(side):
         w, box = window("Fixture " + side)
         count = Gtk.Label(label="Count 0")
