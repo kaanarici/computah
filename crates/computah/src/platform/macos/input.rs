@@ -286,7 +286,8 @@ pub(super) fn dispatch_action(
     if matches!(ctx.kind, ActionKind::Click { .. })
         && ctx.resolved_element.is_some_and(|e| e.role == "AXButton")
         && ctx.snapshot.root_kind == crate::protocol::RootKind::Window
-        && !ax_element.is_some_and(|el| button_in_window(el.as_ptr(), pid, window_id))
+        && !ax_element.zip(primary.and_then(|item| item.button_root.as_ref()))
+            .is_some_and(|(el, root)| button_in_window(el, pid, root))
     {
         return ActionEffect::refused(RefusalCode::StaleElement, "stale button, re-find it in its window");
     }

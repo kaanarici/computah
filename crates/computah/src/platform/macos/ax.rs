@@ -232,6 +232,8 @@ pub const GEOMETRY_BATCH_ATTR_NAMES: &[&str] = &[
 #[derive(Clone)]
 pub(super) struct RetainedElement {
     pub handle: CfRef,
+    // One snapshot can contain several independent AX trees (window, overlays, menu).
+    pub button_root: Option<CfRef>,
     pub editor: Option<CfRef>,
     pub text_stamp: Option<u64>,
     pub table_stamp: Option<u64>,
@@ -1047,13 +1049,14 @@ impl AxWalker<'_> {
 
     fn visit(&mut self, el: &CfRef, parent_id: Option<u32>, depth: usize, parent_is_menubar: bool) -> Option<u32> {
         let mut out = Vec::with_capacity(1);
-        self.visit_into(el, parent_id, depth, 0, parent_is_menubar, false, &mut out);
+        self.visit_into(el, el, parent_id, depth, 0, parent_is_menubar, false, &mut out);
         out.into_iter().next()
     }
 
     #[allow(clippy::too_many_arguments, reason = "internal recursive AX walker state")]
     fn visit_into(
         &mut self,
+        root: &CfRef,
         el: &CfRef,
         parent_id: Option<u32>,
         depth: usize,
@@ -1313,7 +1316,7 @@ impl AxWalker<'_> {
                     self.mark_incomplete("accessibility child coverage incomplete");
                 }
                 for child in child_elements {
-                    self.visit_into(&child, parent_id, depth, raw_depth + 1, false, in_web_area, out_ids);
+                    self.visit_into(root, &child, parent_id, depth, raw_depth + 1, false, in_web_area, out_ids);
                     if self.exhausted {
                         break;
                     }
@@ -1359,7 +1362,8 @@ impl AxWalker<'_> {
             secondary_actions,
             children: Vec::new(),
         });
-        self.elements.insert(id, RetainedElement { handle: el.clone(), editor: None, text_stamp: stamp, table_stamp });
+        let button_root = (role == "AXButton").then(|| root.clone());
+        self.elements.insert(id, RetainedElement { handle: el.clone(), button_root, editor: None, text_stamp: stamp, table_stamp });
 
         let (mut child_elements, children_complete) = if role == "AXWebArea" {
             const QUERY_PREDICATE_LIMIT: i32 = 250;
@@ -1495,7 +1499,7 @@ impl AxWalker<'_> {
         let combo = role == "AXComboBox" && stamp.is_some() && children_complete && child_elements.len() == 1;
         let mut child_ids = Vec::with_capacity(child_elements.len());
         for child in child_elements {
-            self.visit_into(&child, Some(id), depth + 1, raw_depth + 1, child_is_menubar, child_in_web, &mut child_ids);
+            self.visit_into(root, &child, Some(id), depth + 1, raw_depth + 1, child_is_menubar, child_in_web, &mut child_ids);
             if self.exhausted {
                 break;
             }

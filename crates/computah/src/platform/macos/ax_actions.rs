@@ -224,14 +224,14 @@ fn modal_ancestor(el: AXUIElementRef) -> Option<CfRef> {
     None
 }
 
-/// AppKit can give a Save panel's buttons a proxy window ID. The enclosing sheet's
-/// own ID identifies the observed surface; its AXWindow points to the document.
-pub(super) fn button_in_window(el: AXUIElementRef, pid: u32, window_id: u64) -> bool {
-    element_window_id(el) == Some(window_id)
-        || (ax_element_pid(el) == Some(pid) && modal_ancestor(el).is_some_and(|modal| {
-            ax_element_pid(modal.as_ptr()) == Some(pid)
-                && super::cf_helpers::ax_window_id(modal.as_ptr()) == Some(window_id)
-        }))
+/// Check the tree that actually supplied the button. A popup can have its own window
+/// and a sheet can expose a proxy window ID, so verify AX ancestry as well.
+pub(super) fn button_in_window(el: &CfRef, pid: u32, root: &CfRef) -> bool {
+    ax_element_pid(el.as_ptr()) == Some(pid)
+        && ax_element_pid(root.as_ptr()) == Some(pid)
+        && (super::verify::element_matches_or_descends_from(el, root)
+            || super::cf_helpers::ax_window_id(root.as_ptr())
+                .is_some_and(|wid| element_window_id(el.as_ptr()) == Some(wid)))
 }
 
 /// The app's window with `AXModal` set, as `(window id, title)`.

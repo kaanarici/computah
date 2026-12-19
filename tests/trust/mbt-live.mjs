@@ -1641,6 +1641,23 @@ async function runReliabilityCase(kind, opts, bin, fault) {
     return client;
   };
   try {
+    if (kind === 'popup') {
+      await launch(kind, APP);
+      const client = await connect();
+      await call(client, `
+        const app = computer.getApp("${APP}");
+        const main = (await app.listWindows()).find(w => w.title === "Fixture Main");
+        const {nodes} = await app.readNodes({windowId: main.id});
+        const pick = nodes.find(n => n.role === "AXButton" && n.label === "Pick Popup Item");
+        if (!pick) throw Error("Missing popup button in main window read");
+        store("pick", pick);
+        store("main", main.id);`);
+      await call(client, `
+        await computer.click(load("pick"));
+        const text = await computer.getApp("${APP}").read({windowId: load("main")});
+        if (!text.includes("Picked: popup")) throw Error("Popup click did not land");`);
+      return;
+    }
     if (kind === 'save-sheet') {
       const fixture = await launch(kind, APP);
       const client = await connect();
@@ -1743,7 +1760,7 @@ const faults = {
 
 async function reliability(opts, bin) {
   const cases = ['shared', 'soak', 'typing', 'cycle', 'handover', 'crash', 'immediate-handover', 'immediate-crash', 'list'];
-  if (OS === 'darwin') cases.push('unicode', 'slow-unicode', 'replacement', 'save-sheet');
+  if (OS === 'darwin') cases.push('unicode', 'slow-unicode', 'replacement', 'save-sheet', 'popup');
   if (OS === 'win32') cases.push('checkbox');
   const plants = opts.plantFault === 'all' ? Object.keys(faults) : [opts.plantFault];
   assert.ok(!opts.expectFail || opts.plantFault, 'specify a fault');
