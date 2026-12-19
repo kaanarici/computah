@@ -302,16 +302,17 @@ case "advance":
     document.makeFirstResponder(heading)
     keep = [document]
     print("READY"); fflush(stdout)
-case "form", "slow-unicode", "wrong-text":
+case "form", "slow-unicode", "mid-unicode", "wrong-text":
     // An empty "Name" field and an NSSecureTextField "Password"; the label polls the password's length, so it
     // counts text however it arrived (keys, AX value, paste).
     let w = window("Fixture Form", NSRect(x: 200, y: 300, width: 380, height: 200))
     let name = NSTextField(string: "")
     name.setAccessibilityLabel("Name")
-    if mode == "slow-unicode" || mode == "wrong-text" {
-        // Keep the app busy after the last key for longer than two 250 ms AX calls.
+    if mode == "slow-unicode" || mode == "mid-unicode" || mode == "wrong-text" {
+        // Block two AX calls between Unicode events or after the final key.
+        let suffix = mode == "mid-unicode" ? String(repeating: "東", count: 19) : "!"
         _ = NotificationCenter.default.addObserver(forName: NSControl.textDidChangeNotification, object: name, queue: nil) { _ in
-            guard let editor = name.currentEditor(), editor.string.hasSuffix("!") else { return }
+            guard let editor = name.currentEditor(), editor.string.hasSuffix(suffix) else { return }
             if mode == "wrong-text" {
                 editor.replaceCharacters(in: NSRange(location: (editor.string as NSString).length - 1, length: 1), with: "?")
             }

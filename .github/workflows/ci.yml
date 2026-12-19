@@ -29,6 +29,11 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
+      - name: Enable hosted typing diagnostics
+        if: runner.os == 'macOS' && !github.event.repository.private
+        run: |
+          mkdir -p "$RUNNER_TEMP/typing"
+          echo "COMPUTAH_TRACE_AX=$RUNNER_TEMP/typing" >> "$GITHUB_ENV"
       - name: Rust clippy, tests & release build
         run: |
           cargo clippy --all-targets -- -D warnings
@@ -68,7 +73,8 @@ jobs:
         env:
           REPRO_VERBOSE: "1"
         run: |
-          node scenarios/repro.mjs run
+          set -o pipefail
+          node scenarios/repro.mjs run 2>&1 | tee "$RUNNER_TEMP/scenarios.log"
           node scenarios/repro.mjs run --plant-steal
       - name: Trust harness (PBT + randomized live MBT + planted faults)
         run: |
@@ -81,6 +87,15 @@ jobs:
           COMPUTAH_BIN="$PWD/target/release/computah" node tests/trust/mbt-live.mjs --plant-fault=hang --expect-fail
           COMPUTAH_BIN="$PWD/target/release/computah" node tests/trust/mbt-live.mjs --plant-fault=steal --expect-fail
           COMPUTAH_BIN="$PWD/target/release/computah" node tests/trust/mbt-live.mjs --plant-fault=raise --expect-fail
+      - name: Preserve failed macOS typing evidence
+        if: failure() && !github.event.repository.private
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unicode-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/typing/
+            ${{ runner.temp }}/scenarios.log
+          retention-days: 7
 
   linux:
     runs-on: ubuntu-24.04

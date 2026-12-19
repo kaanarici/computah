@@ -6,6 +6,10 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      compare:
+        description: Run the Unicode matrix on two hosted Macs per source
+        type: boolean
+        default: false
       unicode:
         description: Repeat background Unicode typing and check wrong text on a hosted Mac
         type: boolean
@@ -19,7 +23,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: reliability-${{ github.ref }}-${{ (inputs.takeover || inputs.unicode) && github.run_id || github.event_name }}
+  group: reliability-${{ github.ref }}-${{ (inputs.compare || inputs.takeover || inputs.unicode) && github.run_id || github.event_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -29,7 +33,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON((inputs.takeover || inputs.unicode) && '["macos-latest"]' || '["macos-latest","ubuntu-24.04","windows-latest"]') }}
+        source: ${{ fromJSON(inputs.compare && '["live","candidate"]' || '["default"]') }}
+        replica: ${{ fromJSON(inputs.compare && '[1,2]' || '[1]') }}
+        os: ${{ fromJSON((inputs.compare || inputs.takeover || inputs.unicode) && '["macos-latest"]' || '["macos-latest","ubuntu-24.04","windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     defaults:
@@ -39,6 +45,22 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          fetch-depth: ${{ inputs.compare && '0' || '1' }}
+      - name: Use the selected product with identical diagnostic instrumentation
+        if: inputs.compare
+        env:
+          SOURCE: ${{ matrix.source == 'candidate' && 'bb1ace96363f2f54adb6698adcd74c2a092eb2ff' || '1707502c3226a10f51d0640a68511c6d1b5357f5' }}
+        run: |
+          echo "Product $SOURCE on $RUNNER_NAME"
+          git diff 1707502c3226a10f51d0640a68511c6d1b5357f5 HEAD -- crates/computah/src/platform/macos/keyboard.rs > "$RUNNER_TEMP/trace.patch"
+          git restore --source="$SOURCE" -- crates mcp Cargo.toml Cargo.lock
+          git diff --exit-code "$SOURCE" -- crates mcp Cargo.toml Cargo.lock
+          git apply "$RUNNER_TEMP/trace.patch"
+      - name: Enable hosted typing diagnostics
+        if: runner.os == 'macOS' && !github.event.repository.private
+        run: |
+          mkdir -p "$RUNNER_TEMP/typing"
+          echo "COMPUTAH_TRACE_AX=$RUNNER_TEMP/typing" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -76,6 +98,12 @@ jobs:
             done
           done
           "$CARGO_TARGET_DIR/release/computah" --self-test
+      - name: Compare Unicode typing with the live watch enabled and disabled
+        if: inputs.compare
+        env:
+          SOURCE_KIND: ${{ matrix.source }}
+          REPLICA: ${{ matrix.replica }}
+        run: bash tests/trust/unicode-50.sh 2>&1 | tee "$COMPUTAH_TRACE_AX/attempts.log"
       - name: Immediate takeover and untagged typing control
         if: inputs.takeover
         run: |
@@ -104,10 +132,10 @@ jobs:
           echo "$passed/20 Unicode scenarios passed"
           [[ "$passed" == 20 && "$status" == 0 ]]
       - name: Properties and counterexamples
-        if: ${{ !inputs.takeover && !inputs.unicode }}
+        if: ${{ !inputs.compare && !inputs.takeover && !inputs.unicode }}
         run: npm run pbt --prefix tests/trust
       - name: Real clients, repeated regressions and planted faults
-        if: ${{ !inputs.takeover && !inputs.unicode }}
+        if: ${{ !inputs.compare && !inputs.takeover && !inputs.unicode }}
         run: |
           driver=(node tests/trust/mbt-live.mjs --mode reliability)
           if [[ "$RUNNER_OS" == Linux ]]; then
@@ -119,3 +147,10 @@ jobs:
           "${driver[@]}" --seed 20261215 --runs 10 || status=1
           "${driver[@]}" --plant-fault=all --expect-fail || status=1
           exit "$status"
+      - name: Preserve failed macOS typing evidence
+        if: failure() && runner.os == 'macOS'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unicode-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/typing/
+          retention-days: 7

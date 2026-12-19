@@ -546,7 +546,10 @@ const userStates = {
 // Result: "pass" (script returned pass: true), "fail" (pass: false, or the driver threw), or
 // "error" (the fixture, setup or runner broke, which says nothing about the bug).
 async function runOne(s, { plant = false } = {}) {
-  const script = readFileSync(join(DIR, s.id, 'repl.js'), 'utf8');
+  let script = readFileSync(join(DIR, s.id, 'repl.js'), 'utf8');
+  if (s.id === 'macos-background-unicode-typing' && process.env.UNICODE_WATCH === 'on') {
+    script = readFileSync(join(DIR, '..', 'tests', 'trust', 'unicode-watch.js'), 'utf8') + '\n' + script;
+  }
   const state = s.user ? userStates[s.user] : {};
   // These change the real desktop (e.g. close every Finder window), so they only run on CI unless asked.
   if (s.user && !process.env.CI && !process.env.REPRO_DESKTOP) return { result: 'error', observed: `user state ${s.user} changes the desktop; set REPRO_DESKTOP=1 to run it here`, witness: null, ms: 0 };

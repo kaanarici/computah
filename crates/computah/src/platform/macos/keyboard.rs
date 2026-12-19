@@ -31,6 +31,17 @@ use super::verify::{
     values_format_equivalent,
 };
 
+// Hosted fixture builds only. Never log field contents.
+fn trace_typing(file: &str, message: std::fmt::Arguments<'_>) {
+    if let Some(dir) = option_env!("COMPUTAH_TRACE_AX") {
+        use std::io::Write;
+        let path = std::path::Path::new(dir).join(file);
+        if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            drop(writeln!(log, "{:?} driver={} {message}", std::time::SystemTime::now(), std::process::id()));
+        }
+    }
+}
+
 const UNICODE_CHUNK_UNITS: usize = 20;
 const FG_RECHECK_INTERVAL: usize = 8;
 const BG_LIVE_CHECK_INTERVAL: usize = 24;
@@ -359,6 +370,7 @@ pub(super) fn post_unicode_text_acquired(
     let folded = text.contains("\r\n").then(|| text.replace("\r\n", "\n"));
     let normalized = folded.as_deref().unwrap_or(text);
     let total_units = u32::try_from(normalized.encode_utf16().count()).unwrap_or(u32::MAX);
+    trace_typing("driver.log", format_args!("target={pid} mode={mode:?} units={total_units}"));
     let target_el = readback_target.map(|(el, _)| el);
     let before_val = readback_target.and_then(|(el, _)| copy_ax_string(el.as_ptr(), "AXValue"));
     let kept = readback_target.and_then(|(el, _)| kept_chars(el, before_val.as_deref()));
@@ -469,7 +481,9 @@ pub(super) fn post_unicode_text_acquired(
         *guard = Some(Instant::now());
     }
 
+    trace_typing("driver.log", format_args!("target={pid} delivered={delivered}/{total_units} refusal={:?}", stopped.as_ref().and_then(ActionEffect::refusal_code)));
     if delivered > 0 && delivered < total_units {
+        trace_typing("readback.log", format_args!("target={pid} partial={delivered} no final read"));
         let why = stopped.map_or_else(String::new, |e| format!(" ({e:?})"));
         return ActionEffect::partial(
             delivered,
@@ -483,17 +497,24 @@ pub(super) fn post_unicode_text_acquired(
     if let (Some((el, summary)), Some(kept), false) = (readback_target, kept, navigated) {
         let want = TextWant::Inserted { kept, text };
         let equiv = |s: &str| before_val.as_deref() != Some(s) && values_format_equivalent(text, s);
+        let started = Instant::now();
         let after = poll_typed_value(
             || {
                 // An inline autocomplete suggestion stays selected after the caret; it is offered, not typed.
-                let raw = super::ax_filters::copy_ax_raw(el.as_ptr(), "AXValue")?;
+                let sample = super::ax_filters::copy_ax_raw(el.as_ptr(), "AXValue");
+                trace_typing("readback.log", format_args!("target={pid} ms={} AXValue={:?}", started.elapsed().as_millis(), sample.as_ref().map(Option::is_some)));
+                let raw = sample?;
                 let Some(value) = raw.and_then(|v| super::cf_helpers::cf_string_to_rust(v.as_ptr())) else {
                     return Ok(None);
                 };
                 let offered = copy_ax_string(el.as_ptr(), "AXSelectedText").unwrap_or_default();
                 Ok(Some(value.strip_suffix(offered.as_str()).unwrap_or(&value).to_owned()))
             },
-            |s| want.holds(s) || equiv(s),
+            |s| {
+                let matched = want.holds(s) || equiv(s);
+                trace_typing("readback.log", format_args!("target={pid} units={} matched={matched}", s.encode_utf16().count()));
+                matched
+            },
         );
         if let Some(ref observed) = after
             && equiv(observed)
