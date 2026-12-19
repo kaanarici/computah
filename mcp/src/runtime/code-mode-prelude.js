@@ -567,7 +567,7 @@ const { computer } = (function (__tools) {
     return mergeOpts(base, maybeOpts);
   }
 
-  async function resolveSetFrameCall(appId, boundWindowId, boundsOrApp, boundsOrOpts, maybeOpts) {
+  async function resolveSetFrameCall(appId, boundWindowId, boundsOrApp, boundsOrOpts, maybeOpts, move = false) {
     const base = scoped(appId, { action: "set_frame" });
     const args =
       !appId && typeof boundsOrApp === "string"
@@ -591,7 +591,11 @@ const { computer } = (function (__tools) {
         ...args,
         bounds: { x: Math.round(vb.x + rx), y: Math.round(vb.y + ry), width: Math.round(w), height: Math.round(h) },
       };
-      delete next.displayId;
+      next.displayId = targetDisplayId;
+      if (move) {
+        const reply = await __computerStructured(bindWindow({ ...next, readback: "none" }, boundWindowId));
+        return reply.details.placement;
+      }
       return callComputer(bindWindow(next, boundWindowId));
     }
     return callComputer(bindWindow(args, boundWindowId));
@@ -722,6 +726,9 @@ const { computer } = (function (__tools) {
     return {
       open: (a, b, c) => call(buildOpenArgs(appId, a, b, c)),
       listWindows: (a, b) => list(appArgs("windows", appId, a, b)),
+      watch: appScoped("watch"),
+      unwatch: appScoped("unwatch"),
+      changes: (a, b) => list(bindWindow(appArgs("changes", appId, a, b), boundWindowId)),
       read: (a, b, c) => call(readArgs(a, b, c)),
       readNodes: (a, b, c) => readStruct(readArgs(a, b, c, true)),
       text: (...args) => readText(textArgs(args)),
@@ -789,6 +796,11 @@ const { computer } = (function (__tools) {
         id: appId,
         windowId,
         ...createSurface(appId, windowId),
+        moveToDisplay(display, opts) {
+          const displayId = isObj(display) ? display.id : display;
+          if (!Number.isSafeInteger(displayId)) throw new TypeError("moveToDisplay requires a display ID.");
+          return resolveSetFrameCall(appId, windowId, { bounds: opts, displayId, agentDisplay: true }, undefined, undefined, true);
+        },
         waitFor(text, waitOpts) {
           if (!nonEmptyStr(text)) throw new TypeError("waitFor needs non-empty text.");
           return readStructured(bindWindow(mergeOpts({ action: "wait", app: appId, text, readback: "full" }, waitOpts), windowId));

@@ -10,7 +10,12 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::cf_helpers::{cf_string, cf_string_to_rust};
+use crate::driver::DriverError;
+use crate::protocol::WindowChange;
+use crate::receipt::RefusalCode;
+use crate::server::WindowSignals;
+use super::ax_filters::{copy_ax_bool_or_int, copy_ax_string, copy_ax_ui_element, set_ax_timeout_secs};
+use super::cf_helpers::{ax_window_id, cf_string, cf_string_to_rust};
 use super::fence::check_fence;
 use super::ffi::{
     AXObserverAddNotification, AXObserverCreate, AXObserverGetRunLoopSource, AXObserverRef,
@@ -150,7 +155,72 @@ fn is_sharing_pill_element(element: AXUIElementRef) -> bool {
     CfRef::from_owned(raw).and_then(|v| cf_string_to_rust(v.as_ptr())).as_deref() == Some(SHARING_PILL_NAME)
 }
 
+const WATCH_NOTIFICATIONS: &[&str] = &[
+    "AXWindowCreated", "AXSheetCreated", "AXDialogCreated", "AXFocusedWindowChanged",
+    "AXFocusedUIElementChanged", "AXApplicationActivated", "AXApplicationDeactivated",
+    "AXWindowMoved", "AXWindowResized", "AXMoved", "AXResized", "AXTitleChanged", "AXUIElementDestroyed",
+];
+
+struct WatchTarget {
+    window: CfRef,
+    id: u64,
+    focused: AtomicBool,
+    changes: Arc<WindowSignals>,
+}
+
+impl WatchTarget {
+    fn record(&self, name: &str, element: AXUIElementRef) {
+        if element.is_null() {
+            return;
+        }
+        // SAFETY: both references are live for the callback, even when the window has just closed.
+        let same = unsafe { super::ffi::CFEqual(element, self.window.as_ptr()) != 0 };
+        set_ax_timeout_secs(element, 0.015);
+        let change = match name {
+            "AXUIElementDestroyed" if same => WindowChange::Closed,
+            "AXMoved" | "AXResized" | "AXWindowMoved" | "AXWindowResized" if same => WindowChange::Bounds,
+            "AXTitleChanged" if same => WindowChange::Title,
+            "AXApplicationActivated" | "AXApplicationDeactivated" if self.focused.load(Ordering::Relaxed) => WindowChange::Focus,
+            "AXFocusedWindowChanged" if self.focused.swap(same, Ordering::Relaxed) || same => WindowChange::Focus,
+            "AXFocusedUIElementChanged" if super::ax::element_window_id(element) == Some(self.id) => WindowChange::Focus,
+            "AXSheetCreated" | "AXWindowCreated" | "AXDialogCreated" => {
+                let sheet = name == "AXSheetCreated" || copy_ax_string(element, "AXRole").as_deref() == Some("AXSheet");
+                if sheet {
+                    if let Some(parent) = copy_ax_ui_element(element, "AXParent")
+                        && ax_window_id(parent.as_ptr()).is_some_and(|id| id != self.id)
+                    {
+                        return;
+                    }
+                } else if copy_ax_bool_or_int(element, "AXModal") != Some(true) && name != "AXDialogCreated" {
+                    return;
+                }
+                WindowChange::Modal
+            }
+            _ => return,
+        };
+        self.changes.notify(change);
+    }
+}
+
+impl WindowSignals {
+    pub(crate) fn attach(self: &Arc<Self>, pid: u32, id: u64) -> Result<Box<dyn Send>, DriverError> {
+        let window = super::ax::find_ax_window(pid, id)
+            .ok_or_else(|| DriverError::new("watch requires an accessible window"))?;
+        let focused = AtomicBool::new(super::ax::ax_focused_window_id(pid) == Some(id));
+        let target = WatchTarget { window, id, focused, changes: Arc::clone(self) };
+        let observer = AxObserverHandle::start(pid, Some(target));
+        if observer.state.attach_failed.load(Ordering::Acquire)
+            || !observer.run_loop.lock().is_ok_and(|rl| rl.is_some())
+        {
+            return Err(DriverError::refused(RefusalCode::PermissionDenied, "could not subscribe to window notifications"));
+        }
+        let stream = super::sck::FrameStream::start(pid, u32::try_from(id).map_err(|_| DriverError::new("invalid CGWindowID"))?, self)?;
+        Ok(Box::new((observer, stream)))
+    }
+}
+
 struct ObserverCallbackCtx {
+    watch: Option<WatchTarget>,
     state: Arc<ObserverState>,
     stop_flag: Arc<AtomicBool>,
 }
@@ -172,6 +242,10 @@ extern "C" fn ax_observer_callback(
     let Some(name) = cf_string_to_rust(notification) else {
         return;
     };
+    if let Some(watch) = &ctx.watch {
+        watch.record(&name, element);
+        return;
+    }
     if matches!(
         name.as_str(),
         "AXWindowCreated" | "AXFocusedWindowChanged" | "AXLayoutChanged" | "AXMoved" | "AXResized" | "AXTitleChanged"
@@ -183,19 +257,21 @@ extern "C" fn ax_observer_callback(
 }
 
 struct AxObserverHandle {
+    worker: Option<thread::JoinHandle<()>>,
     state: Arc<ObserverState>,
     stop_flag: Arc<AtomicBool>,
     run_loop: Arc<Mutex<Option<CfRef>>>,
 }
 
 impl AxObserverHandle {
-    fn start(pid: u32) -> Self {
+    fn start(pid: u32, watch: Option<WatchTarget>) -> Self {
+        let watching = watch.is_some();
         let state = Arc::new(ObserverState::default());
         let stop_flag = Arc::new(AtomicBool::new(false));
         let run_loop: Arc<Mutex<Option<CfRef>>> = Arc::new(Mutex::new(None));
         let Ok(pid_i32) = i32::try_from(pid) else {
             state.attach_failed.store(true, Ordering::Release);
-            return Self { state, stop_flag, run_loop };
+            return Self { state, stop_flag, run_loop, worker: None };
         };
         let ready = Arc::new((Mutex::new(false), Condvar::new()));
         let (state_bg, stop_bg, rl_bg, ready_bg) =
@@ -226,10 +302,11 @@ impl AxObserverHandle {
             unsafe {
                 let _ = AXUIElementSetMessagingTimeout(app_el.as_ptr(), 0.25);
             }
-            let ctx = Box::new(ObserverCallbackCtx { state: Arc::clone(&state_bg), stop_flag: Arc::clone(&stop_bg) });
+            let names = if watching { WATCH_NOTIFICATIONS } else { AX_NOTIFICATIONS };
+            let ctx = Box::new(ObserverCallbackCtx { watch, state: Arc::clone(&state_bg), stop_flag: Arc::clone(&stop_bg) });
             let ctx_ptr: *mut ObserverCallbackCtx = (&raw const *ctx).cast_mut();
-            let mut subscribed: Vec<CfRef> = Vec::with_capacity(AX_NOTIFICATIONS.len());
-            for &notif in AX_NOTIFICATIONS {
+            let mut subscribed: Vec<CfRef> = Vec::with_capacity(names.len());
+            for &notif in names {
                 if stop_bg.load(Ordering::Acquire) {
                     break;
                 }
@@ -286,7 +363,7 @@ impl AxObserverHandle {
         } else if spawned.is_err() {
             state.attach_failed.store(true, Ordering::Release);
         }
-        Self { state, stop_flag, run_loop }
+        Self { state, stop_flag, run_loop, worker: spawned.ok().filter(|_| watching) }
     }
 
     fn stop(&self) {
@@ -301,6 +378,9 @@ impl AxObserverHandle {
 impl Drop for AxObserverHandle {
     fn drop(&mut self) {
         self.stop();
+        if let Some(worker) = self.worker.take() {
+            drop(worker.join());
+        }
     }
 }
 
@@ -317,7 +397,7 @@ impl AxObserverRegistry {
             return (Arc::clone(&existing.state), Arc::clone(&existing.stop_flag));
         }
         // Start outside `handles` lock so a 250 ms attach wait never serializes other PIDs.
-        let handle = AxObserverHandle::start(pid);
+        let handle = AxObserverHandle::start(pid, None);
         let pair = (Arc::clone(&handle.state), Arc::clone(&handle.stop_flag));
         let displaced = self.handles.lock().ok().and_then(|mut map| {
             if let Some(existing) = map.get(&pid) {

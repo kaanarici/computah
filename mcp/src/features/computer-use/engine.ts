@@ -18,6 +18,7 @@ import {
   type Surface,
   type Tree,
 } from './driver.ts';
+import { AgentDisplay } from './agent-display.ts';
 import { AppCatalog, matchRunningApp, stripPidSuffix } from './apps.ts';
 import { findInstalledApp, type FindInstalledApp, type ListInstalledApps } from './installed.ts';
 import { matchesAppIdentifier, normalizeAppId, plain } from './policy.ts';
@@ -81,6 +82,7 @@ type ActiveForeground = {
 };
 
 type EngineRuntime = {
+  readonly display: AgentDisplay;
   readonly driver: Layer.Layer<Driver>;
   readonly supervisor?: HelperSupervisor;
   readonly findInstalled: FindInstalledApp;
@@ -170,6 +172,13 @@ function describeWindows(rt: EngineRuntime, windows: readonly AppWindow[], untit
   }).join(', ');
 }
 
+// Apply the same visibility filter to discovery, shortcut hints and recovery reads.
+function windowsFor(rt: EngineRuntime, app: AppInfo, meta: CallMeta, allowed: Effect.Effect<boolean>) {
+  return useDriver(rt, d => d.windows(app.id, meta), allowed).pipe(
+    Effect.map(windows => windows.filter(w => !rt.display.foreign(w.id))),
+  );
+}
+
 function otherVisibleWindowsNote(
   rt: EngineRuntime,
   app: AppInfo,
@@ -179,7 +188,7 @@ function otherVisibleWindowsNote(
 ) {
   return Effect.gen(function* () {
     if (observedWindowId === undefined) return '';
-    const res = yield* Effect.result(useDriver(rt, (d) => d.windows(app.id, meta), allowed));
+    const res = yield* Effect.result(windowsFor(rt, app, meta, allowed));
     if (res._tag !== 'Success') return '';
     const others = res.success
       .filter((w) => isNoteworthyWindow(w) && !sameWindowId(w.id, observedWindowId))
@@ -388,7 +397,7 @@ function readUntil(
         if (r._tag === 'Success' && ok(r.success)) return r.success;
         last = r._tag === 'Failure' && r.failure instanceof DriverError ? r.failure : undefined;
         if (last && stopIfWindowless) {
-          const windows = yield* Effect.result(useDriver(rt, (driver) => driver.windows(app.id, meta), allowed));
+          const windows = yield* Effect.result(windowsFor(rt, app, meta, allowed));
           if (windows._tag === 'Success' && windows.success.length === 0) return undefined;
         }
         yield* Effect.sleep(pollDelay);
@@ -517,10 +526,17 @@ function runSteps(
       readback === 'none';
     for (const s of steps) {
       attemptedWindow = s.read?.windowId;
+      const change = steps.length > 1 && meta.sessionKey && rt.supervisor?.batchInterruption?.(meta.sessionKey, attemptedWindow);
+      if (change) {
+        return {
+          text: `Stopped after ${done} of ${steps.length} steps. Watched window changed (${change}). Check app.changes() and read again.`,
+          isError: true, code: 'window_changed', details: { outcomes, change },
+        };
+      }
       const untargetedModPress =
         windowId === undefined && !s.node && s.step.verb === 'press' && Boolean(s.step.value?.includes('+'));
       if (untargetedModPress || (done === 0 && singleModShortcut)) {
-        const before = yield* Effect.result(useDriver(rt, (driver) => driver.windows(app.id, meta), allowed));
+        const before = yield* Effect.result(windowsFor(rt, app, meta, allowed));
         if (before._tag === 'Failure' && before.failure instanceof Revoked) return yield* fail('revoked', { app: app.name });
         if (before._tag === 'Success') {
           if (done === 0 && singleModShortcut) preShortcutIds = new Set(before.success.map((w) => String(w.id)));
@@ -678,7 +694,7 @@ function runSteps(
       if (preShortcutIds && effect === 'unverifiable') {
         for (const delay of [0, 120, 160, 180]) {
           if (delay > 0) yield* Effect.sleep(`${delay} millis`);
-          const afterWins = yield* Effect.result(useDriver(rt, (d) => d.windows(app.id, meta), allowed));
+          const afterWins = yield* Effect.result(windowsFor(rt, app, meta, allowed));
           if (afterWins._tag !== 'Success') break;
           const opened = afterWins.success
             .filter((w) => isNoteworthyWindow(w) && !sameWindowId(w.id, attemptedWindow) && !preShortcutIds!.has(String(w.id)))
@@ -727,6 +743,7 @@ const decodeParams = (input: Json) =>
   );
 
 export type ComputerEngineOptions = {
+  readonly display?: AgentDisplay;
   readonly supervisor?: HelperSupervisor;
   readonly findInstalled?: FindInstalledApp;
   readonly listInstalled?: ListInstalledApps;
@@ -754,6 +771,7 @@ export function createComputerEngine(
     options.scrubCards ? new CardScrubber(options.now) : { scrub: (s: string) => s, isScreenshotPaused: () => false };
   let simulatedForeground: ActiveForeground | null = null;
   const rt: EngineRuntime = {
+    display: options.display ?? new AgentDisplay(new Set(), options.supervisor),
     driver,
     ...(options.supervisor ? { supervisor: options.supervisor } : {}),
     findInstalled: options.findInstalled ?? findInstalledApp,
@@ -771,6 +789,8 @@ export function createComputerEngine(
     },
   };
 
+  const { display } = rt;
+  let closing = false;
   let deniedAppsResolved = !options.resolveDeniedApps;
   let deniedAppsInFlight: Promise<void> | undefined;
   const ensureDeniedApps = (): Promise<void> =>
@@ -809,7 +829,11 @@ export function createComputerEngine(
           {
             reads: rt.reads,
             activeForegroundApp: foreground?.bundleId,
-            resolveApp: (n, inst) => resolveApp(rt, n, inst),
+            resolveApp: (n, inst) => {
+              // Draining a final close must still work after the app has quit.
+              const known = n && (p.action === 'changes' || p.action === 'unwatch') && rt.catalog.known(n);
+              return known ? Effect.succeed(known) : resolveApp(rt, n, inst);
+            },
           },
           p,
         );
@@ -882,16 +906,19 @@ export function createComputerEngine(
             });
           }
           if (p.action === 'create_display') {
-            const d = yield* useDriver(rt, (drv) =>
-              drv.createDisplay
+            const d = yield* useDriver(rt, (drv) => {
+              if (closing || rt.activeForeground || display.info) {
+                return Effect.fail(new DriverError({ message: 'End foreground control and remove any existing agent display first.' }));
+              }
+              return drv.createDisplay
                 ? drv.createDisplay({
                     ...(p.width !== undefined ? { width: p.width } : {}),
                     ...(p.height !== undefined ? { height: p.height } : {}),
                     ...(p.hiDpi !== undefined ? { hiDpi: p.hiDpi } : {}),
                     ...(p.name !== undefined ? { name: p.name } : {}),
-                  })
-                : Effect.fail(new DriverError({ message: 'Virtual displays are only supported on macOS.' })),
-            ).pipe(Effect.mapError((e): Refusal => ({ code: 'failed', params: { message: e.message } })));
+                  }).pipe(Effect.tap(info => Effect.sync(() => display.register(info))))
+                : Effect.fail(new DriverError({ message: 'Virtual displays are only supported on macOS.' }));
+            }).pipe(Effect.mapError((e): Refusal => ({ code: 'failed', params: { message: e.message } })));
             return ok({
               text: `Created virtual display ${d.id}: bounds=(${d.bounds.x},${d.bounds.y} ${d.bounds.width}x${d.bounds.height}) scale=${d.scale}`,
               details: { display: d },
@@ -901,9 +928,20 @@ export function createComputerEngine(
             if (p.displayId === undefined) {
               return yield* Effect.fail<Refusal>({ code: 'failed', params: { message: 'removeDisplay requires displayId.' } });
             }
+            if (!display.owns(p.displayId)) {
+              if (display.info?.id === p.displayId) display.clear();
+              return ok({ text: 'No such display in this session.', details: { removed: false } });
+            }
             const removed = yield* useDriver(rt, (drv) =>
               drv.removeDisplay ? drv.removeDisplay(p.displayId!) : Effect.succeed(false),
             ).pipe(Effect.mapError((e): Refusal => ({ code: 'failed', params: { message: e.message } })));
+            if (rt.supervisor) {
+              for (const win of display.windows.values()) {
+                if (display.live(win)) yield* Effect.promise(() => rt.supervisor!.stopLease(win.leaseId));
+              }
+            }
+            rt.reads.forget(app => display.protects(app.id));
+            display.clear();
             return ok({
               text: removed ? `Removed virtual display ${p.displayId}.` : `Virtual display ${p.displayId} was not found.`,
               details: { removed, displayId: p.displayId },
@@ -938,16 +976,48 @@ export function createComputerEngine(
           return yield* fail('sensitive-screen', { app: app.name });
         }
 
-        const sessionKey = sessionKeyFor(app.id);
+        const appKey = sessionKeyFor(app.id);
+        const moving = p.action === 'set_frame' && p.displayId !== undefined && display.owns(p.displayId);
+        if (p.action === 'set_frame' && isJsonObject(input) && input.agentDisplay && !moving)
+          return yield* fail('failed', { message: 'moveToDisplay requires this session’s virtual display.' });
+        const dispatchDisplay = <T>(work: () => Promise<T>) => rt.queue.withPermits(1)(Effect.tryPromise({
+          try: work,
+          catch: (e): Refusal => e instanceof DriverError ? nativeRefusal(e, app.name)
+            : { code: 'failed', params: { message: String(e) } },
+        }));
+        const peerApps = [...display.peers].some(peer => peer !== display && peer.protects(app.id));
+        if (!moving && steps.some(s => s.step.verb === 'set_frame' && display.reserved(s.step.bounds)))
+          return yield* fail('failed', { message: 'Use moveToDisplay with your own display.' });
+        if (display.info && (p.action === 'foreground' || (p.surface && p.surface !== 'window')))
+          return yield* fail('failed', { message: 'Agent displays only support background window actions.' });
+        const selected = p.windowId ?? readTextTarget?.read.windowId ?? steps[0]?.read?.windowId;
+        const binding = moving
+          ? yield* dispatchDisplay(() => display.pin(app, appKey, p.windowId, p.bounds))
+          : display.binding(app.id, selected);
+        if (!moving && p.action !== 'windows' && (display.info || peerApps)) {
+          if (p.action === 'open' && (peerApps || display.protects(app.id)))
+            return yield* fail('failed', { message: 'Use the pinned window instead of reopening a shared app.' });
+          if (binding) {
+            if (steps.some(s => !sameWindowId(s.read?.windowId, binding.windowId) ||
+              s.read?.snapshotPin?.leaseId !== binding.leaseId) ||
+              (readTextTarget && readTextTarget.node.pin?.leaseId !== binding.leaseId))
+              return yield* fail('failed', { message: 'Read the pinned agent window again before acting.' });
+            yield* dispatchDisplay(() => display.verify(binding));
+          } else if (peerApps || display.protects(app.id) || steps.length || p.action === 'read_text') {
+            return yield* fail('failed', { message: 'Select a window on your own agent display with moveToDisplay.' });
+          }
+        }
+        const sessionKey = binding?.sessionKey ?? appKey;
         const nativeGeneration = rt.supervisor?.nativeStop(sessionKey).generation ?? 0;
         const meta: CallMeta = {
           sessionKey,
-          ...(p.windowId !== undefined ? { windowId: p.windowId } : {}),
+          ...(binding ? { windowId: binding.windowId } : p.windowId !== undefined ? { windowId: p.windowId } : {}),
           ...(p.action === 'wait' && p.text ? { recordBaseline: false, disableDiffing: true } : {}),
         };
         const allowed = Effect.sync(() => {
           const native = rt.supervisor?.nativeStop(sessionKey);
-          return rt.catalog.canDispatch(app) && !stops.some(matches => matches(app)) && !native?.stopped && (native?.generation ?? 0) === nativeGeneration;
+          return (!binding || display.live(binding)) && rt.catalog.canDispatch(app) && !stops.some(matches => matches(app))
+            && !native?.stopped && (native?.generation ?? 0) === nativeGeneration;
         });
         if (!(yield* allowed)) return yield* fail('revoked', { app: app.name });
 
@@ -994,8 +1064,30 @@ export function createComputerEngine(
           ) satisfies ToolResult;
         }
 
+        if (p.action === 'watch' || p.action === 'changes' || p.action === 'unwatch') {
+          const supervisor = rt.supervisor;
+          if (!supervisor) return yield* fail('failed', { message: 'Window watching requires the native helper.' });
+          const action = p.action;
+          const id = readWindowId(meta.windowId);
+          const work = async () => {
+            if (action === 'changes') return supervisor.changes(sessionKey, id, p.timeoutMs ?? 0);
+            if (action === 'unwatch') await supervisor.unwatch(sessionKey, id);
+            else {
+              if (id === undefined) throw new DriverError({ message: 'Pass a windowId from app.listWindows() to watch.' });
+              await supervisor.watch({ sessionKey, targetApp: app.id }, id);
+            }
+            return [];
+          };
+          const changes = yield* useDriver(rt, () => Effect.tryPromise({
+            try: work,
+            catch: e => e instanceof DriverError ? e : new DriverError({ message: String(e) }),
+          }), allowed).pipe(Effect.mapError(failed));
+          if (action === 'changes') return ok({ text: changes.join(', ') || 'No changes.', details: { changes } });
+          return ok({ text: action === 'watch' ? `Watching window ${id}.` : 'Stopped watching.' });
+        }
+
         if (p.action === 'windows') {
-          const windows = yield* useDriver(rt, (d) => d.windows(app.id, meta), allowed).pipe(Effect.mapError(failed));
+          const windows = yield* windowsFor(rt, app, meta, allowed).pipe(Effect.mapError(failed));
           rememberWindows(rt, app.id, windows.map((w) => w.id));
           const safe = windows.map((w) => ({
             id: w.id,
@@ -1247,12 +1339,15 @@ export function createComputerEngine(
         }
 
         let effectiveSteps = steps;
-        if (p.action === 'set_frame' && steps.length === 1 && !steps[0]!.read) {
+        if (p.action === 'set_frame' && steps.length === 1 && (moving || !steps[0]!.read)) {
           const autoRead = yield* Effect.result(
             readTree(rt, app, 'window', { ...meta, disableDiffing: true }, allowed),
           );
+          if (moving && autoRead._tag === 'Failure') return yield* Effect.fail(failed(autoRead.failure));
           if (autoRead._tag === 'Success') {
-            const latest = rt.reads.latest(app.id, p.windowId);
+            const latest = rt.reads.latest(app.id, meta.windowId);
+            if (moving && (!latest?.snapshotPin || latest.snapshotPin.leaseId !== binding?.leaseId))
+              return yield* fail('failed', { message: 'The selected window could not be pinned.' });
             if (latest) {
               const first = steps[0]!;
               const step = latest.snapshotPin ? { ...first.step, snapshotPin: latest.snapshotPin } : first.step;
@@ -1260,7 +1355,12 @@ export function createComputerEngine(
             }
           }
         }
-        return yield* runSteps(rt, callId, app, effectiveSteps, meta, allowed, p);
+        const result = yield* runSteps(rt, callId, app, effectiveSteps, meta, allowed, p);
+        if (!moving || !binding || result.isError) return result;
+        const bounds = yield* dispatchDisplay(() => display.verify(binding));
+        const windowId = binding.windowId;
+        const previewPath = '/preview/stream?app=' + encodeURIComponent(app.id) + '&windowId=' + windowId + '&displayId=' + p.displayId;
+        return { ...result, details: { placement: { displayId: p.displayId!, windowId, bounds, previewPath } } };
       }).pipe(Effect.catch((r: Refusal) => Effect.succeed(refuse(r)))),
     ).finally(() => {
       if (releaseFilter) stopping.delete(releaseFilter);
@@ -1272,7 +1372,9 @@ export function createComputerEngine(
     parameters: COMPUTER_TOOL_PARAMETERS,
     execute,
     close: async () => {
+      closing = true;
       await execute({ action: 'stop' }, 'close');
+      if (display.info) await execute({ action: 'remove_display', displayId: display.info.id }, 'close-display');
       rt.supervisor?.forgetWorkspace?.(rt.sessionPrefix);
     },
   };

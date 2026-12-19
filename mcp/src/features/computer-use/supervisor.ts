@@ -18,6 +18,7 @@ import {
   parseHelperPushEvent,
   readWindowId,
   type WindowId,
+  type WindowChange,
   validateActionReceipt,
 } from './protocol.ts';
 
@@ -40,6 +41,7 @@ const REQUEST_TIMEOUT_MS = 15_000;
 const DEFAULT_FOREGROUND_MAX_MS = 20_000;
 
 export type LeaseOptions = {
+  readonly windowId?: WindowId;
   readonly targetApp: string;
   readonly bundleId?: string;
   readonly displayName?: string;
@@ -142,8 +144,12 @@ function rpcDeliveryError(method: HelperMethod, message: string): DriverError {
 function isDataLaneMethod(method: HelperMethod): boolean {
   return (
     method === 'displays' ||
+    method === 'create_display' ||
+    method === 'remove_display' ||
     method === 'apps' ||
     method === 'windows' ||
+    method === 'watch' ||
+    method === 'unwatch' ||
     method === 'start' ||
     method === 'observe' ||
     method === 'act' ||
@@ -179,6 +185,7 @@ export class HelperSupervisor {
   readonly #launchMutex = new AsyncMutex();
   readonly #sessionLocks = new Map<string, AsyncMutex>();
   readonly #pending = new Map<string, PendingCall>();
+  readonly #timedOutDisplays = new Set<string>();
   readonly #timedOutStartRequests = new Set<string>();
   readonly #timedOutForegroundRequests = new Set<string>();
   // Serializes begin/end so an end never clobbers a grant that a concurrent begin just made.
@@ -187,6 +194,11 @@ export class HelperSupervisor {
   readonly #endedDuringTransition = new Set<string>();
   readonly #lateForegroundGrants: { readonly foregroundId: string; readonly leaseId: string; readonly pid: number | undefined }[] = [];
   readonly #leases = new Map<string, ActiveLease>();
+  readonly #watches = new Map<string, {
+    windowId: WindowId;
+    pending: Set<WindowChange>;
+    wake?: () => void;
+  }>();
   readonly #nativeStops = new Map<string, { generation: number; stopped: boolean }>();
 
   #child: ChildProcessWithoutNullStreams | undefined;
@@ -399,6 +411,7 @@ export class HelperSupervisor {
     this.#consecutiveDataTimeouts = 0;
     this.#heartbeatTimer?.cancel();
     this.#heartbeatTimer = undefined;
+    for (const id of this.#watches.keys()) this.#endWatch(id);
     this.#leases.clear();
     this.#foreground = null;
     for (const pending of this.#pending.values()) {
@@ -406,6 +419,7 @@ export class HelperSupervisor {
       pending.reject(rpcDeliveryError(pending.method, reason));
     }
     this.#pending.clear();
+    this.#timedOutDisplays.clear();
     this.#timedOutStartRequests.clear();
     this.#timedOutForegroundRequests.clear();
     this.#lateForegroundGrants.length = 0;
@@ -461,6 +475,12 @@ export class HelperSupervisor {
   }
 
   #handleHelperPushEvent(event: HelperPushEvent): void {
+    if (event.event === 'window_changed' && event.lease_id && event.change) {
+      const watch = this.#watches.get(event.lease_id);
+      if (!watch || watch.windowId !== event.window_id) return;
+      watch.pending.add(event.change);
+      watch.wake?.();
+    }
     this.#onHelperEvent?.(event);
     if (event.event === 'foreground_ended') {
       if (this.#foregroundTransitions && event.foreground_id) this.#endedDuringTransition.add(event.foreground_id);
@@ -523,6 +543,11 @@ export class HelperSupervisor {
           this.#lateForegroundGrants.push({ foregroundId, leaseId, pid: this.#child?.pid });
           this.#flushLateForegroundGrants();
         }
+      }
+      if (this.#timedOutDisplays.delete(obj.request_id) && obj.ok === true) {
+        const id = asJsonObject(asJsonObject(obj.result)?.display)?.display_id;
+        if (typeof id === 'number' && this.running)
+          void this.#sendRaw('remove_display', { display_id: id }, { expectedPid: this.pid }).catch(() => undefined);
       }
       if (this.#timedOutStartRequests.delete(obj.request_id) && obj.ok === true) {
         const lateLeaseId = asJsonObject(obj.result)?.lease_id;
@@ -615,6 +640,7 @@ export class HelperSupervisor {
     return new Promise<Json>((resolve, reject) => {
       const timeout = this.#timers.setTimeout(() => {
         if (!this.#pending.delete(requestId)) return;
+        if (method === 'create_display') this.#timedOutDisplays.add(requestId);
         if (method === 'start') {
           this.#timedOutStartRequests.add(requestId);
           if (this.#timedOutStartRequests.size > 64) {
@@ -694,6 +720,7 @@ export class HelperSupervisor {
 
   #forgetLease(leaseId: string) {
     const lease = this.#leases.get(leaseId);
+    this.#endWatch(leaseId);
     this.#leases.delete(leaseId);
     if (this.#foreground?.leaseId === leaseId) this.#foreground = null;
     return lease;
@@ -734,6 +761,7 @@ export class HelperSupervisor {
       {
         session_id: options.sessionKey,
         app_id: appId,
+        ...(options.windowId !== undefined ? { window_id: options.windowId } : {}),
         ...(options.launchIfClosed === true ? { launch_if_closed: true } : {}),
         ...(options.openPaths && options.openPaths.length > 0 ? { open_paths: [...options.openPaths] } : {}),
       },
@@ -802,11 +830,14 @@ export class HelperSupervisor {
   async previewFrame(
     sessionKey: string,
     targetApp: string,
-    opts?: { readonly windowId?: WindowId; readonly maxSide?: number; readonly ifChangedHash?: string },
+    opts?: { readonly windowId?: WindowId; readonly maxSide?: number; readonly ifChangedHash?: string; readonly expectedLease?: string },
   ): Promise<{ readonly dataUrl?: string; readonly frameHash?: string; readonly unchanged?: boolean }> {
     return this.#sessionMutex(sessionKey).run(async () => {
+      const current = this.#findLease(sessionKey);
+      if (opts?.expectedLease !== undefined && current?.leaseId !== opts.expectedLease)
+        throw new DriverError({ code: 'lease_revoked', message: 'Display preview lease expired.' });
       const lease =
-        this.#findLease(sessionKey) ??
+        current ??
         (await this.#startLeaseLocked({
           sessionKey,
           targetApp,
@@ -874,6 +905,77 @@ export class HelperSupervisor {
     if (this.running) {
       await this.#sendRaw('stop', { lease_id: lease.leaseId }).catch(() => undefined);
     }
+  }
+
+  #endWatch(id: string) {
+    const current = this.#watches.get(id);
+    this.#watches.delete(id);
+    current?.wake?.();
+  }
+
+  async watch(options: LeaseOptions, windowId: WindowId): Promise<void> {
+    await this.#sessionMutex(options.sessionKey).run(async () => {
+      const lease = (await this.#authorizedLeaseLocked(options, true))!;
+      const id = lease.leaseId;
+      const current = this.#watches.get(id);
+      if (current) throw new DriverError({ message: 'Call unwatch() before starting another watch on this app.' });
+      const target = { windowId, pending: new Set<WindowChange>() };
+      this.#watches.set(id, target); // The first event can precede the acknowledgment.
+      try {
+        const result = await this.#sendRaw('watch', {
+          lease_id: id, window_id: windowId, ...(lease.generation === undefined ? {} : { generation: lease.generation }),
+        });
+        if (result !== true || this.#watches.get(id) !== target || this.#stopping.has(lease)) {
+          throw new DriverError({ message: 'Window watch was not established.' });
+        }
+      } catch (error) {
+        this.#endWatch(id);
+        if (this.running && this.#leases.get(id) === lease) {
+          await this.#sendRaw('unwatch', { lease_id: id, window_id: windowId }).catch(() => undefined);
+        }
+        throw error;
+      }
+    });
+  }
+
+  async unwatch(sessionKey: string, windowId?: WindowId): Promise<void> {
+    await this.#sessionMutex(sessionKey).run(async () => {
+      const lease = this.#findLease(sessionKey);
+      const current = lease && this.#watches.get(lease.leaseId);
+      if (!lease || !current) return;
+      if (windowId !== undefined && current.windowId !== windowId) throw new DriverError({ message: 'Different window watched.' });
+      await this.#sendRaw('unwatch', { lease_id: lease.leaseId, window_id: current.windowId });
+      this.#endWatch(lease.leaseId);
+    });
+  }
+
+  async changes(sessionKey: string, windowId: WindowId | undefined, timeoutMs: number): Promise<WindowChange[]> {
+    const lease = this.#findLease(sessionKey);
+    const current = lease && this.#watches.get(lease.leaseId);
+    if (!lease || !current || (windowId !== undefined && current.windowId !== windowId)) {
+      throw new DriverError({ message: 'Call watch({windowId}) on this window first.' });
+    }
+    if (!current.pending.size && timeoutMs > 0) {
+      if (current.wake) throw new DriverError({ message: 'Already waiting for window changes.' });
+      await new Promise<void>(resolve => {
+        const timer = this.#timers.setTimeout(resolve, timeoutMs);
+        current.wake = () => { timer.cancel(); resolve(); };
+      });
+      delete current.wake;
+      if (this.#watches.get(lease.leaseId) !== current) throw new DriverError({ message: 'Window watch ended.' });
+    }
+    const result = [...current.pending];
+    current.pending.clear();
+    if (result.includes('closed') || result.includes('unavailable')) this.#endWatch(lease.leaseId);
+    return result;
+  }
+
+  batchInterruption(sessionKey: string, windowId: WindowId | undefined): WindowChange | undefined {
+    if (!this.#watches.size) return;
+    const lease = this.#findLease(sessionKey);
+    const watch = lease && this.#watches.get(lease.leaseId);
+    if (!watch || (windowId !== undefined && watch.windowId !== windowId)) return;
+    return (['modal', 'closed', 'unavailable', 'bounds', 'focus'] as const).find(change => watch.pending.has(change));
   }
 
   async windows(options: LeaseOptions): Promise<readonly AppWindow[]> {

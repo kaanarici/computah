@@ -6,16 +6,23 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::hash::{DefaultHasher, Hasher};
+use std::ptr;
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::platform::planner::compute_downscale_dimensions;
-use crate::protocol::Rect;
+use crate::protocol::{Rect, WindowChange};
+use crate::driver::DriverError;
+use crate::server::WindowSignals;
 
-use super::ffi::CfRef;
+use super::ffi::{
+    CFArrayGetCount, CFArrayGetValueAtIndex, CFDictionaryGetValue, CGPreflightScreenCaptureAccess, CfRef,
+};
 use super::objc_rt::{
     _NSConcreteStackBlock, AutoreleasePool, BLOCK_HAS_COPY_DISPOSE, COMPLETION_DESC, CompletionState, ObjCBlock,
-    ensure_sck_loaded, objc_class, objc_msgSend, objc_sel, responds_to_selector, sc_object_cb,
+    WaitOutcome, add_protocol, class_addMethod, ensure_sck_loaded, objc_allocateClassPair, objc_class, objc_msgSend,
+    objc_registerClassPair, objc_sel, responds_to_selector, sc_error_only_cb, sc_object_cb,
 };
 
 const SCK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -259,5 +266,240 @@ pub(super) fn capture_via_screencapturekit(
         drop(Arc::from_raw(state_img_ptr));
 
         state_img.wait(deadline.saturating_duration_since(Instant::now()))
+    }
+}
+
+#[link(name = "CoreMedia", kind = "framework")]
+unsafe extern "C" {
+    fn CMSampleBufferGetImageBuffer(buffer: *mut c_void) -> *mut c_void;
+    fn CMSampleBufferGetSampleAttachmentsArray(buffer: *mut c_void, create: u8) -> *const c_void;
+}
+
+#[link(name = "CoreVideo", kind = "framework")]
+unsafe extern "C" {
+    fn CVPixelBufferLockBaseAddress(buffer: *mut c_void, flags: u64) -> i32;
+    fn CVPixelBufferUnlockBaseAddress(buffer: *mut c_void, flags: u64) -> i32;
+    fn CVPixelBufferGetBaseAddress(buffer: *mut c_void) -> *const u8;
+    fn CVPixelBufferGetWidth(buffer: *mut c_void) -> usize;
+    fn CVPixelBufferGetHeight(buffer: *mut c_void) -> usize;
+    fn CVPixelBufferGetBytesPerRow(buffer: *mut c_void) -> usize;
+    fn CVPixelBufferGetPixelFormatType(buffer: *mut c_void) -> u32;
+}
+
+const BGRA: u32 = u32::from_be_bytes(*b"BGRA");
+
+// SCFrameStatusComplete may repeat unchanged frames. Ignore padding and never retain a buffer.
+fn frame_digest(sample: *mut c_void) -> Option<u64> {
+    // SAFETY: The callback owns a live sample. Validate the packed BGRA layout before reading
+    // each visible row under a read-only lock, then unlock before returning to ScreenCaptureKit.
+    unsafe {
+        let pixels = CMSampleBufferGetImageBuffer(sample);
+        if pixels.is_null() || CVPixelBufferGetPixelFormatType(pixels) != BGRA {
+            return None;
+        }
+        let width = CVPixelBufferGetWidth(pixels).checked_mul(4)?;
+        let height = CVPixelBufferGetHeight(pixels);
+        let stride = CVPixelBufferGetBytesPerRow(pixels);
+        if width == 0 || width > stride || height == 0 || stride.checked_mul(height)? > isize::MAX as usize
+            || CVPixelBufferLockBaseAddress(pixels, 1) != 0
+        {
+            return None;
+        }
+        let base = CVPixelBufferGetBaseAddress(pixels);
+        let digest = (!base.is_null()).then(|| {
+            let mut hash = DefaultHasher::new();
+            for row in 0..height {
+                hash.write(std::slice::from_raw_parts(base.add(row * stride), width));
+            }
+            hash.finish()
+        });
+        CVPixelBufferUnlockBaseAddress(pixels, 1);
+        digest
+    }
+}
+
+#[link(name = "ScreenCaptureKit", kind = "framework")]
+unsafe extern "C" {
+    static SCStreamFrameInfoStatus: *const c_void;
+}
+
+#[repr(C)]
+struct CMTime {
+    value: i64,
+    timescale: i32,
+    flags: u32,
+    epoch: i64,
+}
+
+struct FrameOutput {
+    changes: Arc<WindowSignals>,
+    last: Option<u64>,
+    first: Option<mpsc::Sender<()>>,
+}
+
+// Keep only live delegates. Callbacks arriving after teardown cannot dereference a stale refcon.
+fn outputs() -> &'static Mutex<HashMap<usize, FrameOutput>> {
+    static OUTPUTS: OnceLock<Mutex<HashMap<usize, FrameOutput>>> = OnceLock::new();
+    OUTPUTS.get_or_init(Mutex::default)
+}
+
+extern "C" fn frame_received(
+    output: *mut c_void, _: *mut c_void, _: *mut c_void, buffer: *mut c_void, kind: isize,
+) {
+    if kind != 0 || buffer.is_null() {
+        return;
+    }
+    // SAFETY: ScreenCaptureKit owns the sample and its attachments throughout this callback.
+    // Only inspect SCFrameStatusComplete (0). Ignore idle, blank and suspended samples.
+    unsafe {
+        let attachments = CMSampleBufferGetSampleAttachmentsArray(buffer, 0);
+        if attachments.is_null() || CFArrayGetCount(attachments) == 0 {
+            return;
+        }
+        let status = CFDictionaryGetValue(CFArrayGetValueAtIndex(attachments, 0), SCStreamFrameInfoStatus);
+        if super::cf_helpers::cf_number_i64(status) != Some(0) {
+            return;
+        }
+    }
+    if let Some(digest) = frame_digest(buffer)
+        && let Ok(mut map) = outputs().lock()
+        && let Some(out) = map.get_mut(&(output as usize))
+    {
+        if out.last.replace(digest).is_some_and(|old| old != digest) {
+            out.changes.notify(WindowChange::Frame);
+        }
+        if let Some(first) = out.first.take() {
+            let _sent = first.send(());
+        }
+    }
+}
+
+extern "C" fn stream_stopped(output: *mut c_void, _: *mut c_void, _: *mut c_void, _: *mut c_void) {
+    if let Ok(mut map) = outputs().lock()
+        && let Some(out) = map.remove(&(output as usize))
+    {
+        out.changes.notify(WindowChange::Unavailable);
+    }
+}
+
+fn output_class() -> Option<*mut c_void> {
+    static CLASS: OnceLock<Option<usize>> = OnceLock::new();
+    // SAFETY: Register a process-lifetime NSObject subclass once. The method signatures match
+    // SCStreamOutput and SCStreamDelegate, including the NSInteger stream type.
+    CLASS.get_or_init(|| unsafe {
+        let cls = objc_allocateClassPair(objc_class("NSObject")?, c"ComputahWindowChanges".as_ptr(), 0);
+        if cls.is_null() { return None; }
+        // A pure Rust client need not have Objective-C protocol metadata linked in.
+        // SCStream dispatches by selector and confirms registration in addStreamOutput.
+        let _ = add_protocol(cls, "SCStreamOutput");
+        let _ = add_protocol(cls, "SCStreamDelegate");
+        if class_addMethod(cls, objc_sel("stream:didOutputSampleBuffer:ofType:")?,
+                frame_received as *const c_void, c"v@:@@q".as_ptr()) == 0
+            || class_addMethod(cls, objc_sel("stream:didStopWithError:")?,
+                stream_stopped as *const c_void, c"v@:@@".as_ptr()) == 0
+        {
+            return None;
+        }
+        objc_registerClassPair(cls);
+        Some(cls as usize)
+    }).map(|p| p as *mut c_void)
+}
+
+pub(super) struct FrameStream {
+    stream: CfRef,
+    output: CfRef,
+}
+
+impl FrameStream {
+    pub(super) fn start(pid: u32, id: u32, changes: &Arc<WindowSignals>) -> Result<Self, DriverError> {
+        let _pool = AutoreleasePool::new();
+        // SAFETY: This preflight never prompts the user.
+        if unsafe { CGPreflightScreenCaptureAccess() } == 0 {
+            return Err(DriverError::new("window watch needs Screen Recording permission"));
+        }
+        let window = resolve_sc_window(pid, id, true, default_deadline())
+            .ok_or_else(|| DriverError::new("ScreenCaptureKit cannot resolve the watched window"))?;
+        let cls = output_class().ok_or_else(|| DriverError::new("SCStreamOutput registration failed"))?;
+        let handle = Self::new(&window, cls).ok_or_else(|| DriverError::new("cannot add window stream output"))?;
+        let (first, ready) = mpsc::channel();
+        outputs().lock().map_err(|_| DriverError::new("stream registry poisoned"))?.insert(
+            handle.output.as_ptr() as usize, FrameOutput { changes: Arc::clone(changes), last: None, first: Some(first) },
+        );
+        handle.capture("startCaptureWithCompletionHandler:", Duration::from_secs(2))?;
+        ready.recv_timeout(Duration::from_secs(1)).map_err(|_| DriverError::new("no initial frame from SCStream"))?;
+        Ok(handle)
+    }
+
+    fn new(window: &CfRef, cls: *mut c_void) -> Option<Self> {
+        // SAFETY: Typed sends use the macOS 15+ SCStream, SCContentFilter and configuration ABI.
+        // Each +1 object stays owned until the stream is stopped, including on partial failure.
+        unsafe {
+            type Id = *mut c_void;
+            let send: extern "C" fn(Id, Id) -> Id = std::mem::transmute(objc_msgSend as *const c_void);
+            let init: extern "C" fn(Id, Id, Id) -> Id = std::mem::transmute(objc_msgSend as *const c_void);
+            let set: extern "C" fn(Id, Id, usize) = std::mem::transmute(objc_msgSend as *const c_void);
+            let show: extern "C" fn(Id, Id, u8) = std::mem::transmute(objc_msgSend as *const c_void);
+            let interval: extern "C" fn(Id, Id, CMTime) = std::mem::transmute(objc_msgSend as *const c_void);
+            let make: extern "C" fn(Id, Id, Id, Id, Id) -> Id = std::mem::transmute(objc_msgSend as *const c_void);
+            let add: extern "C" fn(Id, Id, Id, isize, Id, *mut Id) -> u8 = std::mem::transmute(objc_msgSend as *const c_void);
+            let alloc = objc_sel("alloc")?;
+            let filter = CfRef::from_owned(init(send(objc_class("SCContentFilter")?, alloc),
+                objc_sel("initWithDesktopIndependentWindow:")?, window.as_mut_ptr()))?;
+            let config = CfRef::from_owned(send(objc_class("SCStreamConfiguration")?, objc_sel("new")?))?;
+            let cfg = config.as_mut_ptr();
+            let format: extern "C" fn(Id, Id, u32) = std::mem::transmute(objc_msgSend as *const c_void);
+            format(cfg, objc_sel("setPixelFormat:")?, BGRA);
+            set(cfg, objc_sel("setWidth:")?, 256);
+            set(cfg, objc_sel("setHeight:")?, 160);
+            show(cfg, objc_sel("setShowsCursor:")?, 0);
+            interval(cfg, objc_sel("setMinimumFrameInterval:")?, CMTime { value: 1, timescale: 20, flags: 1, epoch: 0 });
+            let output = CfRef::from_owned(send(cls, objc_sel("new")?))?;
+            let stream = CfRef::from_owned(make(send(objc_class("SCStream")?, alloc),
+                objc_sel("initWithFilter:configuration:delegate:")?, filter.as_mut_ptr(), cfg, output.as_mut_ptr()))?;
+            let mut err = ptr::null_mut();
+            if add(stream.as_mut_ptr(), objc_sel("addStreamOutput:type:sampleHandlerQueue:error:")?,
+                output.as_mut_ptr(), 0, ptr::null_mut(), &raw mut err) == 0
+            {
+                return None;
+            }
+            Some(Self { stream, output })
+        }
+    }
+
+    fn capture(&self, selector: &str, timeout: Duration) -> Result<(), DriverError> {
+        let state = CompletionState::new();
+        // SAFETY: The escaping block's copy/dispose helpers retain the state past a timeout.
+        unsafe {
+            let sel = objc_sel(selector).ok_or_else(|| DriverError::new("missing SCStream selector"))?;
+            let mut block = ObjCBlock {
+                isa: &raw const _NSConcreteStackBlock, flags: BLOCK_HAS_COPY_DISPOSE, reserved: 0,
+                invoke: sc_error_only_cb as *const c_void, descriptor: &raw const COMPLETION_DESC,
+                state: Arc::as_ptr(&state),
+            };
+            let send: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) = std::mem::transmute(objc_msgSend as *const c_void);
+            send(self.stream.as_mut_ptr(), sel, (&raw mut block).cast());
+        }
+        match state.wait_outcome(timeout) {
+            WaitOutcome::Completed(None) => Ok(()),
+            WaitOutcome::Completed(Some(err)) => {
+                // SAFETY: The retained NSError's code is an NSInteger.
+                let code = unsafe {
+                    let send: extern "C" fn(*mut c_void, *mut c_void) -> isize = std::mem::transmute(objc_msgSend as *const c_void);
+                    objc_sel("code").map_or(0, |sel| send(err.as_mut_ptr(), sel))
+                };
+                Err(DriverError::new(format!("SCStream failed with error {code}")))
+            }
+            WaitOutcome::TimedOut => Err(DriverError::new("SCStream timed out")),
+        }
+    }
+}
+
+impl Drop for FrameStream {
+    fn drop(&mut self) {
+        let _pool = AutoreleasePool::new();
+        if let Ok(mut map) = outputs().lock() {
+            map.remove(&(self.output.as_ptr() as usize));
+        }
+        drop(self.capture("stopCaptureWithCompletionHandler:", Duration::from_millis(500)));
     }
 }

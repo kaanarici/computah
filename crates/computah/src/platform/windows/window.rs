@@ -726,3 +726,150 @@ pub(super) fn perform(hwnd: HWND, ctx: &ActionContext<'_>, op: &WindowOperation)
         }
     }
 }
+
+// WinEvent callbacks are delivered on the thread that installed the out-of-context hook.
+// Keep them independent of frame sampling so an unresponsive application cannot delay a modal.
+mod watch {
+    use std::cell::{Cell, OnceCell};
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::sync::{Arc, mpsc};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EVENT_OBJECT_DESTROY, EVENT_OBJECT_FOCUS, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE,
+        EVENT_OBJECT_SHOW, EVENT_OBJECT_STATECHANGE, EVENT_SYSTEM_DIALOGSTART, EVENT_SYSTEM_FOREGROUND,
+        GA_ROOT, GetAncestor, GetForegroundWindow, GetMessageW, MSG, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW,
+        PostThreadMessageW, WINEVENT_OUTOFCONTEXT, WM_QUIT,
+    };
+
+    use super::{is_enabled, owned_by, owns_popup, verified_hwnd};
+    use crate::driver::DriverError;
+    use crate::platform::windows::capture;
+    use crate::protocol::WindowChange;
+    use crate::server::WindowSignals;
+
+    struct Target {
+        window: HWND,
+        pid: u32,
+        foreground: Cell<bool>,
+        changes: Arc<WindowSignals>,
+    }
+
+    thread_local! { static TARGET: OnceCell<Target> = const { OnceCell::new() }; }
+
+    extern "system" fn changed(
+        _: HWINEVENTHOOK, event: u32, hwnd: HWND, object: i32, child: i32, _: u32, _: u32,
+    ) {
+        TARGET.with(|slot| {
+            let Some(target) = slot.get() else { return };
+            let same = hwnd == target.window;
+            let window = object == OBJID_WINDOW.0 && child == 0;
+            let change = match event {
+                EVENT_SYSTEM_FOREGROUND if target.foreground.replace(same) != same => WindowChange::Focus,
+                EVENT_OBJECT_DESTROY if same && window => WindowChange::Closed,
+                EVENT_OBJECT_LOCATIONCHANGE if same && window => WindowChange::Bounds,
+                EVENT_OBJECT_NAMECHANGE if same && window => WindowChange::Title,
+                EVENT_OBJECT_STATECHANGE if same && window && !is_enabled(hwnd) => WindowChange::Modal,
+                EVENT_SYSTEM_DIALOGSTART | EVENT_OBJECT_SHOW if window && !is_enabled(target.window)
+                    && owns_popup(target.window, hwnd, target.pid) => WindowChange::Modal,
+                // SAFETY: Read-only root lookup on the event's HWND.
+                EVENT_OBJECT_FOCUS if same || unsafe { GetAncestor(hwnd, GA_ROOT) } == target.window => WindowChange::Focus,
+                _ => return,
+            };
+            target.changes.notify(change);
+        });
+    }
+
+    struct Listener {
+        thread_id: u32,
+        hook_thread: Option<JoinHandle<()>>,
+        stop: mpsc::Sender<()>,
+        frames: Option<JoinHandle<()>>,
+    }
+
+    impl Drop for Listener {
+        fn drop(&mut self) {
+            let _stopped = self.stop.send(());
+            // SAFETY: PeekMessage created the thread queue before the readiness acknowledgment.
+            drop(unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) });
+            for handle in [self.hook_thread.take(), self.frames.take()].into_iter().flatten() {
+                drop(handle.join());
+            }
+        }
+    }
+
+    impl WindowSignals {
+        pub(crate) fn attach(self: &Arc<Self>, pid: u32, id: u64) -> Result<Box<dyn Send>, DriverError> {
+            verified_hwnd(id, pid)?;
+            let changes = Arc::clone(self);
+            let (ready, started) = mpsc::sync_channel(1);
+            let hook_thread = thread::Builder::new().name("computah-winevent".into()).spawn(move || {
+                let Ok(window) = verified_hwnd(id, pid) else { return };
+                // SAFETY: Thread-local callbacks outlive the hooks. All hooks are removed on this
+                // same message-pump thread, including partial setup failure. No input is attached.
+                unsafe {
+                    let mut msg = MSG::default();
+                    let _has_msg = PeekMessageW(&raw mut msg, None, 0, 0, PM_NOREMOVE);
+                    TARGET.with(|slot| drop(slot.set(Target {
+                        window, pid, foreground: Cell::new(GetForegroundWindow() == window), changes,
+                    })));
+                    let hooks = [
+                        (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0),
+                        (EVENT_SYSTEM_DIALOGSTART, EVENT_SYSTEM_DIALOGSTART, pid),
+                        (EVENT_OBJECT_DESTROY, EVENT_OBJECT_NAMECHANGE, pid),
+                    ].map(|(lo, hi, process)| {
+                        SetWinEventHook(lo, hi, None, Some(changed), process, 0, WINEVENT_OUTOFCONTEXT)
+                    });
+                    if !hooks.iter().any(HWINEVENTHOOK::is_invalid) && owned_by(window, pid)
+                        && ready.send(GetCurrentThreadId()).is_ok()
+                    {
+                        while GetMessageW(&raw mut msg, None, 0, 0).0 > 0 {}
+                    }
+                    for hook in hooks {
+                        if !hook.is_invalid() {
+                            let _removed = UnhookWinEvent(hook);
+                        }
+                    }
+                }
+            }).map_err(|e| DriverError::new(e.to_string()))?;
+            let thread_id = started.recv().map_err(|_| DriverError::new("WinEvent subscription failed"))?;
+            let (stop, cancelled) = mpsc::channel();
+            let mut listener = Listener { hook_thread: Some(hook_thread), thread_id, stop, frames: None };
+            let changes = Arc::clone(self);
+            // WinEvents don't cover canvas paints. Sample the existing bounded, PID-validated
+            // PrintWindow path, never the accessibility tree. Retain only a digest.
+            let sample = move || {
+                let mut digest = DefaultHasher::new();
+                capture::capture(pid, id, 128, None)?.0.data_url.hash(&mut digest);
+                Ok::<_, DriverError>(digest.finish())
+            };
+            let mut last = sample()?;
+            listener.frames = Some(thread::Builder::new().name("computah-frame-watch".into()).spawn(move || {
+                while cancelled.recv_timeout(Duration::from_millis(60)) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    match sample() {
+                        Ok(digest) => {
+                            if last != digest {
+                                last = digest;
+                                changes.notify(WindowChange::Frame);
+                            }
+                        }
+                        Err(err) if err.refusal == Some(crate::receipt::RefusalCode::WindowMoved) => continue,
+                        Err(_) => {
+                            changes.notify(if verified_hwnd(id, pid).is_ok() {
+                                WindowChange::Unavailable
+                            } else {
+                                WindowChange::Closed
+                            });
+                            break;
+                        }
+                    }
+                }
+            }).map_err(|e| DriverError::new(e.to_string()))?);
+            Ok(Box::new(listener))
+        }
+    }
+}

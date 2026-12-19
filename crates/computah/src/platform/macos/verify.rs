@@ -966,6 +966,7 @@ fn set_window_frame(pid: u32, window_id: u64, target: Rect) -> ActionEffect {
         let _ = unsafe { AXUIElementSetAttributeValue(win_el.as_ptr(), pos_attr.as_ptr(), pos_val.as_ptr()) };
     }
     let after = read_element_bounds(win_el.as_ptr());
+    super::virtual_display::record_move(pid, window_id, &win_el, before, after);
     if let Some(ax_after) = after {
         // macOS WindowServer commits AXPosition/AXSize asynchronously (~15-40 ms); wait briefly
         // until CGWindowList reflects the updated frame so immediate `windows()` / `screenshot()`

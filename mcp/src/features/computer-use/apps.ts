@@ -172,9 +172,13 @@ export class AppCatalog {
     return hit && !('ambiguous' in hit) ? hit : undefined;
   }
 
-  canonicalId(raw: string) {
+  known(raw: string) {
     const hit = matchRunningApp([...this.#known.values()].filter((a) => this.permits(a)), normalizeAppId(raw));
-    return hit && !('ambiguous' in hit) ? hit.id : raw.trim();
+    return hit && !('ambiguous' in hit) ? hit : undefined;
+  }
+
+  canonicalId(raw: string) {
+    return this.known(raw)?.id ?? raw.trim();
   }
 
   blocked(name: string) {

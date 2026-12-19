@@ -484,6 +484,9 @@ impl LinuxDriver {
         );
         let started_as_xvfb =
             matches!(backend, LinuxDisplayBackend::HeadlessVirtual { compositor: VirtualCompositor::Xvfb, .. });
+        if x11_backend && let Some(name) = &display {
+            x11::WATCH_DISPLAY.get_or_init(|| (name.clone(), started_as_xvfb));
+        }
         // Eagerly enable desktop accessibility and resolve the AT-SPI2 bus address once so apps
         // launched after the driver starts see accessibility enabled immediately.
         dbus.ensure_a11y_enabled();

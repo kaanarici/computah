@@ -318,7 +318,7 @@ export function planCall(ctx: PlanContext, p: Params) {
       )
     ) {
       return yield* fail('invalid', {
-        message: 'windowId only applies to a read, screenshot, wait, foreground, or pinned action',
+        message: 'windowId only applies to a watch, read, screenshot, wait, foreground, or pinned action',
       });
     }
     if (p.query !== undefined && p.action !== 'read' && p.action !== 'screenshot' && p.action !== 'ocr') {
@@ -356,6 +356,7 @@ export function planCall(ctx: PlanContext, p: Params) {
     if (
       p.action === 'open' ||
       p.action === 'windows' ||
+      p.action === 'watch' || p.action === 'unwatch' || p.action === 'changes' ||
       p.action === 'read' ||
       p.action === 'wait' ||
       p.action === 'screenshot' ||
