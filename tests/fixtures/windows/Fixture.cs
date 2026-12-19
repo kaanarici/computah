@@ -68,10 +68,77 @@ static class Fixture {
         f.Shown += (s, e) => { Console.WriteLine("READY"); Console.Out.Flush(); };
     }
 
+    [DllImport("kernel32.dll")] static extern IntPtr OpenThread(uint access, bool inherit, int id);
+    [DllImport("kernel32.dll")] static extern int GetThreadDescription(IntPtr thread, out IntPtr name);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr ptr);
+
+    static void Stats(int pid) {
+        using (var process = Process.GetProcessById(pid)) {
+            Console.WriteLine(process.TotalProcessorTime.Ticks);
+            foreach (ProcessThread thread in process.Threads) {
+                var handle = OpenThread(0x0800, false, thread.Id);
+                if (handle == IntPtr.Zero) continue; // A short-lived capture thread may have exited.
+                IntPtr name;
+                if (GetThreadDescription(handle, out name) >= 0) {
+                    Console.WriteLine(Marshal.PtrToStringUni(name));
+                    LocalFree(name);
+                }
+                CloseHandle(handle);
+            }
+        }
+    }
+
+    static void Mark(string name) {
+        Console.WriteLine("{0} {1}", name, (DateTime.UtcNow.Ticks - 621355968000000000L) / 10000);
+        Console.Out.Flush();
+    }
+
+    static void Watch() {
+        var doc = Window("Watch Document");
+        doc.BackColor = Color.Goldenrod;
+        doc.Controls.Add(new Label { Text = "Original", AutoSize = true });
+        var witness = Window("Bystander");
+        witness.Location = new Point(650, 100);
+        witness.Deactivate += (s, e) => Mark("lost");
+        Form dialog = null;
+        doc.Shown += (s, e) => {
+            witness.Show();
+            witness.Activate();
+            Mark("READY");
+            new System.Threading.Thread(() => {
+                for (;;) {
+                    var cmd = Console.ReadLine();
+                    if (cmd == null) return;
+                    doc.BeginInvoke(new Action(() => {
+                        Mark(cmd);
+                        switch (cmd) {
+                            case "check": Mark(Form.ActiveForm == witness ? "active" : "inactive"); break;
+                            case "frame": doc.BackColor = Color.RoyalBlue; doc.Refresh(); break;
+                            case "title": doc.Text = "Revised Document"; break;
+                            case "bounds": doc.SetBounds(245, 230, 460, 340); break;
+                            case "focus": doc.Activate(); break;
+                            case "modal":
+                                dialog = Window("Review");
+                                dialog.ShowDialog(doc);
+                                dialog.Dispose();
+                                break;
+                            case "dismiss": dialog.Close(); break;
+                            case "closed": doc.Close(); break;
+                        }
+                    }));
+                }
+            }) { IsBackground = true }.Start();
+        };
+        Application.Run(doc);
+    }
+
     [STAThread]
     static int Main(string[] args) {
         string mode = args.Length > 0 ? args[0] : "list";
+        if (mode == "stats") { Stats(int.Parse(args[1])); return 0; }
         Application.EnableVisualStyles();
+        if (mode == "watch") { Watch(); return 0; }
         if (mode == "modal") {
             // A parent with a counter, then a modal dialog (ShowDialog disables the parent).
             var parent = Window("Fixture Parent");

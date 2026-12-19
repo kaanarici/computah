@@ -54,6 +54,60 @@ if MODE == "insert":
     w.show_all()
     target.set_text("hello")
     other.grab_focus()
+elif MODE == "watch":
+    import time
+
+    w, box = window("Watch Document")
+    canvas = Gtk.DrawingArea()
+    canvas.connect("draw", lambda _widget, cr: paint(cr))
+    blue = False
+
+    def paint(cr):
+        cr.set_source_rgb(0.1, 0.3, 0.9) if blue else cr.set_source_rgb(0.9, 0.7, 0.2)
+        cr.paint()
+
+    box.pack_start(canvas, True, True, 0)
+    w.move(100, 100)
+    w.show_all()
+    witness = Gtk.Window(title="Bystander")
+    witness.move(650, 100)
+    witness.show_all()
+    witness.present()
+
+    def mark(name):
+        print(name, time.time_ns() // 1_000_000, flush=True)
+
+    witness.connect("focus-out-event", lambda *_: mark("lost"))
+
+    def command(*_):
+        global blue, dialog
+        cmd = sys.stdin.readline().strip()
+        if not cmd:
+            Gtk.main_quit()
+            return False
+        mark(cmd)
+        if cmd == "check":
+            mark("active" if witness.is_active() else "inactive")
+        elif cmd == "frame":
+            blue = True
+            canvas.queue_draw()
+        elif cmd == "title":
+            w.set_title("Revised Document")
+        elif cmd == "bounds":
+            w.move(145, 130)
+            w.resize(460, 340)
+        elif cmd == "focus":
+            w.present()
+        elif cmd == "modal":
+            dialog = Gtk.Dialog(title="Review", transient_for=w, modal=True)
+            dialog.show_all()
+        elif cmd == "dismiss":
+            dialog.destroy()
+        elif cmd == "closed":
+            w.destroy()
+        return True
+
+    GLib.io_add_watch(sys.stdin, GLib.IO_IN | GLib.IO_HUP, command)
 elif MODE == "list":
     # Five items whose order reverses on "Shuffle".
     w, box = window("Fixture List")
