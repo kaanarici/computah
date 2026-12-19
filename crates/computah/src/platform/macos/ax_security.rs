@@ -824,16 +824,41 @@ fn check_live_element_probe(el: AXUIElementRef, mode: DeliveryMode) -> Result<St
 }
 
 pub(super) fn check_live_element(el: AXUIElementRef, mode: DeliveryMode) -> Result<String, ActionEffect> {
-    match check_live_element_probe(el, mode) {
+    probe_live_element_with_retry(|| check_live_element_probe(el, mode)).map_err(PointProbeError::into_effect)
+}
+
+// The previous key can keep AppKit busy through both reads. Before sending anything else,
+// require fresh focus, window, identity and field checks. Never retry a refusal or a key.
+pub(super) fn check_background_typing_element(
+    el: AXUIElementRef,
+    recheck_recipient: impl FnOnce() -> Result<(), ActionEffect>,
+) -> Result<(), ActionEffect> {
+    verify_typing_probe(|| check_live_element_probe(el, DeliveryMode::Background), recheck_recipient)
+}
+
+fn verify_typing_probe(
+    probe: impl FnMut() -> Result<String, PointProbeError>,
+    recheck_recipient: impl FnOnce() -> Result<(), ActionEffect>,
+) -> Result<(), ActionEffect> {
+    match probe_live_element_with_retry(probe) {
         Err(PointProbeError::Ax(_, K_AX_ERROR_CANNOT_COMPLETE)) => {
-            // A busy app can briefly fail a live AX batch with kAXErrorCannotComplete (-25204)
-            // during layout or recalculation; retry once under the revocation fence, still failing
-            // closed on any persistent error or security refusal.
+            check_fence()?;
+            recheck_recipient()
+        }
+        other => other.map(drop).map_err(PointProbeError::into_effect),
+    }
+}
+
+fn probe_live_element_with_retry(
+    mut probe: impl FnMut() -> Result<String, PointProbeError>,
+) -> Result<String, PointProbeError> {
+    match probe() {
+        Err(PointProbeError::Ax(_, K_AX_ERROR_CANNOT_COMPLETE)) => {
             thread::sleep(LIVE_ELEMENT_RETRY_SETTLE);
             check_fence()?;
-            check_live_element_probe(el, mode).map_err(PointProbeError::into_effect)
+            probe()
         }
-        other => other.map_err(PointProbeError::into_effect),
+        other => other,
     }
 }
 
@@ -1515,6 +1540,58 @@ pub(super) fn find_background_menu_shortcut_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typing_requires_fresh_recipient_proof_after_two_timeouts() {
+        for proof in [Ok(()), Err(ActionEffect::refused(RefusalCode::CoveredTarget, "focus changed"))] {
+            let mut reads = 0;
+            let result = verify_typing_probe(
+                || {
+                    reads += 1;
+                    Err(PointProbeError::Ax("attribute batch", K_AX_ERROR_CANNOT_COMPLETE))
+                },
+                || proof.clone(),
+            );
+            assert_eq!(reads, 2);
+            assert_eq!(result, proof);
+        }
+    }
+
+    #[test]
+    fn typing_never_recovers_a_refusal_invalid_handle_or_revocation() {
+        let secure = ActionEffect::refused(RefusalCode::PasswordField, "secure field");
+        let never = || panic!("unexpected recipient retry");
+        assert_eq!(verify_typing_probe(|| Err(secure.clone().into()), never), Err(secure.clone()));
+        let invalid = || Err(PointProbeError::Ax("attribute batch", K_AX_ERROR_INVALID_UI_ELEMENT));
+        let result = verify_typing_probe(invalid, never);
+        assert_eq!(result.err().and_then(|e| e.refusal_code()), Some(RefusalCode::StaleElement));
+
+        let mut second = false;
+        let result = verify_typing_probe(
+            || {
+                if std::mem::replace(&mut second, true) {
+                    return Err(secure.clone().into());
+                }
+                Err(PointProbeError::Ax("attribute batch", K_AX_ERROR_CANNOT_COMPLETE))
+            },
+            never,
+        );
+        assert_eq!(result, Err(secure));
+
+        let fence = crate::driver::RevocationFence::new();
+        let _scope = super::super::fence::FenceScope::install(&fence);
+        let mut reads = 0;
+        let result = verify_typing_probe(
+            || {
+                reads += 1;
+                fence.revoke();
+                Err(PointProbeError::Ax("attribute batch", K_AX_ERROR_CANNOT_COMPLETE))
+            },
+            never,
+        );
+        assert_eq!(reads, 1);
+        assert_eq!(result, fence.check());
+    }
 
     #[test]
     fn transient_read_restarts_the_probe_once_under_one_deadline() {

@@ -11,8 +11,7 @@ use crate::protocol::{DeliveryMode, ElementSummary, NewlineMode, Rect};
 use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode, TextWant, text_readback};
 
 use super::ax::{copy_ax_bool_or_int, copy_ax_string, set_ax_timeout_secs};
-use super::ax_security::{MenuShortcutLookup, find_background_menu_shortcut_item};
-use super::ax_security::check_live_element;
+use super::ax_security::{MenuShortcutLookup, check_background_typing_element, find_background_menu_shortcut_item};
 use super::cf_helpers::{cf_string, frontmost_application_pid, optional_spis};
 use super::fence::check_fence;
 use super::ffi::{
@@ -397,7 +396,9 @@ pub(super) fn post_unicode_text_acquired(
                 ));
             }
         } else if let Some(el) = target_el {
-            let _ = check_live_element(el.as_ptr(), mode)?;
+            check_background_typing_element(el.as_ptr(), || {
+                recheck_keyboard_recipient(pid, window_id, true, Some(el))
+            })?;
         }
         Ok(())
     };
@@ -969,6 +970,18 @@ mod tests {
             |s| want.holds(s),
         );
         assert_eq!(after.as_deref(), Some(text));
+    }
+
+    #[test]
+    fn wrong_unicode_is_rejected_at_readback() {
+        let text = "Order 東📦東京!";
+        let want = super::TextWant::Inserted { kept: 0, text };
+        let wrong = "Order 東📦東京?";
+        let after = super::poll_typed_value(|| Ok(Some(wrong.into())), |s| want.holds(s));
+        assert!(matches!(
+            super::text_readback(1, &want, Some(""), after),
+            super::ActionEffect::SuspectedNoop { .. }
+        ));
     }
 
     #[test]
