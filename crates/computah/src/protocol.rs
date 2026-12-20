@@ -519,7 +519,8 @@ pub struct ElementSummary {
     pub shortcut: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flags: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Always send the list, including [] when this element offers no actions.
+    #[serde(default)]
     pub verbs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secondary_actions: Vec<String>,

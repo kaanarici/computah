@@ -1,6 +1,6 @@
 {
   "name": "computah-driver",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "Alpha computer use driver for native desktop apps. Rust core, background-first, with a built-in safety floor.",
   "license": "MIT",
   "repository": {
@@ -47,7 +47,8 @@
     "postpack": "node -e \"const fs=require('fs');fs.rmSync('README.md',{force:true})\"",
     "start": "node dist/host/computer-use-mcp-cli.js",
     "doctor": "node dist/host/computer-use-mcp-cli.js doctor",
-    "test": "node --test --test-timeout=60000 src/architecture.test.ts src/safety-parity.test.ts src/host/auto-install.test.ts src/host/computer-use-mcp.test.ts src/features/computer-use/supervisor.test.ts src/features/computer-use/engine.test.ts",
+    "test": "node --test --test-timeout=60000 src/architecture.test.ts src/safety-parity.test.ts src/host/auto-install.test.ts src/host/computer-use-mcp.test.ts src/features/computer-use/supervisor.test.ts src/features/computer-use/engine.test.ts && npm run test:action-wire",
+    "test:action-wire": "cargo run --quiet --locked --example action_wire | node test/action-wire.mjs",
     "typecheck": "tsc --noEmit -p ."
   },
   "dependencies": {

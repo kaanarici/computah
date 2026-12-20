@@ -1,6 +1,6 @@
 [package]
 name = "computah"
-version = "0.1.8"
+version = "0.1.9"
 description = "Native computer use driver for macOS, Windows and Linux (X11) desktop apps."
 edition.workspace = true
 rust-version.workspace = true
