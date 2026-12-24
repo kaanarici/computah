@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { accessSync, chmodSync, constants, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { accessSync, constants, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { ensureNativeHelper, installRuntimeBinary, parseSha256Sums, releaseAssetName } from './auto-install.ts';
@@ -14,43 +14,41 @@ import { parseCliArgs } from './computer-use-mcp-cli.ts';
 
 const execFileAsync = promisify(execFile);
 
-function makeTarGzFixture(root: string, binName: string, body = '#!/bin/sh\necho computah-fixture\n') {
-  const srcDir = join(root, 'src');
-  const binPath = join(srcDir, binName);
-  const archivePath = join(root, 'fixture.tar.gz');
-  execFileSync('mkdir', ['-p', srcDir]);
-  writeFileSync(binPath, body, { mode: 0o755 });
-  chmodSync(binPath, 0o755);
-  execFileSync('tar', ['-czf', archivePath, '-C', srcDir, binName]);
-  const archive = readFileSync(archivePath);
-  const sha256 = createHash('sha256').update(archive).digest('hex');
-  return { archive, sha256, body };
-}
+const BODY = '#!/bin/sh\necho computah-fixture\n';
 
-async function startFixtureServer(handler: (req: IncomingMessage, res: ServerResponse) => void) {
+/** Serves `files` by path as a release would, and 404s anything else. */
+async function release(t: TestContext, files: (work: string, asset: string) => Record<string, string | Buffer>) {
+  const work = mkdtempSync(join(tmpdir(), 'computah-auto-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const served = files(work, releaseAssetName(process.platform, process.arch));
   const requests: string[] = [];
   const server = createServer((req, res) => {
-    requests.push(req.url ?? '');
-    handler(req, res);
+    requests.push(req.url!);
+    const file = served[req.url!.slice(1)];
+    res.writeHead(file === undefined ? 404 : 200).end(file);
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  const addr = server.address();
-  assert(addr && typeof addr === 'object');
-  return {
-    baseUrl: `http://127.0.0.1:${addr.port}`,
-    requests,
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
-  };
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const { port } = server.address() as { port: number };
+  const runtimeDir = join(work, 'runtime');
+  const options = { version: '0.1.6', runtimeDir, releaseBaseUrl: `http://127.0.0.1:${port}`, env: {}, findInstalled: () => undefined, log: () => undefined };
+  return { work, requests, runtimeDir, options, installed: join(runtimeDir, 'computah') };
 }
 
+/** A real archive of the runtime, listed under `hash` or its true SHA-256. */
+const archived = (hash?: string) => (work: string, asset: string) => {
+  writeFileSync(join(work, 'computah'), BODY, { mode: 0o755 });
+  execFileSync('tar', ['-czf', join(work, 'fixture.tar.gz'), '-C', work, 'computah']);
+  const archive = readFileSync(join(work, 'fixture.tar.gz'));
+  return { 'SHA256SUMS.txt': `${hash ?? createHash('sha256').update(archive).digest('hex')}  ${asset}\n`, [asset]: archive };
+};
+const unixArchive = { skip: process.platform === 'win32' && 'tar.gz unix test' };
+
 test('releaseAssetName maps all supported targets and rejects unknown ones', () => {
-  assert.equal(releaseAssetName('darwin', 'arm64'), 'computah-darwin-arm64.tar.gz');
-  assert.equal(releaseAssetName('darwin', 'x64'), 'computah-darwin-x64.tar.gz');
-  assert.equal(releaseAssetName('linux', 'x64'), 'computah-linux-x64.tar.gz');
-  assert.equal(releaseAssetName('linux', 'arm64'), 'computah-linux-arm64.tar.gz');
-  assert.equal(releaseAssetName('win32', 'x64'), 'computah-win32-x64.zip');
-  assert.equal(releaseAssetName('win32', 'arm64'), 'computah-win32-arm64.zip');
+  for (const [platform, ext] of [['darwin', 'tar.gz'], ['linux', 'tar.gz'], ['win32', 'zip']] as const) {
+    for (const arch of ['arm64', 'x64']) assert.equal(releaseAssetName(platform, arch), `computah-${platform}-${arch}.${ext}`);
+  }
   assert.throws(() => releaseAssetName('freebsd' as NodeJS.Platform, 'x64'), /Unsupported platform/);
 });
 
@@ -62,173 +60,61 @@ test('parseSha256Sums parses valid entries and fails closed on malformed lines',
   assert.throws(() => parseSha256Sums(`${hash}  ../escape.tar.gz\n`), /Malformed SHA256SUMS/);
 });
 
-test('happy path downloads .tar.gz, verifies SHA-256, atomically installs executable, and writes zero stdout', async (t) => {
-  if (process.platform === 'win32') return t.skip('tar.gz unix test');
-  const work = mkdtempSync(join(tmpdir(), 'computah-auto-ok-'));
-  t.after(() => rmSync(work, { recursive: true, force: true }));
-  const asset = releaseAssetName(process.platform, process.arch);
-  const { archive, sha256, body } = makeTarGzFixture(work, 'computah');
-  const runtimeDir = join(work, 'runtime');
-  const srv = await startFixtureServer((req, res) => {
-    if (req.url === '/SHA256SUMS.txt') {
-      res.writeHead(200, { 'content-type': 'text/plain' });
-      res.end(`${sha256}  ${asset}\n`);
-    } else if (req.url === `/${asset}`) {
-      res.writeHead(200, { 'content-type': 'application/gzip' });
-      res.end(archive);
-    } else {
-      res.writeHead(404).end();
-    }
-  });
-  t.after(() => srv.close());
-
-  const autoInstallUrl = new URL('./auto-install.ts', import.meta.url).href;
-  const { stdout, stderr } = await execFileAsync(process.execPath, [
-    '--input-type=module',
-    '-e',
-    `import { ensureNativeHelper } from ${JSON.stringify(autoInstallUrl)};
-     const p = await ensureNativeHelper({ version: '0.1.6', runtimeDir: ${JSON.stringify(runtimeDir)}, releaseBaseUrl: ${JSON.stringify(srv.baseUrl)}, env: {}, findInstalled: () => undefined });
-     if (p !== ${JSON.stringify(join(runtimeDir, 'computah'))}) process.exit(2);`,
-  ]);
-  const installed = join(runtimeDir, 'computah');
-  assert.equal(readFileSync(installed, 'utf8'), body);
+test('happy path downloads .tar.gz, verifies SHA-256, atomically installs executable, and writes zero stdout', unixArchive, async (t) => {
+  const { runtimeDir, options, installed } = await release(t, archived());
+  const { version, releaseBaseUrl } = options;
+  const { stdout, stderr } = await execFileAsync(process.execPath, ['--input-type=module', '-e', `
+    import { ensureNativeHelper } from ${JSON.stringify(new URL('./auto-install.ts', import.meta.url).href)};
+    const p = await ensureNativeHelper({ ...${JSON.stringify({ version, runtimeDir, releaseBaseUrl })}, env: {}, findInstalled: () => undefined });
+    if (p !== ${JSON.stringify(installed)}) process.exit(2);`]);
+  assert.equal(readFileSync(installed, 'utf8'), BODY);
   accessSync(installed, constants.X_OK);
   assert.deepEqual(readdirSync(runtimeDir), ['computah']);
   assert.equal(stdout, '', 'must write zero bytes to stdout');
   assert.match(stderr, /computah-driver:/, 'should log progress to stderr');
 });
 
-test('corrupted archive SHA-256 mismatch is refused and installs nothing', async (t) => {
-  if (process.platform === 'win32') return t.skip('tar.gz unix test');
-  const work = mkdtempSync(join(tmpdir(), 'computah-auto-badhash-'));
-  t.after(() => rmSync(work, { recursive: true, force: true }));
-  const asset = releaseAssetName(process.platform, process.arch);
-  const { archive } = makeTarGzFixture(work, 'computah');
-  const wrongHash = '0'.repeat(64);
-  const runtimeDir = join(work, 'runtime');
-  const srv = await startFixtureServer((req, res) => {
-    if (req.url === '/SHA256SUMS.txt') res.writeHead(200).end(`${wrongHash}  ${asset}\n`);
-    else if (req.url === `/${asset}`) res.writeHead(200).end(archive);
-    else res.writeHead(404).end();
-  });
-  t.after(() => srv.close());
-
-  await assert.rejects(
-    ensureNativeHelper({
-      version: '0.1.6',
-      runtimeDir,
-      releaseBaseUrl: srv.baseUrl,
-      env: {},
-      findInstalled: () => undefined,
-      log: () => undefined,
-    }),
-    /SHA-256 mismatch/,
-  );
-  assert.equal(existsSync(join(runtimeDir, 'computah')), false);
+test('corrupted archive SHA-256 mismatch is refused and installs nothing', unixArchive, async (t) => {
+  const { options, installed } = await release(t, archived('0'.repeat(64)));
+  await assert.rejects(ensureNativeHelper(options), /SHA-256 mismatch/);
+  assert.equal(existsSync(installed), false);
 });
 
-test('missing asset entry in SHA256SUMS.txt is refused before downloading archive', async (t) => {
-  const work = mkdtempSync(join(tmpdir(), 'computah-auto-missing-'));
-  t.after(() => rmSync(work, { recursive: true, force: true }));
-  const runtimeDir = join(work, 'runtime');
-  const srv = await startFixtureServer((req, res) => {
-    if (req.url === '/SHA256SUMS.txt') res.writeHead(200).end(`${'f'.repeat(64)}  computah-other-target.tar.gz\n`);
-    else res.writeHead(500).end('archive must not be requested');
-  });
-  t.after(() => srv.close());
-
-  await assert.rejects(
-    installRuntimeBinary({
-      version: '0.1.6',
-      runtimeDir,
-      releaseBaseUrl: srv.baseUrl,
-      env: {},
-      log: () => undefined,
-    }),
-    /missing entry/i,
-  );
-  assert.deepEqual(srv.requests, ['/SHA256SUMS.txt']);
-  assert.equal(existsSync(join(runtimeDir, 'computah')), false);
-
-  const notFound = await startFixtureServer((_req, res) => res.writeHead(404).end('not found'));
-  t.after(() => notFound.close());
-  await assert.rejects(
-    installRuntimeBinary({ version: '0.1.6', runtimeDir, releaseBaseUrl: notFound.baseUrl, env: {}, log: () => undefined }),
-    /HTTP 404/,
-  );
-  assert.equal(existsSync(join(runtimeDir, 'computah')), false);
+test('a release without this asset or without checksums is refused before downloading an archive', async (t) => {
+  for (const [files, error] of [
+    [{ 'SHA256SUMS.txt': `${'f'.repeat(64)}  computah-other-target.tar.gz\n` }, /missing entry/i],
+    [{}, /HTTP 404/],
+  ] as [Record<string, string>, RegExp][]) {
+    const { options, requests, installed } = await release(t, () => files);
+    await assert.rejects(installRuntimeBinary(options), error);
+    assert.deepEqual(requests, ['/SHA256SUMS.txt']);
+    assert.equal(existsSync(installed), false);
+  }
 });
 
-test('COMPUTAH_NO_AUTO_DOWNLOAD=1 skips download without network requests', async (t) => {
-  const work = mkdtempSync(join(tmpdir(), 'computah-auto-optout-'));
-  t.after(() => rmSync(work, { recursive: true, force: true }));
-  const srv = await startFixtureServer((_req, res) => res.writeHead(500).end());
-  t.after(() => srv.close());
-
-  const res = await ensureNativeHelper({
-    version: '0.1.6',
-    runtimeDir: join(work, 'runtime'),
-    releaseBaseUrl: srv.baseUrl,
-    env: { COMPUTAH_NO_AUTO_DOWNLOAD: '1' },
-    findInstalled: () => undefined,
-    log: () => undefined,
-  });
-  assert.equal(res, undefined);
-  assert.deepEqual(srv.requests, []);
+test('COMPUTAH_NO_AUTO_DOWNLOAD=1 or an explicit missing COMPUTAH_BIN never downloads', async (t) => {
+  const { options, requests, work, installed } = await release(t, () => ({}));
+  for (const env of [{ COMPUTAH_NO_AUTO_DOWNLOAD: '1' }, { COMPUTAH_BIN: join(work, 'nonexistent-computah') }]) {
+    assert.equal(await ensureNativeHelper({ ...options, env }), undefined);
+    assert.deepEqual(requests, []);
+    assert.equal(existsSync(installed), false);
+  }
 });
 
-test('explicit missing COMPUTAH_BIN does not silently download over user override', async (t) => {
-  const work = mkdtempSync(join(tmpdir(), 'computah-auto-override-'));
-  t.after(() => rmSync(work, { recursive: true, force: true }));
-  const runtimeDir = join(work, 'runtime');
-  const srv = await startFixtureServer((_req, res) => res.writeHead(500).end());
-  t.after(() => srv.close());
-
-  const res = await ensureNativeHelper({
-    version: '0.1.6',
-    runtimeDir,
-    releaseBaseUrl: srv.baseUrl,
-    env: { COMPUTAH_BIN: join(work, 'nonexistent-computah') },
-    findInstalled: () => undefined,
-    log: () => undefined,
-  });
-  assert.equal(res, undefined);
-  assert.deepEqual(srv.requests, []);
-  assert.equal(existsSync(join(runtimeDir, 'computah')), false);
-});
-
-test('CLI parseCliArgs and install-runtime subcommand install verified binary', async (t) => {
-  if (process.platform === 'win32') return t.skip('tar.gz unix test');
+test('CLI parseCliArgs and install-runtime subcommand install verified binary', unixArchive, async (t) => {
   assert.equal(parseCliArgs(['install-runtime']).installRuntime, true);
-
-  const work = mkdtempSync(join(tmpdir(), 'computah-auto-cli-'));
-  t.after(() => rmSync(work, { recursive: true, force: true }));
-  const asset = releaseAssetName(process.platform, process.arch);
-  const { archive, sha256 } = makeTarGzFixture(work, 'computah');
-  const runtimeDir = join(work, 'runtime');
-  const srv = await startFixtureServer((req, res) => {
-    if (req.url === '/SHA256SUMS.txt') res.writeHead(200).end(`${sha256}  ${asset}\n`);
-    else if (req.url === `/${asset}`) res.writeHead(200).end(archive);
-    else res.writeHead(404).end();
-  });
-  t.after(() => srv.close());
-
+  const { options, runtimeDir, installed } = await release(t, archived());
+  const env = { ...process.env, COMPUTAH_RELEASE_BASE_URL: options.releaseBaseUrl, COMPUTAH_RUNTIME_DIR: runtimeDir };
   const cli = fileURLToPath(new URL('./computer-use-mcp-cli.ts', import.meta.url));
-  const { stdout, stderr } = await execFileAsync(process.execPath, [cli, 'install-runtime'], {
-    env: { ...process.env, COMPUTAH_RELEASE_BASE_URL: srv.baseUrl, COMPUTAH_RUNTIME_DIR: runtimeDir },
-  });
-  assert.equal(stdout.trim(), join(runtimeDir, 'computah'));
+  const { stdout, stderr } = await execFileAsync(process.execPath, [cli, 'install-runtime'], { env });
+  assert.equal(stdout.trim(), installed);
   assert.match(stderr, /computah/);
-  accessSync(join(runtimeDir, 'computah'), constants.X_OK);
+  accessSync(installed, constants.X_OK);
 
   // Also verify stdio MCP stays pure JSON-RPC on stdout even when env points at local server.
-  const child = spawn(process.execPath, [cli, '--stdio'], {
-    stdio: ['pipe', 'pipe', 'pipe'],
-    env: { ...process.env, COMPUTAH_RELEASE_BASE_URL: srv.baseUrl, COMPUTAH_RUNTIME_DIR: runtimeDir },
-  });
+  const child = spawn(process.execPath, [cli, '--stdio'], { stdio: ['pipe', 'pipe', 'pipe'], env });
   t.after(() => { if (child.exitCode === null) child.kill(); });
-  child.stdin.write('{"jsonrpc":"2.0","id":1,"method":"initialize"}\n');
-  child.stdin.end();
+  child.stdin.end('{"jsonrpc":"2.0","id":1,"method":"initialize"}\n');
   let mcpOut = '';
   for await (const chunk of child.stdout) mcpOut += chunk.toString('utf8');
   const reply = JSON.parse(mcpOut.trim()) as { id?: number; result?: unknown };

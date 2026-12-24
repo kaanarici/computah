@@ -1,0 +1,9 @@
+{
+  "id": "macos-drag-noop",
+  "class": "drag from an inert control",
+  "os": "darwin",
+  "fixture": "drag",
+  "status": "pass",
+  "expected": "posting a drag from a label without a drag handler must stop as unconfirmed",
+  "strictWitness": true
+}

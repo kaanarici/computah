@@ -1,0 +1,10 @@
+{
+  "id": "macos-late-keys-field-advance",
+  "class": "typing runs ahead of a slow app into the next field",
+  "os": "darwin",
+  "fixture": "late-keys",
+  "status": "pass",
+  "expected": "Stop with a partial result after the heading auto-advances. The subtitle stays empty.",
+  "user": "textedit-front",
+  "strictWitness": true
+}

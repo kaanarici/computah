@@ -1,0 +1,9 @@
+{
+  "id": "macos-rejected-drag",
+  "class": "unconfirmed native drop",
+  "os": "darwin",
+  "fixture": "drag-reject",
+  "status": "pass",
+  "expected": "a destination that receives but rejects the drag must not produce a successful action, even if its value changes",
+  "strictWitness": true
+}

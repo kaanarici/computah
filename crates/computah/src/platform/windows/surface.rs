@@ -7,11 +7,11 @@ use {
         Win32::{Foundation::{HWND, LPARAM, LRESULT, WPARAM}, System::Variant::VARIANT, UI::Accessibility::*},
         Win32::UI::WindowsAndMessaging::{
             CHILDID_SELF, CreateWindowExW, DefWindowProcW, DispatchMessageW, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW,
-            EnumChildWindows, GWL_STYLE, GetMessageW, GetWindowLongW, HWND_MESSAGE, IsIconic, IsWindowVisible, MSG,
+            GWL_STYLE, GetMessageW, GetWindowLongW, HWND_MESSAGE, IsIconic, IsWindowVisible, MSG,
             OBJID_CLIENT, OBJID_WINDOW, RegisterClassW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW,
             WINDOW_EX_STYLE, WINDOW_STYLE, WM_GETOBJECT, WNDCLASSW, WS_CAPTION, WS_POPUP,
         },
-        core::{BOOL, Interface, PCWSTR, w},
+        core::{Interface, PCWSTR, w},
     },
     crate::{
         driver::DriverError, lease::WINDOW_MOVED_TOLERANCE_PT, platform::planner::WINDOWS_UIA_CACHE_SPEC,
@@ -24,51 +24,10 @@ use {
             mark_nodes_disabled_when_window_disabled, select_fallback_observe_window, select_observe_window,
         },
         runtime_id,
-        uia::{CachedWinElement, Observer, TreeWalk, WindowRoot, belongs_to_window, cached_children, verify_window_root},
+        uia::{CachedWinElement, ChildReader, Observer, TreeWalk, WindowRoot, belongs_to_window, verify_window_root},
         window::{self, owns_popup, pid_matches, uwp_core_window_pid, verified_hwnd},
     },
 };
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Host { Unknown, Native, Web }
-
-impl Host {
-    fn include(self, class: &str) -> Self {
-        if self == Self::Web || class.starts_with("Chrome_") || class.starts_with("Mozilla")
-            || class == "Internet Explorer_Server"
-        {
-            Self::Web
-        } else if class.starts_with("WindowsForms10.")
-            || matches!(class, "#32770" | "Button" | "Edit" | "ListBox" | "ComboBox" | "SysListView32" | "SysTreeView32")
-        {
-            Self::Native
-        } else {
-            self
-        }
-    }
-}
-
-fn accept_prefetch(complete: bool, now: Instant, deadline: Instant) -> bool {
-    complete && now < deadline
-}
-
-// Look through nested HWNDs too: a native form can host a WebView2 renderer in another process.
-#[cfg(windows)]
-fn native_host(hwnd: HWND) -> bool {
-    extern "system" fn inspect(child: HWND, param: LPARAM) -> BOOL {
-        // SAFETY: EnumChildWindows invokes us synchronously with the stack-owned scan below.
-        let (host, remaining) = unsafe { &mut *(param.0 as *mut (Host, usize)) };
-        *host = host.include(&window::class_name(child));
-        *remaining -= 1;
-        BOOL::from(*host != Host::Web && *remaining != 0)
-    }
-    let mut scan = (Host::Unknown.include(&window::class_name(hwnd)), WINDOWS_UIA_CACHE_SPEC.max_nodes);
-    if !hwnd.0.is_null() && scan.0 != Host::Web {
-        // SAFETY: The scan outlives synchronous enumeration of this window's descendants.
-        let _enumerated = unsafe { EnumChildWindows(Some(hwnd), Some(inspect), LPARAM((&raw mut scan) as isize)) };
-    }
-    scan.0 == Host::Native && scan.1 != 0
-}
 
 #[cfg(windows)]
 fn unproven(message: impl Into<String>) -> DriverError {
@@ -146,7 +105,7 @@ impl Search<'_> {
 
     fn find(
         &mut self,
-        cache: &IUIAutomationCacheRequest,
+        reader: &ChildReader,
         root: IUIAutomationElement,
         popup: bool,
         captionless: bool,
@@ -192,24 +151,19 @@ impl Search<'_> {
                 if Instant::now() >= self.deadline || self.remaining == 0 {
                     return Err(unproven("UIA surface search exceeded its subtree budget"));
                 }
-                let children = cached_children(&el, (!path.is_empty()).then_some(cache))
-                    .map_err(|_| unproven("could not read the UIA child cache"))?;
-                let Some((children, count)) = children else { continue };
-                if count > 0
-                    && (path.len() >= WINDOWS_UIA_CACHE_SPEC.max_depth
-                        || count as usize > self.remaining.saturating_sub(level.len()))
-                {
-                    return Err(unproven("UIA surface search exceeded its subtree budget"));
-                }
-                for i in 0..count {
+                let mut previous = None;
+                for i in 0.. {
                     if Instant::now() >= self.deadline {
                         return Err(unproven("UIA surface search reached its deadline"));
                     }
-                    // SAFETY: Index is within the cached array length.
-                    let child =
-                        unsafe { children.GetElement(i) }.map_err(|_| unproven("UIA surface child disappeared"))?;
+                    let Some(child) = reader.next(&el, previous.as_ref())
+                        .map_err(|_| unproven("could not read the UIA children"))? else { break };
+                    if path.len() >= WINDOWS_UIA_CACHE_SPEC.max_depth || level.len() >= self.remaining {
+                        return Err(unproven("UIA surface search exceeded its subtree budget"));
+                    }
                     let mut child_path = path.clone();
                     child_path.push(i);
+                    previous = Some(child.clone());
                     level.push((child, child_path));
                 }
             }
@@ -374,28 +328,19 @@ pub(super) fn observe(
     let mut observer = Observer::new()?;
     let budget = Duration::from_millis(if whole { 3000 } else { 1500 });
     let deadline = Instant::now() + budget;
-    let prefetch_deadline = deadline - budget / 2; // reserve the other half for a fresh incremental walk
 
     let mut acquire_base = |wid| {
         let win = windows.iter().find(|w| w.window_id == wid)
             .ok_or_else(|| unproven("no visible, same-PID HWND for the requested surface"))?;
         let hwnd = verified_hwnd(win.window_id, pid)?;
-        if surface == ObserveSurface::Window && let Some(request) = &observer.subtree
-            && native_host(hwnd) && Instant::now() < prefetch_deadline
-            // SAFETY: Only full native windows get a fresh, single-call Control View subtree.
-            && let Ok(root) = unsafe { observer.uia.ElementFromHandleBuildCache(hwnd, request) }
-            && Instant::now() < prefetch_deadline && verify_window_root(&observer.uia, &root, hwnd, pid)
-        {
-            return Ok((win, hwnd, root, true));
-        }
         if Instant::now() >= deadline || !window::owned_by(hwnd, pid) {
             return Err(unproven("UIA window unavailable within the observation deadline"));
         }
-        Ok((win, hwnd, observer.root(hwnd, pid)?, false))
+        Ok((win, hwnd, observer.root(hwnd, pid)?))
     };
 
     // An implicit window (e.g. a closing modal) can disappear during acquisition.
-    let (base, base_hwnd, base_root, prefetched) = match acquire_base(initial_base_id) {
+    let (base, base_hwnd, base_root) = match acquire_base(initial_base_id) {
         Ok(acquired) => acquired,
         Err(first_err) => match select_fallback_observe_window(&candidates, initial_base_id, explicit_window, surface) {
             Some(fallback_id) => acquire_base(fallback_id)?,
@@ -461,7 +406,7 @@ pub(super) fn observe(
         }
     }
 
-    let (win, hwnd, mut el, mut path) =
+    let (win, hwnd, el, mut path) =
         found.ok_or_else(|| unproven(format!("could not prove HWND/PID identity for {surface:?}")))?;
     let root_children_cached = path.is_empty();
     if !root_children_cached {
@@ -478,9 +423,9 @@ pub(super) fn observe(
     let mut id_table = take_id_table(table_key);
     let is_first_walk = id_table.is_empty();
     let core_pid = uwp_core_window_pid(hwnd);
-    let mut run_walk = |el: &IUIAutomationElement, refresh: Option<&IUIAutomationCacheRequest>,
-                        table: &mut WindowElementIdTable, dl: Instant| {
-        let mut walk = TreeWalk::new(refresh, table, pid, core_pid, dl);
+    let children = observer.children.clone();
+    let mut run_walk = |el: &IUIAutomationElement, table: &mut WindowElementIdTable, dl: Instant| {
+        let mut walk = TreeWalk::new(&children, table, pid, core_pid, dl);
         walk.visit(el, &mut path, None, false);
         let stalled = !walk.complete && Instant::now() >= dl;
         (!walk.nodes.is_empty()).then_some((walk.nodes, walk.metas, walk.used_ids, walk.complete, stalled))
@@ -489,19 +434,7 @@ pub(super) fn observe(
     if is_chromium {
         show_occluded_chromium_windows();
     }
-    let first = if prefetched {
-        run_walk(&el, None, &mut id_table, prefetch_deadline)
-            .filter(|walk| !is_chromium && accept_prefetch(walk.3, Instant::now(), prefetch_deadline))
-            .or_else(|| {
-                if Instant::now() >= deadline || !window::owned_by(hwnd, pid) {
-                    return None;
-                }
-                el = observer.root(hwnd, pid).ok()?;
-                run_walk(&el, Some(&observer.children), &mut id_table, deadline)
-            })
-    } else {
-        run_walk(&el, Some(&observer.children), &mut id_table, deadline)
-    };
+    let first = run_walk(&el, &mut id_table, deadline);
     let Some((mut nodes, mut metas, mut used_ids, mut complete, mut stalled)) = first else {
         put_id_table(table_key, id_table);
         return Err(unproven("UIA root could not be pinned to the selected window"));
@@ -521,7 +454,7 @@ pub(super) fn observe(
             }
             let retry_deadline = Instant::now() + Duration::from_secs(2);
             if let Ok(fresh_root) = observer.root(hwnd, pid)
-                && let Some(walk) = run_walk(&fresh_root, Some(&observer.children), &mut id_table, retry_deadline)
+                && let Some(walk) = run_walk(&fresh_root, &mut id_table, retry_deadline)
             {
                 let has_dom = has_populated_document(&walk.0);
                 if has_dom || walk.0.len() > nodes.len() {
@@ -543,7 +476,7 @@ pub(super) fn observe(
         std::thread::sleep(Duration::from_millis(50));
         let walk_deadline = (Instant::now() + Duration::from_millis(1500)).min(settle);
         if let Ok(root) = observer.root(hwnd, pid)
-            && let Some(walk) = run_walk(&root, Some(&observer.children), &mut id_table, walk_deadline)
+            && let Some(walk) = run_walk(&root, &mut id_table, walk_deadline)
             && (walk.3 || walk.0.len() >= nodes.len())
         {
             (nodes, metas, used_ids, complete, stalled) = walk;
@@ -602,26 +535,4 @@ pub(super) fn observe(
         },
         metas,
     ))
-}
-
-// Also runnable off Windows with rustc --edition=2024 --test surface.rs.
-#[test]
-fn prefetch_only_classic_windows_without_web_content() {
-    use Host::*;
-    let form = Unknown.include("WindowsForms10.Window.8.app.0.141b42a");
-    assert!(form == Native && Unknown.include("#32770") == Native);
-    assert!(Unknown.include("Custom").include("ListBox") == Native);
-    assert!(Unknown.include("Custom") == Unknown);
-    for class in ["Chrome_WidgetWin_1", "Chrome_RenderWidgetHostHWND", "MozillaWindowClass", "Internet Explorer_Server"] {
-        assert!(form.include(class).include("Button") == Web);
-    }
-}
-
-#[test]
-fn incomplete_or_late_cache_requires_a_bounded_retry() {
-    let now = Instant::now();
-    let limit = now + Duration::from_millis(1);
-    assert!(accept_prefetch(true, now, limit));
-    assert!(!accept_prefetch(false, now, limit));
-    assert!(!accept_prefetch(true, limit, limit));
 }

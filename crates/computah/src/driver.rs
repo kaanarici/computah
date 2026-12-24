@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::lease::{LeaseRecord, SnapshotRecord};
 use crate::protocol::{
-    ActionKind, AppInfo, CapturedImage, DeliveryMode, DisplayInfo, ElementSummary, ObserveSurface, OcrBox,
+    ActionKind, AppInfo, CapturedImage, DeliveryMode, DisplayInfo, ElementSummary, ObserveSurface,
     PermissionStatus, PlatformCapabilities, Rect, WindowInfo,
 };
 use crate::receipt::{ActionEffect, RefusalCode};
@@ -135,6 +135,9 @@ pub trait SurfaceDriver: Send + Sync {
         let perms = self.permissions();
         (perms.screen_locked, perms.secure_input_active)
     }
+    fn read_clipboard(&self) -> Result<Vec<crate::ClipboardItem>, DriverError> {
+        Err(DriverError::new("clipboard read unavailable"))
+    }
     fn list_apps(&self) -> Result<Vec<AppInfo>, DriverError>;
     /// Launch the app with `bundle_id` strictly in the background (never activated, no focus steal),
     /// bounded by `deadline` and cancelled promptly when `shutting_down` flips.
@@ -161,6 +164,9 @@ pub trait SurfaceDriver: Send + Sync {
     fn launched_app_aliases(&self, _bundle_id: &str) -> Vec<String> {
         Vec::new()
     }
+    fn desktop(&self, _apps: &[AppInfo], _screenshot: bool, _target: Option<(&crate::desktop::Item, &RevocationFence)>) -> Result<crate::desktop::Desktop, DriverError> {
+        Err(DriverError::new("Desktop unavailable"))
+    }
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, DriverError> {
         Ok(Vec::new())
     }
@@ -180,8 +186,13 @@ pub trait SurfaceDriver: Send + Sync {
     }
     /// Tear down all session-owned virtual displays on helper shutdown.
     fn clear_virtual_displays(&self) {}
+    /// Consume the last action's wait before reading either its tree or its pixels.
+    /// A wake is not evidence of successful input.
+    fn settle(&self, _lease: &LeaseRecord, _window_id: Option<u64>, _timeout_ms: u64) -> bool { false }
     fn list_windows(&self, pid: Option<u32>) -> Result<Vec<WindowInfo>, DriverError>;
     fn window_bounds(&self, pid: u32, window_id: u64) -> Result<Option<Rect>, DriverError>;
+    /// A minimized window may still have a live native handle but no compositor bounds.
+    fn has_unmapped_window(&self, _pid: u32, _window_id: u64) -> bool { false }
     fn verify_app_identity(&self, app: &AppInfo) -> Result<(), RefusalCode>;
     fn human_interacted_since(&self, pid: u32, window_id: u64, since_epoch_ms: u64) -> bool;
     fn observe_tree(
@@ -257,20 +268,17 @@ pub trait SurfaceDriver: Send + Sync {
     ) -> Result<CapturedImage, DriverError> {
         self.capture_window(pid, window_id, max_side)
     }
-    /// Capture a window screenshot with optional full-resolution on-device OCR and optional
-    /// calibrated-pixel crop region. Returns `(image, ocr_boxes, applied_region)`.
-    #[allow(clippy::too_many_arguments)]
+    /// Capture a screenshot and return the applied crop in calibrated pixels, if any.
     fn capture_window_with_options(
         &self,
         pid: u32,
         window_id: u64,
         max_side: u32,
         jpeg_quality: f64,
-        _include_ocr: bool,
         _region: Option<Rect>,
-    ) -> Result<(CapturedImage, Vec<OcrBox>, Option<Rect>), DriverError> {
+    ) -> Result<(CapturedImage, Option<Rect>), DriverError> {
         let img = self.capture_window_with_quality(pid, window_id, max_side, jpeg_quality)?;
-        Ok((img, Vec::new(), None))
+        Ok((img, None))
     }
     /// Optional pre-dispatch check allowing drivers to refuse unimplemented operations before
     /// persisting a `non_replayable` write-ahead marker.
@@ -279,6 +287,10 @@ pub trait SurfaceDriver: Send + Sync {
     }
     /// Dispatch the action. Implementations must check `ctx.fence` before every native post.
     fn perform_action(&self, ctx: &ActionContext<'_>) -> ActionEffect;
+    /// How long an agent waits for another agent's foreground lock.
+    fn foreground_wait(&self) -> Duration {
+        Duration::ZERO
+    }
     /// Engage the OS foreground lock for reservation `foreground_id`.
     fn enter_foreground(&self, foreground_id: &str, reason: &str) -> Result<(), DriverError>;
     /// Bring the leased app/window to the foreground while reservation `foreground_id` remains live.

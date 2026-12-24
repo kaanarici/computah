@@ -7,6 +7,9 @@
 set -uo pipefail
 archive=$1 tgz=$2 here=$(pwd) fail=0
 step() { echo "== $1"; }
+for f in "$archive" "$tgz"; do # which bytes this log is about
+  echo "BYTES $( (sha256sum "$f" 2>/dev/null || shasum -a 256 "$f") | cut -d' ' -f1) $f"
+done
 check() { if "${@:2}"; then echo "PASS $1"; else echo "FAIL $1"; fail=1; fi; }
 node registry.mjs "$tgz" >registry.log 2>&1 &
 reg=$!

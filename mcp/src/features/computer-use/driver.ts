@@ -24,6 +24,7 @@ export type AppWindow = {
   readonly title: string;
   readonly bounds?: Rect;
   readonly focused: boolean;
+  readonly dialog?: boolean;
   readonly minimized: boolean;
   readonly offSpace?: boolean;
 };
@@ -39,9 +40,11 @@ export type Rect = {
 export type MouseButton = 'left' | 'right' | 'middle';
 export type TreeOutputMode = 'full' | 'diff' | 'unchanged' | 'full_fallback' | 'query_projection';
 export type Verb =
+  | (typeof import('./schema.ts').WINDOW_CONTROLS)[number]
   | 'click'
   | 'hover'
   | 'drag'
+  | 'input'
   | 'type'
   | 'paste'
   | 'press'
@@ -85,15 +88,6 @@ export type Node = {
   readonly secondaryActions?: readonly string[];
   readonly pin?: ElementPin;
 };
-export type OcrBox = {
-  readonly text: string;
-  readonly x: number;
-  readonly y: number;
-  readonly width: number;
-  readonly height: number;
-  readonly cx: number;
-  readonly cy: number;
-};
 export type Tree = {
   readonly title: string;
   readonly windowId?: WindowId;
@@ -115,7 +109,6 @@ export type Tree = {
   readonly shownNodes?: number;
   readonly totalNodes?: number;
   readonly captureBackend?: string;
-  readonly ocr?: readonly OcrBox[];
   readonly screenshotRegion?: Rect;
 };
 export type Shot = {
@@ -125,7 +118,6 @@ export type Shot = {
   readonly width: number;
   readonly height: number;
   readonly captureBackend?: string;
-  readonly ocr?: readonly OcrBox[];
   readonly region?: Rect;
 };
 export type ReadTextResult = {
@@ -137,7 +129,10 @@ export type ReadTextResult = {
 };
 export type Permissions = { readonly accessibility: Permission; readonly screen: Permission };
 export type Step = {
-  readonly verb: Verb;
+  readonly events?: import('./schema.ts').StepArgs['events'];
+  readonly format?: import('./schema.ts').ClipboardFormat;
+  readonly verb: Verb | 'invoke_menu';
+  readonly path?: readonly string[];
   readonly node?: string;
   readonly value?: string;
   readonly button?: MouseButton;
@@ -168,7 +163,6 @@ export type CallMeta = {
   readonly windowId?: WindowId;
   readonly disableDiffing?: boolean;
   readonly whole?: boolean;
-  readonly includeOcr?: boolean;
   readonly region?: Rect;
 };
 
@@ -183,6 +177,7 @@ export class Driver extends Context.Service<
   {
     readonly kind: 'none' | 'memory' | 'helper';
     readonly permissions: () => Effect.Effect<Permissions>;
+    readonly clipboardRead?: () => Effect.Effect<readonly { format: string; data: string }[], DriverError>;
     readonly displays?: () => Effect.Effect<readonly DisplayInfo[], DriverError>;
     readonly createDisplay?: (opts: {
       readonly width?: number;
@@ -192,6 +187,7 @@ export class Driver extends Context.Service<
     }) => Effect.Effect<DisplayInfo, DriverError>;
     readonly removeDisplay?: (displayId: number) => Effect.Effect<boolean, DriverError>;
     readonly apps: () => Effect.Effect<readonly AppInfo[], DriverError>;
+    readonly settle?: (app: string, meta: CallMeta, timeoutMs: number) => Effect.Effect<boolean, DriverError>;
     readonly windows: (app: string, meta: CallMeta) => Effect.Effect<readonly AppWindow[], DriverError>;
     readonly open: (
       app: string,
@@ -206,7 +202,6 @@ export class Driver extends Context.Service<
     ) => Effect.Effect<ReadTextResult, DriverError>;
     readonly act: (app: string, step: Step, meta?: CallMeta) => Effect.Effect<ActionOutcome, DriverError>;
     readonly screenshot: (app: string, meta?: CallMeta) => Effect.Effect<Shot, DriverError>;
-    readonly ocr?: (app: string, meta?: CallMeta) => Effect.Effect<Tree, DriverError>;
   }
 >()('computah/Driver') {}
 

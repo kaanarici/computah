@@ -1634,22 +1634,20 @@ mod tests {
         assert_eq!(calls, 1);
     }
 
+    /// Recovers over a scripted probe that must be called exactly once per entry.
+    fn recover(script: Vec<Result<PointProbe, PointProbeError>>) -> Result<(), ActionEffect> {
+        let mut script = script.into_iter();
+        let probe = |_| script.next().unwrap_or_else(|| panic!("probed too often"));
+        let result = verify_point_with_recovery(probe, || Ok(()));
+        assert_eq!(script.len(), 0, "stopped probing early");
+        result
+    }
+
     #[test]
     fn an_incomplete_probe_cannot_recover_without_a_live_hit() {
-        let mut calls = 0;
-        let result = verify_point_with_recovery(
-            |_| {
-                calls += 1;
-                if calls == 1 {
-                    Err(PointProbeError::Ax("ancestor walk", K_AX_ERROR_CANNOT_COMPLETE))
-                } else {
-                    Ok(PointProbe::NoHit)
-                }
-            },
-            || Ok(()),
-        );
+        let timed_out = Err(PointProbeError::Ax("ancestor walk", K_AX_ERROR_CANNOT_COMPLETE));
+        let result = recover(vec![timed_out, Ok(PointProbe::NoHit)]);
         assert!(matches!(result, Err(ActionEffect::Refused { code: RefusalCode::StaleElement, .. })));
-        assert_eq!(calls, 2);
     }
 
     #[test]
@@ -1681,54 +1679,23 @@ mod tests {
 
     #[test]
     fn mid_probe_invalid_ui_element_retries_once_and_never_weakens_security() {
+        let gone = |stage| Err(PointProbeError::Ax(stage, K_AX_ERROR_INVALID_UI_ELEMENT));
         // Dynamic node destroyed after hit-test succeeded (`attribute batch` / `ancestor walk`):
         // restarts the entire probe once from scratch under the recovery budget.
         for stage in ["attribute batch", "ancestor walk", "PID verification"] {
-            let mut calls = 0;
-            let res = verify_point_with_recovery(
-                |_| {
-                    calls += 1;
-                    if calls == 1 {
-                        Err(PointProbeError::Ax(stage, K_AX_ERROR_INVALID_UI_ELEMENT))
-                    } else {
-                        Ok(PointProbe::Verified)
-                    }
-                },
-                || Ok(()),
-            );
-            assert!(res.is_ok(), "stage {stage} should recover on single retry");
-            assert_eq!(calls, 2);
+            assert!(recover(vec![gone(stage), Ok(PointProbe::Verified)]).is_ok(), "{stage} should recover on a single retry");
         }
 
         // If the replacement node is a password field, the retry propagates `PasswordField` fail-closed.
-        let mut pw_calls = 0;
-        let pw_res = verify_point_with_recovery(
-            |_| {
-                pw_calls += 1;
-                if pw_calls == 1 {
-                    Err(PointProbeError::Ax("attribute batch", K_AX_ERROR_INVALID_UI_ELEMENT))
-                } else {
-                    Err(ActionEffect::refused(RefusalCode::PasswordField, "secure field").into())
-                }
-            },
-            || Ok(()),
-        );
-        assert_eq!(pw_calls, 2);
-        assert_eq!(pw_res.err().and_then(|e| e.refusal_code()), Some(RefusalCode::PasswordField));
+        let password = ActionEffect::refused(RefusalCode::PasswordField, "secure field");
+        assert_eq!(recover(vec![gone("attribute batch"), Err(password.clone().into())]), Err(password));
 
         // A persistent mid-probe failure (invalid element or AX transport) stops after one retry and fails closed
         // as `StaleElement`, never as a password or chord refusal.
         for err in [K_AX_ERROR_INVALID_UI_ELEMENT, K_AX_ERROR_CANNOT_COMPLETE] {
-            let mut persist_calls = 0;
-            let persist_res = verify_point_with_recovery(
-                |_| {
-                    persist_calls += 1;
-                    Err(PointProbeError::Ax("ancestor walk", err))
-                },
-                || Ok(()),
-            );
-            assert_eq!(persist_calls, 2);
-            assert_eq!(persist_res.err().and_then(|e| e.refusal_code()), Some(RefusalCode::StaleElement));
+            let failed = || Err(PointProbeError::Ax("ancestor walk", err));
+            let refusal = recover(vec![failed(), failed()]).err().and_then(|e| e.refusal_code());
+            assert_eq!(refusal, Some(RefusalCode::StaleElement));
         }
     }
 
@@ -1803,15 +1770,14 @@ mod tests {
         };
         let covering_dialog = WindowOverlayRecord {
             window_id: 99,
-            owner_pid: 42,
-            layer: 0,
             bounds: Rect { x: 500.0, y: 200.0, width: 400.0, height: 220.0 },
+            ..sibling_aside
         };
         let tiny_tooltip = WindowOverlayRecord {
             window_id: 100,
-            owner_pid: 42,
             layer: 3,
             bounds: Rect { x: 640.0, y: 250.0, width: 40.0, height: 20.0 },
+            ..sibling_aside
         };
         // Uncovered point inside on-screen window with non-overlapping sibling popup passes.
         assert!(detached_hit_belongs_to_unobscured_window(42, 62, (660.0, 268.0), Some(win), &[sibling_aside]));

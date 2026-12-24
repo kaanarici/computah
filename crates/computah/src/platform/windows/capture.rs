@@ -84,6 +84,9 @@ fn ensure_responsive(hwnd: HWND, timeout_ms: u32) -> Result<(), DriverError> {
 }
 
 #[cfg(windows)]
+enum Source { Window(HWND), Desktop(Rect) }
+
+#[cfg(windows)]
 struct Dib {
     dc: HDC,
     bitmap: HBITMAP,
@@ -92,7 +95,7 @@ struct Dib {
 
 #[cfg(windows)]
 impl Dib {
-    fn paint(hwnd: HWND, width: u32, height: u32, flags: u32, overlay: bool) -> Result<Option<Vec<u8>>, DriverError> {
+    fn paint(source: Source, width: u32, height: u32, flags: u32, overlay: bool) -> Result<Option<Vec<u8>>, DriverError> {
         // Two u32 dimensions fit in u64. This cap also bounds both positive dimensions to i32.
         let count = u64::from(width) * u64::from(height);
         if !(1..=128 * 1024 * 1024 / 4).contains(&count) {
@@ -133,10 +136,25 @@ impl Dib {
             return Err(unavailable("SelectObject failed"));
         }
         dib.previous = Some(previous);
-        // SAFETY: PrintWindow paints synchronously into the selected DIB. Flush before CPU access.
-        let (printed, flushed) = unsafe { (PrintWindow(hwnd, dc, flags), GdiFlush()) };
+        // SAFETY: The selected DIB has the requested dimensions. A desktop DC is borrowed
+        // only for an explicit whole-desktop request and released on the acquiring thread.
+        let (printed, flushed) = unsafe {
+            let printed = match source {
+                Source::Window(hwnd) => PrintWindow(hwnd, dc, flags),
+                Source::Desktop(area) => {
+                    use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC, BitBlt, SRCCOPY, CAPTUREBLT};
+                    let screen = GetDC(None);
+                    if screen.is_invalid() { return Err(unavailable("Desktop DC unavailable")); }
+                    let result = BitBlt(dc, 0, 0, width as i32, height as i32, Some(screen),
+                        area.x as i32, area.y as i32, SRCCOPY | CAPTUREBLT);
+                    let _released = ReleaseDC(None, screen);
+                    BOOL::from(result.is_ok())
+                }
+            };
+            (printed, GdiFlush())
+        };
         if !flushed.as_bool() {
-            return Err(unavailable("GdiFlush failed after PrintWindow"));
+            return Err(unavailable("GdiFlush failed after capture"));
         }
         // SAFETY: The private DIB was initialized before selection and all GDI writes are flushed.
         let pixels = unsafe { std::slice::from_raw_parts_mut(raw.cast::<u8>(), len) };
@@ -177,7 +195,7 @@ fn paint_window_bounded(
             || window::find_chromium_render_child(hwnd, pid).is_some()
     });
     for flags in modes {
-        let pixels = on_worker(timeout, move || Dib::paint(HWND(raw as *mut c_void), w, h, flags, overlay))
+        let pixels = on_worker(timeout, move || Dib::paint(Source::Window(HWND(raw as *mut c_void)), w, h, flags, overlay))
             .map_err(unavailable)??;
         let bounds = validate()?;
         if let Some(pixels) = pixels {
@@ -247,6 +265,15 @@ fn composite_popups(base_hwnd: HWND, pid: u32, base_bounds: Rect, base_pixels: &
             let _written = composite_bgra_overlay(base_pixels, base_size, base_bounds, &pixels, size, bounds);
         }
     }
+}
+
+#[cfg(windows)]
+pub(super) fn capture_desktop(area: Rect) -> Result<crate::CapturedImage, DriverError> {
+    desktop::require_unlocked()?;
+    let (w, h) = (area.width as u32, area.height as u32);
+    let pixels = Dib::paint(Source::Desktop(area), w, h, 0, false)?.ok_or_else(|| unavailable("Blank desktop"))?;
+    let full = crate::platform::planner::compute_downscale_dimensions(w, h, crate::protocol::MAX_OBSERVE_SCREENSHOT_SIDE);
+    Ok(png::window_capture(0, area, "desktop", full, None, None, || png::rgb_from_bgra(&pixels, (w, h), full))?.0)
 }
 
 #[cfg(windows)]

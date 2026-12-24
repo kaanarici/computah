@@ -31,5 +31,7 @@ budget mcp/src 9705 ':!*.test.ts'
 
 gone 'cachedTargetFor|lastSnapshotId|PAUSED_ALLOWED_ACTIONS|OPENED_WINDOW_POLL_MS|groupGridFields|spreadsheetCell' mcp/src
 gone 'AtomicFileJournal|NonReplayableJournal|COMPUTAH_JOURNAL_DIR|non_replayable_write_failed' crates mcp/src sdk ':!*.md'
+# One bulk UIA read of a list that never ends hangs the app for good. Use ChildReader. FindAllBuildCache is for browsers.
+gone 'TreeScope_(Children|Descendants)|FindAll\(' crates/computah/src/platform/windows
 
 exit "$fail"

@@ -12,6 +12,8 @@ const { computer } = (function (__tools) {
   ]);
   const hasOwn = Object.prototype.hasOwnProperty;
 
+  const removedOcr = "OCR was removed. Use screenshot or zoom instead.";
+
   function guardedGet(target, prop, label, onMiss) {
     if (typeof prop === "string" && BLOCKED.has(prop)) {
       throw new TypeError("Blocked access to " + label + "." + prop + " on code mode helper.");
@@ -56,6 +58,7 @@ const { computer } = (function (__tools) {
     return new Proxy(backing, {
       get: (target, prop) =>
         guardedGet(target, prop, label, (missing) => {
+          if (missing === "ocr") throw new TypeError(removedOcr);
           throw new TypeError(label + "." + String(missing) + " does not exist. Available: " + names.join(", ") + ".");
         }),
       has: (target, prop) => typeof prop === "string" && !BLOCKED.has(prop) && hasOwn.call(target, prop),
@@ -105,12 +108,10 @@ const { computer } = (function (__tools) {
   const isComputerRef = (v) => typeof v === "string" && /^(?:@[A-Za-z0-9_-]+:)?e\d+$/.test(v);
   const isAppName = (v) => typeof v === "string" && !isComputerRef(v);
   const isPointLike = (v) => isObj(v) && typeof v.x === "number" && typeof v.y === "number";
-  const isOcrBox = (v) =>
-    isPlainObj(v) && typeof v.cx === "number" && typeof v.cy === "number" && typeof v.text === "string" && typeof v.ref !== "string";
   const isNodeObj = (v) =>
     isPlainObj(v) && typeof v.ref === "string" && ("role" in v || "depth" in v || "verbs" in v);
   const isDirectTarget = (v) =>
-    typeof v === "string" || isNodeObj(v) || isOcrBox(v) || Array.isArray(v) || isPointLike(v);
+    typeof v === "string" || isNodeObj(v) || Array.isArray(v) || isPointLike(v);
 
   const mergeOpts = (base, extra) => ({ ...(isObj(extra) ? extra : null), ...base });
   const scoped = (appId, base) => (appId ? { ...base, app: appId } : base);
@@ -155,11 +156,15 @@ const { computer } = (function (__tools) {
   function parseNodes(text) {
     if (typeof text !== "string" || !text) return [];
     const out = [];
-    const lineRe = /^(\s*)(?:[-+~]\s*)?\[(@[0-9a-f]+:e\d+)\]\s+([^\s]+)\s+(?:\u201c([^\u201d]*)\u201d|"([^"]*)")(.*)$/;
+    const lineRe = /^(\s*)(?:[-+~]\s*)?\[(@[0-9a-f]+:e\d+)\](\s*)([^\s="]*)(?:\s*(?:“([^”]*)”|("(?:[^"\\]|\\.)*")))?(.*)$/;
     for (const line of text.split("\n")) {
       const m = lineRe.exec(line);
       if (!m) continue;
-      let rest = m[6] || "";
+      let rest = m[7] || "";
+      let label = m[5] ?? "";
+      if (m[6]) {
+        try { label = JSON.parse(m[6]); } catch { label = m[6].slice(1, -1); }
+      }
       let value;
       let secure = false;
       let flags;
@@ -169,16 +174,15 @@ const { computer } = (function (__tools) {
         shortcut = scMatch[1];
         rest = rest.slice(0, scMatch.index);
       }
+      const flagMatch = /\s+\(([^)]+)\)\s*$/.exec(rest);
+      if (flagMatch && flagMatch[1] !== "secret, hidden") {
+        flags = flagMatch[1].split(",").map((s) => s.trim()).filter(Boolean);
+        rest = rest.slice(0, flagMatch.index);
+      }
       if (/\s+\(secret, hidden\)\s*$/.test(rest)) {
         secure = true;
         value = "[redacted]";
-        rest = rest.replace(/\s+\(secret, hidden\)\s*$/, "");
-      } else {
-        const flagMatch = /\s+\(([^)]+)\)\s*$/.exec(rest);
-        if (flagMatch) {
-          flags = flagMatch[1].split(",").map((s) => s.trim()).filter(Boolean);
-          rest = rest.slice(0, flagMatch.index);
-        }
+        rest = "";
       }
       const valMatch = /^\s*=\s*("(?:[^"\\]|\\.)*")\s*$/.exec(rest);
       if (valMatch) {
@@ -188,7 +192,7 @@ const { computer } = (function (__tools) {
           value = valMatch[1].slice(1, -1);
         }
       }
-      const node = { ref: m[2], role: m[3], label: m[4] ?? m[5] ?? "", depth: Math.floor(m[1].length / 2) };
+      const node = { ref: m[2], role: m[3] ? m[4] : "AX" + (m[4] || "StaticText"), label, depth: Math.floor(m[1].length / (m[3] ? 2 : 1)) };
       if (value !== undefined) node.value = value;
       if (secure) node.secure = true;
       if (flags && flags.length > 0) node.flags = flags;
@@ -268,7 +272,7 @@ const { computer } = (function (__tools) {
     return (node.flags?.includes("disabled") ? 6 : 0) + (interactive ? 0 : 3) + labelRank;
   }
 
-  function findMatchingNodesOrOcr(data, matcher) {
+  function findMatchingNodes(data, matcher) {
     const matched = data.nodes.filter((n) => matchNode(n, matcher));
     if (matched.length > 1) {
       return matched
@@ -276,8 +280,7 @@ const { computer } = (function (__tools) {
         .sort((a, b) => a.prio - b.prio || a.idx - b.idx)
         .map((x) => x.n);
     }
-    if (matched.length > 0) return matched;
-    return Array.isArray(data.ocr) && data.ocr.length > 0 ? data.ocr.filter((box) => matchNode(box, matcher)) : [];
+    return matched;
   }
 
   function buildReadArgs(appId, surfaceOrOpts, extraOpts, matcher, defaultDisableDiffing) {
@@ -320,7 +323,7 @@ const { computer } = (function (__tools) {
 
   function unwrapNodeTarget(value, verb, boundWindowId, ...options) {
     if (Array.isArray(value)) {
-      if (value.length !== 1 || !(isNodeObj(value[0]) || isOcrBox(value[0]))) {
+      if (value.length !== 1 || !isNodeObj(value[0])) {
         throw new TypeError(verb + "() received an array of " + value.length + " items; identify one intended match before acting.");
       }
       value = value[0];
@@ -332,21 +335,22 @@ const { computer } = (function (__tools) {
     const boundConflict =
       windowId !== undefined &&
       boundWindowId !== undefined &&
-      (isOcrBox(value) || isNodeObj(value)) &&
+      isNodeObj(value) &&
       String(boundWindowId) !== String(windowId);
     if (explicitConflict || boundConflict) {
-      throw new TypeError(`${verb}() ${isOcrBox(value) ? "OCR hit" : "target"} belongs to window ${windowId}. Read the intended window again.`);
+      throw new TypeError(`${verb}() target belongs to window ${windowId}. Read the intended window again.`);
     }
-    if (isOcrBox(value)) return { x: value.cx, y: value.cy, ...(windowId !== undefined ? { windowId } : null) };
     return isNodeObj(value) ? value.ref : value;
   }
+
+  const matchHint = "Use const hits = await app.find(matcher); verify hits.length === 1 and the intended control before passing hits[0].";
 
   function requiredTarget(value, verb, boundWindowId, ...options) {
     if (typeof value?.then === "function") {
       throw new TypeError(`Await the ${verb}() target first: const hits = await app.find(matcher); check for one match.`);
     }
     if (value == null) {
-      throw new TypeError(`${verb}() received undefined/null ${verb === "drag" ? "source " : ""}target (check that find() matched an element).`);
+      throw new TypeError(`${verb}() received undefined/null ${verb === "drag" ? "source " : ""}target. ${matchHint}`);
     }
     return unwrapNodeTarget(value, verb, boundWindowId, ...options);
   }
@@ -449,6 +453,9 @@ const { computer } = (function (__tools) {
     const base = pointerTarget(action, appId, target);
     const extra = typeof target === "string" ? liftPointOpts(opts) : mergeOpts(liftPointOpts(target), opts);
     const out = normalizeArgModifiers(mergeOpts(base, extra));
+    if (out.ref === undefined && out.point === undefined && isObj(target) && action === "click") {
+      throw new TypeError(`click() needs a node, ref or {x,y}. ${matchHint}`);
+    }
     if (out.clickCount !== undefined) {
       if (out.clicks === undefined) out.clicks = out.clickCount;
       delete out.clickCount;
@@ -539,6 +546,16 @@ const { computer } = (function (__tools) {
 
   const DIRECTIONS = new Set(["up", "down", "left", "right"]);
 
+  // Agents also write scroll as a browser wheel event, in pixels. About 100 pixels make one notch.
+  function wheelToAmount({ dx, dy, deltaX = dx, deltaY = dy, ...args }) {
+    if (!deltaX && !deltaY) return args;
+    if (deltaX && deltaY) throw new TypeError("scroll() moves along one axis at a time. Use {direction, amount}.");
+    const by = deltaY || deltaX;
+    if (typeof by !== "number") throw new TypeError("scroll() needs {direction, amount}, where amount counts wheel notches.");
+    const direction = deltaY ? (by > 0 ? "down" : "up") : by > 0 ? "right" : "left";
+    return { direction, amount: Math.max(1, Math.round(Math.abs(by) / 100)), ...args };
+  }
+
   function buildScrollArgs(appId, boundWindowId, refOrAppOrOpts, directionOrOpts, amountOrOpts, maybeOpts) {
     const defaultWindowId = boundIfUnset(boundWindowId, directionOrOpts, amountOrOpts, maybeOpts);
     const target = unwrapNodeTarget(refOrAppOrOpts, "scroll", defaultWindowId, directionOrOpts, amountOrOpts, maybeOpts);
@@ -600,7 +617,7 @@ const { computer } = (function (__tools) {
   function buildBatchArgs(appId, a, b, c) {
     if (!appId && typeof a === "string") return mergeOpts({ action: "batch", app: a, steps: b }, c);
     const base = scoped(appId, { action: "batch" });
-    return Array.isArray(a) ? mergeOpts({ ...base, steps: a }, b) : mergeOpts(base, a);
+    return Array.isArray(a) ? mergeOpts({ ...base, steps: a.map((s) => (s?.action === "scroll" ? wheelToAmount(s) : s)) }, b) : mergeOpts(base, a);
   }
 
   function callWait(appId, boundWindowId, value, opts) {
@@ -668,7 +685,7 @@ const { computer } = (function (__tools) {
     if (readArgs.windowId !== undefined && String(data.windowId) !== String(readArgs.windowId)) {
       throw new Error("The requested window changed. Read the current windows before searching again.");
     }
-    const hits = findMatchingNodesOrOcr(data, matcher);
+    const hits = findMatchingNodes(data, matcher);
     if (hits.length > 0 || readArgs.query !== undefined) return hits;
     const closedMenu =
       matcher?.role === "AXMenuItem" &&
@@ -684,24 +701,17 @@ const { computer } = (function (__tools) {
           ? { ...readArgs, surface: "menubar", windowId: data.windowId }
           : { ...readArgs, query, windowId: data.windowId },
       );
-      return String(qData.windowId) === String(data.windowId) ? findMatchingNodesOrOcr(qData, matcher) : hits;
+      return String(qData.windowId) === String(data.windowId) ? findMatchingNodes(qData, matcher) : hits;
     } catch {
       return hits;
     }
   }
 
-  async function readOcr(appId, opts, boundWindowId) {
-    if (!appId) throw new Error('ocr() requires an app: call app.ocr() or computer.ocr("AppName").');
-    const res = await __computerStructured(bindWindow(mergeOpts({ action: "ocr", app: appId }, opts), boundWindowId));
-    const list = Array.isArray(res?.details?.ocr) ? res.details.ocr.slice() : [];
-    return Object.defineProperty(list, "text", { value: res?.text ?? "", configurable: true });
-  }
-
-  function resolveAppOrLast(appId, a, b, rememberObj) {
+  function resolveAppOrLast(appId, a, b) {
     if (appId) return [appId, a];
     const optsOnly = isObj(a);
     const target = optsOnly ? a.app || lastAppId : nonEmptyStr(a) ? a : lastAppId;
-    if (!optsOnly || rememberObj) rememberApp(target);
+    rememberApp(target);
     return [target, optsOnly ? a : b];
   }
 
@@ -715,8 +725,10 @@ const { computer } = (function (__tools) {
     const pointer = (action) => (...args) => call(buildPointerArgs(action, appId, boundWindowId, ...args));
     const input = (action) => (...args) => run(buildInputArgs(action, appId, boundWindowId, ...args));
     const refAction = (spec) => (...args) => call(buildRefArgs(spec, appId, boundWindowId, ...args));
+    const trace = (events, opts) => call(mergeOpts(scoped(appId, { action: "input", events }), opts));
     const appScoped = (action) => (a, b) => call(appArgs(action, appId, a, b));
     const readArgs = (a, b, c, defaultDisableDiffing) =>
+      !appId && a?.surface === "desktop" ? { ...a, action: "read" } :
       appId ? buildReadArgs(appId, a, b, undefined, defaultDisableDiffing) : buildReadArgs(a, b, c, undefined, defaultDisableDiffing);
 
     return {
@@ -731,10 +743,6 @@ const { computer } = (function (__tools) {
         rememberApp(args[0]);
         return findForApp(args[0], undefined, ...args.slice(1));
       },
-      async ocr(a, b) {
-        const [target, opts] = resolveAppOrLast(appId, a, b, false);
-        return readOcr(target, opts, boundWindowId);
-      },
       zoom(a, b, c) {
         const [target, region, opts] = appId
           ? [appId, a, b]
@@ -745,26 +753,58 @@ const { computer } = (function (__tools) {
               : [];
         if (!target) throw new Error("zoom() requires an app and region: call app.zoom({ x, y, width, height }).");
         if (!appId && nonEmptyStr(a)) rememberApp(a);
-        return call(mergeOpts({ action: "screenshot", app: target, region, ocr: true }, opts));
+        return call(mergeOpts({ action: "screenshot", app: target, region }, opts));
       },
+      invokeMenu: (path, opts) => call(mergeOpts(scoped(appId, { action: "invoke_menu", path }), opts)),
       click: pointer("click"),
       hover: pointer("hover"),
       type: input("type"),
       paste: input("paste"),
+      pasteClipboard: (target, opts) => {
+        const ref = requiredTarget(target, "pasteClipboard", boundWindowId, opts);
+        if (typeof ref !== "string") throw new TypeError("pasteClipboard requires a field ref.");
+        return call(mergeOpts(scoped(appId, { action: "paste_clipboard", ref }), opts));
+      },
       select: refAction({ action: "select", field: "value" }),
       secondaryAction: refAction({ action: "secondary_action", field: "actionName" }),
       expand: refAction({ action: "expand" }),
       collapse: refAction({ action: "collapse" }),
       drag: (...args) => call(buildDragArgs(appId, boundWindowId, ...args)),
+      input: trace,
+      dragPath(points, { button = "left", modifiers = [], ...opts } = {}) {
+        if (!Array.isArray(points) || points.length < 2) throw new TypeError("dragPath needs at least two points");
+        const [start, ...rest] = points;
+        return trace([
+          ...modifiers.map(key => ({ op: "keyDown", key })),
+          { op: "mouseMove", x: start.x, y: start.y },
+          { op: "mouseDown", button },
+          ...rest.map(({ x, y, ms = 20, control }) => ({ op: "mouseMove", x, y, ms, control })),
+          { op: "mouseUp", button },
+          ...modifiers.slice().reverse().map(key => ({ op: "keyUp", key })),
+        ], opts);
+      },
+      gesture({ x, y }, gesture, opts) {
+        return trace([{ op: "mouseMove", x, y }, gesture], opts);
+      },
       press: input("press"),
       selectText: refAction({ action: "select_text", verb: "selectText", field: "text", alwaysPeelApp: true }),
+      minimize: appScoped("minimize"),
+      restore: appScoped("restore"),
+      hide: appScoped("hide"),
+      show: appScoped("show"),
+      raise: appScoped("raise"),
+      maximize: appScoped("maximize"),
+      close: appScoped("close"),
+      quit: appScoped("quit"),
       setFrame: (...args) => resolveSetFrameCall(appId, boundWindowId, ...args),
       check: (...args) => call(buildCheckArgs(appId, boundWindowId, ...args)),
-      scroll: (...args) => call(buildScrollArgs(appId, boundWindowId, ...args)),
+      scroll: async (...args) => call(wheelToAmount(buildScrollArgs(appId, boundWindowId, ...args))),
       batch: (a, b, c) => call(buildBatchArgs(appId, a, b, c)),
       wait: (a, b, c) => (appId ? callWait(appId, boundWindowId, a, b) : typeof a === "string" ? callWait(a, undefined, b, c) : callWait(null, undefined, a, b)),
       screenshot(a, b) {
-        const [target, opts] = resolveAppOrLast(appId, a, b, true);
+        if (!appId && a?.surface === "desktop") return call({ ...a, action: "screenshot" });
+        const [target, opts] = resolveAppOrLast(appId, a, b);
+        if (isObj(opts) && hasOwn.call(opts, "ocr")) throw new TypeError(removedOcr);
         if (!target) throw new Error('screenshot() requires an app: call app.screenshot() or computer.screenshot("AppName").');
         return call(mergeOpts({ action: "screenshot", app: target }, opts));
       },
@@ -783,12 +823,18 @@ const { computer } = (function (__tools) {
     }
     const windowId = parseAppHandleOpts(opts);
     rememberApp(appId);
+    const browser = async (action, args) => (await __computerStructured(bindWindow(
+      { app: appId, action, emit: false, ...args }, windowId))).details;
     const label = windowId !== undefined ? `computer.app(${appId}, ${windowId})` : "computer.app(" + appId + ")";
     return freezeNamespace(
       {
         id: appId,
         windowId,
         ...createSurface(appId, windowId),
+        dialog: (value = "read", text) => browser("dialog", { value, text }),
+        upload: (text) => browser("upload", { text }),
+        watchDownloads: () => browser("watch_downloads"),
+        downloads: () => browser("downloads"),
         waitFor(text, waitOpts) {
           if (!nonEmptyStr(text)) throw new TypeError("waitFor needs non-empty text.");
           return readStructured(bindWindow(mergeOpts({ action: "wait", app: appId, text, readback: "full" }, waitOpts), windowId));
@@ -800,6 +846,12 @@ const { computer } = (function (__tools) {
 
   const computer = freezeNamespace(
     {
+      clipboard: Object.freeze({
+        read: async () => (await __computerStructured({ action: "clipboard_read", emit: false })).details.clipboard,
+        write: async ({ format, data }) => {
+          await __computerStructured({ action: "clipboard_write", format, text: data, emit: false });
+        },
+      }),
       listDisplays: () => list({ action: "displays" }),
       async createDisplay(opts) {
         const res = await __computerStructured(mergeOpts({ action: "create_display" }, opts));

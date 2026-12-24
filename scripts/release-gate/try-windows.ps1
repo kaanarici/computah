@@ -1,4 +1,4 @@
-# Runs IN the Windows 11 guest's desktop session, from C:\gate holding the candidate's README.md, native .zip, npm
+# Runs in a signed-in Windows 11 desktop session, from C:\gate holding the candidate's README.md, native .zip, npm
 # tarball, registry.mjs and mcp-check.mjs. The PowerShell twin of try-unix.sh: README Quickstart from those exact files.
 #   try-windows.ps1 <archive.zip> <package.tgz>
 param([string]$Archive, [string]$Tgz)
@@ -6,6 +6,7 @@ $ProgressPreference = 'SilentlyContinue'
 $env:Path = "C:\Program Files\nodejs;$env:APPDATA\npm;" + $env:Path
 Set-Location C:\gate
 $script:fail = 0
+foreach ($f in $Archive, $Tgz) { "BYTES $((Get-FileHash -Algorithm SHA256 $f).Hash.ToLower()) $f" } # which bytes this log is about
 function Check($name, [bool]$ok) { if ($ok) { "PASS $name" } else { "FAIL $name"; $script:fail = 1 } }
 $registry = Start-Process node -ArgumentList 'registry.mjs', $Tgz -WindowStyle Hidden -PassThru
 Start-Sleep 2

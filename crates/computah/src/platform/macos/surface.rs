@@ -117,8 +117,18 @@ fn find_child_with_role(
             if !apply_deadline_timeout(el.as_ptr(), deadline) {
                 break;
             }
-            if let Some(role) = copy_ax_string(el.as_ptr(), "AXRole")
-                && roles.iter().any(|want| role == *want)
+            let role = copy_ax_string(el.as_ptr(), "AXRole");
+            let dialog = roles.contains(&"AXDialog");
+            // Browser chrome hosts JS dialogs as groups. Never search the page's own
+            // accessibility subtree for a substitute native dialog.
+            if dialog && matches!(role.as_deref(), None | Some("AXWebArea")) {
+                continue;
+            }
+            if role.as_deref().is_some_and(|role| roles.contains(&role))
+                || (dialog && role.as_deref() == Some("AXGroup")
+                    && apply_deadline_timeout(el.as_ptr(), deadline)
+                    && matches!(copy_ax_string(el.as_ptr(), "AXSubrole").as_deref(),
+                        Some("AXDialog" | "AXApplicationDialog" | "AXApplicationAlertDialog")))
             {
                 if !require_visible_menu || menu_has_visible_items(el.as_ptr(), deadline) {
                     return Some(el);
@@ -547,7 +557,10 @@ pub(super) fn resolve_surface_root(
                 });
             // On macOS, Save/Open panels often appear as a separate top-level same-PID window whose
             // own root role is `AXSheet` (not inside the document window's `AXSheets` array).
-            let standalone_sheet = if attached_sheet.is_none() {
+            let standalone_sheet = if attached_sheet.is_none() && ctx.explicit_window {
+                (copy_ax_string(ctx.win_el.as_ptr(), "AXRole").as_deref() == Some("AXSheet"))
+                    .then(|| ctx.win_el.clone())
+            } else if attached_sheet.is_none() {
                 let mut candidates = Vec::new();
                 if let Some(focused) = copy_ax_ui_element(ctx.app_el, "AXFocusedWindow") {
                     candidates.push(focused);
@@ -566,6 +579,20 @@ pub(super) fn resolve_surface_root(
             let sheet = attached_sheet
                 .or(standalone_sheet)
                 .ok_or_else(|| DriverError::new("no active sheet found on target window"))?;
+            // The file panel may be hosted by an XPC service. Bind the Go to Folder
+            // sheet to its own window only when reached through this exact open panel.
+            let path_sheet = if copy_ax_string(sheet.as_ptr(), "AXIdentifier").as_deref() == Some("open-panel") {
+                copy_ax_element_array_paged(sheet.as_ptr(), "AXChildren", 8).into_iter().find(|child| {
+                    consume_budget(&mut budget, child.as_ptr(), ctx.deadline)
+                        && same_pid(child.as_ptr(), ctx.pid)
+                        && copy_ax_string(child.as_ptr(), "AXRole").as_deref() == Some("AXSheet")
+                        && copy_ax_string(child.as_ptr(), "AXIdentifier").as_deref() == Some("GoToWindow")
+                })
+            } else {
+                None
+            };
+            let is_standalone = is_standalone && path_sheet.is_none();
+            let sheet = path_sheet.unwrap_or(sheet);
             let (wid, bounds) = if is_standalone {
                 let Some(sheet_wid) = resolve_element_window_id(ctx, sheet.as_ptr())? else {
                     return Err(DriverError::refused(
@@ -684,6 +711,51 @@ pub(super) fn resolve_surface_root(
             Err(DriverError::new("no active popover found in target application"))
         }
         ObserveSurface::Alert => {
+            // A modal sheet can raise its host to a floating layer. Resolve the
+            // attached sheet before classifying the host itself as an alert.
+            if consume_budget(&mut budget, ctx.win_el.as_ptr(), ctx.deadline)
+                && !copy_ax_element_array_paged(ctx.win_el.as_ptr(), "AXSheets", 1).is_empty()
+            {
+                return resolve_surface_root(ctx, ObserveSurface::Sheet);
+            }
+            if let Some(sheet) = find_child_with_role(
+                ctx.win_el, ctx.pid, &["AXSheet", "AXDialog", "AXAlert"], 8, false, &mut budget, ctx.deadline,
+            ) {
+                // Chromium's child dialog has a distinct CG window, but no AXWindows entry.
+                // AXParent can be missing. Besides the AXChildren path from the
+                // selected window, prove a same-PID overlay stacked above it.
+                let (wid, bounds) = if let Some(wid) = resolve_element_window_id(ctx, sheet.as_ptr())?
+                    && wid != ctx.window_id
+                    && let Ok(parent) = u32::try_from(ctx.window_id)
+                    && let Some(info) = super::capture::query_above_window_records(parent).into_iter().find(|r| {
+                        r.owner_pid == ctx.pid && u64::from(r.window_id) == wid && r.bounds.intersects(&ctx.win_bounds)
+                    })
+                {
+                    (wid, info.bounds)
+                } else {
+                    prove_window_target(ctx, sheet.as_ptr(), Some((ctx.window_id, ctx.win_bounds)))?
+                };
+                let title = if apply_deadline_timeout(sheet.as_ptr(), ctx.deadline) {
+                    copy_ax_string(sheet.as_ptr(), "AXTitle")
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| "Alert".to_string());
+                return Ok(SurfaceRoot { element: sheet, root_kind: RootKind::Window, window_id: wid, title, bounds });
+            }
+            // A background sheet can be the selected window without being listed
+            // separately in the application's AXWindows.
+            if (ctx.explicit_window || copy_ax_string(ctx.win_el.as_ptr(), "AXRole").as_deref() == Some("AXSheet"))
+                && is_alert_or_dialog_window(ctx.pid, ctx.win_el.as_ptr(), ctx.deadline)
+            {
+                return Ok(SurfaceRoot {
+                    element: ctx.win_el.clone(),
+                    root_kind: RootKind::Window,
+                    window_id: ctx.window_id,
+                    title: ctx.win_title.to_string(),
+                    bounds: ctx.win_bounds,
+                });
+            }
             if !ctx.explicit_window && consume_budget(&mut budget, ctx.app_el, ctx.deadline) {
                 for win in copy_ax_element_array_paged(ctx.app_el, "AXWindows", budget.min(32)) {
                     if !consume_budget(&mut budget, win.as_ptr(), ctx.deadline) {
@@ -708,35 +780,6 @@ pub(super) fn resolve_surface_root(
                         });
                     }
                 }
-            }
-            if consume_budget(&mut budget, ctx.win_el.as_ptr(), ctx.deadline)
-                && let Some(sheet) = copy_ax_element_array_paged(ctx.win_el.as_ptr(), "AXSheets", 4)
-                    .into_iter()
-                    .find(|s| {
-                        consume_budget(&mut budget, s.as_ptr(), ctx.deadline)
-                            && same_pid(s.as_ptr(), ctx.pid)
-                            && !is_sharing_indicator(s.as_ptr(), Some(ctx.deadline))
-                    })
-                    .or_else(|| {
-                        find_child_with_role(
-                            ctx.win_el,
-                            ctx.pid,
-                            &["AXSheet", "AXDialog", "AXAlert"],
-                            3,
-                            false,
-                            &mut budget,
-                            ctx.deadline,
-                        )
-                    })
-            {
-                let (wid, bounds) = prove_window_target(ctx, sheet.as_ptr(), Some((ctx.window_id, ctx.win_bounds)))?;
-                let title = if apply_deadline_timeout(sheet.as_ptr(), ctx.deadline) {
-                    copy_ax_string(sheet.as_ptr(), "AXTitle")
-                } else {
-                    None
-                }
-                .unwrap_or_else(|| "Alert".to_string());
-                return Ok(SurfaceRoot { element: sheet, root_kind: RootKind::Window, window_id: wid, title, bounds });
             }
             Err(DriverError::new("no active alert or modal dialog found in target application"))
         }

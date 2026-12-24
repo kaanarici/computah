@@ -420,6 +420,17 @@ pub(super) fn copy_ax_string(el: AXUIElementRef, attr: &str) -> Option<String> {
     cf_string_to_rust(val.as_ptr())
 }
 
+/// `AXValue` as text. Number inputs, date parts and sliders report a number; an empty part reports 0 below its minimum.
+pub(super) fn copy_ax_value_text(el: AXUIElementRef) -> Option<String> {
+    let value = copy_ax_raw(el, "AXValue").ok()??;
+    if let Some(text) = cf_string_to_rust(value.as_ptr()) {
+        return Some(text);
+    }
+    let number = cf_number_f64(value.as_ptr())?;
+    let unset = number == 0.0 && copy_ax_f64(el, "AXMinValue").is_some_and(|min| min >= 1.0);
+    Some(if unset { String::new() } else { number.to_string() })
+}
+
 /// Copy an attribute distinguishing "absent" (`Ok(None)`: no value / unsupported) from AX failures
 /// such as timeouts or a dead element (`Err(rc)`).
 pub(super) fn copy_ax_raw(el: AXUIElementRef, attr: &str) -> Result<Option<CfRef>, i32> {
@@ -703,6 +714,10 @@ pub(super) fn extract_batch_children(el: AXUIElementRef, batch: &CfRef, role: &s
             return (visible, true);
         }
     }
+    batch_children(batch)
+}
+
+pub(super) fn batch_children(batch: &CfRef) -> (Vec<CfRef>, bool) {
     match batch_ref_checked(batch, 7, false) {
         Ok(Some(array)) => {
             let items = cf_array_to_ax_elements(array);
@@ -769,19 +784,37 @@ pub(super) fn choose_label(
     desc: Option<&str>,
     help: Option<&str>,
     placeholder: Option<&str>,
+    subrole: Option<&str>,
 ) -> String {
     for candidate in [title, desc, help, placeholder].into_iter().flatten() {
         if !candidate.trim().is_empty() {
             return plain_label(candidate, MAX_LABEL_CHARS);
         }
     }
-    String::new()
+    match subrole {
+        Some("AXCloseButton") => "Close",
+        Some("AXMinimizeButton") => "Minimize",
+        Some("AXZoomButton") => "Zoom",
+        Some("AXFullScreenButton") => "Full Screen",
+        _ => "",
+    }.to_owned()
 }
 
 #[cfg(test)]
 mod tests {
     use super::{is_inert_titlebar_hit_role, plan_titlebar_activation_points};
     use crate::protocol::Rect;
+
+    #[test]
+    fn unnamed_chrome_buttons_have_distinct_actions() {
+        let label = |role| super::choose_label(None, None, None, None, Some(role));
+        assert_eq!(label("AXCloseButton"), "Close");
+        assert_eq!(label("AXMinimizeButton"), "Minimize");
+        assert_eq!(label("AXZoomButton"), "Zoom");
+        assert_eq!(label("AXFullScreenButton"), "Full Screen");
+        assert_eq!(label("AXMenuButton"), "");
+        assert_eq!(super::choose_label(Some("Leave"), None, None, None, Some("AXCloseButton")), "Leave");
+    }
 
     #[test]
     fn titlebar_activation_prefers_title_element_and_avoids_traffic_lights() {
@@ -810,12 +843,12 @@ mod tests {
         assert_eq!(empty.direct_title, None);
         assert!(empty.strip_candidates.is_empty());
 
-        assert!(is_inert_titlebar_hit_role("AXWindow"));
-        assert!(is_inert_titlebar_hit_role("AXStaticText"));
-        assert!(is_inert_titlebar_hit_role("AXToolbar"));
-        assert!(!is_inert_titlebar_hit_role("AXButton"));
-        assert!(!is_inert_titlebar_hit_role("AXRadioButton"));
-        assert!(!is_inert_titlebar_hit_role("AXWebArea"));
+        for role in ["AXWindow", "AXStaticText", "AXToolbar"] {
+            assert!(is_inert_titlebar_hit_role(role), "{role}");
+        }
+        for role in ["AXButton", "AXRadioButton", "AXWebArea"] {
+            assert!(!is_inert_titlebar_hit_role(role), "{role}");
+        }
     }
 
     #[test]

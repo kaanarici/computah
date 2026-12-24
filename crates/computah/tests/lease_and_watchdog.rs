@@ -1,5 +1,4 @@
-//! Permanent regression tests for every Opus Audit #2 P0, P1, and P2 defect
-//! (including every repro from `/tmp/lc-repro`).
+//! Lease, snapshot, foreground-watchdog, blocklist and planner regressions, each from a real defect.
 
 mod common;
 
@@ -16,90 +15,52 @@ use computah::platform::planner::{
 };
 use computah::policy::{blocked_app_info_reason, blocked_app_reason};
 use computah::{
-    ActRequest, ActionContext, ActionEffect, ActionKind, ActionTarget, AppInfo, AsyncEvent, AxFlags, AxNode, AxTree,
-    CapturedImage, ComputerEngine, DeliveryMode, DriverError, ElementTarget, ForegroundRequest, MouseButton,
-    NdjsonServer, ObserveRequest, PreviewRequest, Rect, RefusalCode, ServerMessage, StartRequest, StopRequest,
-    SurfaceDriver, TreeOutputMode, WindowOperation, WindowsRequest,
+    ActionContext, ActionEffect, ActionKind, ActionTarget, AppInfo, AsyncEvent, AxNode, AxTree, CapturedImage,
+    ComputerEngine, DeliveryMode, DriverError, ElementTarget, ForegroundRequest, MouseButton, NdjsonServer,
+    ObserveRequest, PreviewRequest, Rect, RefusalCode, ServerMessage, StopRequest, SurfaceDriver, TreeOutputMode,
+    WindowOperation, WindowsRequest,
 };
 
-use common::{HarnessDriver, start_and_observe};
-
-fn start(session: &str, app_id: &str, window_id: Option<u64>) -> StartRequest {
-    StartRequest {
-        session_id: session.to_string(),
-        app_id: Some(app_id.to_string()),
-        pid: None,
-        window_id,
-        permission_fingerprint: "fp".to_string(),
-        delivery_mode: DeliveryMode::Background,
-        reset_user_stop: false,
-        launch_if_closed: false,
-        open_paths: Vec::new(),
-    }
-}
+use common::{
+    HarnessDriver, act_req, app, ax_node, engine, observe, observe_req, refusal, set_value, start_and_observe,
+    start_req, win_meta,
+};
 
 /// Query-projection observes MUST NEVER overwrite the full diff baseline.
 #[test]
 fn regression_query_projection_never_poisons_diff_baseline() -> Result<(), String> {
     let d = HarnessDriver::new();
-    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
-    let st = e.start(&start("s", "com.example.notes", Some(42))).map_err(|err| err.message)?;
+    let e = engine(&d);
+    let lease = e.start(&start_req("s", "com.example.notes", Some(42), "fp")).map_err(|err| err.message)?.lease_id;
+    let read = || observe(&e, &observe_req(&lease));
+    let query = |q: &str| observe(&e, &ObserveRequest { query: Some(q.to_string()), ..observe_req(&lease) });
+    let set_draft = |text: &str| {
+        d.tree.lock().map(|mut t| t.nodes[1].value = Some(text.to_string())).map_err(|err| err.to_string())
+    };
 
     // First look is a query projection ("Title").
-    let q = e
-        .observe(&ObserveRequest {
-            lease_id: st.lease_id.clone(),
-            query: Some("Title".to_string()),
-            ..ObserveRequest::default()
-        })
-        .map_err(|err| err.message)?;
-    assert_eq!(q.output_mode, TreeOutputMode::QueryProjection);
+    assert_eq!(query("Title")?.output_mode, TreeOutputMode::QueryProjection);
 
     // Next default observe: model has NEVER seen the full tree, so mode MUST be Full!
-    let full = e
-        .observe(&ObserveRequest { lease_id: st.lease_id.clone(), ..ObserveRequest::default() })
-        .map_err(|err| err.message)?;
+    let full = read()?;
     assert_eq!(full.output_mode, TreeOutputMode::Full);
     assert!(full.tree_markdown.contains("Master Password"));
 
     // Following identical default observe MUST now be Unchanged.
-    let same = e
-        .observe(&ObserveRequest { lease_id: st.lease_id.clone(), ..ObserveRequest::default() })
-        .map_err(|err| err.message)?;
-    assert_eq!(same.output_mode, TreeOutputMode::Unchanged);
+    assert_eq!(read()?.output_mode, TreeOutputMode::Unchanged);
 
     // Mutate tree, perform a query projection, then default observe MUST still diff against `full`!
-    if let Ok(mut t) = d.tree.lock()
-        && let Some(node) = t.nodes.iter_mut().find(|n| n.id == 2)
-    {
-        node.value = Some("Revised Draft".to_string());
-    }
-    let q2 = e
-        .observe(&ObserveRequest {
-            lease_id: st.lease_id.clone(),
-            query: Some("Revised".to_string()),
-            ..ObserveRequest::default()
-        })
-        .map_err(|err| err.message)?;
-    assert_eq!(q2.output_mode, TreeOutputMode::QueryProjection);
-
-    let after_q2 = e
-        .observe(&ObserveRequest { lease_id: st.lease_id.clone(), ..ObserveRequest::default() })
-        .map_err(|err| err.message)?;
+    set_draft("Revised Draft")?;
+    assert_eq!(query("Revised")?.output_mode, TreeOutputMode::QueryProjection);
+    let after_q2 = read()?;
     assert_eq!(after_q2.output_mode, TreeOutputMode::Diff);
     assert!(after_q2.tree_markdown.contains("Revised Draft"));
 
     // The service consumes this observation for a predicate without giving its tree to the model.
-    d.tree.lock().map_err(|e| e.to_string())?.nodes[1].value = Some("Saved Draft".to_string());
-    let probe: ObserveRequest = serde_json::from_value(serde_json::json!({
-        "lease_id": st.lease_id,
-        "skip_diff_baseline": true,
-    }))
-    .map_err(|e| e.to_string())?;
-    e.observe(&probe).map_err(|err| err.message)?;
-    let after_probe = e
-        .observe(&ObserveRequest { lease_id: probe.lease_id, ..ObserveRequest::default() })
-        .map_err(|err| err.message)?;
+    set_draft("Saved Draft")?;
+    let probe = serde_json::json!({ "lease_id": lease, "skip_diff_baseline": true });
+    observe(&e, &serde_json::from_value(probe).map_err(|err| err.to_string())?)?;
+    let after_probe = read()?;
     assert_eq!(after_probe.output_mode, TreeOutputMode::Diff, "a hidden probe cannot consume a model-visible change");
     assert!(after_probe.tree_markdown.contains("Saved Draft"));
     Ok(())
@@ -111,42 +72,21 @@ fn regression_query_projection_never_poisons_diff_baseline() -> Result<(), Strin
 fn regression_escape_stops_actual_foreground_lease_not_unrelated_caller() -> Result<(), String> {
     let d = HarnessDriver::new();
     if let Ok(mut apps) = d.apps.lock() {
-        apps.push(AppInfo {
-            app_id: "com.example.other".to_string(),
-            name: "Other".to_string(),
-            pid: 5001,
-            bundle_path: None,
-            code_identity: None,
-            active: false,
-            hidden: false,
-        });
+        apps.push(app("com.example.other", 5001));
     }
-    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
-    let a = e.start(&start("A", "com.example.notes", Some(42))).map_err(|err| err.message)?;
-    let b = e.start(&start("B", "com.example.other", Some(42))).map_err(|err| err.message)?;
+    let e = engine(&d);
+    let start = |session: &str, app_id: &str, window_id| e.start(&start_req(session, app_id, window_id, "fp"));
+    let a = start("A", "com.example.notes", Some(42)).map_err(|err| err.message)?;
+    let b = start("B", "com.example.other", Some(42)).map_err(|err| err.message)?;
 
-    let fg = e
-        .foreground(&ForegroundRequest {
-            lease_id: a.lease_id.clone(),
-            reason: "drag".to_string(),
-            ..ForegroundRequest::default()
-        })
-        .map_err(|err| err.message)?;
-    let ob = e
-        .observe(&ObserveRequest { lease_id: b.lease_id.clone(), ..ObserveRequest::default() })
-        .map_err(|err| err.message)?;
+    let request = ForegroundRequest { lease_id: a.lease_id.clone(), reason: "drag".into(), ..Default::default() };
+    let fg = e.foreground(&request).map_err(|err| err.message)?;
+    let ob = observe(&e, &observe_req(&b.lease_id))?;
 
     // Human hits Escape to abort A's foreground lock; next `act` comes from unrelated lease B.
     d.escape_pressed.store(true, Ordering::SeqCst);
-    let r = e.act(&ActRequest {
-        lease_id: b.lease_id.clone(),
-        snapshot_id: ob.snapshot_id,
-        generation: None,
-        permission_fingerprint: None,
-        delivery_mode: None,
-        tool_call_id: None,
-        kind: ActionKind::Hover { target: ActionTarget::Point { x: 10.0, y: 100.0 } },
-    });
+    let hover = ActionKind::Hover { target: ActionTarget::Point { x: 10.0, y: 100.0 } };
+    let r = e.act(&act_req(&b.lease_id, &ob.snapshot_id, hover));
 
     // Foreground lock MUST be released and lease A stopped!
     let st = e.status();
@@ -166,31 +106,23 @@ fn regression_escape_stops_actual_foreground_lease_not_unrelated_caller() -> Res
     )));
 
     // Lease A was user-stopped so restarting A without reset_user_stop fails.
-    let restart_a = e.start(&start("A", "com.example.notes", None));
-    assert_eq!(restart_a.err().and_then(|err| err.refusal), Some(RefusalCode::LeaseRevoked));
+    assert_eq!(refusal(start("A", "com.example.notes", None)), Some(RefusalCode::LeaseRevoked));
 
     // Unrelated lease B was NOT stopped and its action & restart succeed!
     assert_ne!(r.effect.refusal_code(), Some(RefusalCode::LeaseRevoked));
-    let restart_b = e.start(&start("B", "com.example.other", None));
-    assert!(restart_b.is_ok());
+    assert!(start("B", "com.example.other", None).is_ok());
     Ok(())
 }
 
 /// Foreground watchdog & heartbeat timeout auto-release foreground lock and emit event.
 #[test]
 fn regression_heartbeat_watchdog_auto_releases_foreground() -> Result<(), String> {
-    let d = HarnessDriver::new();
-    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
+    let e = engine(&HarnessDriver::new());
     let (lease_id, _, _, _) = start_and_observe(&e)?;
 
-    let fg = e
-        .foreground(&ForegroundRequest {
-            lease_id,
-            reason: "heartbeat test".to_string(),
-            window_id: None,
-            max_duration_ms: Some(30_000),
-        })
-        .map_err(|err| err.message)?;
+    let request =
+        ForegroundRequest { lease_id, reason: "test".into(), max_duration_ms: Some(30_000), ..Default::default() };
+    let fg = e.foreground(&request).map_err(|err| err.message)?;
     thread::sleep(Duration::from_millis(25));
     assert!(e.check_heartbeat_timeout(Duration::from_millis(10)));
     assert_eq!(e.status().foreground_lease, None);
@@ -213,16 +145,9 @@ struct SnapshotSlotDriver {
 }
 
 impl SurfaceDriver for SnapshotSlotDriver {
-    crate::delegate!(inner: capabilities, permissions, list_apps, list_windows, window_bounds, verify_app_identity);
-    fn platform_name(&self) -> &'static str {
-        "slot"
-    }
-    fn minimum_os(&self) -> &'static str {
-        "1"
-    }
-    fn human_interacted_since(&self, _: u32, _: u64, _: u64) -> bool {
-        false
-    }
+    crate::delegate!(
+        inner: platform_name, minimum_os, capabilities, permissions, list_apps, list_windows, window_bounds, verify_app_identity, human_interacted_since
+    );
     fn observe_tree(&self, p: u32, w: Option<u64>, wh: bool, m: usize, slot: &str) -> Result<AxTree, DriverError> {
         let n = self.walk.fetch_add(1, Ordering::SeqCst) + 1;
         if let Ok(mut g) = self.slots.lock() {
@@ -270,21 +195,11 @@ fn regression_failed_observe_keeps_committed_snapshot_handles_and_evicts_cleanly
 
     // Observe #2 fails during capture; walk #2 slot MUST be released without touching snap1's walk #1 handles!
     d.fail_capture.store(true, Ordering::SeqCst);
-    let err =
-        e.observe(&ObserveRequest { lease_id: lease.clone(), include_screenshot: true, ..ObserveRequest::default() });
-    assert!(err.is_err());
+    assert!(e.observe(&ObserveRequest { include_screenshot: true, ..observe_req(&lease) }).is_err());
     assert_eq!(d.released_count.load(Ordering::SeqCst), 1);
 
     // Acting on snap1 MUST still resolve walk #1 handles (never walk #2!).
-    let _ = e.act(&ActRequest {
-        lease_id: lease.clone(),
-        snapshot_id: snap1,
-        generation: None,
-        permission_fingerprint: None,
-        delivery_mode: None,
-        tool_call_id: None,
-        kind: ActionKind::SetValue { target: el, value: "x".to_string() },
-    });
+    let _ = e.act(&act_req(&lease, &snap1, set_value(&el, "x")));
     assert_eq!(d.acted_on_walk.load(Ordering::SeqCst), 1);
 
     // Stop MUST release snap1's retained handles (zero leak!).
@@ -313,19 +228,14 @@ fn regression_blocklist_non_app_binaries_signing_ids_and_privacy_filters() -> Re
     }
 
     let disguised = AppInfo {
-        app_id: "benign-name".to_string(),
-        name: "Helper".to_string(),
-        pid: 7777,
-        bundle_path: None,
         code_identity: Some("apple:com.apple.SecurityAgent:deadbeef".to_string()),
-        active: false,
-        hidden: false,
+        ..app("benign-name", 7777)
     };
     assert!(blocked_app_info_reason(&disguised).is_some());
 
     // Privacy filtering: `list_apps` & `list_windows` exclude blocked apps.
     let d = HarnessDriver::new();
-    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
+    let e = engine(&d);
     let visible_apps = e.list_apps().map_err(|err| err.message)?;
     assert!(visible_apps.iter().all(|a| blocked_app_info_reason(a).is_none()));
     assert!(!visible_apps.iter().any(|a| a.app_id.contains("1password") || a.app_id.contains("keychainaccess")));
@@ -340,25 +250,14 @@ fn regression_blocklist_non_app_binaries_signing_ids_and_privacy_filters() -> Re
         perms.screen_locked = true;
     }
     let prev = e.preview(&PreviewRequest { lease_id, window_id: Some(42), max_side: None, if_changed_hash: None });
-    assert_eq!(prev.err().and_then(|err| err.refusal), Some(RefusalCode::ScreenLocked));
+    assert_eq!(refusal(prev), Some(RefusalCode::ScreenLocked));
     Ok(())
 }
 
 #[test]
 fn updating_app_permissions_fences_only_the_addressed_session() -> Result<(), String> {
     let driver = HarnessDriver::new();
-    {
-        let mut apps = driver.apps.lock().map_err(|err| err.to_string())?;
-        apps.push(AppInfo {
-            app_id: "com.example.calendar".into(),
-            name: "Calendar".into(),
-            pid: 5004,
-            bundle_path: None,
-            code_identity: None,
-            active: false,
-            hidden: false,
-        });
-    }
+    driver.apps.lock().map_err(|err| err.to_string())?.push(app("com.example.calendar", 5004));
     let server = NdjsonServer::new(ComputerEngine::new(driver as Arc<dyn SurfaceDriver>));
     let request = |method, params| -> Result<serde_json::Value, String> {
         let (message, _) =
@@ -410,21 +309,8 @@ fn regression_scoped_yield_planner_click_metadata_sanitization_and_preflight() -
         click_count: 2,
         modifiers: vec!["shift".to_string()],
     };
-    let win_meta = WindowsTargetMeta {
-        pid: 100,
-        hwnd: 0x55,
-        window_bounds: win_bounds,
-        is_minimized: false,
-        is_occluded: false,
-        is_uwp_or_winui3: false,
-        local_drag_only: false,
-        is_password: false,
-        element_id: Some(7),
-        supports_invoke: true,
-        supports_value: false,
-        supports_toggle: false,
-        supports_scroll: false,
-    };
+    let win_meta =
+        WindowsTargetMeta { hwnd: 0x55, element_id: Some(7), supports_invoke: true, ..win_meta(win_bounds) };
     assert!(matches!(
         plan_windows_action(&win_meta, DeliveryMode::Background, &right_dbl_click, Some((200.0, 200.0))),
         WindowsDispatchPlan::Refuse { code: RefusalCode::BackgroundUnavailable, .. }
@@ -465,18 +351,8 @@ fn regression_scoped_yield_planner_click_metadata_sanitization_and_preflight() -
 
     // Role strings & secondary action names strip BiDi/newlines and bound length.
     let nasty_node = AxNode {
-        id: 1,
-        parent_id: None,
-        depth: 0,
-        role: format!("AXButton\n\u{202E}Injected{}", "x".repeat(120)),
-        label: "OK".to_string(),
-        value: None,
-        value_total_chars: None,
-        bounds: None,
-        flags: AxFlags { enabled: true, ..AxFlags::default() },
-        shortcut: None,
         secondary_actions: vec![format!("AXShow\n\u{202E}Menu{}", "y".repeat(120))],
-        children: Vec::new(),
+        ..ax_node(1, None, 0, &format!("AXButton\n\u{202E}Injected{}", "x".repeat(120)), "OK")
     };
     let line = format_node_line(&nasty_node);
     assert!(!line.contains('\n'), "role/action newlines must be stripped");
@@ -486,17 +362,8 @@ fn regression_scoped_yield_planner_click_metadata_sanitization_and_preflight() -
     struct PreflightRefuseDriver(Arc<HarnessDriver>);
     impl SurfaceDriver for PreflightRefuseDriver {
         crate::delegate!(
-            0: capabilities, permissions, list_apps, list_windows, window_bounds, verify_app_identity, observe_tree, capture_window, perform_action, enter_foreground, leave_foreground
+            0: platform_name, minimum_os, human_interacted_since, capabilities, permissions, list_apps, list_windows, window_bounds, verify_app_identity, observe_tree, capture_window, perform_action, enter_foreground, leave_foreground
         );
-        fn platform_name(&self) -> &'static str {
-            "preflight"
-        }
-        fn minimum_os(&self) -> &'static str {
-            "1"
-        }
-        fn human_interacted_since(&self, _: u32, _: u64, _: u64) -> bool {
-            false
-        }
         fn preflight_action(&self, ctx: &ActionContext<'_>) -> Result<(), DriverError> {
             if matches!(ctx.kind, ActionKind::WindowOp { .. }) {
                 return Err(DriverError::refused(RefusalCode::UnsupportedPlatform, "unimplemented"));
@@ -507,15 +374,7 @@ fn regression_scoped_yield_planner_click_metadata_sanitization_and_preflight() -
 
     let eng = ComputerEngine::new(Arc::new(PreflightRefuseDriver(HarnessDriver::new())));
     let (lease, _, snap, _) = start_and_observe(&eng)?;
-    let r = eng.act(&ActRequest {
-        lease_id: lease,
-        snapshot_id: snap,
-        generation: None,
-        permission_fingerprint: None,
-        delivery_mode: None,
-        tool_call_id: None,
-        kind: ActionKind::WindowOp { operation: WindowOperation::Raise },
-    });
+    let r = eng.act(&act_req(&lease, &snap, ActionKind::WindowOp { operation: WindowOperation::Raise }));
     assert_eq!(r.effect.refusal_code(), Some(RefusalCode::UnsupportedPlatform));
     assert!(r.non_replayable_id.is_none(), "must not allocate a marker for a refused unimplemented WindowOp");
     Ok(())

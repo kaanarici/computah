@@ -848,6 +848,26 @@ impl LeaseManager {
         Ok(())
     }
 
+    /// A closed window must not pin subsequent observations or accept stale input if its ID is reused.
+    pub(crate) fn forget_closed_windows(&mut self, lease_id: &str, window: Option<u64>) -> Vec<String> {
+        if let Some(lease) = self.leases.get_mut(lease_id)
+            && (window.is_none() || lease.window_id == window)
+        {
+            lease.window_id = None;
+        }
+        let closed = |id| window.is_none_or(|w| w == id);
+        self.diff_baselines.retain(|(id, wid, _), _| id != lease_id || !closed(*wid));
+        let mut evicted = Vec::new();
+        if let Some(ring) = self.snapshots.get_mut(lease_id) {
+            ring.retain(|s| {
+                if !closed(s.window_id) { return true; }
+                evicted.push(s.snapshot_id.clone());
+                false
+            });
+        }
+        evicted
+    }
+
     /// Update pinned `window_bounds` for retained snapshots of `(lease_id, window_id)` after the
     /// driver itself explicitly moved or resized the window via `WindowOperation::SetFrame`.
     /// Pure translations shift cached element bounds by `(dx, dy)` and preserve screenshot

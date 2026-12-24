@@ -251,6 +251,25 @@ pub(super) struct XResClientIdValue {
 }
 
 #[repr(C)]
+pub(super) struct XMotionEvent {
+    pub(super) kind: c_int,
+    pub(super) serial: c_ulong,
+    pub(super) send_event: c_int,
+    pub(super) display: *mut XDisplay,
+    pub(super) window: Window,
+    pub(super) root: Window,
+    pub(super) subwindow: Window,
+    pub(super) time: c_ulong,
+    pub(super) x: c_int,
+    pub(super) y: c_int,
+    pub(super) x_root: c_int,
+    pub(super) y_root: c_int,
+    pub(super) state: c_uint,
+    pub(super) is_hint: c_char,
+    pub(super) same_screen: c_int,
+}
+
+#[repr(C)]
 pub(super) struct XExposeEvent {
     pub(super) kind: c_int,
     pub(super) serial: c_ulong,
@@ -312,6 +331,81 @@ pub(super) struct XIEventMask {
     pub(super) deviceid: c_int,
     pub(super) mask_len: c_int,
     pub(super) mask: *mut c_uchar,
+}
+
+pub(super) const XI_ALL_DEVICES: c_int = 0;
+pub(super) const XI_ADD_MASTER: c_int = 1;
+pub(super) const XI_REMOVE_MASTER: c_int = 2;
+pub(super) const XI_FLOATING: c_int = 2;
+pub(super) const XI_MASTER_POINTER: c_int = 1;
+pub(super) const XI_SLAVE_POINTER: c_int = 3;
+pub(super) const XI_SLAVE_KEYBOARD: c_int = 4;
+
+pub(super) const CW_OVERRIDE_REDIRECT: c_ulong = 1 << 9;
+
+#[repr(C)]
+#[derive(Default)]
+pub(super) struct XSetWindowAttributes {
+    pub(super) _backgrounds_and_borders: [c_ulong; 4],
+    pub(super) _gravities_and_store: [c_int; 3],
+    pub(super) _backing: [c_ulong; 2],
+    pub(super) _save_under: c_int,
+    pub(super) _event_masks: [c_long; 2],
+    pub(super) override_redirect: c_int,
+    pub(super) _colormap_and_cursor: [c_ulong; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct XIAddMasterInfo {
+    pub(super) kind: c_int,
+    pub(super) name: *mut c_char,
+    pub(super) send_core: c_int,
+    pub(super) enable: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct XIRemoveMasterInfo {
+    pub(super) kind: c_int,
+    pub(super) deviceid: c_int,
+    pub(super) return_mode: c_int,
+    pub(super) return_pointer: c_int,
+    pub(super) return_keyboard: c_int,
+}
+
+/// `XIAnyHierarchyChangeInfo`, whose largest member used here is also its largest in the header.
+#[repr(C)]
+pub(super) union XIHierarchyChange {
+    pub(super) add: XIAddMasterInfo,
+    pub(super) remove: XIRemoveMasterInfo,
+}
+
+#[repr(C)]
+pub(super) struct XIDeviceInfo {
+    pub(super) deviceid: c_int,
+    pub(super) name: *mut c_char,
+    pub(super) kind: c_int,
+    pub(super) attachment: c_int,
+    pub(super) enabled: c_int,
+    pub(super) num_classes: c_int,
+    pub(super) classes: *mut *mut c_void,
+}
+
+#[repr(C)]
+pub(super) struct XIButtonState {
+    pub(super) mask_len: c_int,
+    pub(super) mask: *mut c_uchar,
+}
+
+/// `XIModifierState` and `XIGroupState`: base, latched, locked, effective.
+pub(super) type XIModifierState = [c_int; 4];
+
+#[repr(C)]
+pub(super) struct XDevice {
+    _device_id: c_ulong,
+    _num_classes: c_int,
+    _classes: *mut c_void,
 }
 
 /// Prefix of `XIRawEvent` from `<X11/extensions/XInput2.h>` through `detail` (keycode).
@@ -453,6 +547,7 @@ x_api!(XApi from "libX11.so.6" {
     query_pointer = "XQueryPointer": fn(*mut XDisplay, Window, *mut Window, *mut Window, *mut c_int, *mut c_int,
         *mut c_int, *mut c_int, *mut c_uint) -> c_int;
     create_simple_window = "XCreateSimpleWindow": fn(*mut XDisplay, Window, c_int, c_int, c_uint, c_uint, c_uint, c_ulong, c_ulong) -> Window;
+    change_window_attributes = "XChangeWindowAttributes": fn(*mut XDisplay, Window, c_ulong, *mut XSetWindowAttributes) -> c_int;
     destroy_window = "XDestroyWindow": fn(*mut XDisplay, Window) -> c_int;
     raise_window = "XRaiseWindow": fn(*mut XDisplay, Window) -> c_int;
     reconfigure_wm_window = "XReconfigureWMWindow": fn(*mut XDisplay, Window, c_int, c_uint, *mut XWindowChanges) -> c_int;
@@ -486,6 +581,14 @@ x_api!(XApi from "libX11.so.6" {
 x_api!(XInput2Api from "libXi.so.6" {
     query_version = "XIQueryVersion": fn(*mut XDisplay, *mut c_int, *mut c_int) -> c_int;
     select_events = "XISelectEvents": fn(*mut XDisplay, Window, *mut XIEventMask, c_int) -> c_int;
+    change_hierarchy = "XIChangeHierarchy": fn(*mut XDisplay, *mut XIHierarchyChange, c_int) -> c_int;
+    query_device = "XIQueryDevice": fn(*mut XDisplay, c_int, *mut c_int) -> *mut XIDeviceInfo;
+    free_device_info = "XIFreeDeviceInfo": fn(*mut XIDeviceInfo) -> ();
+    set_focus = "XISetFocus": fn(*mut XDisplay, c_int, Window, c_ulong) -> c_int;
+    warp_pointer = "XIWarpPointer": fn(*mut XDisplay, c_int, Window, Window, f64, f64, c_uint, c_uint, f64, f64) -> c_int;
+    query_pointer = "XIQueryPointer": fn(*mut XDisplay, c_int, Window, *mut Window, *mut Window, *mut f64, *mut f64, *mut f64, *mut f64, *mut XIButtonState, *mut XIModifierState, *mut XIModifierState) -> c_int;
+    open_device = "XOpenDevice": fn(*mut XDisplay, c_ulong) -> *mut XDevice;
+    close_device = "XCloseDevice": fn(*mut XDisplay, *mut XDevice) -> c_int;
 });
 
 x_api!(XTestApi from "libXtst.so.6" {
@@ -493,6 +596,8 @@ x_api!(XTestApi from "libXtst.so.6" {
     fake_motion = "XTestFakeMotionEvent": fn(*mut XDisplay, c_int, c_int, c_int, c_ulong) -> c_int;
     fake_button = "XTestFakeButtonEvent": fn(*mut XDisplay, c_uint, c_int, c_ulong) -> c_int;
     fake_key = "XTestFakeKeyEvent": fn(*mut XDisplay, c_uint, c_int, c_ulong) -> c_int;
+    fake_device_button = "XTestFakeDeviceButtonEvent": fn(*mut XDisplay, *mut XDevice, c_uint, c_int, *mut c_int, c_int, c_ulong) -> c_int;
+    fake_device_key = "XTestFakeDeviceKeyEvent": fn(*mut XDisplay, *mut XDevice, c_uint, c_int, *mut c_int, c_int, c_ulong) -> c_int;
 });
 
 x_api!(XCompositeApi from "libXcomposite.so.1" {

@@ -14,6 +14,7 @@ use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
 use crate::driver::RevocationFence;
+use crate::platform::foreground_lease::foreground_is_held;
 use crate::protocol::{MouseButton, Rect};
 use crate::receipt::{ActionEffect, RefusalCode};
 
@@ -431,7 +432,7 @@ fn finalize_session_focus(shared: &FocusShared, target_pid: u32, user_pid: u32) 
         if claim != 0 {
             let _ = release_key_focus(claim);
         }
-        restore_user_z_order_if_jumped(user_pid, target_pid, shared.last_window_id.load(Ordering::Acquire));
+        restore_order(user_pid, target_pid, shared.already_above.load(Ordering::Acquire));
     }
 
     flush_pending_focus_events(shared, target_pid, user_pid, took_over);
@@ -442,7 +443,7 @@ impl ActiveFocusSession {
     fn acquire(
         target_pid: u32,
         user_pid: u32,
-        target_window_id: u64,
+        already_above: u64,
         action_fence: Option<RevocationFence>,
     ) -> Option<Arc<Self>> {
         let stale: Option<Arc<Self>> = {
@@ -455,7 +456,7 @@ impl ActiveFocusSession {
                 if reusable {
                     existing.shared.active_scopes.fetch_add(1, Ordering::AcqRel);
                     existing.last_activity_ms.store(monotonic_ms(), Ordering::Release);
-                    existing.shared.last_window_id.store(target_window_id, Ordering::Release);
+                    existing.shared.already_above.store(already_above, Ordering::Release);
                     existing.shared.set_action_fence(action_fence);
                     return Some(Arc::clone(existing));
                 }
@@ -471,7 +472,7 @@ impl ActiveFocusSession {
         let id = next_session_id();
         let shared = Arc::new(FocusShared::default());
         shared.active_scopes.store(1, Ordering::Release);
-        shared.last_window_id.store(target_window_id, Ordering::Release);
+        shared.already_above.store(already_above, Ordering::Release);
         shared.set_action_fence(action_fence);
         let state = Arc::new(AtomicU8::new(SESSION_STATE_RUNNING));
         let last_activity_ms = Arc::new(AtomicU64::new(monotonic_ms()));
@@ -483,7 +484,7 @@ impl ActiveFocusSession {
                 state_idle.store(SESSION_STATE_STOPPING, Ordering::Release);
                 return true;
             }
-            let wid = shared_idle.last_window_id.load(Ordering::Acquire);
+            let wid = shared_idle.already_above.load(Ordering::Acquire);
             if shared_idle.active_scopes.load(Ordering::Acquire) > 0 {
                 // While an action is in flight, only raise the user's window if target jumped above
                 // it at layer 0 (never touch AXFrontmost mid-action, which can abort native popups).
@@ -496,7 +497,7 @@ impl ActiveFocusSession {
                 // During the post-scope settle tail, target_pid briefly stealing frontmost (e.g.
                 // AppKit dismissing an NSAlert sheet or popup) is an app quirk, not human takeover.
                 if front == Some(target_pid) && elapsed < SESSION_IDLE_TIMEOUT_MS {
-                    restore_user_z_order_if_jumped(user_pid, target_pid, wid);
+                    restore_order(user_pid, target_pid, wid);
                     return false;
                 }
                 // User switched to another app while idle (Spotlight, hotkey, gesture): yield immediately.
@@ -505,7 +506,7 @@ impl ActiveFocusSession {
                 return true;
             }
             // Catch delayed AppKit sheet/popup dismissal layer-0 Z-order jumps during the post-scope tail.
-            restore_user_z_order_if_jumped(user_pid, target_pid, wid);
+            restore_order(user_pid, target_pid, wid);
             if elapsed < SESSION_IDLE_TIMEOUT_MS {
                 return false;
             }
@@ -595,19 +596,32 @@ pub(super) fn stop_all_sessions() {
 pub(super) struct BackgroundFocusScope {
     user_pid: Option<u32>,
     target_pid: u32,
-    target_window_id: u64,
+    already_above: u64,
     session: Option<Arc<ActiveFocusSession>>,
     _pid_lock: Option<TargetPidLock>,
 }
 
 impl BackgroundFocusScope {
     pub(super) fn enter(target_pid: u32, target_window_id: u64, key_focus: bool) -> Result<Self, ActionEffect> {
+        Self::enter_inner(target_pid, target_window_id, key_focus, false)
+    }
+
+    pub(super) fn enter_drag(target_pid: u32, target_window_id: u64) -> Result<Self, ActionEffect> {
+        Self::enter_inner(target_pid, target_window_id, true, true)
+    }
+
+    fn enter_inner(target_pid: u32, target_window_id: u64, key_focus: bool, drag: bool) -> Result<Self, ActionEffect> {
         let pid_lock = TargetPidLock::acquire(target_pid)?;
         check_fence()?;
         let user_pid = frontmost_application_pid().filter(|&u| u != target_pid && u != std::process::id());
+        // Raising a frontmost app whose window was *behind* the drop point changes the
+        // recipient. Preserve that one window's initial order in both guards and their idle tail.
+        let already_above = if drag && user_pid.is_some_and(|user| {
+            layer0_window_above_user(user, |pid, wid| pid == target_pid && wid == target_window_id).is_some()
+        }) { target_window_id } else { 0 };
         let session = match user_pid {
             Some(u_pid) => Some(
-                ActiveFocusSession::acquire(target_pid, u_pid, target_window_id, active_fence()).ok_or_else(|| {
+                ActiveFocusSession::acquire(target_pid, u_pid, already_above, active_fence()).ok_or_else(|| {
                     ActionEffect::refused(
                         RefusalCode::BackgroundUnavailable,
                         "focus-guard event tap could not start (grant Accessibility/Input Monitoring); refusing to \
@@ -617,7 +631,7 @@ impl BackgroundFocusScope {
             ),
             None => None,
         };
-        let scope = Self { user_pid, target_pid, target_window_id, session, _pid_lock: pid_lock };
+        let scope = Self { user_pid, target_pid, already_above, session, _pid_lock: pid_lock };
         prepare_window(target_pid, target_window_id, key_focus)?;
         Ok(scope)
     }
@@ -636,7 +650,7 @@ impl BackgroundFocusScope {
     /// `target_pid` jumps above `user_pid` at layer 0.
     pub(super) fn start_popup_z_order_guard(&self) -> Option<PopupZOrderGuard> {
         let (session, user_pid) = (self.session.as_ref()?, self.user_pid?);
-        if session.shared.user_took_over.load(Ordering::Acquire) {
+        if self.already_above != 0 || session.shared.user_took_over.load(Ordering::Acquire) {
             return None;
         }
         let user_i32 = i32::try_from(user_pid).ok()?;
@@ -661,12 +675,12 @@ impl BackgroundFocusScope {
         let target_wids: Vec<u32> = super::capture::list_windows(Some(self.target_pid))
             .unwrap_or_default()
             .into_iter()
-            .filter(|w| w.on_screen && w.layer == 0)
+            .filter(|w| w.on_screen && w.layer == 0 && w.window_id != self.already_above)
             .filter_map(|w| u32::try_from(w.window_id).ok())
             .collect();
         let stop = Arc::new(AtomicBool::new(false));
         let (stop_bg, shared_bg, target_pid, wid) =
-            (Arc::clone(&stop), Arc::clone(&session.shared), self.target_pid, self.target_window_id);
+            (Arc::clone(&stop), Arc::clone(&session.shared), self.target_pid, self.already_above);
         let thread = thread::Builder::new()
             .name("computah-popup-zguard".to_string())
             .spawn(move || {
@@ -766,8 +780,10 @@ fn slps_raise_user_window(user_pid: u32, user_wid: u32) -> bool {
     resolve_psn(user_pid).is_some_and(|psn| slps_raise_psn_window(&psn, user_wid))
 }
 
-fn target_jumped_above_user_l0(user_pid: u32, target_pid: u32, _target_window_id: u64) -> bool {
-    layer0_pid_above_user(user_pid, |pid| pid == target_pid).is_some()
+fn target_jumped_above_user_l0(user_pid: u32, target_pid: u32, already_above: u64) -> bool {
+    // With its window above the user's from the start, nothing the target adds has jumped over them: the image of a drag
+    // can show at layer 0 for a moment, and raising the user's window for it would cover the drop point.
+    already_above == 0 && layer0_window_above_user(user_pid, |pid, _| pid == target_pid).is_some()
 }
 
 impl Drop for BackgroundFocusScope {
@@ -786,7 +802,7 @@ impl Drop for BackgroundFocusScope {
             if claim != 0 {
                 let _ = release_key_focus(claim);
             }
-            restore_user_z_order_if_jumped(u_pid, self.target_pid, self.target_window_id);
+            restore_order(u_pid, self.target_pid, self.already_above);
         }
         session.last_activity_ms.store(monotonic_ms(), Ordering::Release);
         let prev_scopes = session.shared.active_scopes.fetch_sub(1, Ordering::AcqRel);
@@ -828,9 +844,9 @@ fn create_timed_ax_app(pid: i32) -> Option<CfRef> {
 /// Raise `user_pid`'s focused/main window if any layer-0 window of `target_pid` rose above
 /// `user_pid`, strictly while `user_pid` or `target_pid` is still frontmost (never pulling
 /// `user_pid` over a third app the user switched to).
-fn raise_user_window_if_target_jumped(user_pid: u32, target_pid: u32, target_window_id: u64) {
+fn raise_user_window_if_target_jumped(user_pid: u32, target_pid: u32, already_above: u64) {
     if matches!(frontmost_application_pid(), Some(front) if front == user_pid || front == target_pid)
-        && target_jumped_above_user_l0(user_pid, target_pid, target_window_id)
+        && target_jumped_above_user_l0(user_pid, target_pid, already_above)
         && let Ok(user_i32) = i32::try_from(user_pid)
         && let Some(app_el) = create_timed_ax_app(user_i32)
     {
@@ -866,6 +882,10 @@ pub(super) fn layer0_pid_above_user<F>(user_pid: u32, mut matches_pid: F) -> Opt
 where
     F: FnMut(u32) -> bool,
 {
+    layer0_window_above_user(user_pid, |pid, _| matches_pid(pid))
+}
+
+fn layer0_window_above_user(user_pid: u32, mut matches: impl FnMut(u32, u64) -> bool) -> Option<u32> {
     let options = K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS;
     // SAFETY: Returns owned (+1) front-to-back window list.
     let arr = CfRef::from_owned(unsafe { CGWindowListCopyWindowInfo(options, 0) })?;
@@ -877,7 +897,8 @@ where
             if dict.is_null() || cf_number_i64(cf_dict_get(dict, "kCGWindowLayer")).unwrap_or(0) != 0 { continue; }
             let Some(pid) = cf_number_i64(cf_dict_get(dict, "kCGWindowOwnerPID")).and_then(|v| u32::try_from(v).ok()) else { continue; };
             if pid == user_pid { return None; }
-            if matches_pid(pid) { return Some(pid); }
+            let wid = cf_number_i64(cf_dict_get(dict, "kCGWindowNumber")).and_then(|v| u64::try_from(v).ok()).unwrap_or(0);
+            if matches(pid, wid) { return Some(pid); }
         }
     }
     None
@@ -886,37 +907,64 @@ where
 /// Strictly bounded focus & Z-order check: if `target_pid` stole frontmost application focus OR
 /// any layer-0 window of `target_pid` rose above `user_pid`'s topmost layer-0 window during a
 /// background mutation (e.g. dismissing a floating panel or sheet), restore `user_pid`'s focus.
-pub(super) fn restore_user_z_order_if_jumped(user_pid: u32, target_pid: u32, target_window_id: u64) {
+pub(super) fn restore_user_z_order_if_jumped(user_pid: u32, target_pid: u32, _target_window_id: u64) {
+    restore_order(user_pid, target_pid, 0);
+}
+
+/// Puts the user's app back over a background action's target, unless an agent took the front for that app on purpose.
+/// That agent can run in another process, so only the lock they share can tell.
+fn restore_order(user_pid: u32, target_pid: u32, already_above: u64) {
+    let on_purpose = || super::FOREGROUND_LOCK.get().is_some_and(|path| foreground_is_held(path));
+    if frontmost_application_pid() != Some(target_pid) || !on_purpose() {
+        give_front_back(user_pid, target_pid, already_above);
+    }
+}
+
+/// [`restore_order`] for the agent that holds the front itself.
+pub(super) fn give_front_back(user_pid: u32, target_pid: u32, already_above: u64) {
     let front = frontmost_application_pid();
     if front != Some(user_pid) && front != Some(target_pid) {
         return;
     }
     let stole_frontmost = front == Some(target_pid);
-    if (stole_frontmost || target_jumped_above_user_l0(user_pid, target_pid, target_window_id))
+    if (stole_frontmost || target_jumped_above_user_l0(user_pid, target_pid, already_above))
         && let Ok(user_i32) = i32::try_from(user_pid)
         && let Some(app_el) = create_timed_ax_app(user_i32)
     {
         if !matches!(frontmost_application_pid(), Some(f) if f == user_pid || f == target_pid) {
             return;
         }
-        if let Some(attr) = cf_string("AXFrontmost") {
-            // SAFETY: `app_el`, `attr`, and `kCFBooleanTrue` are live CF objects.
-            unsafe { let _ = AXUIElementSetAttributeValue(app_el.as_ptr(), attr.as_ptr(), kCFBooleanTrue); }
-        }
+        let ask_ax = || {
+            if let Some(attr) = cf_string("AXFrontmost") {
+                // SAFETY: `app_el`, `attr`, and `kCFBooleanTrue` are live CF objects.
+                unsafe { let _ = AXUIElementSetAttributeValue(app_el.as_ptr(), attr.as_ptr(), kCFBooleanTrue); }
+            }
+        };
         if stole_frontmost {
-            match wait_for_user_frontmost(user_pid, target_pid, Duration::from_millis(150)) {
-                FrontmostWait::ThirdApp => return,
-                FrontmostWait::UserFront => {}
-                FrontmostWait::TimedOut => {
-                    if matches!(frontmost_application_pid(), Some(f) if f == user_pid || f == target_pid) {
-                        super::verify::activate_running_application(user_i32, 0);
-                    } else {
-                        return;
-                    }
+            // Quickest first, as the user may be typing. The process call takes milliseconds for any app. AXFrontmost is
+            // denied for an app with no windows, such as Finder with the user on the desktop, and an accessory app
+            // ignores it. NSRunningApplication blocks for a second off the main thread.
+            let activate = || {
+                super::verify::activate_running_application(user_i32, 0);
+            };
+            let ways: [&dyn Fn(); 3] = [&|| super::verify::activate_via_set_front_process(user_i32), &ask_ax, &activate];
+            for way in ways {
+                if !matches!(frontmost_application_pid(), Some(f) if f == user_pid || f == target_pid) {
+                    return;
+                }
+                way();
+                match wait_for_user_frontmost(user_pid, target_pid, Duration::from_millis(40)) {
+                    FrontmostWait::ThirdApp => return,
+                    FrontmostWait::UserFront => break,
+                    FrontmostWait::TimedOut => {}
                 }
             }
+        } else {
+            ask_ax();
         }
-        raise_app_main_window(user_pid, target_pid, app_el.as_ptr());
+        if already_above == 0 {
+            raise_app_main_window(user_pid, target_pid, app_el.as_ptr());
+        }
     }
 }
 
@@ -938,7 +986,7 @@ fn wait_for_user_frontmost(user_pid: u32, target_pid: u32, wait: Duration) -> Fr
         if Instant::now() >= deadline {
             return FrontmostWait::TimedOut;
         }
-        std::thread::sleep(Duration::from_millis(15));
+        std::thread::sleep(Duration::from_millis(3));
     }
 }
 

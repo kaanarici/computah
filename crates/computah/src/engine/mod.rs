@@ -22,7 +22,7 @@ use crate::protocol::{
     AppInfo, AsyncEvent, CapturedImage, CreateDisplayRequest, CreateDisplayResponse, DEFAULT_FOREGROUND_DURATION_MS,
     DisplayInfo, EndForegroundRequest, EndForegroundResponse, ForegroundRequest, ForegroundResponse, KeepaliveRequest,
     KeepaliveResponse, MAX_FOREGROUND_DURATION_MS, MAX_OBSERVE_SCREENSHOT_SIDE, MAX_PREVIEW_SCREENSHOT_SIDE,
-    MAX_READ_TEXT_CHARS, OBSERVE_JPEG_QUALITY, ObserveRequest, ObserveResponse, ObserveSurface, OcrBox,
+    MAX_READ_TEXT_CHARS, OBSERVE_JPEG_QUALITY, ObserveRequest, ObserveResponse, ObserveSurface,
     PREVIEW_JPEG_QUALITY, PROTOCOL_VERSION, PermissionStatus, PreviewRequest, ReadTextRequest, ReadTextResponse, Rect,
     RemoveDisplayRequest, RemoveDisplayResponse, SelfTestReport, StartRequest, StartResponse, StatusResponse,
     StopRequest, StopResponse, TreeOutputMode, WindowInfo, WindowsRequest,
@@ -234,6 +234,72 @@ impl ComputerEngine {
         Ok(RemoveDisplayResponse { removed })
     }
 
+    pub fn desktop(&self, req: crate::desktop::DesktopRequest) -> Result<crate::desktop::Desktop, DriverError> {
+        self.inner.touch_activity();
+        let check = || {
+            let (locked, secure) = self.inner.driver.session_security();
+            if locked { return Err(DriverError::refused(RefusalCode::ScreenLocked, "screen is locked")); }
+            if secure && (req.target.is_some() || req.screenshot) {
+                return Err(DriverError::refused(RefusalCode::SecureInput, "secure input is active"));
+            }
+            let apps = self.inner.driver.list_apps()?;
+            if req.screenshot && apps.iter().any(|a| blocked_app_info_reason(a).is_some() && (a.active || !a.hidden)) {
+                return Err(DriverError::refused(RefusalCode::BlockedApp, "a protected application is visible"));
+            }
+            Ok(apps)
+        };
+        let apps = check()?;
+        let fence;
+        let target = if let Some(item) = &req.target {
+            let id = req.lease_id.as_deref().ok_or_else(crate::desktop::stale)?;
+            let app = self.lock_leases()?.validate_lease(id, None, None).map_err(violation_to_error)?.app.clone();
+            if !item.actionable() || app.pid != item.pid || app.app_id != item.owner || req.screenshot
+                || blocked_app_info_reason(&app).is_some() { return Err(crate::desktop::stale()); }
+            self.verify_lease_app_identity(&app)?;
+            fence = self.lock_leases()?.arm_fence(id, false).map_err(violation_to_error)?;
+            Some((item, &fence))
+        } else { None };
+        let mut view = self.inner.driver.desktop(&apps, req.screenshot, target)?;
+        if req.screenshot { check()?; }
+        for item in &mut view.items {
+            item.label = crate::clipboard::scrub_cards(&item.label);
+            if !item.actionable() { item.action = None; }
+        }
+        Ok(view)
+    }
+
+    pub fn read_clipboard(&self) -> Result<Vec<crate::ClipboardItem>, DriverError> {
+        self.inner.touch_activity();
+        let check = || {
+            let (locked, secure) = self.inner.driver.session_security();
+            if locked {
+                return Err(DriverError::refused(RefusalCode::ScreenLocked, "screen is locked"));
+            }
+            if secure {
+                return Err(DriverError::refused(RefusalCode::SecureInput, "secure input is active"));
+            }
+            // The public list_apps deliberately hides password managers.
+            let apps = self.inner.driver.list_apps()?;
+            if !apps.iter().any(|a| a.active)
+                || apps.iter().any(|a| a.active && blocked_app_info_reason(a).is_some()) {
+                return Err(DriverError::refused(RefusalCode::BlockedApp, "active app is unknown or protected"));
+            }
+            Ok(())
+        };
+        check()?;
+        let mut items = self.inner.driver.read_clipboard()?;
+        check()?;
+        for item in &mut items {
+            if !item.format.binary() {
+                item.data = crate::clipboard::scrub_cards(&item.data);
+            }
+        }
+        if serde_json::to_vec(&items).map_or(true, |bytes| bytes.len() > 12 * 1024 * 1024) {
+            return Err(DriverError::new("clipboard response too large"));
+        }
+        Ok(items)
+    }
+
     /// List running apps, filtering out blocked security/password/system apps for privacy.
     pub fn list_apps(&self) -> Result<Vec<AppInfo>, DriverError> {
         self.inner.touch_activity();
@@ -329,7 +395,7 @@ impl ComputerEngine {
         }
         let lease = started.lease;
         if already_running
-            && !req.open_paths.is_empty()
+            && (!req.open_paths.is_empty() || req.launch_if_closed)
             && let Err(err) = self.open_paths_in_running_app(req, &lease.app)
         {
             drop(self.stop(&StopRequest {
@@ -372,6 +438,18 @@ impl ComputerEngine {
             lease_id: req.lease_id.clone(),
             stop_generation: outcome.stop_generation,
         })
+    }
+
+    pub fn settle(&self, req: &crate::protocol::SettleRequest) -> Result<bool, DriverError> {
+        self.inner.touch_activity();
+        let lease = self.lock_leases()?.validate_lease(&req.lease_id, None, None).map_err(violation_to_error)?.clone();
+        self.verify_lease_app_identity(&lease.app)?;
+        if self.inner.driver.session_security().0 {
+            return Err(DriverError::refused(RefusalCode::ScreenLocked, "screen is locked"));
+        }
+        let waited = self.inner.driver.settle(&lease, req.window_id.or(lease.window_id), req.timeout_ms);
+        self.lock_leases()?.validate_lease(&req.lease_id, Some(lease.generation), None).map_err(violation_to_error)?;
+        Ok(waited)
     }
 
     pub fn keepalive(&self, req: &KeepaliveRequest) -> Result<KeepaliveResponse, DriverError> {
@@ -433,19 +511,29 @@ impl ComputerEngine {
                 }
             }
         }
-        let _transition = self.inner.foreground_transition.try_lock().map_err(|_| {
-            DriverError::refused(RefusalCode::ForegroundBusy, "foreground transition in progress")
-        })?;
-        self.inner.check_expired_foreground_now();
-        let (acquisition, target_pid, target_window_id) = {
+        let reserve = || {
+            let transition = self.inner.foreground_transition.try_lock().map_err(|_| {
+                DriverError::refused(RefusalCode::ForegroundBusy, "foreground transition in progress")
+            })?;
+            self.inner.check_expired_foreground_now();
             let mut guard = self.lock_leases()?;
-            let acq = guard
+            let acquisition = guard
                 .acquire_foreground(&req.lease_id, req.reason.clone(), max_duration_ms)
                 .map_err(violation_to_error)?;
             let lease = guard.get_lease(&req.lease_id);
             let pid = lease.map(|l| l.app.pid);
             let wid = req.window_id.or_else(|| lease.and_then(|lease| lease.window_id));
-            (acq, pid, wid)
+            Ok((transition, acquisition, pid, wid))
+        };
+        // Agents sharing this process wait their turn, as agents in separate processes do on the driver's file lock.
+        let deadline = Instant::now() + self.inner.driver.foreground_wait();
+        let (_transition, acquisition, target_pid, target_window_id) = loop {
+            match reserve() {
+                Err(DriverError { refusal: Some(RefusalCode::ForegroundBusy), .. }) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                reserved => break reserved?,
+            }
         };
         let renewing = matches!(acquisition, ForegroundAcquisition::AlreadyHeld(_));
         let lock = match acquisition {
@@ -613,6 +701,7 @@ impl ComputerEngine {
         }
         self.verify_lease_app_identity(&lease.app)?;
 
+        self.inner.driver.settle(&lease, req.window_id.or(lease.window_id), 1_500);
         let max_chars = resolve_char_budget(req.whole, req.max_chars);
         // RAII guard ensures native snapshot handles are released on ANY error OR panic unwind
         // (and strictly after any inner `leases` lock guard drops).
@@ -630,9 +719,9 @@ impl ComputerEngine {
         }
         let mut uncommitted_guard =
             UncommittedSnapshotGuard { driver: self.inner.driver.as_ref(), snapshot_id: snapshot_id.clone(), committed: false };
-        let (tree, captured, ocr, screenshot_region) =
+        let (tree, screenshot, screenshot_region) =
             self.observe_pinned(&lease, req, max_chars, &snapshot_id, speculative_wid)?;
-        let (scale_x, scale_y, image_dims) = match (&captured, screenshot_region) {
+        let (scale_x, scale_y, image_dims) = match (&screenshot, screenshot_region) {
             (Some(img), None) => (img.scale_x, img.scale_y, Some((img.width, img.height))),
             (Some(img), Some(_)) => {
                 // Keep full-window calibration so coordinate actions after a zoomed crop still map
@@ -665,12 +754,11 @@ impl ComputerEngine {
                 })
                 .unwrap_or((1.0, 1.0, None)),
         };
-        let screenshot = if req.include_screenshot { captured } else { None };
         let mut elements = summarize_elements(&tree);
         // On a same-window screenshot observe where the window did not move, preserve any prior
         // retained AX element refs/handles missing from this walk so `read() -> screenshot() -> click(ref)`
         // never breaks even if the screenshot walk was partial or truncated.
-        let inherited_from_snap = if req.include_screenshot || req.include_ocr {
+        let inherited_from_snap = if req.include_screenshot {
             self.inner.leases.lock().ok().and_then(|g| {
                 let prev = g.latest_snapshot_for_window(&lease.lease_id, tree.window_id, req.surface)?;
                 if prev.window_bounds.moved_beyond(&tree.bounds, WINDOW_MOVED_TOLERANCE_PT) {
@@ -767,12 +855,12 @@ impl ComputerEngine {
             output_mode,
             tree_markdown,
             traversal_complete: rendered.traversal_complete,
+            incomplete_reason: tree.incomplete_reason,
             truncated,
             total_nodes: rendered.total_nodes,
             shown_nodes,
             elements,
             screenshot,
-            ocr,
             screenshot_region,
             elapsed_ms: elapsed_ms(started),
         })
@@ -847,7 +935,6 @@ impl ComputerEngine {
 
     /// Walk + capture with the AX window bounds pinned against the captured frame bounds, so a
     /// snapshot never mixes AX geometry from one window position with screenshot scales from another.
-    #[allow(clippy::type_complexity)]
     fn observe_pinned(
         &self,
         lease: &LeaseRecord,
@@ -855,9 +942,8 @@ impl ComputerEngine {
         max_chars: usize,
         snapshot_id: &str,
         speculative_wid: Option<u64>,
-    ) -> Result<(AxTree, Option<CapturedImage>, Vec<OcrBox>, Option<Rect>), DriverError> {
+    ) -> Result<(AxTree, Option<CapturedImage>, Option<Rect>), DriverError> {
         let mut moved = None;
-        let need_capture = req.include_screenshot || req.include_ocr;
         // On Windows, multiple UWP/WinUI apps share `ApplicationFrameHost.exe`'s PID; scope
         // default observations by matching the leased UWP app's window title so sibling UWP apps
         // never bleed into each other.
@@ -875,8 +961,8 @@ impl ComputerEngine {
         };
         for attempt in 0..2 {
             let requested_wid = req.window_id.or(lease.window_id).or(uwp_default_wid);
-            let parallel_wid = (attempt == 0 && need_capture).then_some(speculative_wid).flatten();
-            let (tree, (img, ocr, applied_region)) = if let Some(spec_wid) = parallel_wid {
+            let parallel_wid = (attempt == 0 && req.include_screenshot).then_some(speculative_wid).flatten();
+            let (tree, (img, applied_region)) = if let Some(spec_wid) = parallel_wid {
                 let (tree_res, img_res) = std::thread::scope(|s| {
                     let cap = s.spawn(|| {
                         self.inner.driver.capture_window_with_options(
@@ -884,7 +970,6 @@ impl ComputerEngine {
                             spec_wid,
                             MAX_OBSERVE_SCREENSHOT_SIDE,
                             OBSERVE_JPEG_QUALITY,
-                            req.include_ocr,
                             req.screenshot_region,
                         )
                     });
@@ -910,7 +995,6 @@ impl ComputerEngine {
                         tree.window_id,
                         MAX_OBSERVE_SCREENSHOT_SIDE,
                         OBSERVE_JPEG_QUALITY,
-                        req.include_ocr,
                         req.screenshot_region,
                     )?,
                 };
@@ -926,24 +1010,23 @@ impl ComputerEngine {
                     snapshot_id,
                     req.query.as_deref(),
                 )?;
-                if !need_capture {
+                if !req.include_screenshot {
                     if tree.incomplete_reason.as_deref() == Some(NEEDS_RESTART_NOTICE) {
                         return Err(DriverError::new(NEEDS_RESTART_NOTICE));
                     }
-                    return Ok((tree, None, Vec::new(), None));
+                    return Ok((tree, None, None));
                 }
                 let out = self.inner.driver.capture_window_with_options(
                     lease.app.pid,
                     tree.window_id,
                     MAX_OBSERVE_SCREENSHOT_SIDE,
                     OBSERVE_JPEG_QUALITY,
-                    req.include_ocr,
                     req.screenshot_region,
                 )?;
                 (tree, out)
             };
             if !tree.bounds.moved_beyond(&img.captured_bounds, WINDOW_MOVED_TOLERANCE_PT) {
-                return Ok((tree, Some(img), ocr, applied_region));
+                return Ok((tree, Some(img), applied_region));
             }
             moved = Some(format!(
                 "window {} moved between AX walk ({:?}) and capture ({:?})",

@@ -142,6 +142,10 @@ export class AppCatalog {
     }
   }
 
+  get unrestricted() {
+    return this.#allow === undefined && !this.#deny?.length;
+  }
+
   private permits(app: AppInfo) {
     return isAppPermitted(app, this.#allow, this.#deny);
   }
@@ -153,6 +157,12 @@ export class AppCatalog {
 
   remember(app: AppInfo) {
     this.#known.set(normalizeAppId(app.id), app);
+  }
+
+  /** An app this session has seen running. The driver can reopen one it closed even when no launcher exists. */
+  seen(wanted: string) {
+    const hit = matchRunningApp([...this.#known.values()].filter((app) => this.permits(app)), wanted);
+    return hit && !('ambiguous' in hit) ? hit : undefined;
   }
 
   refresh(all: readonly AppInfo[], at: number) {
@@ -173,8 +183,7 @@ export class AppCatalog {
   }
 
   canonicalId(raw: string) {
-    const hit = matchRunningApp([...this.#known.values()].filter((a) => this.permits(a)), normalizeAppId(raw));
-    return hit && !('ambiguous' in hit) ? hit.id : raw.trim();
+    return this.seen(normalizeAppId(raw))?.id ?? raw.trim();
   }
 
   blocked(name: string) {

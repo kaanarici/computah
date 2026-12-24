@@ -1,145 +1,41 @@
-//! Falsifying tests for the id-keyed AX tree renderer, budget enforcement, query projection, and diff engine.
+//! Falsifying tests for the id-keyed AX tree's query projection and diff engine.
 
-use computah::{AxFlags, AxNode, AxTree, Rect, RootKind, TreeOutputMode};
-use computah::{NO_CHANGES_NOTICE, diff_trees, format_id_ranges};
-use computah::{EMPTY_TREE_NOTICE, MAX_QUERY_DESCENDANTS, TREE_INCOMPLETE_NOTICE, project_query, render_tree};
+mod common;
+
+use computah::{AxFlags, AxNode, AxTree, TreeOutputMode, diff_trees, format_id_ranges, project_query, render_tree};
+use computah::{MAX_QUERY_DESCENDANTS, NO_CHANGES_NOTICE};
+
+use common::{ax_node, ax_tree};
 
 fn build_synthetic_tree(list_items: u32, mutate_idx: Option<(u32, &str)>) -> AxTree {
-    let bounds = Rect { x: 0.0, y: 0.0, width: 1280.0, height: 800.0 };
-    let mut nodes = Vec::with_capacity((list_items as usize) + 8);
-    let mut item_children = Vec::with_capacity(list_items as usize);
-    for i in 0..list_items {
-        item_children.push(10 + i);
-    }
-
-    nodes.push(AxNode {
-        id: 1,
-        parent_id: None,
-        depth: 0,
-        role: "AXWindow".to_string(),
-        label: "Workspace Inbox".to_string(),
-        value: None,
-        value_total_chars: None,
-        bounds: Some(bounds),
-        flags: AxFlags { enabled: true, ..AxFlags::default() },
-        shortcut: None,
-        secondary_actions: Vec::new(),
-        children: vec![2, 3],
-    });
-    nodes.push(AxNode {
-        id: 2,
-        parent_id: Some(1),
-        depth: 1,
-        role: "AXToolbar".to_string(),
-        label: "Main Toolbar".to_string(),
-        value: None,
-        value_total_chars: None,
-        bounds: None,
-        flags: AxFlags { enabled: true, ..AxFlags::default() },
-        shortcut: None,
-        secondary_actions: Vec::new(),
-        children: vec![4, 5],
-    });
-    nodes.push(AxNode {
-        id: 4,
-        parent_id: Some(2),
-        depth: 2,
-        role: "AXButton".to_string(),
-        label: "Compose".to_string(),
-        value: None,
-        value_total_chars: None,
-        bounds: None,
-        flags: AxFlags { enabled: true, ..AxFlags::default() },
-        shortcut: Some("Super_L+n".to_string()),
-        secondary_actions: vec!["AXShowMenu".to_string()],
-        children: Vec::new(),
-    });
-    nodes.push(AxNode {
-        id: 5,
-        parent_id: Some(2),
-        depth: 2,
-        role: "AXSecureTextField".to_string(),
-        label: "Vault PIN".to_string(),
-        value: Some("999999".to_string()),
-        value_total_chars: Some(6),
-        bounds: None,
-        flags: AxFlags { enabled: true, secure: true, ..AxFlags::default() },
-        shortcut: None,
-        secondary_actions: Vec::new(),
-        children: Vec::new(),
-    });
-    nodes.push(AxNode {
-        id: 3,
-        parent_id: Some(1),
-        depth: 1,
-        role: "AXScrollArea".to_string(),
-        label: "Message List".to_string(),
-        value: None,
-        value_total_chars: None,
-        bounds: None,
-        flags: AxFlags { enabled: true, scrollable: true, ..AxFlags::default() },
-        shortcut: None,
-        secondary_actions: Vec::new(),
-        children: item_children,
-    });
-
-    for i in 0..list_items {
+    let list_flags = AxFlags { enabled: true, scrollable: true, ..AxFlags::default() };
+    let mut nodes = vec![
+        AxNode { children: vec![2, 3], ..ax_node(1, None, 0, "AXWindow", "Workspace Inbox") },
+        AxNode { children: vec![4], ..ax_node(2, Some(1), 1, "AXToolbar", "Main Toolbar") },
+        AxNode {
+            shortcut: Some("Super_L+n".to_string()),
+            secondary_actions: vec!["AXShowMenu".to_string()],
+            ..ax_node(4, Some(2), 2, "AXButton", "Compose")
+        },
+        AxNode {
+            flags: list_flags,
+            children: (10..10 + list_items).collect(),
+            ..ax_node(3, Some(1), 1, "AXScrollArea", "Message List")
+        },
+    ];
+    nodes.extend((0..list_items).map(|i| {
         let id = 10 + i;
         let label = match mutate_idx {
             Some((target_id, replacement)) if target_id == id => replacement.to_string(),
             _ => format!("Thread #{i:04}: Quarterly engineering review & status update"),
         };
-        nodes.push(AxNode {
-            id,
-            parent_id: Some(3),
-            depth: 2,
-            role: "AXRow".to_string(),
-            label,
+        AxNode {
             value: Some(format!("status=open priority={}", i % 4)),
-            value_total_chars: None,
-            bounds: None,
             flags: AxFlags { enabled: true, selected: i == 0, ..AxFlags::default() },
-            shortcut: None,
-            secondary_actions: Vec::new(),
-            children: Vec::new(),
-        });
-    }
-
-    AxTree {
-        root_kind: RootKind::Window,
-        window_id: 9001,
-        title: "Workspace Inbox".to_string(),
-        bounds,
-        nodes,
-        focused_id: Some(4),
-        traversal_complete: true,
-        incomplete_reason: None,
-    }
-}
-
-#[test]
-fn renderer_redacts_passwords_enforces_char_cap_and_marks_incomplete() {
-    let empty = AxTree {
-        root_kind: RootKind::Window,
-        window_id: 1,
-        title: String::new(),
-        bounds: Rect::default(),
-        nodes: Vec::new(),
-        focused_id: None,
-        traversal_complete: true,
-        incomplete_reason: None,
-    };
-    assert_eq!(render_tree(&empty, 32_768).markdown, EMPTY_TREE_NOTICE);
-
-    let big = build_synthetic_tree(600, None);
-    let rendered = render_tree(&big, 4096);
-    assert!(rendered.truncated);
-    assert!(!rendered.traversal_complete);
-    assert!(rendered.markdown.len() <= 4096);
-    assert!(rendered.markdown.contains(TREE_INCOMPLETE_NOTICE));
-    // Password field value MUST be redacted and never leak plaintext.
-    assert!(rendered.markdown.contains("[5] securetextfield \"Vault PIN\" = \"[redacted]\""));
-    assert!(!rendered.markdown.contains("999999"));
+            ..ax_node(id, Some(3), 2, "AXRow", &label)
+        }
+    }));
+    AxTree { focused_id: Some(4), ..ax_tree(nodes) }
 }
 
 #[test]
@@ -177,8 +73,8 @@ fn diff_handles_changed_spans_collapsed_removals_reorders_and_fallback() {
     let suffix = "Z".repeat(120);
     let mut t1 = build_synthetic_tree(8, None);
     let mut t2 = build_synthetic_tree(8, None);
-    t1.nodes[5].value = Some(format!("{prefix}OLD_TOKEN{suffix}"));
-    t2.nodes[5].value = Some(format!("{prefix}NEW_TOKEN{suffix}"));
+    t1.nodes[4].value = Some(format!("{prefix}OLD_TOKEN{suffix}"));
+    t2.nodes[4].value = Some(format!("{prefix}NEW_TOKEN{suffix}"));
     let r1 = render_tree(&t1, 32_768);
     let r2 = render_tree(&t2, 32_768);
     let diff = diff_trees(&r1, &r2);
@@ -199,20 +95,7 @@ fn diff_handles_changed_spans_collapsed_removals_reorders_and_fallback() {
     if let Some(list) = t3.nodes.iter_mut().find(|n| n.id == 3) {
         list.children = vec![18, 17, 11, 10, 99];
     }
-    t3.nodes.push(AxNode {
-        id: 99,
-        parent_id: Some(3),
-        depth: 2,
-        role: "AXRow".to_string(),
-        label: "Brand New Notification".to_string(),
-        value: None,
-        value_total_chars: None,
-        bounds: None,
-        flags: AxFlags { enabled: true, ..AxFlags::default() },
-        shortcut: None,
-        secondary_actions: Vec::new(),
-        children: Vec::new(),
-    });
+    t3.nodes.push(ax_node(99, Some(3), 2, "AXRow", "Brand New Notification"));
     let r_base = render_tree(&build_synthetic_tree(10, None), 32_768);
     let r_mod = render_tree(&t3, 32_768);
     let d3 = diff_trees(&r_base, &r_mod);

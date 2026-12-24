@@ -489,7 +489,18 @@ pub(super) fn workspace_pids(front_only: bool) -> Option<Vec<u32>> {
             let mut raw = 0;
             if get_pid(&psn, &mut raw) != 0 || raw <= 0 { continue; }
             let app = find(running, lookup, raw);
-            if !app.is_null() && send_policy(app, policy) == 0 { pids.push(raw as u32); }
+            if app.is_null() { continue; }
+            // Shell processes often have accessory activation policy and no ordinary windows.
+            let pid = raw as u32;
+            if send_policy(app, policy) == 0 || process_path(pid).is_some_and(|path| {
+                path.starts_with("/System/Library/CoreServices/")
+                    && matches!(path.rsplit('/').next(), Some(
+                        "Dock" | "ControlCenter" | "NotificationCenter" | "SystemUIServer" |
+                        "UserNotificationCenter" | "SecurityAgent" | "CoreServicesUIAgent" | "universalAccessAuthWarn"
+                    ))
+            }) {
+                pids.push(pid);
+            }
         }
         Some(pids)
     }

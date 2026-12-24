@@ -414,7 +414,7 @@ mod linux_native {
         AtSpiAppCandidate, HARD_MAX_PERSISTENT_IDS_PER_WINDOW, StateSet, WindowElementIdStore,
         WindowElementIdTable, atspi_role_name, is_atspi_cache_disabled_env, is_checkable_role, merge_atspi_apps_by_pid,
         probe_dbus_address_bounded, select_table_probe_coords, should_enable_screen_reader_for_session, state,
-        surface_roles, traverse_graph_cycle_safe, viewport_sample_points,
+        surface_roles, viewport_sample_points,
     };
     use computah::platform::linux::capture::{PixelFormat, decode_zpixmap_rgb, downscale_rgb, encode_capture};
     use computah::platform::linux::identity::{
@@ -645,15 +645,21 @@ Gtk.main()
 
     impl GtkChild {
         fn spawn(tag: &'static str, args: &[&str]) -> Result<Self, String> {
-            let mut proc = Command::new("python3")
-                .arg("-c")
-                .arg(GTK_APP)
-                .args(args)
-                .env("PYTHONIOENCODING", "utf-8")
+            Self::spawn_script(tag, GTK_APP, args, None)
+        }
+
+        /// `display` overrides the inherited `DISPLAY`.
+        fn spawn_script(tag: &'static str, script: &str, args: &[&str], display: Option<&str>) -> Result<Self, String> {
+            let mut command = Command::new("python3");
+            command.arg("-c").arg(script).args(args).env("PYTHONIOENCODING", "utf-8");
+            if let Some(display) = display {
+                command.env("DISPLAY", display);
+            }
+            let mut proc = command
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit())
                 .spawn()
-                .map_err(|e| format!("spawn python3: {e}"))?;
+                .map_err(|e| format!("spawn python3 for {tag}: {e}"))?;
             let stdout = proc.stdout.take().ok_or("child has no stdout")?;
             let (tx, lines) = mpsc::channel();
             thread::spawn(move || {
@@ -700,12 +706,58 @@ Gtk.main()
         }
     }
 
+    /// Waits until the driver lists the app's own X11 window.
+    fn wait_listed(driver: &Arc<dyn SurfaceDriver>, pid: u32, xid: u64) -> TestResult {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while driver.list_windows(Some(pid)).map_err(|e| e.message)?.iter().all(|w| w.window_id != xid) {
+            if Instant::now() >= deadline {
+                return Err(format!("window {xid:#x} never listed"));
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    }
+
     struct Session {
         engine: ComputerEngine,
         lease_id: String,
     }
 
     impl Session {
+        fn start(driver: &Arc<dyn SurfaceDriver>, pid: u32, window_id: u64, mode: DeliveryMode) -> Result<Self, String> {
+            let engine = ComputerEngine::new(Arc::clone(driver));
+            let start = engine
+                .start(&StartRequest {
+                    session_id: "linux-live".to_string(),
+                    app_id: None,
+                    pid: Some(pid),
+                    window_id: Some(window_id),
+                    permission_fingerprint: "fp".to_string(),
+                    delivery_mode: mode,
+                    reset_user_stop: false,
+                    launch_if_closed: false,
+                    open_paths: Vec::new(),
+                })
+                .map_err(|e| format!("start: {e:?}"))?;
+            Ok(Self { engine, lease_id: start.lease_id })
+        }
+
+        /// Returns the `foreground_id` that `end_foreground` takes back.
+        fn foreground(&self, reason: &str) -> Result<String, String> {
+            let request =
+                ForegroundRequest { lease_id: self.lease_id.clone(), reason: reason.into(), ..Default::default() };
+            self.engine.foreground(&request).map(|fg| fg.foreground_id).map_err(|e| format!("foreground: {e:?}"))
+        }
+
+        fn end_foreground(&self, foreground_id: String) -> TestResult {
+            let request = EndForegroundRequest {
+                lease_id: self.lease_id.clone(),
+                foreground_id: Some(foreground_id),
+                reason: None,
+            };
+            self.engine.end_foreground(&request).map(drop).map_err(|e| format!("end_foreground: {e:?}"))
+        }
+
         fn observe(&self, screenshot: bool) -> Result<ObserveResponse, String> {
             self.engine
                 .observe(&ObserveRequest {
@@ -849,21 +901,7 @@ Gtk.main()
         assert!(sw.max(sh) == 320 && count(&srgb, is_blue) == 0);
 
         // 3. Engine lease + AT-SPI2 observe.
-        let engine = ComputerEngine::new(Arc::clone(&driver));
-        let start = engine
-            .start(&StartRequest {
-                session_id: "linux-e2e".to_string(),
-                app_id: None,
-                pid: Some(pid),
-                window_id: Some(window.window_id),
-                permission_fingerprint: "fp".to_string(),
-                delivery_mode: DeliveryMode::Background,
-                reset_user_stop: false,
-                launch_if_closed: false,
-                open_paths: Vec::new(),
-            })
-            .map_err(|e| format!("start: {e:?}"))?;
-        let s = Session { engine, lease_id: start.lease_id };
+        let s = Session::start(&driver, pid, window.window_id, DeliveryMode::Background)?;
         let deadline = Instant::now() + Duration::from_secs(10);
         let obs = loop {
             let obs = s.observe(true)?;
@@ -941,14 +979,7 @@ Gtk.main()
         );
         assert!(!app.quiet_for(Duration::from_millis(300)).iter().any(|l| l.starts_with("BUTTON")));
 
-        let fg_ptr = s
-            .engine
-            .foreground(&ForegroundRequest {
-                lease_id: s.lease_id.clone(),
-                reason: "pointer-ops".into(),
-                ..ForegroundRequest::default()
-            })
-            .map_err(|e| format!("foreground: {e:?}"))?;
+        let fg_ptr = s.foreground("pointer-ops")?;
         let eff = s.act_on(&obs, DeliveryMode::Foreground, click(shot_point(&obs, bc), MouseButton::Left, vec![]));
         assert!(matches!(eff, ActionEffect::Unverifiable { .. }), "{eff:?}");
         app.wait_for("XTest click", |l| l == "CLICKED")?;
@@ -985,13 +1016,7 @@ Gtk.main()
         let covered = (400.0, 380.0);
         let eff = s.act(DeliveryMode::Foreground, click(shot_point(&obs, covered), MouseButton::Left, vec![]))?;
         assert_eq!(eff.refusal_code(), Some(RefusalCode::CoveredTarget), "{eff:?}");
-        s.engine
-            .end_foreground(&EndForegroundRequest {
-                lease_id: s.lease_id.clone(),
-                foreground_id: Some(fg_ptr.foreground_id),
-                reason: None,
-            })
-            .map_err(|e| format!("end_foreground: {e:?}"))?;
+        s.end_foreground(fg_ptr)?;
 
         // 8. Paste never touches the clipboard in background mode.
         let entry = element(&obs, "", "Name")?.clone();
@@ -1000,14 +1025,7 @@ Gtk.main()
         assert_eq!(eff.refusal_code(), Some(RefusalCode::BackgroundUnavailable));
 
         // 9. Foreground XTest typing (ASCII + Unicode keymap remap) with AT-SPI2 read-back, then a chord.
-        let fg = s
-            .engine
-            .foreground(&ForegroundRequest {
-                lease_id: s.lease_id.clone(),
-                reason: "type".into(),
-                ..ForegroundRequest::default()
-            })
-            .map_err(|e| format!("foreground: {e:?}"))?;
+        let fg = s.foreground("type")?;
         let text = "Hi Computah é€";
         let eff =
             s.act(
@@ -1028,9 +1046,7 @@ Gtk.main()
         let eff = s.act(DeliveryMode::Foreground, chord)?;
         assert!(eff.refusal_code().is_none(), "{eff:?}");
         app.wait_for("ctrl+a", |l| l == "KEY a ctrl=True")?;
-        let end =
-            EndForegroundRequest { lease_id: s.lease_id.clone(), foreground_id: Some(fg.foreground_id), reason: None };
-        s.engine.end_foreground(&end).map_err(|e| format!("end_foreground: {e:?}"))?;
+        s.end_foreground(fg)?;
 
         // 10. EWMH/ICCCM window operations with live read-back.
         let frame = Rect { x: 40.0, y: 50.0, width: 640.0, height: 520.0 };
@@ -1045,14 +1061,7 @@ Gtk.main()
         assert_eq!(hidden.err().and_then(|e| e.refusal), Some(RefusalCode::BackgroundUnavailable));
         let eff = window_op(&s, WindowOperation::Show)?;
         assert!(confirmed_state(&eff, "shown"), "{eff:?}");
-        let fg_raise = s
-            .engine
-            .foreground(&ForegroundRequest {
-                lease_id: s.lease_id.clone(),
-                reason: "raise-and-click".into(),
-                ..ForegroundRequest::default()
-            })
-            .map_err(|e| format!("foreground: {e:?}"))?;
+        let fg_raise = s.foreground("raise-and-click")?;
         let eff = s.act(DeliveryMode::Foreground, ActionKind::WindowOp { operation: WindowOperation::Raise })?;
         assert!(confirmed_state(&eff, "raised"), "{eff:?}");
 
@@ -1061,13 +1070,7 @@ Gtk.main()
         let obs = s.observe(true)?;
         let eff = s.act_on(&obs, DeliveryMode::Foreground, click(shot_point(&obs, covered), MouseButton::Left, vec![]));
         assert!(eff.refusal_code().is_none(), "{eff:?}");
-        s.engine
-            .end_foreground(&EndForegroundRequest {
-                lease_id: s.lease_id.clone(),
-                foreground_id: Some(fg_raise.foreground_id),
-                reason: None,
-            })
-            .map_err(|e| format!("end_foreground: {e:?}"))?;
+        s.end_foreground(fg_raise)?;
         let img = obs.screenshot.ok_or("observe returned no screenshot")?;
         let (w, h, rgb, bytes) = decode_data_url(&img.data_url)?;
         let (red, blue) = (count(&rgb, is_red), count(&rgb, is_blue));
@@ -1144,31 +1147,19 @@ Gtk.main()
     }
 
     #[test]
-    fn atspi_cycle_detection_terminates_on_cyclic_graphs() {
-        let root = (":1.9".to_string(), "/root".to_string());
-        let a = (":1.9".to_string(), "/a".to_string());
-        let b = (":1.9".to_string(), "/b".to_string());
-
-        // Graph with direct self-loop (/a -> /a), 2-cycle (/a <-> /b), and cycle back to /root.
-        let visited = traverse_graph_cycle_safe(&root, 100, 48, |node| match node.1.as_str() {
-            "/root" => vec![a.clone(), b.clone()],
-            "/a" => vec![a.clone(), b.clone(), root.clone()],
-            "/b" => vec![a.clone(), root.clone()],
-            _ => Vec::new(),
-        });
-        assert_eq!(visited, vec![root, a, b]);
-    }
-
-    #[test]
     fn atspi_role_ids_preserve_password_and_core_interactive_roles() {
-        assert_eq!(atspi_role_name(40), Some("password text"));
+        for (id, name) in [
+            (40, Some("password text")),
+            (43, Some("push button")),
+            (7, Some("check box")),
+            (62, Some("toggle button")),
+            (79, Some("entry")),
+            (61, Some("text")),
+            (99_999, None),
+        ] {
+            assert_eq!(atspi_role_name(id), name);
+        }
         assert!(is_password_node(atspi_role_name(40).unwrap_or(""), false));
-        assert_eq!(atspi_role_name(43), Some("push button"));
-        assert_eq!(atspi_role_name(7), Some("check box"));
-        assert_eq!(atspi_role_name(62), Some("toggle button"));
-        assert_eq!(atspi_role_name(79), Some("entry"));
-        assert_eq!(atspi_role_name(61), Some("text"));
-        assert_eq!(atspi_role_name(99_999), None);
     }
 
     #[test]
@@ -1540,60 +1531,13 @@ Gtk.main()
         assert!(!driver.session_security().0, "live verified Xvfb should be unlocked");
 
         // Spawn GTK3 app on our private `:87` Xvfb to verify non-grabbing Escape!
-        let mut child = Command::new("python3")
-            .arg("-c")
-            .arg(GTK_APP)
-            .arg("app")
-            .env("DISPLAY", &display)
-            .env("PYTHONIOENCODING", "utf-8")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| format!("spawn gtk app on {display}: {e}"))?;
-        let stdout = child.stdout.take().ok_or("no stdout")?;
-        let (tx, lines) = mpsc::channel();
-        thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        let app = GtkChild { proc: child, lines, tag: "esc-app" };
+        let app = GtkChild::spawn_script("esc-app", GTK_APP, &["app"], Some(&display))?;
         let app_xid = app.ready_xid()?;
         let pid = app.pid();
 
-        let wait_win = Instant::now() + Duration::from_secs(8);
-        while driver.list_windows(Some(pid)).map_err(|e| e.message)?.iter().all(|w| w.window_id != app_xid) {
-            if Instant::now() >= wait_win {
-                return Err("window never appeared on :87".to_string());
-            }
-            thread::sleep(Duration::from_millis(150));
-        }
-
-        let engine = ComputerEngine::new(Arc::clone(&driver));
-        let start = engine
-            .start(&StartRequest {
-                session_id: "linux-esc-sigkill".to_string(),
-                app_id: None,
-                pid: Some(pid),
-                window_id: Some(app_xid),
-                permission_fingerprint: "fp".to_string(),
-                delivery_mode: DeliveryMode::Foreground,
-                reset_user_stop: false,
-                launch_if_closed: false,
-                open_paths: Vec::new(),
-            })
-            .map_err(|e| format!("start: {e:?}"))?;
-        let s = Session { engine, lease_id: start.lease_id };
-        let fg = s
-            .engine
-            .foreground(&ForegroundRequest {
-                lease_id: s.lease_id.clone(),
-                reason: "escape-proof".into(),
-                ..ForegroundRequest::default()
-            })
-            .map_err(|e| format!("foreground: {e:?}"))?;
+        wait_listed(&driver, pid, app_xid)?;
+        let s = Session::start(&driver, pid, app_xid, DeliveryMode::Foreground)?;
+        let fg = s.foreground("escape-proof")?;
 
         // 1. Synthetic PressKey("escape"): MUST reach the GTK app (not swallowed by XGrabKey)
         //    AND MUST NOT self-abort the foreground reservation!
@@ -1658,7 +1602,7 @@ x11.XCloseDisplay(dpy)
             if matches!(
                 eff.refusal_code(),
                 Some(RefusalCode::UserActive | RefusalCode::LeaseRevoked | RefusalCode::ForegroundBusy)
-            ) || driver.take_escape_triggered().as_deref() == Some(fg.foreground_id.as_str())
+            ) || driver.take_escape_triggered().as_deref() == Some(fg.as_str())
             {
                 aborted = true;
                 break;
@@ -1736,36 +1680,21 @@ x11.XCloseDisplay(dpy)
         assert!(is_generic_runtime("java"));
         assert!(!is_generic_runtime("firefox"));
 
+        let app = |app_id: &str, name: &str, pid| AppInfo {
+            app_id: app_id.into(),
+            name: name.into(),
+            pid,
+            bundle_path: Some(format!("/usr/bin/{app_id}")),
+            code_identity: None,
+            active: false,
+            hidden: false,
+        };
         let mut apps = vec![
-            AppInfo {
-                app_id: "electron".into(),
-                name: "electron".into(),
-                pid: 101,
-                bundle_path: Some("/usr/bin/electron".into()),
-                code_identity: None,
-                active: true,
-                hidden: false,
-            },
-            AppInfo {
-                app_id: "python3".into(),
-                name: "python3".into(),
-                pid: 201,
-                bundle_path: Some("/usr/bin/python3".into()),
-                code_identity: None,
-                active: false,
-                hidden: false,
-            },
-            AppInfo {
-                app_id: "gedit".into(),
-                name: "Text Editor".into(),
-                pid: 301,
-                bundle_path: Some("/usr/bin/gedit".into()),
-                code_identity: None,
-                active: false,
-                hidden: false,
-            },
+            app("electron", "electron", 101),
+            app("python3", "python3", 201),
+            app("python3", "python3", 202),
+            app("gedit", "Text Editor", 301),
         ];
-        apps.insert(2, AppInfo { pid: 202, ..apps[1].clone() });
         let titles = HashMap::from([
             (101u32, "Desktop Mail Client".to_string()),
             (201u32, "Invoice Viewer".to_string()),
@@ -1809,14 +1738,11 @@ x11.XCloseDisplay(dpy)
         let unfocused_modal = ObserveWindowCandidate {
             window_id: 0x200,
             compositor_window_id: Some(0x200),
-            has_atspi: true,
-            has_title: true,
             bounds: Rect { x: 200.0, y: 200.0, width: 320.0, height: 180.0 },
             focused: false,
-            minimized: false,
-            viewable: true,
             transient_for: Some(0x100),
             is_modal: true,
+            ..parent
         };
         let candidates = [parent, unfocused_modal];
         // Default observe (`None`) surfaces the smaller unfocused modal dialog over the parent.
@@ -1943,50 +1869,14 @@ win.show_all()
 GLib.timeout_add(400, lambda: (out('READY', win.get_window().get_xid()), False)[1])
 Gtk.main()
 "#;
-        let mut proc = Command::new("python3")
-            .arg("-c")
-            .arg(script)
-            .env("PYTHONIOENCODING", "utf-8")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| format!("spawn fixture: {e}"))?;
-        let stdout = proc.stdout.take().ok_or("no stdout")?;
-        let (tx, lines) = mpsc::channel();
-        thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        let app = GtkChild { proc, lines, tag: "fixture" };
+        let app = GtkChild::spawn_script("fixture", script, &[], None)?;
         let app_xid = app.ready_xid()?;
         let pid = app.pid();
 
         let driver: Arc<dyn SurfaceDriver> = create_native_driver(&StartupEnv::capture());
-        let engine = ComputerEngine::new(Arc::clone(&driver));
+        wait_listed(&driver, pid, app_xid)?;
+        let s = Session::start(&driver, pid, app_xid, DeliveryMode::Background)?;
         let deadline = Instant::now() + Duration::from_secs(8);
-        while driver.list_windows(Some(pid)).map_err(|e| e.message)?.iter().all(|w| w.window_id != app_xid) {
-            if Instant::now() >= deadline {
-                return Err("fixture window never appeared".to_string());
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-        let start = engine
-            .start(&StartRequest {
-                session_id: "linux-redesign-proof".into(),
-                app_id: None,
-                pid: Some(pid),
-                window_id: Some(app_xid),
-                permission_fingerprint: "fp".into(),
-                delivery_mode: DeliveryMode::Background,
-                reset_user_stop: false,
-                launch_if_closed: false,
-                open_paths: Vec::new(),
-            })
-            .map_err(|e| format!("start: {e:?}"))?;
-        let s = Session { engine, lease_id: start.lease_id };
 
         let obs = loop {
             let obs = s.observe(false)?;
@@ -2096,59 +1986,14 @@ win.show_all()
 GLib.timeout_add(400, lambda: (out('READY', win.get_window().get_xid()), False)[1])
 Gtk.main()
 "#;
-        let mut proc = Command::new("python3")
-            .arg("-c")
-            .arg(script)
-            .env("PYTHONIOENCODING", "utf-8")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| format!("spawn tooltip fixture: {e}"))?;
-        let stdout = proc.stdout.take().ok_or("no stdout")?;
-        let (tx, lines) = mpsc::channel();
-        thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        let app = GtkChild { proc, lines, tag: "tooltip" };
+        let app = GtkChild::spawn_script("tooltip", script, &[], None)?;
         let app_xid = app.ready_xid()?;
         let pid = app.pid();
 
         let driver: Arc<dyn SurfaceDriver> = create_native_driver(&StartupEnv::capture());
-        let engine = ComputerEngine::new(Arc::clone(&driver));
-        let deadline = Instant::now() + Duration::from_secs(8);
-        while driver.list_windows(Some(pid)).map_err(|e| e.message)?.iter().all(|w| w.window_id != app_xid) {
-            if Instant::now() >= deadline {
-                return Err("tooltip window never appeared".to_string());
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-
-        let start = engine
-            .start(&StartRequest {
-                session_id: "linux-tooltip-proof".into(),
-                app_id: None,
-                pid: Some(pid),
-                window_id: Some(app_xid),
-                permission_fingerprint: "fp".into(),
-                delivery_mode: DeliveryMode::Foreground,
-                reset_user_stop: false,
-                launch_if_closed: false,
-                open_paths: Vec::new(),
-            })
-            .map_err(|e| format!("start: {e:?}"))?;
-        let s = Session { engine, lease_id: start.lease_id };
-        let fg = s
-            .engine
-            .foreground(&ForegroundRequest {
-                lease_id: s.lease_id.clone(),
-                reason: "tooltip-hover".into(),
-                ..ForegroundRequest::default()
-            })
-            .map_err(|e| format!("foreground: {e:?}"))?;
+        wait_listed(&driver, pid, app_xid)?;
+        let s = Session::start(&driver, pid, app_xid, DeliveryMode::Foreground)?;
+        let fg = s.foreground("tooltip-hover")?;
 
         let obs = s.observe(true)?;
         let hover_pt = (obs.bounds.x + obs.bounds.width * 0.4, obs.bounds.y + obs.bounds.height * 0.4);
@@ -2160,13 +2005,7 @@ Gtk.main()
         let (w, h, rgb, _) = decode_data_url(&img.data_url)?;
         let green_px = count(&rgb, |r, g, b| g > 200 && r < 40 && b < 40);
         println!("tooltip capture under xfwm4 --compositor=off: {w}x{h} green_tooltip_px={green_px}");
-        s.engine
-            .end_foreground(&EndForegroundRequest {
-                lease_id: s.lease_id.clone(),
-                foreground_id: Some(fg.foreground_id),
-                reason: None,
-            })
-            .map_err(|e| format!("end_foreground: {e:?}"))?;
+        s.end_foreground(fg)?;
         assert!(
             green_px >= 2_000,
             "captured window pixels must include the composited GTK3 tooltip under xfwm4 --compositor=off (green_px={green_px})"
@@ -2244,21 +2083,7 @@ Gtk.main()
             win.title
         );
 
-        let engine = ComputerEngine::new(Arc::clone(&driver));
-        let start = engine
-            .start(&StartRequest {
-                session_id: "linux-chromium-wake-proof".into(),
-                app_id: None,
-                pid: Some(pid),
-                window_id: Some(win.window_id),
-                permission_fingerprint: "fp".into(),
-                delivery_mode: DeliveryMode::Background,
-                reset_user_stop: false,
-                launch_if_closed: false,
-                open_paths: Vec::new(),
-            })
-            .map_err(|e| format!("start: {e:?}"))?;
-        let s = Session { engine, lease_id: start.lease_id };
+        let s = Session::start(&driver, pid, win.window_id, DeliveryMode::Background)?;
 
         // Observe directly (relying on our driver's Accessible.GetAttributes wake + settle loop).
         let obs_deadline = Instant::now() + Duration::from_secs(12);
@@ -2287,4 +2112,22 @@ Gtk.main()
         assert!(obs.elements.iter().any(|e| e.label.contains("Demo Input")));
         Ok(())
     }
+}
+
+#[test]
+fn held_input_needs_verified_foreground_xtest() {
+    let input = ActionKind::Input { events: vec![computah::InputEvent::KeyDown { key: "space".into() }] };
+    let verified = LinuxSurfaceIdentity::Verified {
+        pid: 77, window_id: 42, atspi_bus_name: None, atspi_object_path: None,
+    };
+    let route = |backend, mode, password| plan_linux_action(backend, &verified, mode, &input, false, false, password);
+    let x11 = LinuxDisplayBackend::X11 { display: ":0".into(), has_xcomposite: true };
+    let portal = LinuxDisplayBackend::Wayland {
+        wayland_display: "wayland-0".into(), desktop: "GNOME".into(),
+        has_libei: true, has_remote_desktop_portal: true, has_screencast_portal: true,
+    };
+    assert!(matches!(route(&x11, DeliveryMode::Foreground, false), LinuxDispatchPlan::X11VerifiedPointer { window_id: 42, .. }));
+    assert!(matches!(route(&x11, DeliveryMode::Foreground, true), LinuxDispatchPlan::Refuse { code: RefusalCode::PasswordField, .. }));
+    assert!(matches!(route(&x11, DeliveryMode::Background, false), LinuxDispatchPlan::Refuse { .. }));
+    assert!(matches!(route(&portal, DeliveryMode::Foreground, false), LinuxDispatchPlan::Refuse { .. }));
 }

@@ -18,7 +18,7 @@ const END = '<!-- perf:end -->';
 const MIN_N = 25;
 // A number followed by a time unit, or an "Nx faster" claim. Lines that state a config value or a
 // rule threshold rather than a measurement opt out with this marker.
-const STRAY = /\d[\d.,]*\s?(ms|µs|μs|milliseconds?)\b|\d+(\.\d+)?\s?[x×]\s?(faster|slower|quicker)/i;
+const STRAY = /\d[\d.,]*\s?(ms|µs|μs|milliseconds?)\b(?!:)|\d+(\.\d+)?\s?[x×]\s?(faster|slower|quicker)/i;
 const OPT_OUT = '<!-- not-a-measurement -->';
 
 const ROWS = [

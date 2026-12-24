@@ -743,6 +743,7 @@ function findTrialComputahProcesses(trustTag, markerDir, capturedHelperPids = ne
   }
   if (OS === 'darwin') {
     const out = execFileSync('ps', ['eww', '-axo', 'pid=,ppid=,command='], {
+      maxBuffer: 16 * 1024 * 1024, // The full macOS process listing can exceed Node's default 1 MiB.
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
     });

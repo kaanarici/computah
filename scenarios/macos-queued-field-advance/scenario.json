@@ -1,0 +1,10 @@
+{
+  "id": "macos-queued-field-advance",
+  "class": "Focus changes after a queued keystroke",
+  "os": "darwin",
+  "fixture": "queued-advance",
+  "status": "pass",
+  "expected": "Stop after the first field auto-advances and report partial delivery without writing to the next field.",
+  "strictWitness": true,
+  "user": "textedit-front"
+}

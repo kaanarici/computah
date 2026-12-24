@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use crate::platform::planner::{WindowOverlayRecord, drag_duration_secs, smootherstep};
 use crate::protocol::{DeliveryMode, ElementSummary, ScrollDirection};
-use crate::receipt::{ActionEffect, RefusalCode};
+use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode};
 
-use super::ax::check_live_point_target;
+use super::ax::{check_live_point_target, copy_ax_string, element_window_id};
 use super::ax_actions::{classify_scroll_readback, read_scroll_metric};
 use super::capture::query_above_window_records;
 use super::cf_helpers::optional_spis;
@@ -21,6 +21,8 @@ use super::ffi::{
     COMPUTAH_SYNTHETIC_EVENT_MAGIC, K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, K_CG_EVENT_SOURCE_USER_DATA,
     K_CG_MOUSE_BUTTON_LEFT, K_CG_SCROLL_EVENT_UNIT_PIXEL,
 };
+use super::focus::BackgroundFocusScope;
+use super::paste::drag_pasteboard_change_count;
 use super::input::{
     MouseTarget, PressedButton, background_scope, create_synthetic_event_source, next_mouse_event_number,
     stamp_background_routing,
@@ -29,7 +31,10 @@ use super::verify::ensure_foreground_mouse_target;
 
 const DRAG_POST_PRESS_SETTLE: Duration = Duration::from_millis(40);
 const DRAG_PRE_RELEASE_PAUSE: Duration = Duration::from_millis(45);
-const DRAG_POST_RELEASE_BG_SETTLE_MAX: Duration = Duration::from_millis(300);
+/// How long a busy app may take to turn the first drag event into a native session.
+const DRAG_SESSION_START_MAX: Duration = Duration::from_millis(400);
+const DRAG_POST_RELEASE_BG_SETTLE_MAX: Duration = Duration::from_millis(600);
+const DRAG_READBACK_MAX: Duration = Duration::from_millis(300);
 const DRAG_POST_RELEASE_BG_TICK: Duration = Duration::from_millis(10);
 const DRAG_HYSTERESIS_BREAKOUT_PT: f64 = 6.0;
 const DRAG_IMAGE_LAYER: i32 = 500;
@@ -209,6 +214,13 @@ pub(super) fn post_scroll_event(
     ActionEffect::unverifiable("scroll wheel event delivered")
 }
 
+fn unconfirmed_drop(reason: &str) -> ActionEffect {
+    ActionEffect::Unverifiable {
+        reason: format!("Drop unconfirmed: {reason}. Check the destination before retrying"),
+        delivery_uncertain: true,
+    }
+}
+
 /// Background drag targets a destination directly. Foreground drag follows a smooth path.
 /// A revoked fence stops the steps; only the button release is still sent.
 pub(super) fn perform_drag(
@@ -216,6 +228,7 @@ pub(super) fn perform_drag(
     from: (f64, f64),
     to: (f64, f64),
     last_self_input: &Mutex<Option<Instant>>,
+    elements: Option<(&CfRef, &CfRef, u32)>,
 ) -> ActionEffect {
     if target.mode == DeliveryMode::Background && optional_spis().cg_event_set_window_location.is_none() {
         return ActionEffect::refused(
@@ -230,6 +243,22 @@ pub(super) fn perform_drag(
         return eff;
     }
     let watch_native_drag = target.mode == DeliveryMode::Background;
+    let scope = if watch_native_drag {
+        match BackgroundFocusScope::enter_drag(target.pid, target.window_id) {
+            Ok(scope) => Some(scope),
+            Err(eff) => return eff,
+        }
+    } else {
+        None
+    };
+    let _z_guard = scope.as_ref().and_then(BackgroundFocusScope::start_popup_z_order_guard);
+    // Only a fresh transfer into this destination can confirm a drop. A dismissed drag
+    // image, a successful post, and unrelated destination changes also occur on rejection.
+    let readback = elements.and_then(|(source, destination, id)| {
+        let payload = copy_ax_string(source.as_ptr(), "AXValue")?;
+        let before = copy_ax_string(destination.as_ptr(), "AXValue")?;
+        (!payload.trim().is_empty() && !before.contains(&payload)).then_some((destination, id, payload))
+    });
     if watch_native_drag && drop_point_covered_by_other_app(target, to) {
         return ActionEffect::refused(
             RefusalCode::CoveredTarget,
@@ -237,22 +266,19 @@ pub(super) fn perform_drag(
              foreground() or move the window",
         );
     }
-    if watch_native_drag && target_has_drag_image(target) {
+    if target_has_drag_image(target) {
         return ActionEffect::refused(
             RefusalCode::BackgroundUnavailable,
             "the target already has an active native drag",
         );
     }
-    let scope = match background_scope(target.mode, target.pid, target.window_id, true) {
-        Ok(scope) => scope,
-        Err(eff) => return eff,
-    };
     let left = K_CG_MOUSE_BUTTON_LEFT;
     if let Err(eff) = target.post(K_CG_EVENT_MOUSE_MOVED, left, from, 0, 0, None, last_self_input) {
         return eff;
     }
     thread::sleep(Duration::from_millis(12));
 
+    let drags_before = drag_pasteboard_change_count();
     let ev_num = next_mouse_event_number();
     if let Err(eff) = target.post(K_CG_EVENT_LEFT_MOUSE_DOWN, left, from, 1, 0, Some(ev_num), last_self_input) {
         return eff;
@@ -263,31 +289,66 @@ pub(super) fn perform_drag(
     let motion = if watch_native_drag {
         background_drag_motion(target, &mut pressed, to, ev_num, last_self_input)
     } else {
-        foreground_drag_motion(target, &mut pressed, to, ev_num, last_self_input).map(|()| false)
+        foreground_drag_motion(target, &mut pressed, to, ev_num, last_self_input).map(|()| target_has_drag_image(target))
     };
 
     // A revoked or failed motion still releases the button, without reactivating the window.
-    if motion.is_err() || pressed.release(1, 0, last_self_input).is_err() {
-        return ActionEffect::unverifiable("drag interrupted after mouse-down; verify the app before retrying");
+    let observed_session = match motion {
+        Ok(observed) => observed || drag_pasteboard_change_count() != drags_before,
+        Err(effect @ ActionEffect::Unverifiable { delivery_uncertain: true, .. }) => return effect,
+        Err(_) => return unconfirmed_drop("drag interrupted after mouse-down"),
+    };
+    if pressed.release(1, 0, last_self_input).is_err() {
+        return unconfirmed_drop("drag interrupted after mouse-down");
     }
-    if watch_native_drag {
+    if watch_native_drag || observed_session {
         // Keep the focus guard alive after mouse-up until AppKit's drag-session teardown is done:
         // the drag image is gone and WindowServer has handed key focus back to the user's app.
         let deadline = Instant::now() + DRAG_POST_RELEASE_BG_SETTLE_MAX;
         while check_fence().is_ok() && Instant::now() < deadline {
             thread::sleep(DRAG_POST_RELEASE_BG_TICK);
-            let user_focus_pending = scope.as_ref().is_some_and(super::focus::BackgroundFocusScope::user_focus_pending);
+            let user_focus_pending = scope.as_ref().is_some_and(BackgroundFocusScope::user_focus_pending);
             if !user_focus_pending && !target_has_drag_image(target) {
                 break;
             }
         }
     }
-    if matches!(motion, Ok(true)) {
-        return ActionEffect::unverifiable(
-            "native drag session remained active at release; verify the app before retrying",
-        );
+    if !observed_session || target_has_drag_image(target) {
+        return unconfirmed_drop("could not verify a completed native drag session");
     }
-    ActionEffect::unverifiable("drag events posted; re-read the app to verify the drop before retrying")
+    if let Some((destination, element_id, payload)) = readback
+        && check_fence().is_ok()
+        && element_window_id(destination.as_ptr()) == Some(target.window_id)
+        && let Some(value) = poll_transfer(destination, &payload)
+    {
+        return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+            element_id,
+            observed_value: value,
+            expected_value: Some(payload),
+        });
+    }
+    unconfirmed_drop("the destination did not confirm receipt of the dragged content")
+}
+
+/// The destination's value once it shows `payload` as a whole word; an app may update it a moment after the drop.
+fn poll_transfer(destination: &CfRef, payload: &str) -> Option<String> {
+    let deadline = Instant::now() + DRAG_READBACK_MAX;
+    loop {
+        let value = copy_ax_string(destination.as_ptr(), "AXValue");
+        // A substring of another word (or a changing number) is not a transfer.
+        if let Some(value) = value.filter(|value| {
+            value.match_indices(payload).any(|(at, _)| {
+                !value[..at].ends_with(char::is_alphanumeric)
+                    && !value[at + payload.len()..].starts_with(char::is_alphanumeric)
+            })
+        }) {
+            return Some(value);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(DRAG_POST_RELEASE_BG_TICK);
+    }
 }
 
 fn move_drag(
@@ -297,6 +358,10 @@ fn move_drag(
     event_number: i64,
     last_self_input: &Mutex<Option<Instant>>,
 ) -> Result<(), ActionEffect> {
+    // A window can move over the destination during mouse-down or AppKit's drag loop.
+    if target.mode == DeliveryMode::Background && drop_point_covered_by_other_app(target, point) {
+        return Err(unconfirmed_drop("another window covered the destination"));
+    }
     let delta = ((point.0 - pressed.at.0).round() as i64, (point.1 - pressed.at.1).round() as i64);
     target.post_with_delta(
         K_CG_EVENT_LEFT_MOUSE_DRAGGED,
@@ -319,14 +384,30 @@ fn background_drag_motion(
     event_number: i64,
     last_self_input: &Mutex<Option<Instant>>,
 ) -> Result<bool, ActionEffect> {
+    let drags_before = drag_pasteboard_change_count();
     // AppKit can finish a background drag at its first tracked point without processing the
     // remaining moves. Make that point the requested destination, never an intermediate one.
     move_drag(target, pressed, destination, event_number, last_self_input)?;
-    thread::sleep(DRAG_PRE_RELEASE_PAUSE);
-    if !target_has_drag_image(target) {
-        return Ok(false);
+    // A preview can echo the payload without a drag, so look for the native session itself: its image, or the drag
+    // pasteboard it wrote, which still proves a session that came and went between two looks. A busy app can need
+    // far longer than the pause to start one, and a release before that drops nothing.
+    let started = Instant::now();
+    let mut session_at = None;
+    loop {
+        thread::sleep(DRAG_POST_RELEASE_BG_TICK);
+        if target_has_drag_image(target) {
+            break;
+        }
+        if session_at.is_none() && drag_pasteboard_change_count() != drags_before {
+            session_at = Some(Instant::now());
+        }
+        match session_at {
+            Some(at) if at.elapsed() >= DRAG_PRE_RELEASE_PAUSE * 2 => return Ok(true),
+            None if started.elapsed() >= DRAG_SESSION_START_MAX => return Ok(false),
+            _ => {}
+        }
     }
-    hold_native_drop(target, pressed, destination, event_number, last_self_input).map(|ended| !ended)
+    hold_native_drop(target, pressed, destination, event_number, last_self_input)
 }
 
 fn foreground_drag_motion(
@@ -399,7 +480,8 @@ mod tests {
         drop(take_native_post_locations());
         let mut pressed =
             PressedButton::new(&target, K_CG_EVENT_LEFT_MOUSE_UP, K_CG_MOUSE_BUTTON_LEFT, 7, (115.0, 55.0));
-        let endpoint = (280.0, 172.0);
+        // Far off every display, so no real window on the test machine covers the drop point.
+        let endpoint = (-30_000.0, -30_000.0);
         let last_input = Mutex::new(None);
         assert!(matches!(background_drag_motion(&target, &mut pressed, endpoint, 7, &last_input), Ok(false)));
         assert_eq!(take_native_post_locations(), vec![endpoint]);

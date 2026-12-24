@@ -29,29 +29,16 @@ use logic::{
     is_uia_container_control_type, normalize_uia_name, option_label_matches, point_in_rect_with_tolerance,
     point_to_screen_pixel, rect_intersection, resolve_windows_open_target, select_default_window,
     select_fallback_observe_window, select_observe_window, select_rebind_candidate, splice_char_range,
-    splice_text_pattern_selection, split_windows_command_line, strip_pid_suffix, visible_point_in_window,
-    window_root_identity_valid, windows_exe_file_and_stem, windows_launch_command, windows_open_documents_command,
+    splice_text_pattern_selection, strip_pid_suffix, visible_point_in_window, window_root_identity_valid,
+    windows_exe_file_and_stem, windows_launch_command,
 };
 
 fn win(window_id: u64, pid: u32, title: &str, layer: i32, focused: bool, bounds: Rect) -> WindowInfo {
     WindowInfo {
+        dialog: false,
         window_id, pid, title: title.to_string(), bounds, focused, layer,
         selectable: true, minimized: false, off_space: false, on_screen: true,
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn style_info<'a>(
-    layer: i32,
-    title: &'a str,
-    class_name: &'a str,
-    style: u32,
-    ex_style: u32,
-    bounds: Rect,
-    focused: bool,
-    owner_disabled: bool,
-) -> WindowStyleInfo<'a> {
-    WindowStyleInfo { layer, title, class_name, style, ex_style, bounds, focused, owner_disabled }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -311,202 +298,75 @@ fn bgra_overlay_compositor_handles_gdi_clipping_negative_offsets_alpha_and_dpi()
 
 // 3. Owned modal/floating dialog surfacing (`layer == 1`) & noise filtering
 
-fn candidate_from_style(window_id: u64, info: WindowStyleInfo<'_>, enabled: bool, z_index: usize) -> WindowCandidate {
-    let (is_dialog_like, is_noise_strip) = classify_window_style(info);
+const MAIN: Rect = Rect { x: 0.0, y: 0.0, width: 1280.0, height: 800.0 };
+const DIALOG: Rect = Rect { x: 300.0, y: 250.0, width: 400.0, height: 220.0 };
+
+/// `state` may hold "focused", "disabled" and "modal" (it disabled its owner).
+#[allow(clippy::too_many_arguments)]
+fn window(
+    window_id: u64, layer: i32, title: &str, class_name: &str, style: u32, ex_style: u32, bounds: Rect, state: &str,
+    z_index: usize,
+) -> WindowCandidate {
+    let (focused, owner_disabled) = (state.contains("focused"), state.contains("modal"));
+    let (is_dialog_like, is_noise_strip) =
+        classify_window_style(WindowStyleInfo { layer, title, class_name, style, ex_style, bounds, focused, owner_disabled });
     WindowCandidate {
-        window_id, layer: info.layer, selectable: true, focused: info.focused, enabled,
-        owner_disabled: info.owner_disabled, is_dialog_like, is_noise_strip, z_index,
+        window_id, layer, selectable: true, focused, enabled: !state.contains("disabled"),
+        owner_disabled, is_dialog_like, is_noise_strip, z_index,
     }
 }
 
 #[test]
 fn owned_modal_dialogs_surface_over_obscured_parents_while_filtering_ghosts_and_toolstrips() {
     // 1. Background modal dialog (owner_disabled=true, neither window focused): modal wins!
-    let bg_modal_candidates = vec![
-        candidate_from_style(
-            200,
-            style_info(
-                1,
-                "Confirm Save",
-                "#32770",
-                WIN_WS_CAPTION | WIN_WS_DLGFRAME,
-                0,
-                rect(300.0, 250.0, 420.0, 220.0),
-                false,
-                true,
-            ),
-            true,
-            0,
-        ),
-        candidate_from_style(
-            100,
-            style_info(
-                0,
-                "Main Document",
-                "Chrome_WidgetWin_1",
-                WIN_WS_CAPTION,
-                0,
-                rect(0.0, 0.0, 1280.0, 800.0),
-                false,
-                false,
-            ),
-            false,
-            1,
-        ),
+    let bg_modal_candidates = [
+        window(200, 1, "Confirm Save", "#32770", WIN_WS_CAPTION | WIN_WS_DLGFRAME, 0, DIALOG, "modal", 0),
+        window(100, 0, "Main Document", "Chrome_WidgetWin_1", WIN_WS_CAPTION, 0, MAIN, "disabled", 1),
     ];
     assert_eq!(select_default_window(&bg_modal_candidates, ObserveSurface::Window), Some(200));
     // Menubar still targets the primary layer=0 window.
     assert_eq!(select_default_window(&bg_modal_candidates, ObserveSurface::Menubar), Some(100));
 
+    // 1b. A small modal (110x70) is still a dialog, not a noise strip.
+    let small_modal =
+        window(200, 1, "Confirm", "#32770", WIN_WS_DLGFRAME, 0, rect(200.0, 200.0, 110.0, 70.0), "modal", 0);
+    assert!(small_modal.is_dialog_like && !small_modal.is_noise_strip);
+    let parent = window(100, 0, "Parent", "AppClass", WIN_WS_CAPTION, 0, rect(0.0, 0.0, 900.0, 600.0), "disabled", 1);
+    let small_modal_candidates = [small_modal, parent];
+    assert_eq!(select_default_window(&small_modal_candidates, ObserveSurface::Window), Some(200));
+    assert_eq!(select_observe_window(&small_modal_candidates, Some(100), false, ObserveSurface::Window), Some(200));
+
     // 2. Nested modal dialogs: topmost enabled modal (300) wins over disabled middle modal (200) and parent (100).
-    let nested_modals = vec![
-        candidate_from_style(
-            300,
-            style_info(1, "Overwrite?", "#32770", WIN_WS_DLGFRAME, 0, rect(350.0, 300.0, 340.0, 160.0), false, true),
-            true,
-            0,
-        ),
-        candidate_from_style(
-            200,
-            style_info(1, "Save As", "#32770", WIN_WS_CAPTION, 0, rect(250.0, 200.0, 600.0, 420.0), false, true),
-            false,
-            1,
-        ),
-        candidate_from_style(
-            100,
-            style_info(0, "Editor", "AppMain", WIN_WS_CAPTION, 0, rect(0.0, 0.0, 1280.0, 800.0), false, false),
-            false,
-            2,
-        ),
+    let nested_modals = [
+        window(300, 1, "Overwrite?", "#32770", WIN_WS_DLGFRAME, 0, rect(350.0, 300.0, 340.0, 160.0), "modal", 0),
+        window(200, 1, "Save As", "#32770", WIN_WS_CAPTION, 0, rect(250.0, 200.0, 600.0, 420.0), "modal disabled", 1),
+        window(100, 0, "Editor", "AppMain", WIN_WS_CAPTION, 0, MAIN, "disabled", 2),
     ];
     assert_eq!(select_default_window(&nested_modals, ObserveSurface::Window), Some(300));
 
     // 3. Tooltips, ComboLBox, tiny helpers, WS_EX_NOACTIVATE toasts, and narrow tool strips are filtered out.
-    let noisy_candidates = vec![
-        candidate_from_style(
-            201,
-            style_info(1, "", "tooltips_class32", WIN_WS_POPUP, 0, rect(200.0, 200.0, 180.0, 30.0), false, false),
-            true,
-            0,
-        ),
-        candidate_from_style(
-            202,
-            style_info(1, "", "ComboLBox", WIN_WS_POPUP, 0, rect(200.0, 240.0, 200.0, 140.0), false, false),
-            true,
-            1,
-        ),
-        candidate_from_style(
-            203,
-            style_info(
-                1,
-                "Tools",
-                "FloatingBar",
-                WIN_WS_POPUP,
-                WIN_WS_EX_TOOLWINDOW,
-                rect(10.0, 10.0, 140.0, 90.0),
-                false,
-                false,
-            ),
-            true,
-            2,
-        ),
-        candidate_from_style(
-            204,
-            style_info(
-                1,
-                "Notification",
-                "ToastClass",
-                WIN_WS_POPUP,
-                WIN_WS_EX_NOACTIVATE,
-                rect(900.0, 600.0, 320.0, 110.0),
-                false,
-                false,
-            ),
-            true,
-            3,
-        ),
-        candidate_from_style(
-            205,
-            style_info(1, "", "GhostHelper", WIN_WS_POPUP, 0, rect(0.0, 0.0, 40.0, 40.0), false, false),
-            true,
-            4,
-        ),
-        candidate_from_style(
-            100,
-            style_info(
-                0,
-                "Main App",
-                "Chrome_WidgetWin_1",
-                WIN_WS_CAPTION,
-                0,
-                rect(0.0, 0.0, 1280.0, 800.0),
-                true,
-                false,
-            ),
-            true,
-            5,
-        ),
+    let (popup, tool, toast) = (WIN_WS_POPUP, WIN_WS_EX_TOOLWINDOW, WIN_WS_EX_NOACTIVATE);
+    let noisy_candidates = [
+        window(201, 1, "", "tooltips_class32", popup, 0, rect(200.0, 200.0, 180.0, 30.0), "", 0),
+        window(202, 1, "", "ComboLBox", popup, 0, rect(200.0, 240.0, 200.0, 140.0), "", 1),
+        window(203, 1, "Tools", "FloatingBar", popup, tool, rect(10.0, 10.0, 140.0, 90.0), "", 2),
+        window(204, 1, "Notification", "ToastClass", popup, toast, rect(900.0, 600.0, 320.0, 110.0), "", 3),
+        window(205, 1, "", "GhostHelper", popup, 0, rect(0.0, 0.0, 40.0, 40.0), "", 4),
+        window(100, 0, "Main App", "Chrome_WidgetWin_1", WIN_WS_CAPTION, 0, MAIN, "focused", 5),
     ];
     assert_eq!(select_default_window(&noisy_candidates, ObserveSurface::Window), Some(100));
 
     // 4. Focused main window beats unfocused modeless floating dialog stacked behind it.
-    let modeless_behind = vec![
-        candidate_from_style(
-            100,
-            style_info(0, "Main App", "AppMain", WIN_WS_CAPTION, 0, rect(0.0, 0.0, 1280.0, 800.0), true, false),
-            true,
-            0,
-        ),
-        candidate_from_style(
-            200,
-            style_info(
-                1,
-                "Find & Replace",
-                "#32770",
-                WIN_WS_CAPTION,
-                0,
-                rect(200.0, 200.0, 360.0, 180.0),
-                false,
-                false,
-            ),
-            true,
-            1,
-        ),
+    let modeless_behind = [
+        window(100, 0, "Main App", "AppMain", WIN_WS_CAPTION, 0, MAIN, "focused", 0),
+        window(200, 1, "Find & Replace", "#32770", WIN_WS_CAPTION, 0, rect(200.0, 200.0, 360.0, 180.0), "", 1),
     ];
     assert_eq!(select_default_window(&modeless_behind, ObserveSurface::Window), Some(100));
 
     // 4b. Unfocused owned toolkit dialog stacked ABOVE an enabled parent (z_index 0 < 1) surfaces over parent.
-    let unfocused_toolkit_modal = vec![
-        candidate_from_style(
-            210,
-            style_info(
-                1,
-                "Confirm Action",
-                "Chrome_WidgetWin_1",
-                WIN_WS_POPUP,
-                0,
-                rect(300.0, 250.0, 400.0, 240.0),
-                false,
-                false,
-            ),
-            true,
-            0,
-        ),
-        candidate_from_style(
-            100,
-            style_info(
-                0,
-                "Main App",
-                "Chrome_WidgetWin_1",
-                WIN_WS_CAPTION,
-                0,
-                rect(0.0, 0.0, 1280.0, 800.0),
-                false,
-                false,
-            ),
-            true,
-            1,
-        ),
+    let unfocused_toolkit_modal = [
+        window(210, 1, "Confirm Action", "Chrome_WidgetWin_1", popup, 0, rect(300.0, 250.0, 400.0, 240.0), "", 0),
+        window(100, 0, "Main App", "Chrome_WidgetWin_1", WIN_WS_CAPTION, 0, MAIN, "", 1),
     ];
     assert_eq!(select_default_window(&unfocused_toolkit_modal, ObserveSurface::Window), Some(210));
 
@@ -555,33 +415,9 @@ fn stale_element_rebind_matches_role_name_bounds_and_fails_closed_on_security_or
 
     // 4. Duplicate "Delete" buttons: picks clearly closest tight match, fails closed when ambiguous.
     let del_target = rtarget(BUTTON, "Delete", "", Some(rect(500.0, 100.0, 80.0, 30.0)), false);
-    let clear_winner = vec![
-        RebindCandidate {
-            bounds: Some(rect(500.0, 108.0, 80.0, 30.0)),
-            name: "Delete".into(),
-            ..candidates[1].clone()
-        },
-        RebindCandidate {
-            bounds: Some(rect(500.0, 180.0, 80.0, 30.0)),
-            name: "Delete".into(),
-            ..candidates[1].clone()
-        },
-    ];
-    assert_eq!(select_rebind_candidate(&del_target, &clear_winner), Some(0));
-
-    let ambiguous = vec![
-        RebindCandidate {
-            bounds: Some(rect(500.0, 120.0, 80.0, 30.0)),
-            name: "Delete".into(),
-            ..candidates[1].clone()
-        },
-        RebindCandidate {
-            bounds: Some(rect(500.0, 128.0, 80.0, 30.0)),
-            name: "Delete".into(),
-            ..candidates[1].clone()
-        },
-    ];
-    assert_eq!(select_rebind_candidate(&del_target, &ambiguous), None);
+    let delete_at = |y| cand(BUTTON, "Delete", "", Some(rect(500.0, y, 80.0, 30.0)), false, false, false, false);
+    assert_eq!(select_rebind_candidate(&del_target, &[delete_at(108.0), delete_at(180.0)]), Some(0));
+    assert_eq!(select_rebind_candidate(&del_target, &[delete_at(120.0), delete_at(128.0)]), None);
 
     // 5. Conflicting AutomationId must never rebind.
     let auto_target = RebindTarget { automation_id: "btn-save".to_string(), ..target.clone() };
@@ -679,33 +515,9 @@ fn splice_char_range_handles_unicode_selection_and_rejects_out_of_bounds() {
 
 #[test]
 fn observe_window_falls_back_after_modal_dismissal_and_stays_strict_when_explicit() {
-    let main_win = candidate_from_style(
-        100,
-        style_info(0, "Main App", "AppMain", WIN_WS_CAPTION, 0, rect(0.0, 0.0, 1280.0, 800.0), true, false),
-        true,
-        0,
-    );
-    let second_main = candidate_from_style(
-        101,
-        style_info(0, "Secondary Window", "AppMain", WIN_WS_CAPTION, 0, rect(80.0, 80.0, 1024.0, 720.0), false, false),
-        true,
-        1,
-    );
-    let modal_win = candidate_from_style(
-        200,
-        style_info(
-            1,
-            "Confirm",
-            "#32770",
-            WIN_WS_CAPTION | WIN_WS_DLGFRAME,
-            0,
-            rect(300.0, 250.0, 400.0, 220.0),
-            true,
-            true,
-        ),
-        true,
-        0,
-    );
+    let main_win = window(100, 0, "Main App", "AppMain", WIN_WS_CAPTION, 0, MAIN, "focused", 0);
+    let second_main = window(101, 0, "Second", "AppMain", WIN_WS_CAPTION, 0, rect(80.0, 80.0, 1024.0, 720.0), "", 1);
+    let modal_win = window(200, 1, "Confirm", "#32770", WIN_WS_CAPTION | WIN_WS_DLGFRAME, 0, DIALOG, "focused modal", 0);
     let disabled_main = WindowCandidate { enabled: false, focused: false, z_index: 1, ..main_win.clone() };
 
     // 1. After modal (200) closes, unpinned observe (`explicit_window = false`) falls back to main (100).
@@ -847,28 +659,9 @@ fn background_type_text_splices_text_pattern_selection_and_preserves_non_empty_r
 
 #[test]
 fn mid_observe_modal_close_retry_and_window_root_identity_stay_strict_on_cross_pid_and_explicit_pins() {
-    let main_win = candidate_from_style(
-        100,
-        style_info(0, "Main App", "Chrome_WidgetWin_1", WIN_WS_CAPTION, 0, rect(0.0, 0.0, 1280.0, 800.0), false, false),
-        false,
-        1,
-    );
-    let closing_modal = candidate_from_style(
-        200,
-        style_info(
-            1,
-            "Dialog",
-            "#32770",
-            WIN_WS_CAPTION | WIN_WS_DLGFRAME,
-            0,
-            rect(300.0, 250.0, 400.0, 220.0),
-            true,
-            true,
-        ),
-        true,
-        0,
-    );
-    let candidates = vec![closing_modal.clone(), main_win.clone()];
+    let main_win = window(100, 0, "Main App", "Chrome_WidgetWin_1", WIN_WS_CAPTION, 0, MAIN, "disabled", 1);
+    let closing_modal = window(200, 1, "Dialog", "#32770", WIN_WS_CAPTION | WIN_WS_DLGFRAME, 0, DIALOG, "focused modal", 0);
+    let candidates = [closing_modal.clone(), main_win];
 
     // When implicitly chosen modal (200) closes mid-ElementFromHandle, one-shot fallback picks main (100).
     assert_eq!(select_fallback_observe_window(&candidates, 200, false, ObserveSurface::Window), Some(100));
@@ -878,63 +671,24 @@ fn mid_observe_modal_close_retry_and_window_root_identity_stay_strict_on_cross_p
     // No remaining window -> None.
     assert_eq!(select_fallback_observe_window(&[closing_modal], 200, false, ObserveSurface::Window), None);
 
-    // Window root identity:
-    // 1. Direct same-PID HWND match -> valid.
-    assert!(window_root_identity_valid(200, true, true, Some(200), true, Some(200), WindowRootParentKind::Other,));
-    // 2. Same-PID child HWND whose GA_ROOT equals target_hwnd -> valid.
-    assert!(window_root_identity_valid(200, true, true, Some(205), true, Some(200), WindowRootParentKind::Other,));
+    use WindowRootParentKind::{DesktopOrNone, Other, SamePidOwnerWindow};
+    let valid = window_root_identity_valid;
+    // 1. Direct same-PID HWND match.
+    assert!(valid(200, true, true, Some(200), true, Some(200), Other));
+    // 2. Same-PID child HWND whose GA_ROOT equals target_hwnd.
+    assert!(valid(200, true, true, Some(205), true, Some(200), Other));
     // 3. Custom provider / owned dialog omitting NativeWindowHandle (null/0) with verified same-PID
-    //    Desktop or GW_OWNER parent -> valid without false SurfaceIdentityUnproven rejection.
-    assert!(window_root_identity_valid(200, true, true, None, false, None, WindowRootParentKind::DesktopOrNone,));
-    assert!(window_root_identity_valid(
-        200,
-        true,
-        true,
-        Some(0),
-        false,
-        None,
-        WindowRootParentKind::SamePidOwnerWindow,
-    ));
-    // 4. Strictly fail-closed on closed/unowned target HWND, cross-PID element, mismatched top-level
-    //    HWND, foreign native HWND, null HWND, or unrelated raw parent.
-    assert!(!window_root_identity_valid(
-        200,
-        false,
-        true,
-        Some(200),
-        true,
-        Some(200),
-        WindowRootParentKind::DesktopOrNone,
-    ));
-    assert!(!window_root_identity_valid(
-        200,
-        true,
-        false,
-        Some(200),
-        true,
-        Some(200),
-        WindowRootParentKind::DesktopOrNone,
-    ));
-    assert!(!window_root_identity_valid(
-        200,
-        true,
-        true,
-        Some(100),
-        true,
-        Some(100),
-        WindowRootParentKind::SamePidOwnerWindow,
-    ));
-    assert!(!window_root_identity_valid(
-        200,
-        true,
-        true,
-        Some(200),
-        false,
-        Some(200),
-        WindowRootParentKind::DesktopOrNone,
-    ));
-    assert!(!window_root_identity_valid(200, true, true, None, false, None, WindowRootParentKind::Other,));
-    assert!(!window_root_identity_valid(0, true, true, Some(0), true, Some(0), WindowRootParentKind::DesktopOrNone,));
+    //    Desktop or GW_OWNER parent, without a false SurfaceIdentityUnproven rejection.
+    assert!(valid(200, true, true, None, false, None, DesktopOrNone));
+    assert!(valid(200, true, true, Some(0), false, None, SamePidOwnerWindow));
+    // 4. Fails closed on closed/unowned target HWND, cross-PID element, mismatched top-level HWND, foreign
+    //    native HWND, unrelated raw parent, or null HWND.
+    assert!(!valid(200, false, true, Some(200), true, Some(200), DesktopOrNone));
+    assert!(!valid(200, true, false, Some(200), true, Some(200), DesktopOrNone));
+    assert!(!valid(200, true, true, Some(100), true, Some(100), SamePidOwnerWindow));
+    assert!(!valid(200, true, true, Some(200), false, Some(200), DesktopOrNone));
+    assert!(!valid(200, true, true, None, false, None, Other));
+    assert!(!valid(0, true, true, Some(0), true, Some(0), DesktopOrNone));
 }
 
 #[test]
@@ -1099,83 +853,33 @@ fn foreground_counts_as_taken_only_when_it_holds() {
 }
 
 #[test]
-fn windows_open_documents_command_quotes_args_and_resolves_running_targets() {
-    let apps = vec![
-        protocol::AppInfo {
-            app_id: "libreoffice".into(),
-            name: "LibreOffice Calc".into(),
-            pid: 4001,
-            bundle_path: Some(r"C:\Program Files\LibreOffice\program\soffice.bin".into()),
-            code_identity: None,
-            active: false,
-            hidden: false,
-        },
-        protocol::AppInfo {
-            app_id: "notepad.exe#4002".into(),
-            name: "Notes.txt - Notepad".into(),
-            pid: 4002,
-            bundle_path: Some(r"C:\Windows\System32\notepad.exe".into()),
-            code_identity: None,
-            active: false,
-            hidden: false,
-        },
+fn open_target_resolves_a_running_app_by_id_or_name_and_falls_back_to_the_launch_command() {
+    let app = |app_id: &str, name: &str, pid, path: &str| protocol::AppInfo {
+        app_id: app_id.into(),
+        name: name.into(),
+        pid,
+        bundle_path: Some(path.into()),
+        code_identity: None,
+        active: false,
+        hidden: false,
+    };
+    let (soffice, notepad) = (r"C:\Program Files\LibreOffice\program\soffice.bin", r"C:\Windows\System32\notepad.exe");
+    let apps = [
+        app("libreoffice", "LibreOffice Calc", 4001, soffice),
+        app("notepad.exe#4002", "Notes.txt - Notepad", 4002, notepad),
     ];
     // Matches running app by app_id, PID-stripped app_id, or display name (case-insensitive), else falls back.
-    assert_eq!(
-        resolve_windows_open_target(&apps, "LIBREOFFICE"),
-        (r"C:\Program Files\LibreOffice\program\soffice.bin".into(), vec![4001])
-    );
-    assert_eq!(
-        resolve_windows_open_target(&apps, "libreoffice calc"),
-        (r"C:\Program Files\LibreOffice\program\soffice.bin".into(), vec![4001])
-    );
-    assert_eq!(
-        resolve_windows_open_target(&apps, "notepad.exe"),
-        (r"C:\Windows\System32\notepad.exe".into(), vec![4002])
-    );
-    assert_eq!(resolve_windows_open_target(&apps, "chrome.exe"), ("chrome.exe".into(), vec![]));
-    assert_eq!(
-        resolve_windows_open_target(&apps, "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"),
-        (r"explorer.exe shell:AppsFolder\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App".into(), vec![])
-    );
-
-    // Command quoting handles spaces, trailing backslashes, embedded quotes, multiple paths, and `\\?\` prefixes.
-    let docs = vec![
-        r"C:\Users\Alice\My Sheet.ods".into(),
-        r"C:\Trailing\Slash\".into(),
-        r#"C:\Has\"Quote"\And\Two\\"#.into(),
-        r"\\?\C:\Users\Alice\Canonical.txt".into(),
-    ];
-    let cmd = windows_open_documents_command(r"C:\Program Files\LibreOffice\program\soffice.bin", &docs);
-    let argv = split_windows_command_line(&cmd);
-    assert_eq!(
-        argv,
-        [
-            r"C:\Program Files\LibreOffice\program\soffice.bin",
-            r"C:\Users\Alice\My Sheet.ods",
-            r"C:\Trailing\Slash\",
-            r#"C:\Has\"Quote"\And\Two\\"#,
-            r"C:\Users\Alice\Canonical.txt",
-        ]
-    );
-}
-
-#[test]
-fn small_owner_disabled_modal_dialog_wins_over_disabled_parent() {
-    let parent = candidate_from_style(
-        100,
-        style_info(0, "Parent", "AppClass", WIN_WS_CAPTION, 0, rect(0.0, 0.0, 900.0, 600.0), false, false),
-        false,
-        1,
-    );
-    let small_modal = candidate_from_style(
-        200,
-        style_info(1, "Confirm", "#32770", WIN_WS_DLGFRAME, 0, rect(200.0, 200.0, 110.0, 70.0), false, true),
-        true,
-        0,
-    );
-    assert!(small_modal.is_dialog_like && !small_modal.is_noise_strip);
-    let cands = vec![small_modal, parent];
-    assert_eq!(select_default_window(&cands, ObserveSurface::Window), Some(200));
-    assert_eq!(select_observe_window(&cands, Some(100), false, ObserveSurface::Window), Some(200));
+    for (query, command, pids) in [
+        ("LIBREOFFICE", soffice, vec![4001]),
+        ("libreoffice calc", soffice, vec![4001]),
+        ("notepad.exe", notepad, vec![4002]),
+        ("chrome.exe", "chrome.exe", vec![]),
+        (
+            "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+            r"explorer.exe shell:AppsFolder\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+            vec![],
+        ),
+    ] {
+        assert_eq!(resolve_windows_open_target(&apps, query), (command.into(), pids), "{query}");
+    }
 }

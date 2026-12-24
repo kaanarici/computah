@@ -5,6 +5,11 @@
 //! id-keyed AX tree diffing & query projection, and native macOS 15+, Windows 11, and Linux
 //! (`zbus` D-Bus AT-SPI2 / Xvfb / Wayland) surface drivers.
 
+mod clipboard;
+mod input_batch;
+pub use input_batch::{InputEvent,Control,release_on_exit};
+pub mod desktop;
+pub use clipboard::{ClipboardFormat, ClipboardItem, PastePayload};
 pub(crate) mod diff;
 pub(crate) mod driver;
 pub(crate) mod engine;

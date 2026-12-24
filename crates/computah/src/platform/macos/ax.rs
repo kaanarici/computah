@@ -2,7 +2,7 @@
 //!
 //! Techniques:
 //! - Single-IPC batched reads via `AXUIElementCopyMultipleAttributeValues` (without pulling giant `AXValue` buffers!)
-//! - Chromium/Electron-only AX activation (`AXEnhancedUserInterface` + `AXManualAccessibility`), reverted on `stop`
+//! - Window AX activation (`AXEnhancedUserInterface` + `AXManualAccessibility`), reverted on `stop`
 //! - Deduplicated `AXUIElementsForSearchPredicate` for web areas (`CFHash` + `CFEqual` visited set)
 //! - `AXVisibleCharacterRange` + `AXStringForRange` for oversized text buffers
 //! - Hard budgets: `0.1 s` app timeout, `10–150 ms` per-call adaptive clamp,
@@ -25,7 +25,7 @@ use crate::tree::{AxFlags, AxNode, AxTree, MAX_LABEL_CHARS};
 use super::surface::{SurfaceContext, resolve_surface_root};
 
 use super::ax_filters::{
-    CheckedState, apply_deadline_timeout, ax_element_pid_checked, batch_bool, batch_i64, batch_i64_checked,
+    CheckedState, apply_deadline_timeout, ax_element_pid_checked, batch_bool, batch_children, batch_i64, batch_i64_checked,
     batch_optional_label_checked, batch_ref, batch_string_checked, batch_subrole_checked, cf_array_to_ax_elements,
     choose_label, copy_ax_checked_state, copy_ax_element_array_paged, copy_ax_element_array_paged_from,
     copy_ax_ui_element, extract_batch_children,
@@ -33,13 +33,13 @@ use super::ax_filters::{
 };
 pub(super) use super::ax_filters::{
     copy_ax_bool_or_int, copy_ax_checked_state as read_checked_state, copy_ax_element, copy_ax_f64, copy_ax_i64,
-    copy_ax_string, is_attr_settable, read_element_bounds, set_ax_timeout_secs,
+    copy_ax_string, copy_ax_value_text, is_attr_settable, read_element_bounds, set_ax_timeout_secs,
 };
 pub(super) use super::ax_security::{
     check_live_element, check_live_point_target, check_live_point_target_hit, rebind_stale_ax_element,
 };
 use super::ax_security::{is_blocked_menubar_labels, select_menu_shortcut};
-use super::capture::{find_nonnegative_layer_window_by_id, list_windows as list_cg_windows, preferred_focused_window};
+use super::capture::{find_nonnegative_layer_window_by_id, is_untitled_helper, list_windows as list_cg_windows};
 use super::cf_helpers::{
     ax_create_range, ax_value_point, ax_value_range, ax_value_size, ax_window_id, bundle_root_from_exec,
     cf_array_from_refs, cf_number_from_i32, cf_string, cf_string_to_rust, process_path, process_start_time,
@@ -53,7 +53,6 @@ use super::ffi::{
 };
 
 pub const APP_MESSAGING_TIMEOUT_SECS: f32 = 0.25;
-pub const PER_CALL_MIN_TIMEOUT_SECS: f32 = 0.01;
 pub const PER_CALL_MAX_TIMEOUT_SECS: f32 = 0.25;
 pub const DEFAULT_WALK_DEADLINE_SECS: f64 = 1.5;
 pub const WHOLE_WALK_DEADLINE_SECS: f64 = 3.0;
@@ -223,10 +222,11 @@ const MENU_SHORTCUT_BATCH_ATTR_NAMES: &[&str] = &[
     "AXMenuItemCmdGlyph",      // +3
 ];
 
-/// Geometry attributes appended to the batch ONLY when `whole == true`.
+/// Window reads retain button geometry and identity privately even in compact mode.
 pub const GEOMETRY_BATCH_ATTR_NAMES: &[&str] = &[
     "AXPosition", // +0
     "AXSize",     // +1
+    "AXIdentifier", // +2
 ];
 
 #[derive(Clone)]
@@ -234,6 +234,7 @@ pub(super) struct RetainedElement {
     pub handle: CfRef,
     // One snapshot can contain several independent AX trees (window, overlays, menu).
     pub button_root: Option<CfRef>,
+    pub button_key: Option<(String, Rect)>,
     pub editor: Option<CfRef>,
     pub text_stamp: Option<u64>,
     pub table_stamp: Option<u64>,
@@ -254,7 +255,7 @@ type ChromiumPidCache = Mutex<HashMap<(u32, u64, u64), bool>>;
 
 /// Detect whether `pid` is a Chromium/Electron/CEF bundle that needs manual AX activation,
 /// cached per `(pid, start_sec, start_usec)` so repeated `observe()` walks skip filesystem scans.
-fn is_chromium_or_electron_pid(pid: u32) -> bool {
+pub(super) fn is_chromium_or_electron_pid(pid: u32) -> bool {
     static CACHE: OnceLock<ChromiumPidCache> = OnceLock::new();
     let Some((start_sec, start_usec)) = process_start_time(pid) else {
         return false;
@@ -303,52 +304,41 @@ fn is_chromium_or_electron_pid_uncached(pid: u32) -> bool {
     })
 }
 
-/// Force-enable Chromium/Electron manual accessibility attributes on `app_el` if not already set,
+/// Enable web accessibility attributes on `app_el` if not already set,
 /// checking `is_live` before every mutation so a revoked/unleased observe never re-enables AX.
-fn enable_chromium_ax_attrs(
+fn enable_web_ax_attrs(
     app_el: AXUIElementRef,
     deadline: Instant,
     is_live: &dyn Fn() -> bool,
+    enabled_attrs: &[&str],
     on_enabled: &mut dyn FnMut(&'static str),
 ) {
     for attr in ["AXEnhancedUserInterface", "AXManualAccessibility"] {
         if !is_live() || !apply_deadline_timeout(app_el, deadline) {
             return;
         }
-        if copy_ax_bool_or_int(app_el, attr) == Some(true) {
+        // Electron can acknowledge AXManualAccessibility but keep reporting false while
+        // it initializes. Repeated writes restart the renderer's activation timer.
+        if enabled_attrs.contains(&attr) || copy_ax_bool_or_int(app_el, attr) != Some(false) {
             continue;
         }
         if !is_live() || !apply_deadline_timeout(app_el, deadline) {
             return;
         }
         if let Some(cf_attr) = cf_string(attr) {
+            // AppKit can return kAXErrorNotImplemented after changing AXEnhancedUserInterface.
             // SAFETY: `app_el`, `cf_attr`, and `kCFBooleanTrue` are valid live CF objects.
-            if unsafe { AXUIElementSetAttributeValue(app_el, cf_attr.as_ptr(), kCFBooleanTrue) } == K_AX_ERROR_SUCCESS {
+            if unsafe { AXUIElementSetAttributeValue(app_el, cf_attr.as_ptr(), kCFBooleanTrue) } == K_AX_ERROR_SUCCESS
+                || copy_ax_bool_or_int(app_el, attr) == Some(true)
+            {
                 on_enabled(attr);
             }
         }
     }
 }
 
-/// Enable Chromium/Electron accessibility ONLY on Chromium/Electron apps for attributes that are
-/// not already enabled, reporting each toggled attribute immediately so cleanup restores only what
-/// we changed (even if the walk later fails or races with unlease).
-fn maybe_enable_chromium_ax(
-    pid: u32,
-    app_el: AXUIElementRef,
-    deadline: Instant,
-    is_live: &dyn Fn() -> bool,
-    on_enabled: &mut dyn FnMut(&'static str),
-) -> bool {
-    if !is_live() || !is_chromium_or_electron_pid(pid) {
-        return false;
-    }
-    enable_chromium_ax_attrs(app_el, deadline, is_live, on_enabled);
-    true
-}
-
-/// Revert only the Chromium/Electron AX attributes that we actually enabled when all leases on `pid` stop.
-pub(super) fn revert_chromium_ax(pid: u32, attrs: &[&'static str]) {
+/// Revert only the attributes we enabled when all leases on `pid` stop.
+pub(super) fn revert_web_ax(pid: u32, attrs: &[&'static str]) {
     let Ok(pid_i32) = i32::try_from(pid) else {
         return;
     };
@@ -381,7 +371,8 @@ pub(super) fn walk_surface(
     mut take_id_table: impl FnMut((u32, u64)) -> Result<WindowElementIdTable, DriverError>,
     mut retained_ids_for_window: impl FnMut((u32, u64)) -> HashSet<u32>,
     mut put_id_table: impl FnMut((u32, u64), WindowElementIdTable) -> Result<(), DriverError>,
-    mut on_chromium_ax: impl FnMut(&'static str),
+    enabled_attrs: &[&str],
+    mut on_web_ax: impl FnMut(&'static str),
 ) -> Result<WalkOutcome, DriverError> {
     if !is_live() {
         return Err(DriverError::refused(RefusalCode::LeaseRevoked, "lease revoked before AX walk started"));
@@ -406,7 +397,20 @@ pub(super) fn walk_surface(
     // `ObserveSurface::Menubar` belongs to the application (`AXMenuBar`), so when no visible
     // window exists on the current macOS Space (e.g. closed windows or Fullscreen Space) we can
     // still observe the menu bar to open a new window via File -> New Window.
-    let window_target = match select_target_window(pid, app_el.as_ptr(), requested_window_id, explicit_window, deadline) {
+    // App menus belong to the key window even if a newer document covers it in the background.
+    // Keep explicit targets pinned and leave ordinary window reads in stacking order.
+    let menu_owner = (surface == ObserveSurface::Menubar && !explicit_window).then(|| {
+        let focused = copy_ax_ui_element(app_el.as_ptr(), "AXFocusedWindow")?;
+        if !apply_deadline_timeout(focused.as_ptr(), deadline) || is_sharing_indicator(focused.as_ptr(), Some(deadline)) {
+            return None;
+        }
+        let id = ax_window_id(focused.as_ptr())?;
+        let info = find_nonnegative_layer_window_by_id(pid, id).ok()??;
+        is_eligible_implicit_window(&info, focused.as_ptr()).then_some((focused, id, Some(info)))
+    }).flatten();
+    let window_target = match menu_owner.map(Ok).unwrap_or_else(||
+        select_target_window(pid, app_el.as_ptr(), requested_window_id, explicit_window, deadline)
+    ) {
         Ok(found) => Some(found),
         Err(_) if surface == ObserveSurface::Menubar && requested_window_id.is_none() => None,
         Err(err) => return Err(err),
@@ -414,11 +418,9 @@ pub(super) fn walk_surface(
     if !is_live() {
         return Err(DriverError::refused(RefusalCode::LeaseRevoked, "lease revoked during window selection"));
     }
-    let mut chromium_toggled = false;
-    let chromium_ax_enabled = maybe_enable_chromium_ax(pid, app_el.as_ptr(), deadline, is_live, &mut |attr| {
-        chromium_toggled = true;
-        on_chromium_ax(attr);
-    });
+    if surface == ObserveSurface::Window {
+        enable_web_ax_attrs(app_el.as_ptr(), deadline, is_live, enabled_attrs, &mut on_web_ax);
+    }
 
     let root = if let Some((win_el, resolved_wid, prechecked_info)) = window_target {
         let live_info = prechecked_info.or_else(|| find_nonnegative_layer_window_by_id(pid, resolved_wid).ok().flatten());
@@ -459,7 +461,7 @@ pub(super) fn walk_surface(
     let window_root = surface == ObserveSurface::Window && root.root_kind == RootKind::Window;
     let include_menu_shortcuts =
         matches!(surface, ObserveSurface::Menubar | ObserveSurface::Menu) || root.root_kind == RootKind::Menu;
-    let batch_keys = build_batch_attr_array(include_menu_shortcuts, whole)
+    let batch_keys = build_batch_attr_array(include_menu_shortcuts, whole || window_root)
         .ok_or_else(|| DriverError::new("failed to allocate AX attribute batch array"))?;
 
     let table_key = (pid, root.window_id);
@@ -469,12 +471,11 @@ pub(super) fn walk_surface(
     let clean_query = query.map(str::trim).filter(|s| !s.is_empty());
     let walk_max_nodes = if clean_query.is_some() { MAX_WALK_NODES * 2 } else { MAX_WALK_NODES };
     let walk_max_chars = if clean_query.is_some() { max_chars.saturating_mul(4) } else { max_chars };
+    let chromium = window_root && is_chromium_or_electron_pid(pid);
+    let cold_native_window = window_root && !chromium && id_table.next_id == 1;
     let mut walker = AxWalker {
-        app_el: app_el.as_ptr(),
-        chromium_ax_enabled,
-        chromium_toggled,
         is_live,
-        on_chromium_ax: &mut on_chromium_ax,
+        web_host_deadline: Instant::now() + if cold_native_window { Duration::from_millis(200) } else { Duration::ZERO },
         deadline,
         max_nodes: walk_max_nodes,
         max_chars: walk_max_chars,
@@ -527,19 +528,27 @@ pub(super) fn walk_surface(
         walker.menubar_top_level_only = false;
     }
 
-    // If this is a Chromium/Electron window whose AX bridge was just toggled on (or is still
-    // initializing its renderer accessibility tree) and no populated `AXWebArea` appeared yet,
-    // mark the read incomplete so the engine/`open()` retries cleanly instead of handing back an
-    // empty browser-chrome-only snapshot.
-    if window_root
-        && clean_query.is_none()
-        && (walker.chromium_toggled || walker.chromium_ax_enabled)
-        && (!walker.saw_web_area || !walker.web_area_populated)
+    // An AXWebArea can be absent until the renderer's asynchronous AX bridge starts.
+    // Only expect a web area unconditionally in a known browser or Electron host.
+    if window_root && !walker.exhausted && !walker.web_area_populated
+        && (walker.saw_web_area || chromium)
     {
         walker.mark_incomplete("web content still loading");
     }
 
-    let AxWalker { mut nodes, elements, traversal_complete, incomplete_reason, .. } = walker;
+    let AxWalker { mut nodes, mut elements, traversal_complete, incomplete_reason, .. } = walker;
+    // Only a complete window can establish that a button identifier is unique.
+    let mut keys = HashMap::new();
+    for (key, _) in elements.values().filter_map(|e| e.button_key.as_ref()) {
+        *keys.entry(key.clone()).or_insert(0usize) += 1;
+    }
+    for item in elements.values_mut() {
+        if !window_root || !traversal_complete || query.is_some()
+            || item.button_key.as_ref().is_some_and(|(k, _)| keys[k] != 1)
+        {
+            item.button_key = None;
+        }
+    }
     let mut focused = nodes.iter().filter(|node| node.flags.focused);
     let mut focused_id = focused.next().map(|node| node.id);
     if focused.next().is_some() {
@@ -576,6 +585,41 @@ pub(super) fn walk_surface(
         },
         elements,
     })
+}
+
+/// A recreated button must have the same unique application identifier, exact name,
+/// window object and position. Never transfer identity solely from a reused row slot.
+pub(super) fn refreshed_button(
+    pid: u32, wid: u64, old: &RetainedElement, label: &str,
+) -> Option<CfRef> {
+    let (key, before) = old.button_key.as_ref()?;
+    if label.trim().is_empty() || label.ends_with('…') {
+        return None;
+    }
+    let fresh = walk_surface(
+        pid, Some(wid), true, ObserveSurface::Window, false, 32_768, None, true,
+        &|| super::fence::check_fence().is_ok(), |_| Ok(WindowElementIdTable::default()),
+        |_| HashSet::new(), |_, _| Ok(()), &["AXEnhancedUserInterface", "AXManualAccessibility"], |_| {},
+    ).ok()?;
+    if fresh.tree.window_id != wid {
+        return None;
+    }
+    let node = fresh.tree.nodes.iter().find(|n| n.role == "AXButton" && n.label == label
+        && fresh.elements.get(&n.id).and_then(|item| item.button_key.as_ref()).is_some_and(|(k, _)| k == key))?;
+    let item = fresh.elements.get(&node.id)?;
+    let (_, after) = item.button_key.as_ref()?;
+    (same_button_position(*before, *after)
+        && super::verify::same_element(old.button_root.as_ref()?, item.button_root.as_ref()?)
+        && element_window_id(item.handle.as_ptr()) == Some(wid)
+        && ax_element_pid_checked(item.handle.as_ptr()) == Ok(pid))
+        .then(|| item.handle.clone())
+}
+
+fn same_button_position(a: Rect, b: Rect) -> bool {
+    a.width > 0.0 && a.height > 0.0 && b.width > 0.0 && b.height > 0.0
+        && (a.width - b.width).abs() <= 2.0 && (a.height - b.height).abs() <= 2.0
+        && (a.x - b.x).abs() <= (a.width / 4.0).min(6.0)
+        && (a.y - b.y).abs() <= (a.height / 4.0).min(6.0)
 }
 
 /// On-screen same-PID windows above `window_id` at a raised level (`layer > 0`) that overlap it,
@@ -624,33 +668,47 @@ pub(super) fn find_ax_window(pid: u32, window_id: u64) -> Option<CfRef> {
     select_target_window(pid, app_el.as_ptr(), Some(window_id), true, deadline).ok().map(|(win, _, _)| win)
 }
 
-/// Return the verifiable `CGWindowID`s of any same-PID `AXSheets` attached to `(pid, window_id)`.
+pub(super) fn app_windows(pid: u32) -> Vec<CfRef> {
+    let Ok(pid_i32) = i32::try_from(pid) else { return Vec::new() };
+    // SAFETY: Creates an owned AX application handle.
+    let Some(app_el) = CfRef::from_owned(unsafe { AXUIElementCreateApplication(pid_i32) }) else { return Vec::new() };
+    set_ax_timeout_secs(app_el.as_ptr(), APP_MESSAGING_TIMEOUT_SECS);
+    copy_ax_element_array_paged(app_el.as_ptr(), "AXWindows", 16)
+}
+
+/// Return the verifiable `CGWindowID`s of any same-PID sheets attached to `(pid, window_id)`. AppKit on macOS 26 lists
+/// them only as children of the window; older versions also in `AXSheets`.
 #[must_use]
 pub(super) fn attached_sheet_window_ids(pid: u32, window_id: u64) -> Vec<u64> {
     let Some(win_el) = find_ax_window(pid, window_id) else {
         return Vec::new();
     };
     set_ax_timeout_secs(win_el.as_ptr(), 0.15);
-    copy_ax_element_array_paged(win_el.as_ptr(), "AXSheets", 4)
+    let mut sheets = copy_ax_element_array_paged(win_el.as_ptr(), "AXSheets", 4);
+    if sheets.is_empty() {
+        sheets = copy_ax_element_array_paged(win_el.as_ptr(), "AXChildren", 64);
+        sheets.retain(|child| {
+            set_ax_timeout_secs(child.as_ptr(), 0.05);
+            copy_ax_string(child.as_ptr(), "AXRole").as_deref() == Some("AXSheet")
+        });
+    }
+    sheets
         .into_iter()
         .filter(|s| super::ax_filters::ax_element_pid(s.as_ptr()) == Some(pid))
-        .filter_map(|s| element_window_id(s.as_ptr()))
+        // Its own id: the `AXWindow` of a sheet is the window it is attached to.
+        .filter_map(|s| ax_window_id(s.as_ptr()))
         .collect()
 }
 
-/// Centralized implicit-selection gate: rejects hidden, non-selectable, or tiny untitled helper
-/// windows (`< 120x60`) while preserving genuine modals, dialogs, and sheets.
+pub(super) fn is_dialog(el: AXUIElementRef) -> bool {
+    copy_ax_bool_or_int(el, "AXModal") == Some(true)
+        || matches!(copy_ax_string(el, "AXRole").as_deref(), Some("AXSheet" | "AXDialog" | "AXAlert"))
+        || matches!(copy_ax_string(el, "AXSubrole").as_deref(),
+            Some("AXDialog" | "AXSystemDialog" | "AXSheet" | "AXStandardAlert" | "AXAlert"))
+}
+
 fn is_eligible_implicit_window(info: &WindowInfo, ax_el: AXUIElementRef) -> bool {
-    if !info.on_screen || !info.selectable {
-        return false;
-    }
-    !info.title.trim().is_empty()
-        || (info.bounds.width >= 120.0 && info.bounds.height >= 60.0)
-        || copy_ax_bool_or_int(ax_el, "AXModal") == Some(true)
-        || matches!(
-            copy_ax_string(ax_el, "AXSubrole").as_deref(),
-            Some("AXDialog" | "AXSystemDialog" | "AXSheet")
-        )
+    info.on_screen && info.selectable && (!is_untitled_helper(info) || is_dialog(ax_el))
 }
 
 /// When a newer same-PID window is stacked over the AX-focused window `focused_wid`, resolve and
@@ -662,14 +720,11 @@ fn prefer_stacked_window(
     deadline: Instant,
 ) -> Option<(CfRef, u64, Option<WindowInfo>)> {
     let windows = list_cg_windows(Some(pid)).ok()?;
-    let candidate_wid = preferred_focused_window(&windows, Some(focused_wid))
-        .filter(|&w| w != focused_wid)
-        .or_else(|| {
-            let focused = windows.iter().find(|w| w.window_id == focused_wid && w.layer == 0)?;
-            let top = windows.iter().find(|w| w.on_screen && w.selectable && w.layer == 0)?;
-            (top.pid == focused.pid && top.window_id > focused.window_id && top.bounds.intersects(&focused.bounds))
-                .then_some(top.window_id)
-        })?;
+    // Check the actual top window in AX even when CG cannot distinguish a small modal from a notice.
+    let focused = windows.iter().find(|w| w.window_id == focused_wid && w.layer == 0)?;
+    let top = windows.iter().find(|w| w.on_screen && w.selectable && w.layer == 0)?;
+    let candidate_wid = (top.pid == focused.pid && top.window_id > focused.window_id && top.bounds.intersects(&focused.bounds))
+        .then_some(top.window_id)?;
     let info = windows.into_iter().find(|w| w.window_id == candidate_wid)?;
     for attr in ["AXWindows", "AXChildren"] {
         if !apply_deadline_timeout(app_el, deadline) {
@@ -815,7 +870,7 @@ fn select_target_window(
         let mut focused_wid = None;
         let mut main_wid = None;
         let mut consider = |candidate: CfRef, wid: u64, info: WindowInfo, is_focused: bool, is_main: bool| {
-            if !seen.insert(wid) {
+            if !seen.insert(wid) || !is_eligible_implicit_window(&info, candidate.as_ptr()) {
                 return;
             }
             let rank = default_window_priority(&info, is_focused, is_main);
@@ -837,6 +892,9 @@ fn select_target_window(
                 if is_focused {
                     focused_wid = Some(wid);
                     // Fast path: normal on-screen titled focused document window needs no AXWindows scan.
+                    if info.on_screen && info.selectable && is_untitled_helper(&info) && is_dialog(candidate.as_ptr()) {
+                        return Some((candidate, wid, Some(info)));
+                    }
                     if is_fast_path_focused_window(&info) {
                         return prefer_stacked_window(pid, app_el, wid, deadline)
                             .or_else(|| Some((candidate, wid, Some(info))));
@@ -1003,12 +1061,21 @@ fn apply_offscreen_classification(windows: &mut [WindowInfo], ax_minimized_by_id
     }
 }
 
+#[derive(Clone, Copy)]
+enum WalkScope<'a> {
+    Native,
+    Document,
+    Viewport(&'a HashMap<usize, Vec<&'a CfRef>>),
+}
+
+fn element_hash(el: &CfRef) -> usize {
+    // SAFETY: el is a live AXUIElementRef.
+    unsafe { CFHash(el.as_ptr()) }
+}
+
 struct AxWalker<'a> {
-    app_el: AXUIElementRef,
-    chromium_ax_enabled: bool,
-    chromium_toggled: bool,
     is_live: &'a dyn Fn() -> bool,
-    on_chromium_ax: &'a mut dyn FnMut(&'static str),
+    web_host_deadline: Instant,
     deadline: Instant,
     max_nodes: usize,
     max_chars: usize,
@@ -1033,9 +1100,13 @@ struct AxWalker<'a> {
 }
 
 impl AxWalker<'_> {
-    fn mark_visited(&mut self, el: &CfRef) -> bool {
-        // SAFETY: `el` is a live AXUIElementRef supporting `CFHash` and `CFEqual`.
-        let hash = unsafe { CFHash(el.as_ptr()) };
+    fn mark_visited(&mut self, el: &CfRef, scope: WalkScope<'_>) -> bool {
+        let hash = element_hash(el);
+        if let WalkScope::Viewport(visible) = scope
+            && !visible.get(&hash).is_some_and(|hits| hits.iter().any(|hit| super::verify::same_element(hit, el)))
+        {
+            return false;
+        }
         let bucket = self.visited.entry(hash).or_default();
         for existing in bucket.iter() {
             // SAFETY: Both `existing` and `el` are live CF objects.
@@ -1047,9 +1118,39 @@ impl AxWalker<'_> {
         true
     }
 
+    // WKWebView initially exposes an empty group while the web process connects. Re-read
+    // only that group's children. Share one short grace period across the entire window.
+    fn children(&self, el: &CfRef, batch: &CfRef, role: &str, scope: WalkScope<'_>) -> (Vec<CfRef>, bool) {
+        // AXVisibleChildren can return only the first page of a scrolled list. We already
+        // have a viewport filter, so walk the real children in their original order.
+        if matches!(scope, WalkScope::Viewport(_)) {
+            return batch_children(batch);
+        }
+        let children = extract_batch_children(el.as_ptr(), batch, role);
+        if !matches!(scope, WalkScope::Native) || role != "AXGroup" || self.saw_web_area
+            || batch_bool(batch, 4) != Some(true) || batch_ref(batch, 1).is_some() || batch_ref(batch, 7).is_some()
+        {
+            return children;
+        }
+        let until = self.web_host_deadline.min(self.deadline);
+        while Instant::now() < until && (self.is_live)() {
+            std::thread::sleep(Duration::from_millis(25).min(until.saturating_duration_since(Instant::now())));
+            if !(self.is_live)() || !apply_deadline_timeout(el.as_ptr(), self.deadline) {
+                break;
+            }
+            if let Some(fresh) = copy_multiple_attributes(el.as_ptr(), self.batch_keys.as_ptr()) {
+                let next = extract_batch_children(el.as_ptr(), &fresh, role);
+                if !next.0.is_empty() {
+                    return next;
+                }
+            }
+        }
+        children
+    }
+
     fn visit(&mut self, el: &CfRef, parent_id: Option<u32>, depth: usize, parent_is_menubar: bool) -> Option<u32> {
         let mut out = Vec::with_capacity(1);
-        self.visit_into(el, el, parent_id, depth, 0, parent_is_menubar, false, &mut out);
+        self.visit_into(el, el, parent_id, depth, 0, parent_is_menubar, WalkScope::Native, &mut out);
         out.into_iter().next()
     }
 
@@ -1062,10 +1163,11 @@ impl AxWalker<'_> {
         depth: usize,
         raw_depth: usize,
         parent_is_menubar: bool,
-        in_web_area: bool,
+        scope: WalkScope<'_>,
         out_ids: &mut Vec<u32>,
     ) {
-        if !self.mark_visited(el) {
+        let in_web_area = !matches!(scope, WalkScope::Native);
+        if !self.mark_visited(el, scope) {
             return;
         }
         if !(self.is_live)() {
@@ -1122,7 +1224,7 @@ impl AxWalker<'_> {
         let focused = batch_bool(&batch, 5).unwrap_or(false);
         let selected = batch_bool(&batch, 6).unwrap_or(false);
         let geom_base: isize = if self.include_menu_shortcuts { 13 } else { 9 };
-        let (pos, size) = if self.include_geometry {
+        let (pos, size) = if self.include_geometry || raw_role == "AXButton" {
             (
                 batch_ref(&batch, geom_base).and_then(ax_value_point),
                 batch_ref(&batch, geom_base + 1).and_then(ax_value_size),
@@ -1152,7 +1254,10 @@ impl AxWalker<'_> {
         // `AXGroup`/`AXWebArea`/`AXStaticText` nodes stop spamming `(collapsed)` and bogus expand verbs.
         let expanded =
             if is_expandable_role(&role, subrole.as_deref()) { copy_ax_bool_or_int(el.as_ptr(), "AXExpanded") } else { None };
-        let mut label = choose_label(title.as_deref(), desc.as_deref(), help.as_deref(), placeholder.as_deref());
+        let mut label = choose_label(
+            title.as_deref(), desc.as_deref(), help.as_deref(), placeholder.as_deref(),
+            subrole.as_deref().filter(|_| role == "AXButton"),
+        );
         // Native macOS dialogs (e.g. Save/Open panels) often link an unlabeled input control to
         // its static text label via `AXTitleUIElement`.
         if label.is_empty()
@@ -1214,7 +1319,11 @@ impl AxWalker<'_> {
             });
             (slice, usize::try_from(total).ok(), None)
         } else if is_value_bearing_role(&role) {
-            let val = copy_ax_string(el.as_ptr(), "AXValue");
+            let val = if matches!(role.as_str(), "AXIncrementor" | "AXSlider") {
+                copy_ax_value_text(el.as_ptr())
+            } else {
+                copy_ax_string(el.as_ptr(), "AXValue")
+            };
             let total = val.as_ref().map(|s| s.chars().count());
             (val, total, None)
         } else {
@@ -1311,12 +1420,12 @@ impl AxWalker<'_> {
             };
         if skippable_web_wrapper {
             if !dup_parent_static_text {
-                let (child_elements, children_complete) = extract_batch_children(el.as_ptr(), &batch, &role);
+                let (child_elements, children_complete) = self.children(el, &batch, &role, scope);
                 if !children_complete {
                     self.mark_incomplete("accessibility child coverage incomplete");
                 }
                 for child in child_elements {
-                    self.visit_into(root, &child, parent_id, depth, raw_depth + 1, false, in_web_area, out_ids);
+                    self.visit_into(root, &child, parent_id, depth, raw_depth + 1, false, scope, out_ids);
                     if self.exhausted {
                         break;
                     }
@@ -1336,6 +1445,12 @@ impl AxWalker<'_> {
             "AXTextField" => parent_id.and_then(|parent| self.elements.get(&parent)?.table_stamp),
             _ => None,
         };
+        let button_key = if role == "AXButton" && !secure && !sensitive && enabled {
+            batch_string_checked(&batch, geom_base + 2).ok().flatten()
+                .filter(|key| !key.trim().is_empty()).zip(bounds)
+        } else {
+            None
+        };
         let node_idx = self.nodes.len();
         self.nodes.push(AxNode {
             id,
@@ -1345,7 +1460,7 @@ impl AxWalker<'_> {
             label,
             value,
             value_total_chars,
-            bounds,
+            bounds: bounds.filter(|_| self.include_geometry),
             flags: AxFlags {
                 enabled,
                 focused,
@@ -1363,8 +1478,9 @@ impl AxWalker<'_> {
             children: Vec::new(),
         });
         let button_root = (role == "AXButton").then(|| root.clone());
-        self.elements.insert(id, RetainedElement { handle: el.clone(), button_root, editor: None, text_stamp: stamp, table_stamp });
+        self.elements.insert(id, RetainedElement { handle: el.clone(), button_root, button_key, editor: None, text_stamp: stamp, table_stamp });
 
+        let mut viewport_only = false;
         let (mut child_elements, children_complete) = if role == "AXWebArea" {
             const QUERY_PREDICATE_LIMIT: i32 = 250;
             self.saw_web_area = true;
@@ -1385,21 +1501,19 @@ impl AxWalker<'_> {
                 }
                 (expanded, raw_hits)
             };
-            let mut query_hits_raw = 0_usize;
-            let mut via_predicate = if limit > 0 {
-                if let Some(q) = self.query {
-                    let (expanded, raw_hits) = run_web_query(el.as_ptr(), q);
-                    query_hits_raw = raw_hits;
-                    expanded
-                } else if !self.whole {
-                    select_web_area_nodes(el.as_ptr(), limit)
+            let (mut via_predicate, query_hits_raw) = self.query
+                .filter(|_| limit > 0)
+                .map(|q| run_web_query(el.as_ptr(), q))
+                .unwrap_or_default();
+            // AXSearchText does not match roles or flags. Keep the visible tree available
+            // for the driver's own query projection when the provider has no text hits.
+            if via_predicate.is_empty() && limit > 0 {
+                if self.whole {
+                    via_predicate = web_area_search_predicate(el.as_ptr(), limit, false, None);
                 } else {
-                    web_area_search_predicate(el.as_ptr(), limit, false, None)
+                    (via_predicate, viewport_only) = select_web_area_nodes(el.as_ptr(), limit);
                 }
-            } else {
-                Vec::new()
-            };
-            let query_mode = self.query.is_some();
+            }
             let page_web_children = |target: AXUIElementRef, max_budget: usize, dl: Instant| -> (Vec<CfRef>, bool) {
                 const PAGE_SIZE: usize = 64;
                 if max_budget == 0 {
@@ -1431,48 +1545,23 @@ impl AxWalker<'_> {
                 (out, false)
             };
             let remaining_budget = self.max_nodes.saturating_sub(self.nodes.len());
-            let mut fallback_children = if via_predicate.is_empty() {
-                if query_mode {
+            let fallback_children = if via_predicate.is_empty() {
+                if self.query.is_some() {
                     page_web_children(el.as_ptr(), remaining_budget, self.deadline)
                 } else {
-                    extract_batch_children(el.as_ptr(), &batch, &role)
+                    self.children(el, &batch, &role, scope)
                 }
             } else {
                 (Vec::new(), true)
             };
-            // If an `AXWebArea` exposes 0 children and manual accessibility wasn't enabled yet
-            // (e.g. Brave/Edge/Arc/custom Chromium bundle), enable it once and re-probe.
-            if via_predicate.is_empty()
-                && fallback_children.0.is_empty()
-                && !self.chromium_ax_enabled
-                && !self.app_el.is_null()
-                && (self.is_live)()
-            {
-                self.chromium_ax_enabled = true;
-                self.chromium_toggled = true;
-                enable_chromium_ax_attrs(self.app_el, self.deadline, self.is_live, self.on_chromium_ax);
-                if limit > 0 {
-                    via_predicate = if let Some(q) = self.query {
-                        let (expanded, raw_hits) = run_web_query(el.as_ptr(), q);
-                        query_hits_raw = raw_hits;
-                        expanded
-                    } else if !self.whole {
-                        select_web_area_nodes(el.as_ptr(), limit)
-                    } else {
-                        web_area_search_predicate(el.as_ptr(), limit, false, None)
-                    };
-                }
-                if via_predicate.is_empty() {
-                    fallback_children = page_web_children(el.as_ptr(), remaining_budget, self.deadline);
-                }
-            }
-            if !via_predicate.is_empty() || !fallback_children.0.is_empty() {
+            // Chromium can return the web area itself as the only search result.
+            if via_predicate.iter().any(|hit| !super::verify::same_element(hit, el)) || !fallback_children.0.is_empty() {
                 self.web_area_populated = true;
             }
             if via_predicate.is_empty() {
                 fallback_children
             } else {
-                let below_limit = if query_mode {
+                let below_limit = if query_hits_raw > 0 {
                     query_hits_raw < QUERY_PREDICATE_LIMIT as usize
                 } else {
                     via_predicate.len() < limit as usize
@@ -1484,7 +1573,7 @@ impl AxWalker<'_> {
         {
             (Vec::new(), true)
         } else {
-            extract_batch_children(el.as_ptr(), &batch, &role)
+            self.children(el, &batch, &role, scope)
         };
         if !children_complete {
             self.mark_incomplete("accessibility child coverage incomplete");
@@ -1495,11 +1584,23 @@ impl AxWalker<'_> {
         }
 
         let child_is_menubar = role == "AXMenuBar";
-        let child_in_web = in_web_area || role == "AXWebArea";
+        // A visible group can contain thousands of offscreen children. Preserve nesting
+        // while restricting recursive expansion to the same visible predicate results.
+        let mut visible = HashMap::<usize, Vec<&CfRef>>::new();
+        let child_scope = if viewport_only {
+            for hit in &child_elements {
+                visible.entry(element_hash(hit)).or_default().push(hit);
+            }
+            WalkScope::Viewport(&visible)
+        } else if role == "AXWebArea" {
+            WalkScope::Document
+        } else {
+            scope
+        };
         let combo = role == "AXComboBox" && stamp.is_some() && children_complete && child_elements.len() == 1;
         let mut child_ids = Vec::with_capacity(child_elements.len());
-        for child in child_elements {
-            self.visit_into(root, &child, Some(id), depth + 1, raw_depth + 1, child_is_menubar, child_in_web, &mut child_ids);
+        for child in &child_elements {
+            self.visit_into(root, child, Some(id), depth + 1, raw_depth + 1, child_is_menubar, child_scope, &mut child_ids);
             if self.exhausted {
                 break;
             }
@@ -1601,17 +1702,17 @@ pub(super) fn element_window_id(el: AXUIElementRef) -> Option<u64> {
 /// preserving viewport-first scrolling on huge multi-hundred-row tables.
 const COMPACT_WEB_AREA_NODE_LIMIT: usize = 400;
 
-fn select_web_area_nodes(web_area: AXUIElementRef, limit: i32) -> Vec<CfRef> {
+fn select_web_area_nodes(web_area: AXUIElementRef, limit: i32) -> (Vec<CfRef>, bool) {
     let probe_limit = (COMPACT_WEB_AREA_NODE_LIMIT as i32 + 1).min(limit);
     let all = web_area_search_predicate(web_area, probe_limit, false, None);
     if !all.is_empty() && all.len() <= COMPACT_WEB_AREA_NODE_LIMIT {
-        return all;
+        return (all, false);
     }
     let vis = web_area_search_predicate(web_area, limit, true, None);
     if vis.is_empty() {
-        if all.is_empty() { web_area_search_predicate(web_area, limit, false, None) } else { all }
+        (web_area_search_predicate(web_area, limit, false, None), false)
     } else {
-        vis
+        (vis, true)
     }
 }
 
@@ -1971,13 +2072,9 @@ mod tests {
         let mut id_table = WindowElementIdTable::default();
         let mut used_ids = HashSet::new();
         let always_live = || true;
-        let mut noop_ax = |_attr: &'static str| {};
         let mut walker = AxWalker {
-            app_el: ptr::null(),
-            chromium_ax_enabled: true,
-            chromium_toggled: false,
             is_live: &always_live,
-            on_chromium_ax: &mut noop_ax,
+            web_host_deadline: Instant::now(),
             deadline: Instant::now() + Duration::from_secs(1),
             max_nodes: 10,
             max_chars: 1000,
@@ -2008,14 +2105,13 @@ mod tests {
 
     #[test]
     fn expandable_role_gate_suppresses_non_disclosure_nodes() {
-        assert!(is_expandable_role("AXDisclosureTriangle", None));
-        assert!(is_expandable_role("AXOutlineRow", None));
-        assert!(is_expandable_role("AXComboBox", None));
+        for role in ["AXDisclosureTriangle", "AXOutlineRow", "AXComboBox"] {
+            assert!(is_expandable_role(role, None), "{role}");
+        }
         assert!(is_expandable_role("AXButton", Some("AXDisclosureTriangle")));
-        assert!(!is_expandable_role("AXGroup", None));
-        assert!(!is_expandable_role("AXWebArea", None));
-        assert!(!is_expandable_role("AXStaticText", None));
-        assert!(!is_expandable_role("AXRow", None));
+        for role in ["AXGroup", "AXWebArea", "AXStaticText", "AXRow"] {
+            assert!(!is_expandable_role(role, None), "{role}");
+        }
     }
 
     #[test]
@@ -2183,6 +2279,7 @@ mod tests {
         use crate::protocol::{Rect, WindowInfo};
 
         let make = |wid: u64, layer: i32| WindowInfo {
+            dialog: false,
             window_id: wid,
             pid: 1000,
             title: "Win".into(),
@@ -2199,9 +2296,9 @@ mod tests {
         let ax_min = HashMap::from([(5u64, true)]);
         apply_offscreen_classification(&mut windows, &ax_min);
 
-        assert!(windows[0].off_space && !windows[0].minimized);
-        assert!(windows[1].off_space && !windows[1].minimized);
-        assert!(windows[2].off_space && !windows[2].minimized);
+        for w in &windows[..3] {
+            assert!(w.off_space && !w.minimized, "layer {}", w.layer);
+        }
         assert!(!windows[3].off_space);
         assert!(windows[4].minimized && !windows[4].off_space);
     }
@@ -2211,28 +2308,29 @@ mod tests {
         use super::default_window_priority;
         use crate::protocol::{Rect, WindowInfo};
 
-        let win = |wid, title: &str, w, h, on_screen: bool, layer| WindowInfo {
-            window_id: wid,
+        let win = |title: &str, width, height, on_screen: bool| WindowInfo {
+            dialog: false,
+            window_id: 1,
             pid: 1000,
             title: title.into(),
-            bounds: Rect { x: 0.0, y: 0.0, width: w, height: h },
+            bounds: Rect { x: 0.0, y: 0.0, width, height },
             focused: false,
             selectable: true,
             minimized: !on_screen,
             off_space: !on_screen,
             on_screen,
-            layer,
+            layer: 0,
         };
-        let offspace_helper = win(1, "", 285.0, 89.0, false, 0);
-        let onscreen_tiny = win(2, "", 285.0, 89.0, true, 0);
-        let workbook = win(3, "Budget.ods — LibreOffice Calc", 1180.0, 780.0, true, 0);
-        let dialog = win(4, "Find", 420.0, 260.0, true, 0);
+        let offspace_helper = win("", 285.0, 89.0, false);
+        let onscreen_tiny = win("", 285.0, 89.0, true);
+        let workbook = win("Budget.ods — LibreOffice Calc", 1180.0, 780.0, true);
+        let dialog = win("Find", 420.0, 260.0, true);
 
         assert!(default_window_priority(&workbook, true, true) > default_window_priority(&offspace_helper, true, false));
         assert!(default_window_priority(&workbook, false, true) > default_window_priority(&onscreen_tiny, true, false));
         assert!(default_window_priority(&dialog, true, false) > default_window_priority(&workbook, false, true));
 
-        let untitled_helper = win(5, "   ", 400.0, 220.0, true, 0);
+        let untitled_helper = win("   ", 400.0, 220.0, true);
         assert!(!is_fast_path_focused_window(&untitled_helper));
         assert!(is_fast_path_focused_window(&workbook));
     }

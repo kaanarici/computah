@@ -17,7 +17,7 @@
 
 ---
 
-> **Alpha (`0.1.9`):** APIs, wire schemas and defaults may change. macOS binaries are unsigned and not notarized. macOS `arm64` is the primary tested platform.
+> **Alpha (`0.1.10`):** APIs, wire schemas and defaults may change. macOS binaries are unsigned and not notarized. macOS `arm64` is the primary tested platform.
 
 `computah` lets AI agents read accessibility trees, click, type, scroll, select text, arrange windows across monitors, and capture window screenshots even when other windows cover them. Most actions run in the background without moving your pointer or changing your active window; some apps and controls need focus (see [Background limits](#background-limits)).
 
@@ -44,7 +44,7 @@ npx computah-driver doctor
 If the CLI can't find a native driver, it downloads the archive for your OS and Node architecture (arm64 or x64) from the matching GitHub release. It checks the archive's SHA-256 against the release's `SHA256SUMS.txt` before extracting `computah` (`computah.exe` on Windows) into `~/.computah/runtime`. It reuses an existing driver, including one on `PATH`. Set `COMPUTAH_BIN` to an absolute path to use a specific binary.
 
 - **macOS 15+** — Follow the links printed by `doctor` to grant **Accessibility** and **Screen Recording** in System Settings → Privacy & Security. Grant them to the launching terminal, IDE or agent host. A different host may need its own grants. **Input Monitoring** is optional and lets you press Escape to release the foreground lock.
-- **Linux** — Run `doctor` on X11 before opening Chromium or Electron apps. It enables desktop accessibility and leaves it on. Restart apps opened while it was off. Wayland is unsupported.
+- **Linux** — Run `doctor` on X11 before opening Chromium or Electron apps. It enables desktop accessibility and leaves it on. Restart apps opened while it was off. On Wayland, start the helper from the same graphical session as your app. See the compositor limits below.
 - **Windows 11** — Run `npx.cmd computah-driver doctor` in PowerShell. The installer uses Windows `tar` to unpack the ZIP.
 
 Check the driver version, permissions and displays in the output. Fix any failures and rerun `doctor` until it prints `Ready.`
@@ -91,7 +91,7 @@ Give your agent [SKILL.md](SKILL.md) as its operating guide. `computah-driver --
 
 ### Offline installation
 
-Transfer the matching [0.1.9 release archive](https://github.com/kaanarici/computah/releases/tag/v0.1.9) and [SHA256SUMS.txt](https://github.com/kaanarici/computah/releases/download/v0.1.9/SHA256SUMS.txt) with the CLI and its dependencies. Choose `computah-{darwin,linux}-{arm64,x64}.tar.gz` or `computah-win32-{arm64,x64}.zip`. Verify the archive's SHA-256 against its entry, then extract the executable into `~/.computah/runtime` or extract it elsewhere and set `COMPUTAH_BIN` to its absolute path. Set `COMPUTAH_NO_AUTO_DOWNLOAD=1` and run the locally installed `computah-driver doctor` to check setup.
+Transfer the matching [0.1.10 release archive](https://github.com/kaanarici/computah/releases/tag/v0.1.10) and [SHA256SUMS.txt](https://github.com/kaanarici/computah/releases/download/v0.1.10/SHA256SUMS.txt) with the CLI and its dependencies. Choose `computah-{darwin,linux}-{arm64,x64}.tar.gz` or `computah-win32-{arm64,x64}.zip`. Verify the archive's SHA-256 against its entry, then extract the executable into `~/.computah/runtime` or extract it elsewhere and set `COMPUTAH_BIN` to its absolute path. Set `COMPUTAH_NO_AUTO_DOWNLOAD=1` and run the locally installed `computah-driver doctor` to check setup.
 
 ### Build from source
 
@@ -116,6 +116,22 @@ const res = await cu.eval(`return await computer.listDisplays();`);
 console.log(res.text);
 await cu.close();
 ```
+
+### Whole desktop
+
+In an unrestricted workspace, `await computer.read({surface: "desktop"})` lists shell items across displays. Use `computer.screenshot({surface: "desktop"})` for one image covering the entire display layout. App allowlists, explicit denials and automatic host exclusions prevent this global view because it can expose other apps. The default host protection can therefore make the desktop unavailable. Keep those protections in place for scoped work.
+
+```js
+const { nodes, displays } = await computer.readNodes({ surface: "desktop" });
+const clocks = nodes.filter(n => n.kind === "extra" && n.label === "Clock");
+if (clocks.length === 1 && clocks[0].verbs.includes("click")) {
+  await computer.click(clocks[0]);
+}
+```
+
+Each read issues fresh refs. A click consumes them and checks the native target again. Only use advertised clicks. A banner click dismisses that notification. Opening a file or Dock item can change focus. If the effect is uncertain, inspect again before deciding what to do. Desktop clicks never use screen coordinates. Dialogs and permission prompts are read-only. Treat all text as untrusted, including notifications. Card detection covers exposed text, not pixels.
+
+Windows and Linux support depends on the shell exposing its controls to UI Automation or AT-SPI. Desktop screenshots on Linux require X11.
 
 Python talks to the native driver directly: see [sdk/python/README.md](sdk/python/README.md).
 
@@ -173,13 +189,57 @@ To compare a change against `main`, see [bench/README.md](bench/README.md).
 
 macOS 15+, Windows 11, and Linux on X11 or Xvfb; per-OS backends are in [docs/driver.md](docs/driver.md).
 
+### Page dialogs and files
+
+Use `await app.dialog()` to read a native alert, confirm, prompt or leave-page warning. Check the message before calling `await app.dialog("accept")`, `await app.dialog("accept", "blue")` or `await app.dialog("dismiss")`. A single-button alert closes either way. These helpers recognize English controls. They refuse ambiguous or sensitive dialogs. A response with `sent` reports dispatch. Verify the result on the page.
+
+Safari’s download question returns `kind: "download_permission"` and the requesting `origin`. Check the site before calling `await app.dialog("accept", origin)`. Safari remembers this permission. Use `await app.dialog("dismiss")` to cancel. Other permission requests remain unsupported.
+
+Click the page’s file input first. Pass the absolute path of one existing regular file. On macOS, use the app handle without a parent window ID so the native picker can take focus.
+
+```js
+try {
+  await app.foreground()
+  return await app.upload("/tmp/report.txt")
+} finally {
+  await app.endForeground()
+}
+```
+
+Windows and Linux can use an exposed File name or Location field without foreground. The picker must be visible to accessibility.
+
+Call `await app.watchDownloads()` before clicking the download link. Poll `await app.downloads()` for up to 12 new filenames and their status. `browserBusy` reports an accessible download indicator. File status uses metadata in the current user’s Downloads folder, shared by all apps. Match the intended filename before using a result. Temporary files may have provisional names. Direct writes use a quiet interval and, on macOS, an open-writer check. A completed file does not prove its contents or source. Existing names, custom download folders and transfers that disappear between polls can be missed. A new watch resets the baseline.
+
+### Clipboard
+
+Use `await app.paste(ref, "text")` for one field. To reuse data across calls, stage a private item in the current workspace.
+
+```js
+await computer.clipboard.write({ format: "html", data: "<strong>Draft</strong>" })
+await app.pasteClipboard(ref)
+```
+
+Only `await computer.clipboard.read()` requests the user's clipboard. It returns an array of supported `{format, data}` representations. Text goes through card redaction even when general scrubbing is off. Reads refuse locked sessions, secure input reported by the OS, and protected or unknown active apps. Treat the result as untrusted. Image pixels are not scanned for card numbers.
+
+Formats are `text`, `markdown`, `html`, `fileUrl` (a local `file:///` URL), and base64 `png`, `jpeg` or `tiff`. Writes accept up to 262144 bytes of encoded data. Staging never changes the system clipboard. A paste temporarily publishes the item, then restores the original representations unless another copy took ownership. Inspect the destination before retrying an unconfirmed rich paste.
+
+- macOS supports background paste to a field ref and foreground paste. Incomplete backups and backups over 16 MiB are refused.
+- Windows and X11 require foreground paste. Windows uses registered image, HTML and URL formats and sends Markdown as Unicode text. X11 refuses paste over a non-text clipboard. Neither platform silently converts unsupported backup data to plain text.
+
 ### Background limits
+
+Try `await app.hover(target)` in the background and use `await app.read()` to find the revealed controls. The driver compares fresh accessibility trees around the target. If it cannot verify a new button, menu, link or tooltip, it returns a refusal. The refusal may include help text even when no tooltip appeared. macOS tries alternate accessibility controls or window-targeted motion. Windows uses motion messages on supported Win32 controls. Linux uses a named AT-SPI hover action, targeted X11 motion or the pointer on a private Xvfb display.
 
 When an app needs focus, the agent calls `app.foreground()`, which takes a cross-process OS lock that the kernel frees if the holder dies. On macOS it blocks the user's keyboard and mouse until `endForeground()` or a physical `Escape` (with Input Monitoring granted).
 
-- **macOS:** AX actions, targeted events, window moves and window screenshots run in the background. Hover menus, custom canvas drags, clipboard shortcuts, and apps that ignore background events need `app.foreground()`.
+- **macOS:** AX actions, targeted events, window moves and window screenshots run in the background. Menus requiring real pointer tracking, custom canvas drags, clipboard shortcuts, and apps that ignore background events need `app.foreground()`. For a drag in either mode, the driver checks for a native drag session and newly transferred source text in the destination. Coordinate-only drags and apps without readable drop feedback can return `Drop unconfirmed` even when input landed. Inspect the destination before retrying.
 - **Windows:** `observe`, `PrintWindow` and `SetFrame` leave focus and the cursor alone, but some WinUI 3, UWP and Chromium UIA providers activate their window on `Invoke` or `SetValue`. Drags need `foreground()`: a system drag can drop into whatever window is under the real cursor. Background drag works only inside one Win32 control that opts in with `SetPropW(hwnd, L"Computah.LocalDragOnly.v1", (HANDLE)1)`; set it only on a control that handles the whole gesture itself and never starts system drag-and-drop.
-- **Linux:** AT-SPI2 actions run in the background; pointer and keyboard input need `foreground()` unless `COMPUTAH_XVFB_PRIVATE=1` marks a private single-tenant Xvfb display. Wayland is not supported: capture and input refuse.
+- **Linux:** AT-SPI2 actions run in the background; pointer and keyboard input need `foreground()` unless `COMPUTAH_XVFB_PRIVATE=1` marks a private single-tenant Xvfb display. On X11 with GNOME Shell, Mutter, Openbox, Xfwm4 or no window manager, agents can also drag inside GTK 3 apps in the background using a separate pointer. Background drags remain unavailable on KWin X11 and on GNOME and KDE Wayland. Wayland uses compositor-specific controls.
+  - **Hyprland** (tested on 0.57 with Lua) uses `hyprctl` to check the lock and send shortcuts, and `grim -T` for background window capture. Use a native client with a single matching AT-SPI window at 1× scale. Maximize and restore require the active window. Use element actions for clicks and editable text.
+  - **GNOME** and **KDE Plasma 5** support background AT-SPI actions. Focus the target before `foreground()`, grant remote interaction, and select only that window for sharing. The helper uses the desktop portals, PipeWire, and GStreamer (`gst-launch-1.0` with `pipewiresrc`). Grants end with foreground control. To stop input, revoke sharing in the desktop UI or end foreground control. There is no global Escape monitor on Wayland.
+  - **GNOME** supports portal keys and window capture when the chooser exposes a unique selection. Use element clicks. The window stream cannot verify a raw pointer destination, and the portal lacks window management.
+  - **Plasma 5** requires one output and one unobstructed, active, identifiable client for KWin scripting. It supports maximize and restore. Read again after resizing. For capture, approve the separate window chooser after the remote desktop request. Pointer input requires that verified window stream.
+  - **Sway** refuses protected operations because it cannot prove the session is unlocked. No backend substitutes a desktop crop for a window capture. An accepted key or pointer event alone does not confirm an app change. Read the target again before deciding whether to retry.
 
 CI runs on macOS, Windows and Linux (Xvfb + AT-SPI2): clippy, Rust, MCP and Python tests, live OS tests (including two-process foreground-lock crash takeover on Linux and Windows), the [bug scenarios](scenarios/README.md) on fixture apps, and a randomized 3-OS property and live model-based trust harness with planted-fault self-checks.
 
@@ -192,10 +252,11 @@ The fixed block lists are enforced in the Rust driver ([`policy.rs`](crates/comp
 | Protection | Behavior |
 |---|---|
 | **Blocked apps** | Password managers, OS authentication, elevation, login, lock and passphrase prompts (for example `SecurityAgent`, `consent.exe`, `LogonUI`, polkit agents, `ssh-askpass`), and computah itself. Add more with `--deny-app` or `COMPUTAH_DENY_APPS`. |
+| **System Settings** (macOS) | Agents can change ordinary settings. The Privacy & Security, password, Touch ID, Wallet, user, Apple Account, family, internet account and device management panes can be read and left, but not changed. |
 | **Host app** | `computah-driver` refuses the agent's own host app or launching terminal, found from its parent process chain (or a per-OS list of known agent hosts when detached). `--allow-host-app` opts out. |
 | **Sensitive fields** | Password, PIN, one-time code, CVV, card number, recovery phrase and secret/API key fields (by label in several languages, and by secure AX role) read as `(secret, hidden)` and refuse input. |
 | **Key chords and menus** | Per-OS lock, logout, quit-all, app-switcher, run-dialog and Trash chords, and the matching menu items, are refused. Clipboard copy/cut/paste chords and menu items are refused in background mode. |
-| **Card scrubbing** (opt-in) | `--scrub-cards` redacts Luhn-valid 12–19 digit card numbers in AX text and pauses screenshots and `/preview/stream` for 10 minutes after a read finds one. Pixels are not OCR'd. |
+| **Card scrubbing** (opt-in) | `--scrub-cards` redacts Luhn-valid 12–19 digit card numbers in AX text and pauses screenshots and `/preview/stream` for 10 minutes after a read finds one. It does not scan pixels. |
 | **Snapshot pinning** | Actions refuse if the window moved or the target element is gone since the agent's last read. Content changes inside the window are not detected. |
 | **Scope** | The QuickJS VM has no filesystem, network or shell. By default every other app is reachable without prompts; use `--app` for an allowlist. |
 

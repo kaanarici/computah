@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use std::{ptr, thread};
 
 use crate::platform::foreground_lease::{ForegroundNow, foreground_held};
-use crate::platform::planner::is_same_pid_foreground_target;
+use crate::platform::planner::{WindowOverlayRecord, is_same_pid_foreground_target};
 use crate::protocol::{DeliveryMode, Rect, WindowOperation};
 use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode};
 
@@ -74,9 +74,8 @@ pub(super) fn activate_running_application(pid: i32, options: usize) -> bool {
     }
 }
 
-/// Secondary fallback when `NSRunningApplication.activateWithOptions:` returns NO from an
-/// `LSUIElement` helper process on macOS 14+: invoke `SetFrontProcessWithOptions`.
-fn activate_via_set_front_process(pid: i32) {
+/// The quickest way to bring an app forward: a few milliseconds from any thread.
+pub(super) fn activate_via_set_front_process(pid: i32) {
     let Some(set_front) = optional_spis().set_front_process_with_options else {
         return;
     };
@@ -96,7 +95,7 @@ fn activate_app_and_raise_window_inner(pid: u32, window_id: Option<u64>, fenced:
     let Ok(pid_i32) = i32::try_from(pid) else {
         return Ok(());
     };
-    let activated = activate_running_application(pid_i32, NS_APP_ACTIVATE_ALL_AND_IGNORING_OTHERS);
+    activate_via_set_front_process(pid_i32);
     // SAFETY: Creates owned AX application handle and requests frontmost + window raise.
     if let Some(app_el) = CfRef::from_owned(unsafe { AXUIElementCreateApplication(pid_i32) }) {
         // SAFETY: `app_el` is a live AXUIElementRef.
@@ -125,11 +124,17 @@ fn activate_app_and_raise_window_inner(pid: u32, window_id: Option<u64>, fenced:
             let _ = AXUIElementPerformAction(win_el.as_ptr(), raise.as_ptr());
         }
     }
-    if !activated && frontmost_application_pid() != Some(pid) {
+    // Off the main thread, `activateWithOptions:` blocks for a second. Use it only when the calls above did not work.
+    let deadline = Instant::now() + Duration::from_millis(100);
+    while frontmost_application_pid() != Some(pid) {
         if fenced {
             check_fence()?;
         }
-        activate_via_set_front_process(pid_i32);
+        if Instant::now() >= deadline {
+            activate_running_application(pid_i32, NS_APP_ACTIVATE_ALL_AND_IGNORING_OTHERS);
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
     }
     Ok(())
 }
@@ -210,6 +215,11 @@ pub(super) fn activate_foreground_app(pid: u32, window_id: Option<u64>, is_live:
 /// window or a verified same-PID overlay/sheet stacked above it (never another app or unrelated
 /// sibling window).
 pub(super) fn ensure_foreground_mouse_target(pid: u32, window_id: u64, pt: (f64, f64)) -> Result<(), ActionEffect> {
+    check_mouse_target(pid, window_id, pt, true)
+}
+
+// During a held sequence, losing the target aborts immediately. Never raise a moved window under a drag.
+pub(super) fn check_mouse_target(pid: u32, window_id: u64, pt: (f64, f64), activate: bool) -> Result<(), ActionEffect> {
     let target_hit = |top: Option<(u32, u64)>| -> bool {
         let Some((top_pid, top_wid)) = top else {
             return false;
@@ -242,7 +252,7 @@ pub(super) fn ensure_foreground_mouse_target(pid: u32, window_id: u64, pt: (f64,
         }
     };
     let is_clear = || frontmost_application_pid() == Some(pid) && target_hit(current_hit());
-    if !is_clear() {
+    if activate && !is_clear() {
         activate_app_and_raise_window(pid, window_id)?;
         for attempt in 0..16 {
             if is_clear() {
@@ -408,7 +418,8 @@ pub(super) fn ensure_background_keyboard_target(
                 thread::sleep(Duration::from_millis(15));
                 focused = app_focused_element(pid);
             }
-            let retry = selected && focused.as_ref().is_some_and(|f| {
+            // With nothing focused, as after LibreOffice's Welcome window closes, only a click gives the window its keyboard back.
+            let retry = selected && focused.as_ref().is_none_or(|f| {
                 element_window_id(f.as_ptr()) == Some(window_id) && !focused_matches_target(f, expected)
             });
             if (!selected || retry)
@@ -420,8 +431,14 @@ pub(super) fn ensure_background_keyboard_target(
                 if resolve_focus_click_result(click_res, || {
                     focused.as_ref().is_some_and(|f| focused_matches_target(f, expected))
                 })? {
-                    thread::sleep(Duration::from_millis(25));
-                    focused = app_focused_element(pid);
+                    let deadline = Instant::now() + Duration::from_millis(300);
+                    loop {
+                        thread::sleep(Duration::from_millis(25));
+                        focused = app_focused_element(pid);
+                        if focused.is_some() || Instant::now() >= deadline {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -516,26 +533,30 @@ fn app_focused_element(pid: u32) -> Option<CfRef> {
     copy_ax_element(app_el.as_ptr(), "AXFocusedUIElement")
 }
 
+/// The leased window itself, its settings pane, an attached sheet, or a menu or panel floating above it.
+fn window_or_attachment(pid: u32, leased_window_id: u64, candidate_wid: u64, above: &[WindowOverlayRecord]) -> bool {
+    candidate_wid == leased_window_id
+        || super::settings::is_usable_pane_window(pid, leased_window_id, candidate_wid)
+        || is_same_pid_foreground_target(
+            pid, leased_window_id, Some((pid, candidate_wid)), above, &attached_sheet_window_ids(pid, leased_window_id),
+        )
+}
+
+fn windows_above(window_id: u64) -> Vec<WindowOverlayRecord> {
+    u32::try_from(window_id).ok().map(query_above_window_records).unwrap_or_default()
+}
+
 fn window_matches_or_overlays(pid: u32, leased_window_id: u64, candidate_wid: u64) -> bool {
-    if candidate_wid == leased_window_id {
-        return true;
-    }
-    let above = u32::try_from(leased_window_id).ok().map(query_above_window_records).unwrap_or_default();
-    let sheets = attached_sheet_window_ids(pid, leased_window_id);
-    if is_same_pid_foreground_target(pid, leased_window_id, Some((pid, candidate_wid)), &above, &sheets) {
-        return true;
-    }
+    let above = windows_above(leased_window_id);
     // Also allow same-PID auxiliary/popup/dialog windows stacked directly above and overlapping
     // the leased window (e.g., LibreOffice Name Box/Find dialogs or GTK3 popups at layer 0),
     // while keeping non-overlapping sibling document windows strictly isolated.
-    if let Ok(Some(leased_win)) = find_nonnegative_layer_window_by_id(pid, leased_window_id)
-        && above
-            .iter()
-            .any(|w| u64::from(w.window_id) == candidate_wid && w.owner_pid == pid && w.layer >= 0 && w.bounds.intersects(&leased_win.bounds))
-    {
-        return true;
-    }
-    false
+    window_or_attachment(pid, leased_window_id, candidate_wid, &above)
+        || find_nonnegative_layer_window_by_id(pid, leased_window_id).ok().flatten().is_some_and(|leased_win| {
+            above
+                .iter()
+                .any(|w| u64::from(w.window_id) == candidate_wid && w.owner_pid == pid && w.layer >= 0 && w.bounds.intersects(&leased_win.bounds))
+        })
 }
 
 /// Verify window-level keyboard ownership when an app exposes no `AXFocusedUIElement` (or an
@@ -567,7 +588,7 @@ fn verify_window_level_keyboard_focus(pid: u32, window_id: u64, target: Option<&
                 return verify_target_window(pid, window_id, id, expected);
             }
             if window_matches_or_overlays(pid, window_id, id) {
-                return Ok(());
+                return refuse_window_in_front(pid, window_id, id);
             }
             return Err(ActionEffect::refused(
                 RefusalCode::CoveredTarget,
@@ -582,6 +603,34 @@ fn verify_window_level_keyboard_focus(pid: u32, window_id: u64, target: Option<&
         RefusalCode::CoveredTarget,
         format!("could not verify leased window {window_id} for window-level keyboard delivery"),
     ))
+}
+
+/// Keys with no target element go to whatever holds the keyboard, so another titled window of the app in front of the
+/// leased one must not take them. LibreOffice can keep naming its document as `focused` while its Welcome window, opened
+/// later in front of it, has the keyboard: with no focused element to prove otherwise, trust the window `listWindows`
+/// marks as focused. Untitled popups (autocomplete, name lists) never block typing.
+fn refuse_window_in_front(pid: u32, window_id: u64, focused: u64) -> Result<(), ActionEffect> {
+    let proven = if focused == window_id {
+        app_focused_element(pid).is_some()
+    } else {
+        window_or_attachment(pid, window_id, focused, &windows_above(window_id))
+    };
+    if proven {
+        return Ok(());
+    }
+    let windows = super::capture::list_windows(Some(pid)).unwrap_or_default();
+    let front = if focused == window_id { super::capture::preferred_focused_window(&windows, Some(window_id)) } else { Some(focused) };
+    match windows.iter().find(|w| Some(w.window_id) == front && w.window_id != window_id && !w.title.trim().is_empty()) {
+        Some(w) => Err(ActionEffect::refused(
+            RefusalCode::CoveredTarget,
+            format!(
+                "same-app window {id} (\"{}\") is in front of window {window_id} and would get the keys; call \
+                 read({{ windowId: {id} }}) to inspect or dismiss it",
+                w.title, id = w.window_id
+            ),
+        )),
+        None => Ok(()),
+    }
 }
 
 pub(super) fn is_panel_child(element: &CfRef, pid: u32, host_id: u64, proxy: u64, owner: Option<u32>) -> bool {
@@ -612,7 +661,18 @@ fn verify_focused_element(
     // SAFETY: `focused` is a live AXUIElementRef.
     let rc = unsafe { AXUIElementGetPid(focused.as_ptr(), &mut focused_pid_raw) };
     let focused_pid = (rc == K_AX_ERROR_SUCCESS).then(|| u32::try_from(focused_pid_raw).ok()).flatten();
-    let focused_window = element_window_id(focused.as_ptr());
+    let mut focused_window = element_window_id(focused.as_ptr());
+    // An AppKit sheet can report its document as AXWindow even when the sheet
+    // itself owns keyboard focus. Require the exact sheet root and AX ancestry.
+    if focused_pid == Some(pid) && focused_window != Some(window_id)
+        && let Some(sheet) = find_ax_window(pid, window_id)
+        && ax_window_id(sheet.as_ptr()) == Some(window_id)
+        && copy_ax_string(sheet.as_ptr(), "AXRole").as_deref() == Some("AXSheet")
+        && copy_ax_bool_or_int(sheet.as_ptr(), "AXFocused") == Some(true)
+        && element_matches_or_descends_from(focused, &sheet)
+    {
+        focused_window = Some(window_id);
+    }
     let is_remote_panel = mode == DeliveryMode::Foreground
         && focused_window.is_some_and(|proxy| is_panel_child(focused, pid, window_id, proxy, focused_pid));
 
@@ -625,7 +685,7 @@ fn verify_focused_element(
     if !is_remote_panel {
         match (focused_window, target_el) {
             (Some(fwid), Some(expected)) => verify_target_window(pid, window_id, fwid, expected)?,
-            (Some(fwid), None) if window_matches_or_overlays(pid, window_id, fwid) => {}
+            (Some(fwid), None) if window_matches_or_overlays(pid, window_id, fwid) => refuse_window_in_front(pid, window_id, fwid)?,
             (Some(fwid), None) => {
                 // Non-Cocoa toolkits (e.g. GTK3/Quartz) often leave `AXFocusedUIElement` pointing
                 // at the bare parent `AXWindow` even after opening and focusing a child dialog whose
@@ -799,6 +859,48 @@ fn system_focused_element() -> Option<CfRef> {
     copy_ax_element(sys.as_ptr(), "AXFocusedUIElement")
 }
 
+fn wait_window_state(window_id: u64, state: &str, observed: impl Fn() -> bool) -> ActionEffect {
+    let deadline = Instant::now() + Duration::from_millis(1600);
+    loop {
+        if observed() {
+            return ActionEffect::confirmed_one(ReadbackEvidence::WindowStateChanged {
+                window_id, state: state.into(),
+            });
+        }
+        if Instant::now() >= deadline {
+            return ActionEffect::unverifiable(format!("could not verify {state}; check for a pending dialog"));
+        }
+        thread::sleep(Duration::from_millis(35));
+    }
+}
+
+fn request_quit(pid: i32, window_id: u64) -> ActionEffect {
+    let _pool = AutoreleasePool::new();
+    let unavailable = || ActionEffect::refused(RefusalCode::BackgroundUnavailable, "normal app termination unavailable");
+    if !ensure_appkit_loaded() {
+        return unavailable();
+    }
+    // SAFETY: Typed NSRunningApplication class and instance selectors in a live autorelease pool.
+    unsafe {
+        let (Some(cls), Some(lookup), Some(terminate)) = (
+            objc_class("NSRunningApplication"), objc_sel("runningApplicationWithProcessIdentifier:"), objc_sel("terminate"),
+        ) else { return unavailable() };
+        let get: extern "C" fn(*mut c_void, *mut c_void, i32) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let quit: extern "C" fn(*mut c_void, *mut c_void) -> u8 =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let app = get(cls, lookup, pid);
+        if app.is_null() { return unavailable() }
+        if let Err(eff) = check_fence() { return eff }
+        // Only request a normal quit. The app owns document saving and cancellation.
+        if quit(app, terminate) == 0 { return unavailable() }
+    }
+    wait_window_state(window_id, "quit", || {
+        // SAFETY: Signal zero only probes existence. Permission errors do not prove exit.
+        unsafe { libc::kill(pid, 0) == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) }
+    })
+}
+
 /// Perform a macOS AX window operation with strict real before/after state transition verification.
 pub(super) fn perform_window_op(pid: u32, window_id: u64, op: &WindowOperation) -> ActionEffect {
     let Ok(pid_i32) = i32::try_from(pid) else {
@@ -828,33 +930,52 @@ pub(super) fn perform_window_op(pid: u32, window_id: u64, op: &WindowOperation) 
             };
             toggle_bool_attr(win_el.as_ptr(), "AXMinimized", false, window_id, "restored")
         }
-        WindowOperation::Raise => {
-            let Some(win_el) = find_ax_window(pid, window_id) else {
+        WindowOperation::Quit => request_quit(pid_i32, window_id),
+        WindowOperation::Raise | WindowOperation::Maximize | WindowOperation::Close => {
+            let Some(win) = find_ax_window(pid, window_id) else {
                 return ActionEffect::refused(RefusalCode::WindowMoved, format!("window {window_id} not found"));
             };
-            let before_main = copy_ax_bool_or_int(win_el.as_ptr(), "AXMain");
-            let Some(act) = cf_string("AXRaise") else {
-                return ActionEffect::refused(RefusalCode::InvalidAction, "failed to allocate AXRaise");
+            let before = read_element_bounds(win.as_ptr());
+            let (button, action) = match op {
+                WindowOperation::Close => (Some("AXCloseButton"), "AXPress"),
+                WindowOperation::Maximize => (Some("AXZoomButton"), "AXZoomWindow"),
+                _ => (None, "AXRaise"),
             };
-            if let Err(eff) = check_fence() {
-                return eff;
+            let target = match button {
+                Some(name) => copy_ax_element(win.as_ptr(), name),
+                None => Some(win.clone()),
+            };
+            let action = if matches!(op, WindowOperation::Maximize)
+                && target.as_ref().and_then(|t| copy_ax_string(t.as_ptr(), "AXSubrole")).as_deref() == Some("AXZoomButton")
+            {
+                "AXPress"
+            } else { action };
+            let (Some(target), Some(act)) = (target, cf_string(action)) else {
+                return ActionEffect::refused(RefusalCode::BackgroundUnavailable, "window control unavailable");
+            };
+            if let Err(eff) = check_fence() { return eff }
+            // SAFETY: Both the verified AX object and the action name are live CF objects.
+            let rc = unsafe { AXUIElementPerformAction(target.as_ptr(), act.as_ptr()) };
+            // AppKit can return an AX error after performing AXZoomWindow. Never press
+            // again (it toggles zoom), and require a size change even on AX success.
+            if rc != K_AX_ERROR_SUCCESS && !matches!(op, WindowOperation::Maximize) {
+                return ActionEffect::refused(RefusalCode::BackgroundUnavailable, format!("{action} failed with AXError {rc}"));
             }
-            // SAFETY: `win_el` and `act` are live CF objects.
-            let rc = unsafe { AXUIElementPerformAction(win_el.as_ptr(), act.as_ptr()) };
-            if rc != K_AX_ERROR_SUCCESS {
-                return ActionEffect::refused(
-                    RefusalCode::BackgroundUnavailable,
-                    format!("AXRaise failed with AXError {rc}"),
-                );
-            }
-            let after_main = copy_ax_bool_or_int(win_el.as_ptr(), "AXMain");
-            if before_main == Some(false) && after_main == Some(true) {
-                ActionEffect::confirmed_one(ReadbackEvidence::WindowStateChanged {
-                    window_id,
-                    state: "raised".to_string(),
-                })
-            } else {
-                ActionEffect::unverifiable(format!("AXRaise dispatched on window {window_id}"))
+            match op {
+                WindowOperation::Close => wait_window_state(window_id, "closed", || {
+                    matches!(find_nonnegative_layer_window_by_id(pid, window_id), Ok(None)) && find_ax_window(pid, window_id).is_none()
+                }),
+                WindowOperation::Maximize => wait_window_state(window_id, "zoomed", || {
+                    copy_ax_bool_or_int(win.as_ptr(), "AXFullScreen") != Some(true)
+                        && before.zip(read_element_bounds(win.as_ptr())).is_some_and(|(a, b)| {
+                        (a.width - b.width).abs() > 1.0 || (a.height - b.height).abs() > 1.0
+                    })
+                }),
+                _ => wait_window_state(window_id, "raised", || {
+                    super::capture::list_windows(Some(pid)).is_ok_and(|wins| {
+                        wins.iter().find(|w| w.on_screen && w.layer == 0).is_some_and(|w| w.window_id == window_id)
+                    })
+                }),
             }
         }
         WindowOperation::SetFrame { bounds } => set_window_frame(pid, window_id, *bounds),
@@ -868,7 +989,6 @@ fn toggle_bool_attr(
     window_id: u64,
     state_label: &str,
 ) -> ActionEffect {
-    let before = copy_ax_bool_or_int(el, attr_name);
     let Some(attr) = cf_string(attr_name) else {
         return ActionEffect::refused(RefusalCode::InvalidAction, "failed to allocate CFString");
     };
@@ -890,22 +1010,7 @@ fn toggle_bool_attr(
             format!("setting {attr_name}={target_val} failed with AXError {rc}"),
         );
     }
-    let after = copy_ax_bool_or_int(el, attr_name);
-    match (before, after) {
-        (Some(b), Some(a)) if b != target_val && a == target_val => {
-            ActionEffect::confirmed_one(ReadbackEvidence::WindowStateChanged {
-                window_id,
-                state: state_label.to_string(),
-            })
-        }
-        (Some(b), Some(_)) if b == target_val => {
-            ActionEffect::suspected_noop(format!("{attr_name} was already {target_val}"))
-        }
-        (_, Some(a)) => ActionEffect::suspected_noop(format!("{attr_name} read back as {a} instead of {target_val}")),
-        _ => {
-            ActionEffect::unverifiable(format!("set {attr_name}={target_val} but attribute read-back was unavailable"))
-        }
-    }
+    wait_window_state(window_id, state_label, || copy_ax_bool_or_int(el, attr_name) == Some(target_val))
 }
 
 fn set_window_frame(pid: u32, window_id: u64, target: Rect) -> ActionEffect {

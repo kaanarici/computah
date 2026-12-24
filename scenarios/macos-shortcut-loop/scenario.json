@@ -1,0 +1,10 @@
+{
+  "id": "macos-shortcut-loop",
+  "class": "Repeated background shortcuts",
+  "os": "darwin",
+  "fixture": "editor",
+  "user": "textedit-front",
+  "strictWitness": true,
+  "status": "pass",
+  "expected": "Eight consecutive shortcuts reach the document exactly once each without a delayed window poll on every repeat."
+}

@@ -22,9 +22,9 @@ use super::ax::{
     read_checked_state, read_element_bounds, rebind_stale_ax_element, set_ax_timeout_secs,
 };
 use super::ax_actions::{
-    action_definitely_unrun, button_in_window, check_element_not_occluded_by_modal, classify_scroll_readback,
+    action_definitely_unrun, button_in_window, check_element_not_occluded_by_modal, classify_scroll_readback, clear_grid_range,
     is_background_popup_trigger_role, is_element_in_modal, perform_ax_action_with_readback, perform_ax_set_value,
-    perform_foreground_menu_press, perform_select_option, perform_select_text, perform_set_checked,
+    perform_menu_press, perform_select_option, perform_select_text, perform_set_checked,
     perform_set_expanded, poll_toggle_or_selected_change, read_scroll_metric, try_select_via_parent_selected_children,
     try_selection_click, try_semantic_click,
 };
@@ -32,13 +32,13 @@ use super::ax_filters::CheckedState;
 use super::cf_helpers::{cf_string, frontmost_application_pid, optional_spis};
 use super::fence::check_fence;
 use super::ffi::{
-    AXUIElementPerformAction, CFEqual, CGEventCreateCopy, CGEventCreateMouseEvent, CGEventGetIntegerValueField, CGEventPost,
+    AXUIElementPerformAction, CGEventCreateCopy, CGEventCreateMouseEvent, CGEventGetIntegerValueField,
     CGEventPostToPid, CGEventRef, CGEventSetFlags, CGEventSetIntegerValueField, CGEventSetLocation,
     CGEventSourceCreate, CGPoint, CfRef, K_AX_ERROR_SUCCESS, K_CG_EVENT_FLAG_MASK_COMMAND, K_CG_EVENT_LEFT_MOUSE_DOWN,
     K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_EVENT_LEFT_MOUSE_UP, K_CG_EVENT_MOUSE_ENTERED, K_CG_EVENT_MOUSE_MOVED,
     K_CG_EVENT_OTHER_MOUSE_DOWN, K_CG_EVENT_OTHER_MOUSE_UP, K_CG_EVENT_RIGHT_MOUSE_DOWN, K_CG_EVENT_RIGHT_MOUSE_UP,
     K_CG_EVENT_SOURCE_STATE_HID_SYSTEM, K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, K_CG_EVENT_SOURCE_USER_DATA,
-    K_CG_EVENT_WINDOW_ID, K_CG_HID_EVENT_TAP, COMPUTAH_SYNTHETIC_EVENT_MAGIC,
+    K_CG_EVENT_WINDOW_ID, COMPUTAH_SYNTHETIC_EVENT_MAGIC,
     K_CG_MOUSE_BUTTON_CENTER, K_CG_MOUSE_BUTTON_LEFT, K_CG_MOUSE_BUTTON_RIGHT, K_CG_MOUSE_EVENT_BUTTON_NUMBER,
     K_CG_MOUSE_EVENT_CLICK_STATE, K_CG_MOUSE_EVENT_DELTA_X, K_CG_MOUSE_EVENT_DELTA_Y, K_CG_MOUSE_EVENT_NUMBER,
     K_CG_MOUSE_EVENT_PAIR_NUMBER, K_CG_MOUSE_EVENT_SUBTYPE, K_CG_MOUSE_EVENT_WINDOW_UNDER_POINTER,
@@ -50,7 +50,7 @@ use super::keyboard::{
     post_unicode_text_acquired,
 };
 use super::objc_rt::{AutoreleasePool, ensure_appkit_loaded, objc_class, objc_msgSend, objc_sel};
-use super::paste::perform_lazy_paste;
+use super::paste::perform_paste;
 use super::pointer::{perform_drag, post_scroll_event};
 use super::verify::{
     ensure_foreground_mouse_target, focused_is_virtual_table_container, perform_window_op, recheck_keyboard_recipient,
@@ -199,6 +199,17 @@ fn resolve_live_or_rebind(
     }
 }
 
+fn verify_rebound_identity(role: &str, original: &CfRef, fresh: &CfRef) -> Result<(), ActionEffect> {
+    // Matching labels and bounds locate a candidate, but cannot identify a replacement row.
+    if !super::verify::same_element(original, fresh) {
+        return Err(ActionEffect::refused(
+            RefusalCode::StaleElement,
+            format!("stale {role}, read the window and re-find the intended control"),
+        ));
+    }
+    Ok(())
+}
+
 /// Attempt a safe rebind when an already-verified handle went stale (`StaleElement` / `-25202`)
 /// mid-dispatch (between pre-check and the AX call), retrying once after a brief 35 ms settle for
 /// dynamic Chromium/Electron re-renders.
@@ -225,11 +236,7 @@ fn try_mid_dispatch_rebind(
         let rebound =
             rebind_stale_ax_element(pid, window_id, pt, expected_bounds, &summary.role, &summary.label, mode)?;
         if let Some((ref fresh, _)) = rebound {
-            // A matching label and position can locate a button, but only AX can prove identity.
-            // SAFETY: Both AX objects are retained for the duration of this comparison.
-            if summary.role == "AXButton" && unsafe { CFEqual(original.as_ptr(), fresh.as_ptr()) == 0 } {
-                return Err(ActionEffect::refused(RefusalCode::StaleElement, "stale button, re-find it before clicking"));
-            }
+            verify_rebound_identity(&summary.role, original, fresh)?;
             set_ax_timeout_secs(fresh.as_ptr(), 0.25);
             return Ok(rebound);
         }
@@ -237,15 +244,103 @@ fn try_mid_dispatch_rebind(
     Ok(None)
 }
 
+fn show_ui(el: &CfRef, action: &str) -> Result<(), ActionEffect> {
+    let name = cf_string(action).ok_or_else(|| crate::platform::hover::unavailable("Cannot allocate AX action", None))?;
+    check_fence()?;
+    // SAFETY: the AX handle and CFString are retained for this call.
+    let rc = unsafe { AXUIElementPerformAction(el.as_ptr(), name.as_ptr()) };
+    if rc != K_AX_ERROR_SUCCESS {
+        return Err(crate::platform::hover::unavailable(&format!("{action} returned AXError {rc}"), None));
+    }
+    Ok(())
+}
+
+pub(super) fn end_hover(driver: &super::MacOsDriver, lease: &str) {
+    let previous = driver.alternate_ui.lock().ok().and_then(|mut items| items.remove(lease));
+    if let Some(el) = previous
+        && super::ax_actions::advertises(el.as_ptr(), "AXShowDefaultUI")
+    {
+        drop(show_ui(&el, "AXShowDefaultUI"));
+    }
+}
+
+fn background_hover(
+    driver: &super::MacOsDriver,
+    ctx: &ActionContext<'_>,
+    target: &MouseTarget,
+    pt: (f64, f64),
+    element: Option<&CfRef>,
+) -> ActionEffect {
+    use super::ax_actions::advertises;
+    use super::ax_filters::{ax_element_pid, copy_ax_ui_element};
+    use crate::platform::hover;
+
+    let lease = &ctx.lease.lease_id;
+    end_hover(driver, lease);
+    let mut node = match element {
+        Some(el) => Some(el.clone()),
+        None if ctx.resolved_element.is_some() => {
+            return ActionEffect::refused(RefusalCode::StaleElement, "hover element is no longer retained");
+        }
+        None => match check_live_point_target_hit(target.pid, target.window_id, pt, target.mode) {
+            Ok(hit) => hit.map(|(el, _)| el),
+            Err(e) => return e,
+        },
+    };
+    let mut help = None;
+    let mut alternate = None;
+    for _ in 0..8 {
+        let Some(el) = node else { break };
+        let ptr = el.as_ptr();
+        if ax_element_pid(ptr) != Some(target.pid) || super::ax::element_window_id(ptr) != Some(target.window_id) {
+            break;
+        }
+        let role = match check_live_element(ptr, target.mode) {
+            Ok(role) => role,
+            Err(e) => return e,
+        };
+        if matches!(role.as_str(), "AXWindow" | "AXApplication" | "AXWebArea") { break; }
+        if help.is_none() {
+            help = copy_ax_string(ptr, "AXHelp").or_else(|| copy_ax_string(ptr, "AXToolTip"));
+        }
+        if advertises(ptr, "AXShowAlternateUI") {
+            alternate = Some(el);
+            break;
+        }
+        node = copy_ax_ui_element(ptr, "AXParent");
+    }
+    hover::verify(driver, ctx, pt, help.as_deref(), || {
+        if let Some(el) = alternate {
+            let ptr = el.as_ptr();
+            if ax_element_pid(ptr) != Some(target.pid) || super::ax::element_window_id(ptr) != Some(target.window_id) {
+                return Err(ActionEffect::refused(RefusalCode::StaleElement, "hover target changed windows"));
+            }
+            check_live_element(ptr, target.mode)?;
+            show_ui(&el, "AXShowAlternateUI")?;
+            if let Ok(mut items) = driver.alternate_ui.lock() {
+                items.insert(lease.clone(), el);
+            }
+            return Ok(());
+        }
+        check_live_point_target_hit(target.pid, target.window_id, pt, target.mode)?;
+        post_background_mouse_entered(target, pt, &driver.last_self_input)?;
+        target.post(K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT, pt, 0, 0, None, &driver.last_self_input)
+    })
+}
+
 /// Dispatch an action using background semantic AX / `CGEventPostToPid` or explicit foreground HID.
 pub(super) fn dispatch_action(
+    driver: &super::MacOsDriver,
     ctx: &ActionContext<'_>,
     primary: Option<&super::ax::RetainedElement>,
     secondary: Option<&super::ax::RetainedElement>,
-    last_self_input: &Mutex<Option<Instant>>,
-    make_key: &MakeKeyState,
 ) -> ActionEffect {
+    let last_self_input = &driver.last_self_input;
+    let make_key = &driver.make_key;
     if let Err(eff) = check_fence() {
+        return eff;
+    }
+    if let Err(eff) = super::settings::check(ctx, [primary, secondary].map(|item| item.map(|item| &item.handle))) {
         return eff;
     }
     let mode = ctx.delivery_mode;
@@ -274,7 +369,32 @@ pub(super) fn dispatch_action(
         }
         Ok((live, role))
     };
-    let primary_owned = match primary.map(|item| resolve(item, ctx.resolved_point, ctx.resolved_element)).transpose() {
+    let mut primary_result = primary.map(|item| resolve(item, ctx.resolved_point, ctx.resolved_element)).transpose();
+    if matches!(ctx.kind, ActionKind::Click { .. })
+        && let Some(summary) = ctx.resolved_element
+        && summary.role == "AXButton" && ctx.snapshot.root_kind == crate::protocol::RootKind::Window
+    {
+        let Some(item) = primary else {
+            return ActionEffect::refused(RefusalCode::StaleElement, "button handle no longer retained");
+        };
+        let attached = |el: &CfRef| item.button_root.as_ref().is_some_and(|root| button_in_window(el, pid, root));
+        if let Ok(Some((el, _))) = &primary_result && !attached(el) {
+            primary_result = Err(ActionEffect::refused(RefusalCode::StaleElement, "stale button, re-find it in its window"));
+        }
+        // Before any delivery only. Never replay a possibly delivered click or switch a point target.
+        if matches!(ctx.kind, ActionKind::Click { button: MouseButton::Left, click_count: 1, modifiers, .. } if modifiers.is_empty())
+            && primary_result.as_ref().err().and_then(ActionEffect::refusal_code) == Some(RefusalCode::StaleElement)
+            && let Some(el) = super::ax::refreshed_button(pid, window_id, item, &summary.label)
+            && attached(&el)
+        {
+            match check_live_element(el.as_ptr(), mode) {
+                Ok(role) if role == summary.role => primary_result = Ok(Some((el, role))),
+                Err(effect) => return effect,
+                _ => {}
+            }
+        }
+    }
+    let primary_owned = match primary_result {
         Ok(target) => target,
         Err(effect) => return effect,
     };
@@ -283,14 +403,6 @@ pub(super) fn dispatch_action(
         Err(effect) => return effect,
     };
     let ax_element = primary_owned.as_ref().map(|(handle, _)| handle);
-    if matches!(ctx.kind, ActionKind::Click { .. })
-        && ctx.resolved_element.is_some_and(|e| e.role == "AXButton")
-        && ctx.snapshot.root_kind == crate::protocol::RootKind::Window
-        && !ax_element.zip(primary.and_then(|item| item.button_root.as_ref()))
-            .is_some_and(|(el, root)| button_in_window(el, pid, root))
-    {
-        return ActionEffect::refused(RefusalCode::StaleElement, "stale button, re-find it in its window");
-    }
     let live_primary_role = primary_owned.as_ref().map(|(_, role)| role.as_str());
     let secondary_ax_element = secondary_owned.as_ref().map(|(handle, _)| handle);
 
@@ -308,6 +420,7 @@ pub(super) fn dispatch_action(
             | ActionKind::PressKey { .. }
             | ActionKind::Paste { .. }
             | ActionKind::Click { .. }
+            | ActionKind::Hover { .. }
             | ActionKind::SecondaryAction { .. }
     ) && let (Some(el), Some(summary)) = (ax_element, ctx.resolved_element)
     {
@@ -315,6 +428,14 @@ pub(super) fn dispatch_action(
         match check_element_not_occluded_by_modal(el, summary.element_id, role_str, ctx) {
             Ok(bounds) => live_primary_bounds = bounds,
             Err(eff) => return eff,
+        }
+        let moves_cursor = match ctx.kind {
+            ActionKind::Click { modifiers, .. } => modifiers.is_empty(),
+            ActionKind::SetValue { .. } | ActionKind::TypeText { .. } | ActionKind::PressKey { .. } | ActionKind::Paste { .. } => true,
+            _ => false,
+        };
+        if moves_cursor && let Err(effect) = clear_grid_range(el.as_ptr()) {
+            return effect;
         }
     }
 
@@ -326,28 +447,69 @@ pub(super) fn dispatch_action(
         )
     };
 
+    let popup_target = MouseTarget { pid, window_id, win_bounds, mode };
     let point = |p, el| resolve_point_or_live_bounds(p, el, win_bounds);
+    // A combo box takes text through its inner editor. Focus on the box itself reaches nothing.
+    let combo_editor = |el: &CfRef| -> Result<Option<CfRef>, ActionEffect> {
+        let Some(editor) = primary.and_then(|item| item.editor.as_ref()) else { return Ok(None) };
+        set_ax_timeout_secs(editor.as_ptr(), 0.25);
+        let parent = super::ax_filters::copy_ax_ui_element(editor.as_ptr(), "AXParent");
+        if live_primary_role != Some("AXComboBox") || super::ax::element_window_id(editor.as_ptr()) != Some(window_id)
+            || !parent.is_some_and(|parent| super::verify::same_element(&parent, el))
+            || copy_ax_string(editor.as_ptr(), "AXRole").as_deref() != Some("AXTextArea")
+        {
+            return Err(ActionEffect::refused(RefusalCode::StaleSnapshot, "Combo editor changed since the read. Read it again."));
+        }
+        Ok(Some(editor.clone()))
+    };
     let stale = |id: u32| ActionEffect::refused(RefusalCode::StaleElement, format!("element [{id}] handle is no longer retained"));
 
     match ctx.kind {
         ActionKind::SetValue { target, value } => {
             let Some(el) = ax_element else { return stale(target.element_id); };
             let mut active_el = el.clone();
+            // An address box follows the cursor, so its text may differ from the read when a whole jump replaces it.
+            let text_stamp = text_stamp.filter(|_| !(is_jump(value)
+                && copy_ax_string(el.as_ptr(), "AXValue").is_some_and(|now| is_cell_address(&now))));
             let set = |element: &CfRef| perform_ax_set_value(element.as_ptr(), target.element_id, value, mode, text_stamp);
-            let embedded = primary.and_then(|item| item.editor.as_ref());
-            if let Some(editor) = embedded {
-                set_ax_timeout_secs(editor.as_ptr(), 0.25);
-                let parent = super::ax_filters::copy_ax_ui_element(editor.as_ptr(), "AXParent");
-                if live_primary_role != Some("AXComboBox") || super::ax::element_window_id(editor.as_ptr()) != Some(window_id)
-                    || !parent.is_some_and(|parent| super::verify::same_element(&parent, el))
-                    || copy_ax_string(editor.as_ptr(), "AXRole").as_deref() != Some("AXTextArea")
-                    || copy_ax_string(el.as_ptr(), "AXValue").as_deref().map(super::ax::text_stamp) != text_stamp
-                {
+            let embedded = match combo_editor(el) {
+                Ok(editor) => editor,
+                Err(effect) => return effect,
+            };
+            if let Some(editor) = &embedded {
+                if text_stamp.is_some() && copy_ax_string(el.as_ptr(), "AXValue").as_deref().map(super::ax::text_stamp) != text_stamp {
                     return ActionEffect::refused(RefusalCode::StaleSnapshot, "Combo editor changed since the read. Read it again.");
                 }
                 active_el = editor.clone();
             }
-            let mut ax_effect = set(&active_el);
+            let chromium = ctx.resolved_element.filter(|_| embedded.is_none() && super::ax::is_chromium_or_electron_pid(pid));
+            if let Some(summary) = chromium.filter(|summary| summary.role == "AXDateField") {
+                let Some(parts) = date_parts(el, value) else {
+                    return ActionEffect::refused(
+                        RefusalCode::InvalidAction,
+                        "Give a date as YYYY-MM-DD, or type into its day, month and year fields.",
+                    );
+                };
+                for (part, digits) in &parts {
+                    let typed = fallback_set_value_via_keys(
+                        pid, window_id, win_bounds, part, summary, digits, None, mode, last_self_input, make_key,
+                        ActionEffect::suspected_noop("The date field did not take the caret."),
+                    );
+                    if !typed.is_confirmed() {
+                        return typed;
+                    }
+                }
+                return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                    element_id: target.element_id,
+                    observed_value: value.clone(),
+                    expected_value: Some(value.clone()),
+                });
+            }
+            // Chromium writes AXValue into a rich text box without telling the page, so an editor would lose the text.
+            // Real keys do tell it. An empty box looks like a plain text area until it holds something.
+            let rich = |el: &CfRef| chromium.is_some_and(|summary| summary.role == "AXTextArea") && holds_rich_text(el);
+            let unheard = || ActionEffect::suspected_noop("The page did not take the text.");
+            let mut ax_effect = if rich(el) { unheard() } else { set(&active_el) };
             if embedded.is_none() && ax_effect.refusal_code() == Some(RefusalCode::StaleElement) {
                 match rebind_primary_once() {
                     Ok(Some((fresh, _))) => {
@@ -358,19 +520,35 @@ pub(super) fn dispatch_action(
                     Err(sec_eff) => return sec_eff,
                 }
             }
+            if ax_effect.refusal_code().is_none() && rich(&active_el) {
+                ax_effect = unheard();
+            }
+            // A one-line field takes everything but the line break at the end, which was meant as Return.
+            let wants_return = |effect: &ActionEffect, el: &CfRef| {
+                matches!(effect, ActionEffect::Partial { .. } | ActionEffect::SuspectedNoop { .. })
+                    && value.strip_suffix('\n').is_some_and(|line| !line.is_empty() && !line.contains(['\n', '\r'])
+                        && copy_ax_string(el.as_ptr(), "AXValue").as_deref() == Some(line))
+            };
+            let press_return = |el: &CfRef| post_key_chord(pid, window_id, win_bounds, "return", mode, last_self_input, make_key, Some(el));
+            if !rich(&active_el) && wants_return(&ax_effect, &active_el) {
+                return press_return(&active_el);
+            }
             if matches!(ax_effect, ActionEffect::SuspectedNoop { .. })
                 && let Some(summary) = ctx.resolved_element
             {
-                return fallback_set_value_via_keys(
+                ax_effect = fallback_set_value_via_keys(
                     pid, window_id, win_bounds, &active_el, summary, value,
                     point(ctx.resolved_point.filter(|_| embedded.is_none()), Some(&active_el)), mode, last_self_input, make_key, ax_effect,
                 );
+            }
+            if matches!(ax_effect, ActionEffect::Partial { .. }) && wants_return(&ax_effect, &active_el) {
+                return press_return(&active_el);
             }
             ax_effect
         }
         ActionKind::SelectOption { target, value } => {
             let Some(el) = ax_element else { return stale(target.element_id); };
-            let select = |item: &CfRef| perform_select_option(item.as_ptr(), target.element_id, value, mode, pid, window_id, text_stamp);
+            let select = |item: &CfRef| perform_select_option(item, target.element_id, value, &popup_target, last_self_input, text_stamp);
             let eff = select(el);
             if eff.refusal_code() != Some(RefusalCode::StaleElement) { return eff; }
             match rebind_primary_once() {
@@ -438,7 +616,7 @@ pub(super) fn dispatch_action(
         }
         ActionKind::SetExpanded { target, expanded } => {
             let Some((el, role)) = &primary_owned else { return stale(target.element_id); };
-            let expand = |item: &CfRef, role: &str| perform_set_expanded(item.as_ptr(), target.element_id, *expanded, mode, role);
+            let expand = |item: &CfRef, role: &str| perform_set_expanded(item, target.element_id, *expanded, role, &popup_target, last_self_input);
             let eff = expand(el, role);
             if eff.refusal_code() == Some(RefusalCode::StaleElement) {
                 match rebind_primary_once() {
@@ -487,8 +665,7 @@ pub(super) fn dispatch_action(
                 return ActionEffect::refused(
                     RefusalCode::BackgroundUnavailable,
                     format!(
-                        "clicking {} [{}] in background mode opens a modal menu that steals user focus; \
-                         use select(ref, value) to choose an option or call foreground() first",
+                        "{} [{}] would take focus. Use select(ref, value) or foreground().",
                         summary.role, summary.element_id
                     ),
                 );
@@ -584,11 +761,11 @@ pub(super) fn dispatch_action(
                         );
                     }
                     if frontmost_application_pid() == Some(pid) {
-                        let mut effect = perform_foreground_menu_press(cur_el.as_ptr(), summary.element_id, live_role);
+                        let mut effect = perform_menu_press(cur_el.as_ptr(), &format!("{live_role} [{}]", summary.element_id));
                         if effect.as_ref().and_then(ActionEffect::refusal_code) == Some(RefusalCode::StaleElement) {
                             match rebind_primary_once() {
                                 Ok(Some((fresh, fresh_role))) if crate::policy::is_menu_role(&fresh_role) => {
-                                    effect = perform_foreground_menu_press(fresh.as_ptr(), summary.element_id, &fresh_role);
+                                    effect = perform_menu_press(fresh.as_ptr(), &format!("{fresh_role} [{}]", summary.element_id));
                                 }
                                 Ok(_) => {}
                                 Err(sec_eff) => return sec_eff,
@@ -626,49 +803,34 @@ pub(super) fn dispatch_action(
                     "hover target has no resolvable in-window coordinates",
                 );
             };
-            let _scope = match background_scope(mode, pid, window_id, false) {
-                Ok(scope) => scope,
-                Err(eff) => return eff,
-            };
             let target = MouseTarget { pid, window_id, win_bounds, mode };
-            if mode == DeliveryMode::Foreground {
-                // Short in-window approach triggers NSTrackingArea.mouseEntered and NSToolTipManager dwell.
-                let approach = foreground_hover_approach(win_bounds, pt);
-                let mut prev = approach[0];
-                for (idx, step_pt) in approach.into_iter().enumerate() {
-                    let delta = if idx == 0 {
-                        None
-                    } else {
-                        Some(((step_pt.0 - prev.0).round() as i64, (step_pt.1 - prev.1).round() as i64))
-                    };
-                    if let Err(eff) = target.post_with_delta(
-                        K_CG_EVENT_MOUSE_MOVED,
-                        K_CG_MOUSE_BUTTON_LEFT,
-                        step_pt,
-                        0,
-                        0,
-                        None,
-                        delta,
-                        last_self_input,
-                    ) {
-                        return eff;
-                    }
-                    prev = step_pt;
-                    if idx + 1 < 3 {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                }
-            } else {
-                // Prime background window tracking/hover state before mouse-moved so toolkits
-                // (GTK3, AppKit NSTrackingArea, Qt) process pointer-enter/motion without moving
-                // the hardware cursor.
-                if let Err(eff) = post_background_mouse_entered(&target, pt, last_self_input) {
+            if mode == DeliveryMode::Background {
+                return background_hover(driver, ctx, &target, pt, ax_element);
+            }
+            // Short in-window approach triggers NSTrackingArea.mouseEntered and NSToolTipManager dwell.
+            let approach = foreground_hover_approach(win_bounds, pt);
+            let mut prev = approach[0];
+            for (idx, step_pt) in approach.into_iter().enumerate() {
+                let delta = if idx == 0 {
+                    None
+                } else {
+                    Some(((step_pt.0 - prev.0).round() as i64, (step_pt.1 - prev.1).round() as i64))
+                };
+                if let Err(eff) = target.post_with_delta(
+                    K_CG_EVENT_MOUSE_MOVED,
+                    K_CG_MOUSE_BUTTON_LEFT,
+                    step_pt,
+                    0,
+                    0,
+                    None,
+                    delta,
+                    last_self_input,
+                ) {
                     return eff;
                 }
-                if let Err(eff) =
-                    target.post(K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT, pt, 0, 0, None, last_self_input)
-                {
-                    return eff;
+                prev = step_pt;
+                if idx + 1 < 3 {
+                    thread::sleep(Duration::from_millis(10));
                 }
             }
             ActionEffect::unverifiable("hover event dispatched; cursor hover has no AX readback")
@@ -723,7 +885,33 @@ pub(super) fn dispatch_action(
         }
         // Always the verified keyboard path: never a read-modify-write of `AXValue`.
         ActionKind::TypeText { text, newline_mode, .. } => {
-            if let Some(el) = ax_element
+            // AXSelectedChildren creates a one-cell range in Calc. Tab and
+            // Return then overwrite that cell instead of moving through the grid.
+            if let Some((el, summary)) = ax_element.zip(ctx.resolved_element)
+                && primary.is_some_and(|item| item.table_stamp.is_some())
+                && summary.role == "AXTextField" && text.contains(['\t', '\n', '\r'])
+            {
+                if copy_ax_bool_or_int(el.as_ptr(), "AXFocused") != Some(true) {
+                    let Some(pt) = point(None, Some(el)) else {
+                        return ActionEffect::refused(RefusalCode::InvalidCoordinate, "Grid cell is outside the window.");
+                    };
+                    match check_live_point_target_hit(pid, window_id, pt, mode) {
+                        Ok(Some((hit, _))) if super::verify::element_matches_or_descends_from(&hit, el) => {}
+                        Err(effect) => return effect,
+                        _ => return ActionEffect::refused(RefusalCode::CoveredTarget, "Cannot verify the starting grid cell."),
+                    }
+                    let target = MouseTarget { pid, window_id, win_bounds, mode };
+                    let click = perform_pointer_click(
+                        &target, pt, MouseButton::Left, 1, 0, last_self_input, make_key, Some((el, summary)),
+                    );
+                    if matches!(click, ActionEffect::Unverifiable { .. }) {
+                        return ActionEffect::suspected_noop("Grid click unverified. No text sent.");
+                    }
+                    if !click.is_confirmed() {
+                        return click;
+                    }
+                }
+            } else if let Some(el) = ax_element
                 && super::verify::element_inside_virtual_table(el)
                 && copy_ax_bool_or_int(el.as_ptr(), "AXSelected") == Some(false)
                 && let Err(effect) =
@@ -731,6 +919,10 @@ pub(super) fn dispatch_action(
             {
                 return effect;
             }
+            let editor = match ax_element.map_or(Ok(None), combo_editor) {
+                Ok(editor) => editor,
+                Err(effect) => return effect,
+            };
             let eff = post_unicode_text(
                 pid,
                 window_id,
@@ -740,7 +932,7 @@ pub(super) fn dispatch_action(
                 mode,
                 last_self_input,
                 make_key,
-                ax_element.zip(ctx.resolved_element),
+                editor.as_ref().or(ax_element).zip(ctx.resolved_element),
             );
             if eff.refusal_code() == Some(RefusalCode::StaleElement) && ax_element.is_some() {
                 match rebind_primary_once() {
@@ -764,7 +956,7 @@ pub(super) fn dispatch_action(
             eff
         }
         ActionKind::Paste { text, .. } => {
-            let eff = perform_lazy_paste(
+            let eff = perform_paste(
                 pid,
                 window_id,
                 win_bounds,
@@ -777,7 +969,7 @@ pub(super) fn dispatch_action(
             if eff.refusal_code() == Some(RefusalCode::StaleElement) && ax_element.is_some() {
                 match rebind_primary_once() {
                     Ok(Some((fresh, _))) => {
-                        return perform_lazy_paste(
+                        return perform_paste(
                             pid,
                             window_id,
                             win_bounds,
@@ -820,6 +1012,7 @@ pub(super) fn dispatch_action(
             }
             eff
         }
+        ActionKind::Input { events } => super::batch::execute(ctx, events),
         ActionKind::Drag { .. } => {
             let (Some(from), Some(to)) =
                 (point(ctx.resolved_point, ax_element), point(ctx.secondary_point, secondary_ax_element))
@@ -829,17 +1022,13 @@ pub(super) fn dispatch_action(
                     "drag requires valid in-window start and end coordinates",
                 );
             };
-            let _scope = if mode == DeliveryMode::Background && optional_spis().cg_event_set_window_location.is_some()
-            {
-                match background_scope(mode, pid, window_id, true) {
-                    Ok(scope) => scope,
-                    Err(eff) => return eff,
-                }
-            } else {
-                None
-            };
-            let _z_guard = _scope.as_ref().and_then(BackgroundFocusScope::start_popup_z_order_guard);
-            perform_drag(&MouseTarget { pid, window_id, win_bounds, mode }, from, to, last_self_input)
+            let elements = ax_element.zip(secondary_ax_element).zip(ctx.secondary_element)
+                .map(|((source, destination), summary)| (source, destination, summary.element_id));
+            perform_drag(&MouseTarget { pid, window_id, win_bounds, mode }, from, to, last_self_input, elements)
+        }
+        ActionKind::InvokeMenu { target, path } => {
+            let Some(el) = ax_element else { return stale(target.element_id); };
+            super::menu::invoke(ctx, el, path).unwrap_or_else(|e| e)
         }
         ActionKind::WindowOp { operation } => perform_window_op(pid, window_id, operation),
     }
@@ -936,7 +1125,7 @@ impl MouseTarget {
                 if self.mode == DeliveryMode::Background {
                     CGEventPostToPid(pid_i32, ev.as_mut_ptr());
                 } else {
-                    CGEventPost(K_CG_HID_EVENT_TAP, ev.as_mut_ptr());
+                    super::foreground::post_hid(ev);
                 }
             }
         }
@@ -1050,7 +1239,7 @@ pub(super) fn post_single_focus_click(
     click_sequence(&target, pt, MouseButton::Left, 1, 0, last_self_input)
 }
 
-fn mouse_button_codes(button: MouseButton) -> (u32, u32, u32) {
+pub(super) fn mouse_button_codes(button: MouseButton) -> (u32, u32, u32) {
     match button {
         MouseButton::Left => (K_CG_EVENT_LEFT_MOUSE_DOWN, K_CG_EVENT_LEFT_MOUSE_UP, K_CG_MOUSE_BUTTON_LEFT),
         MouseButton::Right => (K_CG_EVENT_RIGHT_MOUSE_DOWN, K_CG_EVENT_RIGHT_MOUSE_UP, K_CG_MOUSE_BUTTON_RIGHT),
@@ -1264,7 +1453,7 @@ fn perform_pointer_click(
             });
         }
         if !before_focused && !after_focused && crate::policy::is_text_input_role(&summary.role) {
-            if super::ax_actions::try_focus_element_background(el.as_ptr()) {
+            if flags == 0 && super::ax_actions::try_focus_element_background(el.as_ptr()) {
                 return ActionEffect::confirmed_one(ReadbackEvidence::FocusChanged {
                     element_id: Some(summary.element_id),
                     observed_role: Some(summary.role.clone()),
@@ -1272,9 +1461,11 @@ fn perform_pointer_click(
                 });
             }
             if target.mode == DeliveryMode::Background {
-                return ActionEffect::suspected_noop(
-                    "pointer click did not focus text input; use type(ref, text) directly or call foreground()",
-                );
+                return ActionEffect::suspected_noop(if flags == 0 {
+                    "pointer click did not focus text input; use type(ref, text) directly or call foreground()"
+                } else {
+                    "the modified click changed nothing; click without it, then extend with Shift+arrow keys, or call foreground()"
+                });
             }
         }
     } else if let (Some(false), Some((hit_el, hit_role))) = (hit_text_before_focused, verified_hit.as_ref()) {
@@ -1308,6 +1499,50 @@ fn foreground_hover_approach(win_bounds: Rect, pt: (f64, f64)) -> [(f64, f64); 3
     [p0, p1, pt]
 }
 
+/// Chromium lists the text inside a rich text box as children. A plain text area has none.
+fn holds_rich_text(el: &CfRef) -> bool {
+    !super::ax_filters::copy_ax_element_array_paged(el.as_ptr(), "AXChildren", 1).is_empty()
+}
+
+/// The day, month and year fields inside a Chromium date input, each with the digits `date` (YYYY-MM-DD) gives it.
+fn date_parts(field: &CfRef, date: &str) -> Option<Vec<(CfRef, String)>> {
+    let [year, month, day] = crate::platform::planner::iso_date(date)?;
+    let children = |el: &CfRef| super::ax_filters::copy_ax_element_array_paged(el.as_ptr(), "AXChildren", 16);
+    let mut level = children(field);
+    for _ in 0..4 {
+        let parts = level.iter()
+            .filter(|el| copy_ax_string(el.as_ptr(), "AXRole").as_deref() == Some("AXIncrementor"))
+            .filter_map(|el| {
+                let number = match super::ax::copy_ax_f64(el.as_ptr(), "AXMaxValue")? {
+                    max if max <= 12.0 => month,
+                    max if max <= 31.0 => day,
+                    _ => year,
+                };
+                Some((el.clone(), number.to_string()))
+            })
+            .collect::<Vec<_>>();
+        if !parts.is_empty() {
+            return (parts.len() == 3).then_some(parts);
+        }
+        level = level.iter().flat_map(children).collect();
+    }
+    None
+}
+
+/// `B7` or `C2:E2`, as a spreadsheet's address box shows and takes them.
+fn is_cell_address(text: &str) -> bool {
+    let cell = |part: &str| {
+        let digits = part.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+        (1..=3).contains(&(part.len() - digits.len())) && (1..=7).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+    };
+    text.split_once(':').map_or_else(|| cell(text), |(first, last)| cell(first) && cell(last))
+}
+
+/// An address with Return after it: the whole jump in one go.
+fn is_jump(text: &str) -> bool {
+    text.strip_suffix('\n').is_some_and(is_cell_address)
+}
+
 /// Fallback when Electron/React controlled inputs ignore or revert `AXSetValue`:
 /// focus the element (falling back to a single pointer click if `AXFocused` alone didn't stick),
 /// select all (`Cmd+A`), clear or type the desired text via verified keyboard events, and poll
@@ -1329,11 +1564,14 @@ fn fallback_set_value_via_keys(
     const KEYCODE_A: u16 = 0;
     const KEYCODE_BACKSPACE: u16 = 51;
 
-    let before_val = copy_ax_string(el.as_ptr(), "AXValue");
+    let read = || super::ax_filters::copy_ax_value_text(el.as_ptr()).map(|text| super::keyboard::plain_spaces(text, value));
+    let before_val = read();
     let acquire = || acquire_keyboard_target(
         pid, window_id, win_bounds, mode, last_self_input, make_key, Some(el), "set_value fallback",
     );
     let selected = || copy_ax_bool_or_int(el.as_ptr(), "AXSelected");
+    // Calc's cursor sits on a cell without selecting it.
+    let placed = || selected() == Some(true) || copy_ax_bool_or_int(el.as_ptr(), "AXFocused") == Some(true);
     let cell = super::verify::element_inside_virtual_table(el) && selected().is_some();
     if cell && value.contains(['\t', '\n', '\r']) {
         return ActionEffect::refused(RefusalCode::InvalidAction, "a cell edit cannot navigate; set one value per cell");
@@ -1344,7 +1582,7 @@ fn fallback_set_value_via_keys(
         return effect;
     }
     let scope = match acquire() {
-        Ok(scope) if !cell || selected() == Some(true) => scope,
+        Ok(scope) if !cell || placed() => scope,
         Err(effect) if effect.refusal_code() != Some(RefusalCode::BackgroundUnavailable) => return effect,
         retry => {
             drop(retry);
@@ -1355,7 +1593,7 @@ fn fallback_set_value_via_keys(
                 return click_res;
             }
             if cell {
-                if poll_toggle_or_selected_change(el.as_ptr(), None, Some(false)).1 != Some(true) {
+                if poll_toggle_or_selected_change(el.as_ptr(), None, Some(false)).1 != Some(true) && !placed() {
                     return ActionEffect::refused(RefusalCode::CoveredTarget, "could not verify the selected cell");
                 }
             } else {
@@ -1368,10 +1606,16 @@ fn fallback_set_value_via_keys(
         }
     };
     let background = mode == DeliveryMode::Background;
+    // Enter would send a half-typed message in a chat box, and Tab would leave the field.
+    let rich = summary.role == "AXTextArea" && super::ax::is_chromium_or_electron_pid(pid);
+    if rich && value.contains('\t') {
+        return ActionEffect::refused(RefusalCode::InvalidAction, "Tab would leave this field. Paste text that contains tabs.");
+    }
+    let newline_mode = if rich { crate::protocol::NewlineMode::ShiftEnter } else { crate::protocol::NewlineMode::Enter };
     if let Err(effect) = recheck_keyboard_recipient(pid, window_id, background, Some(el)) {
         return effect;
     }
-    if cell && selected() != Some(true) {
+    if cell && !placed() {
         return original_noop;
     }
     let in_virtual_table = cell || focused_is_virtual_table_container(pid, mode, el);
@@ -1401,23 +1645,28 @@ fn fallback_set_value_via_keys(
             value
         };
         let typed = post_unicode_text_acquired(
-            pid, window_id, payload, crate::protocol::NewlineMode::Enter, mode, last_self_input, Some((el, summary)),
+            pid, window_id, payload, newline_mode, mode, last_self_input, Some((el, summary)),
         );
         drop(scope);
-        // Typing confirms only that the text landed; whether it replaced the old value is judged below.
-        if typed.refusal_code().is_some() || matches!(typed, ActionEffect::Partial { .. }) {
+        // Typing confirms only that the text landed; whether it replaced the old value is judged below. Its own count of
+        // what was selected can be off in rich text, so a field that holds exactly the value was not cut short.
+        if typed.refusal_code().is_some()
+            || (matches!(typed, ActionEffect::Partial { .. }) && read().as_deref() != Some(value))
+        {
             return typed;
         }
+        // Return moved the cursor down. Leave it on the cell just set, so a Tab goes to the next one.
+        let _ = super::ax_actions::place_grid_cursor(el.as_ptr());
     }
 
     let want = TextWant::Exact(value);
-    let equiv = |o: &str| before_val.as_deref() != Some(o) && super::verify::values_format_equivalent(value, o);
+    let equiv = |o: &str| in_virtual_table && before_val.as_deref() != Some(o) && super::verify::values_format_equivalent(value, o);
     let deadline = Instant::now() + Duration::from_millis(400);
     loop {
         if check_fence().is_err() {
             return ActionEffect::unverifiable("set_value keyboard fallback dispatched before lease revocation");
         }
-        let obs = copy_ax_string(el.as_ptr(), "AXValue");
+        let obs = read();
         if obs.as_deref().is_none_or(|o| want.holds(o) || equiv(o)) || Instant::now() >= deadline {
             if let Some(id) = super::ax::ax_focused_window_id(pid)
                 && id != window_id
@@ -1722,10 +1971,30 @@ mod tests {
     use super::super::fence::FenceScope;
     use super::super::ffi::{CGEventGetLocation, CfRef};
     use super::super::verify::ensure_foreground_mouse_target;
-    use super::{K_CG_EVENT_LEFT_MOUSE_UP, K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT, MouseTarget, PressedButton};
+    use super::{K_CG_EVENT_LEFT_MOUSE_UP, K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT, MouseTarget, PressedButton, is_cell_address, is_jump};
     use crate::driver::RevocationFence;
     use crate::protocol::{DeliveryMode, Rect};
     use crate::receipt::{ActionEffect, RefusalCode};
+
+    #[test]
+    fn only_a_whole_jump_skips_the_changed_since_read_check() {
+        assert!(["B2", "a1", "C2:E12", "XFD1048576"].into_iter().all(is_cell_address));
+        assert!(["", "B", "12", "Room 4", "B2 ", "B2:", "ABCD1", "2026-04-07", "B2A1x"].into_iter().all(|text| !is_cell_address(text)));
+        assert!(is_jump("B2\n") && !is_jump("B2") && !is_jump("Room 4\n"));
+    }
+
+    #[test]
+    fn stale_checkbox_cannot_switch_ax_objects() -> Result<(), &'static str> {
+        use super::super::ffi::AXUIElementCreateApplication;
+        // SAFETY: AX creates owned references for the two process IDs.
+        let app = |pid| CfRef::from_owned(unsafe { AXUIElementCreateApplication(pid) }).ok_or("no AX handle");
+        let original = app(1)?;
+        let other = app(2)?;
+        assert!(super::verify_rebound_identity("AXCheckBox", &original, &original).is_ok());
+        assert!(matches!(super::verify_rebound_identity("AXCheckBox", &original, &other),
+            Err(ActionEffect::Refused { code: RefusalCode::StaleElement, .. })));
+        Ok(())
+    }
 
     #[test]
     fn ax_scroll_only_allows_a_fallback_if_no_page_could_have_run() {
@@ -1795,6 +2064,11 @@ mod tests {
         MouseTarget { pid: NO_SUCH_PID, window_id: 1, win_bounds: BOUNDS, mode }
     }
 
+    fn move_mouse(mode: DeliveryMode) -> Result<(), ActionEffect> {
+        let (moved, at) = (K_CG_EVENT_MOUSE_MOVED, (10.0, 10.0));
+        target(mode).post(moved, K_CG_MOUSE_BUTTON_LEFT, at, 0, 0, None, &Mutex::new(None))
+    }
+
     #[test]
     fn fence_tripped_during_preflight_blocks_the_native_post() {
         let fence = RevocationFence::new();
@@ -1802,16 +2076,7 @@ mod tests {
         let tripper = fence.clone();
         AFTER_PREFLIGHT.with(|hook| *hook.borrow_mut() = Some(Box::new(move || tripper.revoke())));
         let before = posts();
-        let last = Mutex::new(None);
-        let res = target(DeliveryMode::Background).post(
-            K_CG_EVENT_MOUSE_MOVED,
-            K_CG_MOUSE_BUTTON_LEFT,
-            (10.0, 10.0),
-            0,
-            0,
-            None,
-            &last,
-        );
+        let res = move_mouse(DeliveryMode::Background);
         AFTER_PREFLIGHT.with(|hook| *hook.borrow_mut() = None);
         assert_eq!(res.err().and_then(|e| e.refusal_code()), Some(RefusalCode::LeaseRevoked));
         assert_eq!(posts(), before, "a fence tripped after preflight must stop the post");
@@ -1826,16 +2091,7 @@ mod tests {
         // Not frontmost, so the only way forward is activation (`AXFrontmost` / `AXRaise`).
         let res = ensure_foreground_mouse_target(NO_SUCH_PID, 1, (10.0, 10.0));
         assert_eq!(res.err().and_then(|e| e.refusal_code()), Some(RefusalCode::LeaseRevoked));
-        let last = Mutex::new(None);
-        let res = target(DeliveryMode::Foreground).post(
-            K_CG_EVENT_MOUSE_MOVED,
-            K_CG_MOUSE_BUTTON_LEFT,
-            (10.0, 10.0),
-            0,
-            0,
-            None,
-            &last,
-        );
+        let res = move_mouse(DeliveryMode::Foreground);
         assert_eq!(res.err().and_then(|e| e.refusal_code()), Some(RefusalCode::LeaseRevoked));
         assert_eq!(posts(), before);
     }
@@ -1859,41 +2115,16 @@ mod tests {
             | K_CG_EVENT_FLAG_MASK_COMMAND;
 
         for mode in [DeliveryMode::Background, DeliveryMode::Foreground] {
-            let zero_ev = build_mouse_event(
-                1,
-                BOUNDS,
-                K_CG_EVENT_LEFT_MOUSE_DOWN,
-                K_CG_MOUSE_BUTTON_LEFT,
-                (20.0, 30.0),
-                1,
-                0,
-                Some(1),
-                None,
-                mode,
-            )
-            .map_err(|e| format!("{e:?}"))?;
-            // SAFETY: `zero_ev` is a live owned CGEventRef.
-            let zero_flags = unsafe { CGEventGetFlags(zero_ev.as_mut_ptr()) };
-            assert_eq!(zero_flags & mod_mask, 0, "{mode:?} click with flags=0 must carry zero modifier flags");
-            assert_eq!(zero_flags, 0, "{mode:?} click must explicitly set flags=0");
-
+            let flags = |flags| {
+                let (down, left, at) = (K_CG_EVENT_LEFT_MOUSE_DOWN, K_CG_MOUSE_BUTTON_LEFT, (20.0, 30.0));
+                build_mouse_event(1, BOUNDS, down, left, at, 1, flags, Some(1), None, mode)
+                    // SAFETY: the event is a live owned CGEventRef.
+                    .map(|ev| unsafe { CGEventGetFlags(ev.as_mut_ptr()) })
+                    .map_err(|e| format!("{e:?}"))
+            };
+            assert_eq!(flags(0)?, 0, "{mode:?} click must explicitly set flags=0");
             let explicit = K_CG_EVENT_FLAG_MASK_SHIFT | K_CG_EVENT_FLAG_MASK_COMMAND;
-            let mod_ev = build_mouse_event(
-                1,
-                BOUNDS,
-                K_CG_EVENT_LEFT_MOUSE_DOWN,
-                K_CG_MOUSE_BUTTON_LEFT,
-                (20.0, 30.0),
-                1,
-                explicit,
-                Some(2),
-                None,
-                mode,
-            )
-            .map_err(|e| format!("{e:?}"))?;
-            // SAFETY: `mod_ev` is a live owned CGEventRef.
-            let got = unsafe { CGEventGetFlags(mod_ev.as_mut_ptr()) };
-            assert_eq!(got & mod_mask, explicit, "{mode:?} click must preserve explicit modifier flags");
+            assert_eq!(flags(explicit)? & mod_mask, explicit, "{mode:?} click must preserve explicit modifier flags");
         }
         Ok(())
     }

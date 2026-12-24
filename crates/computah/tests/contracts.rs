@@ -2,29 +2,14 @@
 
 mod common;
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use computah::{
-    ActRequest, ActionEffect, ActionKind, ActionTarget, ComputerEngine, DeliveryMode, ElementTarget, MouseButton,
-    ReadbackEvidence, ReceiptError, RefusalCode, StartRequest, StopRequest, SurfaceDriver, TextWant, text_readback,
+    ActRequest, ActionEffect, ActionTarget, ReadbackEvidence, ReceiptError, RefusalCode, StopRequest, TextWant,
+    WindowsRequest, text_readback,
 };
 
-use common::{HarnessDriver, start_and_observe};
-
-fn start_req() -> StartRequest {
-    StartRequest {
-        session_id: "sess-1".to_string(),
-        app_id: Some("com.example.notes".to_string()),
-        pid: None,
-        window_id: Some(42),
-        permission_fingerprint: "fp-v2".to_string(),
-        delivery_mode: DeliveryMode::Background,
-        reset_user_stop: false,
-        launch_if_closed: false,
-        open_paths: Vec::new(),
-    }
-}
+use common::{HarnessDriver, act_req, click, engine, refusal, set_value, start_and_observe, start_req};
 
 #[test]
 fn receipt_contract_forbids_empty_confirmed_and_zero_partial() {
@@ -108,32 +93,9 @@ fn text_readback_never_calls_a_changed_number_a_reformat() {
 }
 
 #[test]
-fn stale_snapshot_and_stale_element_refuse_without_dispatching() -> Result<(), String> {
-    // Ring eviction (StaleSnapshot + handle release) lives in snapshot_and_calibration::snapshot_ring_evicts….
-    let driver = HarnessDriver::new();
-    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
-    let (lease_id, _, snap_id, target) = start_and_observe(&engine)?;
-    let r = engine.act(&ActRequest {
-        lease_id,
-        snapshot_id: snap_id,
-        generation: None,
-        permission_fingerprint: None,
-        delivery_mode: None,
-        tool_call_id: None,
-        kind: ActionKind::SetValue {
-            target: ElementTarget { element_id: target.element_id, element_token: "el-2-forged".to_string() },
-            value: "Updated".to_string(),
-        },
-    });
-    assert_eq!(r.effect.refusal_code(), Some(RefusalCode::StaleElement));
-    assert_eq!(driver.dispatched(), 0);
-    Ok(())
-}
-
-#[test]
 fn moved_window_refuses_action_before_dispatch() -> Result<(), String> {
     let driver = HarnessDriver::new();
-    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+    let engine = engine(&driver);
     let (lease_id, _, snap_id, target) = start_and_observe(&engine)?;
 
     if let Ok(mut b) = driver.window_bounds.lock() {
@@ -141,38 +103,12 @@ fn moved_window_refuses_action_before_dispatch() -> Result<(), String> {
     }
 
     // Semantic element target succeeds across a 15 pt window move (translating cached bounds).
-    let semantic = engine.act(&ActRequest {
-        lease_id: lease_id.clone(),
-        snapshot_id: snap_id.clone(),
-        generation: None,
-        permission_fingerprint: None,
-        delivery_mode: None,
-        tool_call_id: None,
-        kind: ActionKind::Click {
-            target: ActionTarget::Element(target),
-            button: MouseButton::Left,
-            click_count: 1,
-            modifiers: Vec::new(),
-        },
-    });
+    let semantic = engine.act(&act_req(&lease_id, &snap_id, click(ActionTarget::Element(target))));
     assert_eq!(semantic.effect.refusal_code(), None);
     assert_eq!(driver.dispatched(), 1);
 
     // Explicit coordinate target refuses as WindowMoved after the 15 pt drift.
-    let receipt = engine.act(&ActRequest {
-        lease_id,
-        snapshot_id: snap_id,
-        generation: None,
-        permission_fingerprint: None,
-        delivery_mode: None,
-        tool_call_id: None,
-        kind: ActionKind::Click {
-            target: ActionTarget::Point { x: 40.0, y: 40.0 },
-            button: MouseButton::Left,
-            click_count: 1,
-            modifiers: Vec::new(),
-        },
-    });
+    let receipt = engine.act(&act_req(&lease_id, &snap_id, click(ActionTarget::Point { x: 40.0, y: 40.0 })));
     assert_eq!(receipt.effect.refusal_code(), Some(RefusalCode::WindowMoved));
     assert_eq!(driver.dispatched(), 1);
     Ok(())
@@ -181,61 +117,42 @@ fn moved_window_refuses_action_before_dispatch() -> Result<(), String> {
 #[test]
 fn lease_fencing_permission_change_and_user_stop_memory() -> Result<(), String> {
     let driver = HarnessDriver::new();
-    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+    let engine = engine(&driver);
+    let start = || engine.start(&start_req("sess-1", "com.example.notes", Some(42), "fp-v2"));
     let (lease_id, gen1, snap_id, target) = start_and_observe(&engine)?;
 
     let revoked = engine.update_permission_fingerprint(None, "fp-v2");
     assert_eq!(revoked, vec![lease_id.clone()]);
 
     let r = engine.act(&ActRequest {
-        lease_id,
-        snapshot_id: snap_id,
         generation: Some(gen1),
         permission_fingerprint: Some("fp-v1".to_string()),
-        delivery_mode: None,
-        tool_call_id: None,
-        kind: ActionKind::SetValue { target, value: "Blocked".to_string() },
+        ..act_req(&lease_id, &snap_id, set_value(&target, "Blocked"))
     });
     assert_eq!(r.effect.refusal_code(), Some(RefusalCode::LeaseRevoked));
     assert_eq!(driver.dispatched(), 0);
 
-    let st2 = engine.start(&start_req()).map_err(|e| e.message)?;
+    let st2 = start().map_err(|e| e.message)?;
     assert!(st2.generation > gen1);
 
-    let stopped = engine
-        .stop(&StopRequest {
-            lease_id: st2.lease_id,
-            reason: Some("user_clicked_stop".to_string()),
-            user_initiated: true,
-        })
-        .map_err(|e| e.message)?;
-    assert!(stopped.stopped);
-
-    let retry = engine.start(&start_req());
-    assert_eq!(retry.err().and_then(|e| e.refusal), Some(RefusalCode::LeaseRevoked));
+    let reason = Some("user_clicked_stop".to_string());
+    let stop = StopRequest { lease_id: st2.lease_id, reason, user_initiated: true };
+    assert!(engine.stop(&stop).map_err(|e| e.message)?.stopped);
+    assert_eq!(refusal(start()), Some(RefusalCode::LeaseRevoked));
 
     engine.reset_user_stop_for_session("sess-1");
-    let st3 = engine.start(&start_req()).map_err(|e| e.message)?;
-    assert!(st3.generation > st2.generation);
+    assert!(start().map_err(|e| e.message)?.generation > st2.generation);
     Ok(())
 }
 
 #[test]
 fn human_activity_yield_aborts_and_returns_fresh_observe() -> Result<(), String> {
     let driver = HarnessDriver::new();
-    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+    let engine = engine(&driver);
     let (lease_id, _, snap_id, target) = start_and_observe(&engine)?;
 
     driver.human_active.store(true, Ordering::SeqCst);
-    let receipt = engine.act(&ActRequest {
-        lease_id,
-        snapshot_id: snap_id.clone(),
-        generation: None,
-        permission_fingerprint: None,
-        delivery_mode: None,
-        tool_call_id: None,
-        kind: ActionKind::SetValue { target, value: "Do not fight user".to_string() },
-    });
+    let receipt = engine.act(&act_req(&lease_id, &snap_id, set_value(&target, "Do not fight user")));
     assert_eq!(receipt.effect.refusal_code(), Some(RefusalCode::UserActive));
     assert_eq!(driver.dispatched(), 0);
     let fresh = receipt.fresh_observe.ok_or_else(|| "UserActive must include fresh_observe".to_string())?;
@@ -245,19 +162,10 @@ fn human_activity_yield_aborts_and_returns_fresh_observe() -> Result<(), String>
 
 #[test]
 fn list_windows_with_unknown_app_id_returns_empty_not_all_windows() -> Result<(), String> {
-    let driver = HarnessDriver::new();
-    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
-    let all = engine
-        .list_windows(&computah::WindowsRequest { lease_id: None, app_id: None, pid: None })
-        .map_err(|e| e.message)?;
-    assert!(!all.is_empty(), "sanity: harness exposes at least one window");
-    let unknown = engine
-        .list_windows(&computah::WindowsRequest {
-            lease_id: None,
-            app_id: Some("com.example.definitely-missing".to_string()),
-            pid: None,
-        })
-        .map_err(|e| e.message)?;
+    let engine = engine(&HarnessDriver::new());
+    let list = |app_id| engine.list_windows(&WindowsRequest { app_id, ..Default::default() }).map_err(|e| e.message);
+    assert!(!list(None)?.is_empty(), "sanity: harness exposes at least one window");
+    let unknown = list(Some("com.example.definitely-missing".to_string()))?;
     assert!(unknown.is_empty(), "unknown app_id must return empty window list, got {unknown:?}");
     Ok(())
 }

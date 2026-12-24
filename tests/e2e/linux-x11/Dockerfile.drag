@@ -1,0 +1,8 @@
+# GTK 3 and the Chromium negative control. No host display or desktop services.
+FROM debian:trixie-slim
+RUN apt-get update -qq && apt-get install -y --no-install-recommends \
+    at-spi2-core chromium dbus-x11 fonts-dejavu-core gir1.2-gtk-3.0 gnome-shell libatk-adaptor libgl1-mesa-dri \
+    libglib2.0-bin libxres1 libxtst6 mutter openbox procps python3-gi x11-utils xauth xdotool xfwm4 \
+    xserver-xorg-core xserver-xorg-video-dummy xvfb && rm -rf /var/lib/apt/lists/* && useradd -m tester
+ENV LANG=C.UTF-8
+USER tester

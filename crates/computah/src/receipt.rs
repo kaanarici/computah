@@ -113,11 +113,6 @@ impl NonEmptyEvidence {
     pub fn as_slice(&self) -> &[ReadbackEvidence] {
         &self.0
     }
-
-    #[must_use]
-    pub fn into_vec(self) -> Vec<ReadbackEvidence> {
-        self.0
-    }
 }
 
 impl Deref for NonEmptyEvidence {
@@ -286,6 +281,19 @@ impl TextWant<'_> {
         }
     }
 
+    /// Without a caret offset, require a possible single edit. The shared suffix bounds the
+    /// earliest insertion. If the first match after it changes the prefix, every later one does too.
+    fn preserves_surroundings(&self, before: Option<&str>, observed: &str) -> bool {
+        let Self::Inserted { kept, text } = self else { return true };
+        let Some(old) = before else { return false };
+        if old.chars().count() < *kept {
+            return false;
+        }
+        let suffix = old.chars().rev().zip(observed.chars().rev()).take_while(|(a, b)| a == b).count();
+        let first = observed.char_indices().nth(kept.saturating_sub(suffix)).map_or(observed.len(), |(i, _)| i);
+        observed[first..].find(text).is_some_and(|i| old.starts_with(&observed[..first + i]))
+    }
+
     /// How much of the text landed when the field holds it cut short (a maxlength) and nothing else differs.
     fn landed_prefix(&self, o: &str) -> Option<NonZeroU32> {
         let n = o.chars().count().checked_sub(if let Self::Inserted { kept, .. } = self { *kept } else { 0 })?;
@@ -335,6 +343,11 @@ pub fn text_readback(element_id: u32, want: &TextWant<'_>, before: Option<&str>,
         };
     };
     if want.holds(&o) {
+        if !want.preserves_surroundings(before, &o) {
+            return ActionEffect::suspected_noop(
+                "Cannot verify the text around the insertion. Read the field and select the intended range before retrying.",
+            );
+        }
         return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
             element_id,
             observed_value: o,
@@ -346,7 +359,10 @@ pub fn text_readback(element_id: u32, want: &TextWant<'_>, before: Option<&str>,
     match want.landed_prefix(&o) {
         _ if before == Some(o.as_str()) => ActionEffect::suspected_noop(format!("the field did not change; {holds}")),
         Some(delivered_count) => ActionEffect::Partial { delivered_count, reason: format!("only part of the text landed; {holds}") },
-        None if want.reformatted(&o) => ActionEffect::unverifiable(format!("the app reformatted the text; {holds}")),
+        None if want.reformatted(&o) => ActionEffect::Unverifiable {
+            reason: format!("the app reformatted the text; {holds}. Inspect the field before continuing."),
+            delivery_uncertain: true,
+        },
         None => ActionEffect::suspected_noop(format!("the text did not land as typed; {holds}")),
     }
 }
@@ -354,6 +370,26 @@ pub fn text_readback(element_id: u32, want: &TextWant<'_>, before: Option<&str>,
 #[cfg(test)]
 mod tests {
     use super::{ActionEffect, TextWant, text_readback};
+
+    #[test]
+    fn existing_unicode_cannot_mask_a_wrong_insertion() {
+        let want = TextWant::Inserted { kept: 1, text: "📦" };
+        let read = |after: &str| text_readback(1, &want, Some("📦"), Some(after.into()));
+        assert!(read("📦📦").is_confirmed());
+        assert!(matches!(read("📦X"), ActionEffect::SuspectedNoop { .. }
+            | ActionEffect::Unverifiable { delivery_uncertain: true, .. }));
+    }
+
+    #[test]
+    fn insertion_matches_overlapping_text_and_preserves_both_sides_of_selection() {
+        let check = |old, kept, text, after: &str| {
+            text_readback(1, &TextWant::Inserted { kept, text }, Some(old), Some(after.into())).is_confirmed()
+        };
+        assert!(check("aaa", 3, "aa", "aaaaa"));
+        assert!(check("📦oldع", 2, "e\u{301}", "📦e\u{301}ع"));
+        assert!(!check("📦oldع", 2, "e\u{301}", "📦e\u{301}ש"));
+        assert!(!check("📦oldع", 2, "e\u{301}", "Xe\u{301}ع"));
+    }
 
     #[test]
     fn losing_a_readable_field_pauses_input_but_unreadable_controls_stay_unverified() {

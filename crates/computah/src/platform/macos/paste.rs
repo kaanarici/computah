@@ -1,40 +1,28 @@
-//! macOS lazy clipboard paste (`NSPasteboardItemDataProvider`) with capped snapshot /
-//! change-count-guarded restore armed only from `clearContents`' own count, all fallible setup done
-//! before the clipboard is touched, a pre-Cmd+V ownership check, transient+concealed item marking,
-//! 1.0 s provider pull confirmation, <= 3.0 s `AXValue` read-back, a 500 ms minimum post-pull hold
-//! (3.0 s after Cmd+V when never pulled), and a 110 ms restore guard.
+//! Prepare concrete NSData before clearing, pin the keyboard target and restore
+//! every representation while the general pasteboard is still ours.
 
 #![allow(unsafe_code, reason = "isolated macOS AppKit NSPasteboard FFI")]
 
-use std::collections::HashMap;
-use std::ffi::{CString, c_void};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::ffi::c_void;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::platform::planner::clipboard_restore_allowed;
 use crate::protocol::{DeliveryMode, ElementSummary, Rect};
 use crate::receipt::{ActionEffect, ReadbackEvidence, RefusalCode, TextWant, text_readback};
+use crate::{ClipboardFormat, ClipboardItem, DriverError, PastePayload};
 
 use super::ax::copy_ax_string;
 use super::cf_helpers::{cf_string, cf_string_to_rust};
 use super::fence::check_fence;
-use super::ffi::{
-    CFDataGetBytePtr, CFDataGetLength, CFRunLoopRunInMode, CfRef, K_CG_EVENT_FLAG_MASK_COMMAND, kCFRunLoopDefaultMode,
-};
+use super::ffi::{CFDataGetBytePtr, CFDataGetLength, CfRef, K_CG_EVENT_FLAG_MASK_COMMAND};
 use super::focus::MakeKeyState;
 use super::keyboard::{acquire_keyboard_target, kept_chars, post_key_pair, reverify_keyboard_target};
-use super::objc_rt::{
-    AutoreleasePool, add_protocol, class_addMethod, ensure_appkit_loaded, objc_allocateClassPair, objc_class,
-    objc_msgSend, objc_registerClassPair, objc_sel,
-};
+use super::objc_rt::{AutoreleasePool, ensure_appkit_loaded, objc_class, objc_msgSend, objc_sel};
 
-const PASTE_PROVIDER_TIMEOUT: Duration = Duration::from_secs(1);
 const PASTE_READBACK_TIMEOUT: Duration = Duration::from_secs(3);
-const PASTE_MIN_POST_PULL_HOLD: Duration = Duration::from_millis(500);
 const PASTE_RESTORE_GUARD: Duration = Duration::from_millis(110);
-const PASTE_POLL_SLICE: Duration = Duration::from_millis(10);
 const READBACK_POLL_SLICE: Duration = Duration::from_millis(50);
 const MAX_PASTEBOARD_BACKUP_BYTES: usize = 16 * 1024 * 1024;
 const KEYCODE_V: u16 = 9;
@@ -42,14 +30,34 @@ const PASTEBOARD_TYPE_UTF8: &str = "public.utf8-plain-text";
 /// nspasteboard.org markers asking clipboard managers not to record this agent-owned item.
 const PASTEBOARD_PRIVACY_TYPES: [&str; 2] = ["org.nspasteboard.TransientType", "org.nspasteboard.ConcealedType"];
 
-struct LazyProviderEntry {
-    text: String,
-    pulled: AtomicBool,
-}
+const FORMATS: [(ClipboardFormat, &str); 7] = [
+    (ClipboardFormat::Text, PASTEBOARD_TYPE_UTF8),
+    (ClipboardFormat::Html, "public.html"),
+    (ClipboardFormat::Markdown, "net.daringfireball.markdown"),
+    (ClipboardFormat::Png, "public.png"),
+    (ClipboardFormat::Jpeg, "public.jpeg"),
+    (ClipboardFormat::Tiff, "public.tiff"),
+    (ClipboardFormat::FileUrl, "public.file-url"),
+];
 
-fn provider_registry() -> &'static Mutex<HashMap<usize, Arc<LazyProviderEntry>>> {
-    static REG: OnceLock<Mutex<HashMap<usize, Arc<LazyProviderEntry>>>> = OnceLock::new();
-    REG.get_or_init(|| Mutex::new(HashMap::new()))
+pub(super) fn read_clipboard() -> Result<Vec<ClipboardItem>, DriverError> {
+    let unavailable = || DriverError::new("clipboard unavailable or unreadable");
+    let _lock = pasteboard_mutex().lock().map_err(|_| unavailable())?;
+    let count = pasteboard_change_count().ok_or_else(unavailable)?;
+    let items = snapshot_pasteboard_items(false).map_err(|_| unavailable())?;
+    if pasteboard_change_count() != Some(count) {
+        return Err(unavailable());
+    }
+    let mut result = Vec::new();
+    for (uti, bytes) in items.into_iter().flatten() {
+        if uti == "org.nspasteboard.ConcealedType" {
+            return Err(DriverError::refused(RefusalCode::SensitiveField, "concealed clipboard"));
+        }
+        if let Some((format, _)) = FORMATS.iter().find(|(_, name)| *name == uti) {
+            result.push(ClipboardItem::from_bytes(*format, bytes).ok_or_else(unavailable)?);
+        }
+    }
+    Ok(result)
 }
 
 fn pasteboard_mutex() -> &'static Mutex<()> {
@@ -57,121 +65,42 @@ fn pasteboard_mutex() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-/// Registry slot for one provider object; removed on drop, including every early-return path.
-struct ProviderRegistration {
-    key: usize,
-    _provider: CfRef,
-}
-
-impl ProviderRegistration {
-    fn register(provider: CfRef, entry: Arc<LazyProviderEntry>) -> Option<Self> {
-        let key = provider.as_mut_ptr() as usize;
-        provider_registry().lock().ok()?.insert(key, entry);
-        Some(Self { key, _provider: provider })
-    }
-}
-
-impl Drop for ProviderRegistration {
-    fn drop(&mut self) {
-        if let Ok(mut reg) = provider_registry().lock() {
-            reg.remove(&self.key);
-        }
-    }
-}
-
-extern "C" fn provide_data_for_type_imp(
-    this: *mut c_void,
-    _cmd: *mut c_void,
-    _pasteboard: *mut c_void,
-    item: *mut c_void,
-    data_type: *mut c_void,
-) {
-    let _pool = AutoreleasePool::new();
-    let entry = provider_registry().lock().ok().and_then(|g| g.get(&(this as usize)).cloned());
-    let Some(entry) = entry else {
-        return;
-    };
-    if item.is_null() || data_type.is_null() {
-        return;
-    }
-    let Some(cf_text) = cf_string(&entry.text) else {
-        return;
-    };
-    // SAFETY: `item` is a live `NSPasteboardItem`, `cf_text` is a toll-free bridged NSString,
-    // and `data_type` is the requested pasteboard type UTI.
-    let stored = unsafe {
-        objc_sel("setString:forType:").is_some_and(|sel_set_str| {
-            let send: extern "C" fn(*mut c_void, *mut c_void, *const c_void, *mut c_void) -> u8 =
-                std::mem::transmute(objc_msgSend as *const c_void);
-            send(item, sel_set_str, cf_text.as_ptr(), data_type) != 0
-        })
-    };
-    if stored {
-        entry.pulled.store(true, Ordering::Release);
-    }
-}
-
-fn lazy_provider_class() -> Option<*mut c_void> {
-    static CLS: OnceLock<usize> = OnceLock::new();
-    let ptr = *CLS.get_or_init(|| {
-        if !ensure_appkit_loaded() {
-            return 0;
-        }
-        // SAFETY: Registers a unique NSObject subclass conforming to `NSPasteboardItemDataProvider`.
-        unsafe {
-            let Some(super_cls) = objc_class("NSObject") else {
-                return 0;
-            };
-            let Ok(cls_name) = CString::new("ComputahLazyPasteProvider") else {
-                return 0;
-            };
-            let existing = super::objc_rt::objc_getClass(cls_name.as_ptr());
-            if !existing.is_null() {
-                return existing as usize;
-            }
-            let cls = objc_allocateClassPair(super_cls, cls_name.as_ptr(), 0);
-            if cls.is_null() {
-                return 0;
-            }
-            let _ = add_protocol(cls, "NSPasteboardItemDataProvider");
-            if let (Some(sel), Ok(types)) = (objc_sel("pasteboard:item:provideDataForType:"), CString::new("v@:@@@")) {
-                let _ = class_addMethod(cls, sel, provide_data_for_type_imp as *const c_void, types.as_ptr());
-            }
-            objc_registerClassPair(cls);
-            cls as usize
-        }
-    });
-    (ptr != 0).then_some(ptr as *mut c_void)
-}
-
 type SavedPasteboardItems = Vec<Vec<(String, Vec<u8>)>>;
 
 /// Restores the user's clipboard on drop, unless someone else wrote to it meanwhile.
 struct PasteboardRestoreGuard {
-    saved: SavedPasteboardItems,
+    saved: Option<CfRef>,
     change_count: isize,
-    registration: Option<ProviderRegistration>,
     hold_until: Option<Instant>,
+    finished: bool,
+}
+
+impl PasteboardRestoreGuard {
+    fn restore(&mut self) -> bool {
+        self.finished = true;
+        if let Some(until) = self.hold_until {
+            thread::sleep(until.saturating_duration_since(Instant::now()));
+        }
+        let _pool = AutoreleasePool::new();
+        // SAFETY: AppKit was loaded before the snapshot and both arrays are retained.
+        unsafe {
+            let Some(pb) = general_pasteboard() else { return false };
+            let Some(now) = pasteboard_change_count_on(pb) else { return false };
+            if now != self.change_count {
+                return true;
+            } // A newer copy belongs to the user.
+            let restored = replace_items_on(pb, self.saved.as_ref(), self.change_count);
+            thread::sleep(PASTE_RESTORE_GUARD);
+            restored
+        }
+    }
 }
 
 impl Drop for PasteboardRestoreGuard {
     fn drop(&mut self) {
-        if let Some(until) = self.hold_until {
-            while Instant::now() < until {
-                let slice = until.saturating_duration_since(Instant::now()).min(PASTE_POLL_SLICE);
-                // SAFETY: Pumps current thread's CFRunLoop during the hold window so late
-                // NSPasteboardItemDataProvider callbacks can still fulfill pasteboard pulls.
-                unsafe {
-                    let _ = CFRunLoopRunInMode(kCFRunLoopDefaultMode, slice.as_secs_f64(), 1);
-                }
-            }
+        if !self.finished {
+            self.restore();
         }
-        drop(self.registration.take());
-        // A moved change count means the user (or another app) copied during the wait: never clobber it.
-        if clipboard_restore_allowed(self.change_count, pasteboard_change_count()) {
-            let _ = restore_general_pasteboard_items(&self.saved, self.change_count);
-        }
-        thread::sleep(PASTE_RESTORE_GUARD);
     }
 }
 
@@ -183,6 +112,23 @@ pub fn pasteboard_change_count() -> Option<isize> {
     let _pool = AutoreleasePool::new();
     // SAFETY: `[NSPasteboard.generalPasteboard changeCount]` returns `NSInteger`.
     unsafe { pasteboard_change_count_on(general_pasteboard()?) }
+}
+
+/// Rises each time any app starts a native drag, which writes its items to the shared drag pasteboard. Reads no items.
+pub(super) fn drag_pasteboard_change_count() -> Option<isize> {
+    if !ensure_appkit_loaded() {
+        return None;
+    }
+    let _pool = AutoreleasePool::new();
+    let name = cf_string("Apple CFPasteboard drag")?;
+    // SAFETY: `+[NSPasteboard pasteboardWithName:]` takes an NSString, toll-free bridged from the live CFString.
+    unsafe {
+        let (cls, sel) = (objc_class("NSPasteboard")?, objc_sel("pasteboardWithName:")?);
+        let send: extern "C" fn(*mut c_void, *mut c_void, *const c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let pb = send(cls, sel, name.as_ptr());
+        if pb.is_null() { None } else { pasteboard_change_count_on(pb) }
+    }
 }
 
 unsafe fn pasteboard_change_count_on(pb: *mut c_void) -> Option<isize> {
@@ -197,7 +143,7 @@ unsafe fn pasteboard_change_count_on(pb: *mut c_void) -> Option<isize> {
 /// Snapshot the user's current `NSPasteboard.generalPasteboard` items into owned Rust bytes,
 /// preserving zero-byte marker types (e.g. `ConcealedType`/`TransientType`) and refusing any
 /// unreadable item or clipboard larger than the 16 MiB backup cap.
-fn snapshot_pasteboard_items() -> Result<SavedPasteboardItems, ActionEffect> {
+fn snapshot_pasteboard_items(backup: bool) -> Result<SavedPasteboardItems, ActionEffect> {
     let _pool = AutoreleasePool::new();
     if !ensure_appkit_loaded() {
         return Err(ActionEffect::refused(
@@ -213,7 +159,7 @@ fn snapshot_pasteboard_items() -> Result<SavedPasteboardItems, ActionEffect> {
                 "NSPasteboard generalPasteboard unavailable; paste refused",
             ));
         };
-        snapshot_pasteboard_items_on(pb)
+        snapshot_pasteboard_items_on(pb, backup)
     }
 }
 
@@ -260,7 +206,7 @@ where
     I: IntoIterator<Item = (Option<String>, UtiRead)>,
 {
     let mut item_entries = Vec::with_capacity(total_utis);
-    let mut skipped_nil_utis: Vec<String> = Vec::new();
+    let mut skipped_nil = false;
     for (uti_name, read) in representations {
         let Some(uti_name) = uti_name else {
             return Err(ActionEffect::refused(
@@ -283,12 +229,10 @@ where
                 if !is_disposable_nil_uti(&uti_name) {
                     return Err(ActionEffect::refused(
                         RefusalCode::BackgroundUnavailable,
-                        format!(
-                            "clipboard format `{uti_name}` could not be backed up; paste refused so the user's clipboard is not lost"
-                        ),
+                        "clipboard format unavailable; paste refused to preserve the clipboard",
                     ));
                 }
-                skipped_nil_utis.push(uti_name);
+                skipped_nil = true;
             }
             UtiRead::ExceedsCap => {
                 return Err(ActionEffect::refused(
@@ -301,16 +245,16 @@ where
             }
         }
     }
-    let has_usable_entry = if skipped_nil_utis.is_empty() {
+    let has_usable_entry = if !skipped_nil {
         !item_entries.is_empty()
     } else {
         item_entries.iter().any(|(uti, _)| !PASTEBOARD_PRIVACY_TYPES.contains(&uti.as_str()))
     };
     if total_utis > 0 && !has_usable_entry {
-        let detail = if skipped_nil_utis.is_empty() {
+        let detail = if !skipped_nil {
             "zero representations could be read".to_string()
         } else {
-            format!("no readable data for {} advertised UTI(s): {}", total_utis, skipped_nil_utis.join(", "))
+            format!("no readable data for {total_utis} advertised types")
         };
         return Err(ActionEffect::refused(
             RefusalCode::BackgroundUnavailable,
@@ -322,7 +266,7 @@ where
     Ok(item_entries)
 }
 
-unsafe fn snapshot_pasteboard_items_on(pb: *mut c_void) -> Result<SavedPasteboardItems, ActionEffect> {
+unsafe fn snapshot_pasteboard_items_on(pb: *mut c_void, backup: bool) -> Result<SavedPasteboardItems, ActionEffect> {
     let mut out = Vec::new();
     let mut total_bytes = 0usize;
     // SAFETY: Caller passes a live `NSPasteboard *` under an autorelease pool.
@@ -350,7 +294,7 @@ unsafe fn snapshot_pasteboard_items_on(pb: *mut c_void) -> Result<SavedPasteboar
 
         let items = send_id(pb, sel_items);
         if items.is_null() {
-            return Ok(out);
+            return Err(ActionEffect::refused(RefusalCode::BackgroundUnavailable, "pasteboard items unavailable"));
         }
         let item_count = send_usize(items, sel_count);
         for i in 0..item_count {
@@ -412,34 +356,20 @@ unsafe fn snapshot_pasteboard_items_on(pb: *mut c_void) -> Result<SavedPasteboar
                 &mut total_bytes,
                 MAX_PASTEBOARD_BACKUP_BYTES,
             )?;
-            if !item_entries.is_empty() {
-                out.push(item_entries);
+            if backup && (item_entries.len() != type_count || item_entries.is_empty()) {
+                return Err(ActionEffect::refused(RefusalCode::BackgroundUnavailable, "incomplete clipboard backup"));
             }
+            out.push(item_entries);
         }
     }
     Ok(out)
 }
 
-/// Restore previously snapshotted user pasteboard items onto `NSPasteboard.generalPasteboard`.
-fn restore_general_pasteboard_items(saved: &SavedPasteboardItems, expected_count: isize) -> bool {
+fn prepare_items(saved: &SavedPasteboardItems) -> Option<CfRef> {
     let _pool = AutoreleasePool::new();
-    if !ensure_appkit_loaded() {
-        return false;
-    }
-    // SAFETY: Builds restored items before clearing and rechecks `changeCount` right before clear & write.
-    unsafe {
-        let Some(pb) = general_pasteboard() else {
-            return false;
-        };
-        restore_pasteboard_items_on(pb, saved, expected_count)
-    }
-}
-
-unsafe fn restore_pasteboard_items_on(pb: *mut c_void, saved: &SavedPasteboardItems, expected_count: isize) -> bool {
-    // SAFETY: Caller passes a live `NSPasteboard *` under an autorelease pool.
+    // SAFETY: Build retained NSPasteboardItems backed by copied NSData under the pool.
     unsafe {
         let (
-            Some(sel_clear),
             Some(cls_item),
             Some(cls_data),
             Some(cls_marray),
@@ -450,9 +380,7 @@ unsafe fn restore_pasteboard_items_on(pb: *mut c_void, saved: &SavedPasteboardIt
             Some(sel_data),
             Some(sel_data_bytes),
             Some(sel_set_data),
-            Some(sel_write),
         ) = (
-            objc_sel("clearContents"),
             objc_class("NSPasteboardItem"),
             objc_class("NSData"),
             objc_class("NSMutableArray"),
@@ -463,13 +391,10 @@ unsafe fn restore_pasteboard_items_on(pb: *mut c_void, saved: &SavedPasteboardIt
             objc_sel("data"),
             objc_sel("dataWithBytes:length:"),
             objc_sel("setData:forType:"),
-            objc_sel("writeObjects:"),
         )
         else {
-            return false;
+            return None;
         };
-        let send_isize: extern "C" fn(*mut c_void, *mut c_void) -> isize =
-            std::mem::transmute(objc_msgSend as *const c_void);
         let send_id: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
             std::mem::transmute(objc_msgSend as *const c_void);
         let send_void_id: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
@@ -478,58 +403,48 @@ unsafe fn restore_pasteboard_items_on(pb: *mut c_void, saved: &SavedPasteboardIt
             std::mem::transmute(objc_msgSend as *const c_void);
         let send_set_data: extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *const c_void) -> u8 =
             std::mem::transmute(objc_msgSend as *const c_void);
+
+        let arr = send_id(cls_marray, sel_array);
+        if arr.is_null() {
+            return None;
+        }
+        for item_entries in saved {
+            let item_alloc = send_id(cls_item, sel_alloc);
+            let item = CfRef::from_owned(send_id(item_alloc, sel_init).cast_const())?;
+            for (uti, bytes) in item_entries {
+                let cf_uti = cf_string(uti)?;
+                let ns_data = if bytes.is_empty() {
+                    send_id(cls_data, sel_data)
+                } else {
+                    send_data(cls_data, sel_data_bytes, bytes.as_ptr().cast(), bytes.len())
+                };
+                if ns_data.is_null() || send_set_data(item.as_mut_ptr(), sel_set_data, ns_data, cf_uti.as_ptr()) == 0 {
+                    return None;
+                }
+            }
+            send_void_id(arr, sel_add_obj, item.as_mut_ptr());
+        }
+        CfRef::retain_borrowed(arr.cast_const())
+    }
+}
+
+unsafe fn replace_items_on(pb: *mut c_void, items: Option<&CfRef>, expected_count: isize) -> bool {
+    // SAFETY: Caller supplies a live pasteboard and retained, prebuilt items.
+    unsafe {
+        let (Some(sel_clear), Some(sel_write)) = (objc_sel("clearContents"), objc_sel("writeObjects:")) else {
+            return false;
+        };
+        let send_isize: extern "C" fn(*mut c_void, *mut c_void) -> isize =
+            std::mem::transmute(objc_msgSend as *const c_void);
         let send_write: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> u8 =
             std::mem::transmute(objc_msgSend as *const c_void);
-
-        // Prebuild all restored items BEFORE clearing so `clearContents` -> `writeObjects:` is minimal.
-        let mut owned_items = Vec::with_capacity(saved.len());
-        let arr = if saved.is_empty() {
-            std::ptr::null_mut()
-        } else {
-            let arr = send_id(cls_marray, sel_array);
-            if arr.is_null() {
-                return false;
-            }
-            for item_entries in saved {
-                let item_alloc = send_id(cls_item, sel_alloc);
-                let Some(item) = CfRef::from_owned(send_id(item_alloc, sel_init).cast_const()) else {
-                    return false;
-                };
-                for (uti, bytes) in item_entries {
-                    let Some(cf_uti) = cf_string(uti) else {
-                        return false;
-                    };
-                    let ns_data = if bytes.is_empty() {
-                        send_id(cls_data, sel_data)
-                    } else {
-                        send_data(cls_data, sel_data_bytes, bytes.as_ptr().cast(), bytes.len())
-                    };
-                    if ns_data.is_null()
-                        || send_set_data(item.as_mut_ptr(), sel_set_data, ns_data, cf_uti.as_ptr()) == 0
-                    {
-                        return false;
-                    }
-                }
-                send_void_id(arr, sel_add_obj, item.as_mut_ptr());
-                owned_items.push(item);
-            }
-            arr
-        };
-
         // Re-check ownership immediately before clearing, then verify clear's count before writing.
         if !clipboard_restore_allowed(expected_count, pasteboard_change_count_on(pb)) {
             return false;
         }
         let post_clear = send_isize(pb, sel_clear);
-        if saved.is_empty() {
-            return true;
-        }
-        if pasteboard_change_count_on(pb) != Some(post_clear) {
-            return false;
-        }
-        let ok = send_write(pb, sel_write, arr) != 0;
-        drop(owned_items);
-        ok
+        let Some(items) = items else { return true };
+        pasteboard_change_count_on(pb) == Some(post_clear) && send_write(pb, sel_write, items.as_mut_ptr()) != 0
     }
 }
 
@@ -545,25 +460,32 @@ unsafe fn general_pasteboard() -> Option<*mut c_void> {
     }
 }
 
-/// Dispatch lazy clipboard paste with snapshot/restore, provider pull confirmation, and optional
-/// `AXValue` read-back. Works in both background and foreground modes, and supports both pinned
-/// element targets and authorized target-less focused inputs (always re-verifying focus & security
-/// right before Cmd+V is posted).
+fn agent_items(format: ClipboardFormat, text: &str) -> Option<CfRef> {
+    let name = FORMATS.iter().find(|(f, _)| *f == format)?.1;
+    let mut reps = vec![(name.to_string(), format.bytes(text)?)];
+    if format == ClipboardFormat::Markdown {
+        reps.push((PASTEBOARD_TYPE_UTF8.to_string(), text.as_bytes().to_vec()));
+    }
+    reps.extend(PASTEBOARD_PRIVACY_TYPES.map(|name| (name.to_string(), Vec::new())));
+    prepare_items(&vec![reps])
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) fn perform_lazy_paste(
+pub(super) fn perform_paste(
     pid: u32,
     window_id: u64,
     win_bounds: Rect,
-    text: &str,
+    payload: &PastePayload,
     mode: DeliveryMode,
     last_self_input: &Mutex<Option<Instant>>,
     make_key: &MakeKeyState,
     readback_target: Option<(&CfRef, &ElementSummary)>,
 ) -> ActionEffect {
-    if mode == DeliveryMode::Background {
+    let (format, text) = payload.parts();
+    if mode == DeliveryMode::Background && readback_target.is_none() {
         return ActionEffect::refused(
             RefusalCode::BackgroundUnavailable,
-            "background paste is refused so the user's clipboard is never touched; use type_text or call foreground() first",
+            "background paste requires a retained field ref",
         );
     }
     if text.is_empty() {
@@ -592,17 +514,22 @@ pub(super) fn perform_lazy_paste(
     let Some(initial_count) = pasteboard_change_count() else {
         return ActionEffect::refused(RefusalCode::BackgroundUnavailable, "NSPasteboard changeCount unavailable");
     };
-    let saved = match snapshot_pasteboard_items() {
+    let saved = match snapshot_pasteboard_items(true) {
         Ok(saved) => saved,
         Err(eff) => return eff,
     };
     // Every fallible step and NSArray allocation happens before the user's clipboard is touched,
     // so a failure or concurrent copy never needs (or performs) a restore that could clobber it.
-    let Some(lazy) = LazyItem::prepare(text) else {
-        return ActionEffect::refused(
-            RefusalCode::BackgroundUnavailable,
-            "failed to prepare lazy NSPasteboardItemDataProvider",
-        );
+    let saved = if saved.is_empty() {
+        None
+    } else {
+        let Some(backup) = prepare_items(&saved) else {
+            return ActionEffect::refused(RefusalCode::BackgroundUnavailable, "cannot prepare clipboard restore");
+        };
+        Some(backup)
+    };
+    let Some(items) = agent_items(format, text) else {
+        return ActionEffect::refused(RefusalCode::BackgroundUnavailable, "cannot prepare clipboard item");
     };
     if let Err(eff) = check_fence() {
         return eff;
@@ -617,173 +544,91 @@ pub(super) fn perform_lazy_paste(
         return ActionEffect::refused(RefusalCode::BackgroundUnavailable, "NSPasteboard clearContents unavailable");
     };
     // The clipboard is ours from here: roll back only while `changeCount` is still clearContents' own.
-    let entry = Arc::clone(&lazy.entry);
-    let mut restore =
-        PasteboardRestoreGuard { saved, change_count, registration: Some(lazy.registration), hold_until: None };
-    if let Err(eff) = check_fence() {
-        return eff;
-    }
-    if pasteboard_change_count() != Some(change_count) {
-        return ActionEffect::refused(
-            RefusalCode::UserActive,
-            "the clipboard changed before publishing the paste item; Cmd+V was not posted",
-        );
-    }
-    if !write_lazy_items(&lazy.items_arr) {
-        return ActionEffect::refused(RefusalCode::BackgroundUnavailable, "failed to publish lazy pasteboard item");
-    }
-
-    if let Err(eff) = reverify_keyboard_target(pid, window_id, mode, target_el) {
-        return eff;
-    }
-    // The user may have copied during re-verification: never paste (or restore over) their copy.
-    if pasteboard_change_count() != Some(change_count) {
-        return ActionEffect::refused(
-            RefusalCode::UserActive,
-            "the clipboard changed while the paste was being prepared; Cmd+V was not posted",
-        );
-    }
-    if let Err(eff) = post_key_pair(pid, window_id, mode, KEYCODE_V, K_CG_EVENT_FLAG_MASK_COMMAND, None) {
-        return eff;
-    }
-    let posted_at = Instant::now();
-    if let Ok(mut guard) = last_self_input.lock() {
-        *guard = Some(posted_at);
-    }
-
-    // Pump runloop in 10 ms slices up to 1.0 s so NSPasteboardItemDataProvider promises fulfill promptly.
-    let deadline = Instant::now() + PASTE_PROVIDER_TIMEOUT;
-    while !entry.pulled.load(Ordering::Acquire) && Instant::now() < deadline {
-        // SAFETY: Pumps current thread's CFRunLoop briefly so pasteboard data-provider callbacks fire.
-        unsafe {
-            let _ = CFRunLoopRunInMode(kCFRunLoopDefaultMode, PASTE_POLL_SLICE.as_secs_f64(), 1);
+    let mut restore = PasteboardRestoreGuard { saved, change_count, hold_until: None, finished: false };
+    let result = (|| {
+        if let Err(eff) = check_fence() {
+            return eff;
         }
-    }
-    if !entry.pulled.load(Ordering::Acquire) {
-        // The keydown may still be queued: keep our item until 3.0 s after Cmd+V so a late Cmd+V
-        // can never paste the user's restored clipboard.
-        restore.hold_until = Some(posted_at + PASTE_READBACK_TIMEOUT);
-        return ActionEffect::unverifiable("target app did not pull lazy pasteboard payload within 1.0s");
-    }
-    // A fast clipboard reader may have pulled first: keep the promise alive until read-back proves the
-    // target consumed it, or at least 500 ms.
-    restore.hold_until = Some(Instant::now() + PASTE_MIN_POST_PULL_HOLD);
-
-    let Some((el, summary)) = readback_target else {
-        return ActionEffect::unverifiable(
-            "target app pulled lazy pasteboard payload into focused input; observe to inspect updated state",
-        );
-    };
-
-    // The pasted text must land among what the field kept (all but its selection). Text with \r may be normalised,
-    // so it only has to change the field and appear in it.
-    let want = kept.filter(|_| !text.contains('\r')).map(|kept| TextWant::Inserted { kept, text });
-    let rb_deadline = Instant::now() + PASTE_READBACK_TIMEOUT;
-    let mut last = None;
-    loop {
-        let after = copy_ax_string(el.as_ptr(), "AXValue");
-        let landed = after.as_deref().is_some_and(|a| match &want {
-            Some(want) => want.holds(a),
-            None => before_val.as_deref() != Some(a) && a.contains(text),
-        });
-        if landed {
-            restore.hold_until = None;
-            return match &want {
-                Some(want) => text_readback(summary.element_id, want, None, after),
-                None => ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
-                    element_id: summary.element_id,
-                    observed_value: after.unwrap_or_default(),
-                    expected_value: Some(text.to_string()),
-                }),
-            };
-        }
-        last = after.or(last);
-        if check_fence().is_err() {
-            return ActionEffect::unverifiable(
-                "target app pulled lazy pasteboard payload, but lease was revoked before AXValue read-back confirmed",
+        if pasteboard_change_count() != Some(change_count) {
+            return ActionEffect::refused(
+                RefusalCode::UserActive,
+                "the clipboard changed before publishing the paste item; Cmd+V was not posted",
             );
         }
-        let remaining = rb_deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
+        if !write_items(&items) {
+            return ActionEffect::refused(RefusalCode::BackgroundUnavailable, "failed to publish pasteboard item");
         }
-        let slice = remaining.min(READBACK_POLL_SLICE);
-        let slice_start = Instant::now();
-        // SAFETY: Pumps current thread's CFRunLoop in short 50 ms slices so multi-pull consumers
-        // (Chromium/Electron/Safari/cross-platform toolkits) can still receive lazy data during AXValue readback.
-        unsafe {
-            let _ = CFRunLoopRunInMode(kCFRunLoopDefaultMode, slice.as_secs_f64(), 0);
+
+        if let Err(eff) = reverify_keyboard_target(pid, window_id, mode, target_el) {
+            return eff;
         }
-        // Guard against busy-spinning if the current thread's runloop has no sources and returns early.
-        let leftover = slice.saturating_sub(slice_start.elapsed());
-        if !leftover.is_zero() {
-            thread::sleep(leftover);
+        // The user may have copied during re-verification: never paste (or restore over) their copy.
+        if pasteboard_change_count() != Some(change_count) {
+            return ActionEffect::refused(
+                RefusalCode::UserActive,
+                "the clipboard changed while the paste was being prepared; Cmd+V was not posted",
+            );
         }
-    }
-    match (want, last) {
-        (Some(want), Some(last)) => text_readback(summary.element_id, &want, before_val.as_deref(), Some(last)),
-        _ => ActionEffect::unverifiable(
-            "target app pulled lazy pasteboard payload, but AXValue read-back did not confirm within 3.0s",
-        ),
-    }
-}
+        if let Err(eff) = post_key_pair(pid, window_id, mode, KEYCODE_V, K_CG_EVENT_FLAG_MASK_COMMAND, None) {
+            return eff;
+        }
+        let posted_at = Instant::now();
+        if let Ok(mut guard) = last_self_input.lock() {
+            *guard = Some(posted_at);
+        }
 
-/// A fully built lazy UTF-8 promise item (transient + concealed) and its prebuilt `NSArray`,
-/// not yet on the pasteboard.
-struct LazyItem {
-    registration: ProviderRegistration,
-    entry: Arc<LazyProviderEntry>,
-    _item: CfRef,
-    items_arr: CfRef,
-}
+        // Leave the item available for asynchronous consumers until readback confirms delivery.
+        restore.hold_until = Some(posted_at + PASTE_READBACK_TIMEOUT);
+        if !matches!(format, ClipboardFormat::Text | ClipboardFormat::Markdown) {
+            return ActionEffect::unverifiable("paste posted; inspect the destination to verify rich content");
+        }
+        let Some((el, summary)) = readback_target else {
+            return ActionEffect::unverifiable("paste posted into focused input; observe to inspect updated state");
+        };
 
-impl LazyItem {
-    /// Allocate the provider, its registry slot (removed on drop), the marked item, and its single-item
-    /// `NSArray`. Touches nothing on the general pasteboard.
-    fn prepare(text: &str) -> Option<Self> {
-        let _pool = AutoreleasePool::new();
-        let cls_provider = lazy_provider_class()?;
-        // SAFETY: Allocates `ComputahLazyPasteProvider` & `NSPasteboardItem` and configures the promise.
-        unsafe {
-            let cls_item = objc_class("NSPasteboardItem")?;
-            let cls_array = objc_class("NSArray")?;
-            let cls_data = objc_class("NSData")?;
-            let sel_alloc = objc_sel("alloc")?;
-            let sel_init = objc_sel("init")?;
-            let sel_data = objc_sel("data")?;
-            let sel_array_with_obj = objc_sel("arrayWithObject:")?;
-            let sel_set_provider = objc_sel("setDataProvider:forTypes:")?;
-            let sel_set_data = objc_sel("setData:forType:")?;
-
-            let send_id: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-                std::mem::transmute(objc_msgSend as *const c_void);
-            let send_array_with: extern "C" fn(*mut c_void, *mut c_void, *const c_void) -> *mut c_void =
-                std::mem::transmute(objc_msgSend as *const c_void);
-            let send_two: extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *const c_void) -> u8 =
-                std::mem::transmute(objc_msgSend as *const c_void);
-
-            let prov = CfRef::from_owned(send_id(send_id(cls_provider, sel_alloc), sel_init).cast_const())?;
-            let entry = Arc::new(LazyProviderEntry { text: text.to_string(), pulled: AtomicBool::new(false) });
-            let registration = ProviderRegistration::register(prov.clone(), Arc::clone(&entry))?;
-
-            let item = CfRef::from_owned(send_id(send_id(cls_item, sel_alloc), sel_init).cast_const())?;
-            let uti = cf_string(PASTEBOARD_TYPE_UTF8)?;
-            let types_arr = send_array_with(cls_array, sel_array_with_obj, uti.as_ptr());
-            if types_arr.is_null() || send_two(item.as_mut_ptr(), sel_set_provider, prov.as_mut_ptr(), types_arr) == 0 {
-                return None;
+        // The pasted text must land among what the field kept (all but its selection). Text with \r may be normalised,
+        // so it only has to change the field and appear in it.
+        let want = kept.filter(|_| !text.contains('\r')).map(|kept| TextWant::Inserted { kept, text });
+        let rb_deadline = Instant::now() + PASTE_READBACK_TIMEOUT;
+        let mut last = None;
+        loop {
+            let after = copy_ax_string(el.as_ptr(), "AXValue");
+            let landed = after.as_deref().is_some_and(|a| match &want {
+                Some(want) => want.holds(a),
+                None => before_val.as_deref() != Some(a) && a.contains(text),
+            });
+            if landed {
+                restore.hold_until = None;
+                return match &want {
+                    Some(want) => text_readback(summary.element_id, want, before_val.as_deref(), after),
+                    None => ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                        element_id: summary.element_id,
+                        observed_value: after.unwrap_or_default(),
+                        expected_value: Some(text.to_string()),
+                    }),
+                };
             }
-            let empty = send_id(cls_data, sel_data);
-            for marker in PASTEBOARD_PRIVACY_TYPES {
-                let marker_uti = cf_string(marker)?;
-                if empty.is_null() || send_two(item.as_mut_ptr(), sel_set_data, empty, marker_uti.as_ptr()) == 0 {
-                    return None;
-                }
+            last = after.or(last);
+            if check_fence().is_err() {
+                return ActionEffect::unverifiable(
+                    "paste posted, but lease was revoked before AXValue read-back confirmed",
+                );
             }
-            let raw_items_arr = send_array_with(cls_array, sel_array_with_obj, item.as_ptr());
-            let items_arr = CfRef::retain_borrowed(raw_items_arr.cast_const())?;
-            Some(Self { registration, entry, _item: item, items_arr })
+            let remaining = rb_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            thread::sleep(remaining.min(READBACK_POLL_SLICE));
         }
+        match (want, last) {
+            (Some(want), Some(last)) => text_readback(summary.element_id, &want, before_val.as_deref(), Some(last)),
+            _ => ActionEffect::unverifiable("paste posted, but AXValue read-back did not confirm within 3.0s"),
+        }
+    })();
+    if !restore.restore() {
+        return ActionEffect::unverifiable("clipboard restoration failed; inspect the clipboard before continuing");
     }
+    result
 }
 
 /// `clearContents`, returning the change count it reports (the only count rollback may trust).
@@ -800,7 +645,7 @@ fn clear_general_pasteboard() -> Option<isize> {
 }
 
 /// Publish the prebuilt `NSArray` onto the (already cleared) general pasteboard with zero allocation.
-fn write_lazy_items(items_arr: &CfRef) -> bool {
+fn write_items(items_arr: &CfRef) -> bool {
     let _pool = AutoreleasePool::new();
     // SAFETY: Calls `writeObjects:` on `generalPasteboard` with the prebuilt `NSArray`.
     unsafe {
@@ -842,32 +687,35 @@ pub fn qualify_private_pasteboard_for_test() -> Result<(isize, isize, bool), Str
             return Err("pasteboardWithUniqueName returned null".to_string());
         }
         let outcome = (|| -> Result<(isize, isize, bool), String> {
-            // 1. Seed a secret item carrying zero-byte privacy markers, snapshot it, then overwrite with LazyItem.
+            // 1. Seed a secret item carrying zero-byte privacy markers, snapshot it, then overwrite with the agent item.
             let seeded: SavedPasteboardItems = vec![vec![
                 (PASTEBOARD_TYPE_UTF8.to_string(), b"hunter2".to_vec()),
+                ("public.png".to_string(), vec![137, 80, 78, 71, 13, 10, 26, 10, 0, 255]),
+                ("com.example.opaque".to_string(), vec![0, 255, 0, 77]),
                 (PASTEBOARD_PRIVACY_TYPES[0].to_string(), Vec::new()),
                 (PASTEBOARD_PRIVACY_TYPES[1].to_string(), Vec::new()),
             ]];
             let base_count = pasteboard_change_count_on(pb).ok_or("changeCount missing")?;
-            if !restore_pasteboard_items_on(pb, &seeded, base_count) {
+            if !replace_items_on(pb, Some(&prepare_items(&seeded).ok_or("prepare seed")?), base_count) {
                 return Err("failed to seed private pasteboard".to_string());
             }
-            let snap = snapshot_pasteboard_items_on(pb).map_err(|e| format!("snapshot failed: {e:?}"))?;
-            let lazy = LazyItem::prepare("agent payload").ok_or("LazyItem::prepare failed")?;
+            let snap = snapshot_pasteboard_items_on(pb, true).map_err(|e| format!("snapshot failed: {e:?}"))?;
+            let agent = agent_items(ClipboardFormat::Text, "agent payload").ok_or("prepare agent")?;
             let after_clear = send_isize(pb, sel_clear);
-            if send_write(pb, sel_write, lazy.items_arr.as_mut_ptr()) == 0 {
+            if send_write(pb, sel_write, agent.as_mut_ptr()) == 0 {
                 return Err("writeObjects failed on private pasteboard".to_string());
             }
             let after_write = pasteboard_change_count_on(pb).ok_or("changeCount after write missing")?;
             // 2. Restore the snapshotted secret item and verify both zero-byte privacy markers survived.
-            if !restore_pasteboard_items_on(pb, &snap, after_clear) {
+            if !replace_items_on(pb, Some(&prepare_items(&snap).ok_or("prepare restore")?), after_clear) {
                 return Err("restore failed on private pasteboard".to_string());
             }
-            let restored = snapshot_pasteboard_items_on(pb).map_err(|e| format!("re-snapshot failed: {e:?}"))?;
-            let markers_preserved = restored.first().is_some_and(|entries| {
-                entries.iter().any(|(t, b)| t == PASTEBOARD_TYPE_UTF8 && b == b"hunter2")
-                    && PASTEBOARD_PRIVACY_TYPES.iter().all(|m| entries.iter().any(|(t, b)| t == m && b.is_empty()))
-            });
+            let restored = snapshot_pasteboard_items_on(pb, true).map_err(|e| format!("re-snapshot failed: {e:?}"))?;
+            let markers_preserved = seeded == restored
+                && restored.first().is_some_and(|entries| {
+                    entries.iter().any(|(t, b)| t == PASTEBOARD_TYPE_UTF8 && b == b"hunter2")
+                        && PASTEBOARD_PRIVACY_TYPES.iter().all(|m| entries.iter().any(|(t, b)| t == m && b.is_empty()))
+                });
             Ok((after_clear, after_write, markers_preserved))
         })();
         send_void(pb, sel_release);

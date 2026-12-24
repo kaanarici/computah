@@ -9,7 +9,7 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -26,10 +26,12 @@ use super::cf_helpers::frontmost_application_pid;
 use super::ffi::{
     CFMachPortCreateRunLoopSource, CFMachPortInvalidate, CFRelease, CFRunLoopAddSource, CFRunLoopGetCurrent,
     CFRunLoopRemoveSource, CFRunLoopRunInMode, CFRunLoopStop, CGAssociateMouseAndMouseCursorPosition, CGEventCreate,
-    CGEventCreateKeyboardEvent, CGEventGetIntegerValueField, CGEventGetLocation, CGEventRef,
+    CGEventCreateKeyboardEvent, CGEventGetIntegerValueField, CGEventGetLocation, CGEventGetType, CGEventPost, CGEventRef,
     CGEventSetIntegerValueField, CGEventSourceButtonState, CGEventSourceCounterForEventType, CGEventSourceCreate,
     CGEventSourceSecondsSinceLastEventType, CGEventTapCreate, CGEventTapEnable, CGPoint, CGWarpMouseCursorPosition,
-    CfRef, K_CG_ANY_INPUT_EVENT_TYPE,
+    CfRef, K_CG_ANNOTATED_SESSION_EVENT_TAP, K_CG_ANY_INPUT_EVENT_TYPE, K_CG_EVENT_FLAGS_CHANGED, K_CG_EVENT_LEFT_MOUSE_DOWN,
+    K_CG_EVENT_LEFT_MOUSE_UP, K_CG_EVENT_OTHER_MOUSE_DOWN, K_CG_EVENT_OTHER_MOUSE_UP, K_CG_EVENT_RIGHT_MOUSE_DOWN,
+    K_CG_EVENT_RIGHT_MOUSE_UP, K_CG_EVENT_TAP_OPTION_LISTEN_ONLY, K_CG_TAIL_APPEND_EVENT_TAP,
     COMPUTAH_SYNTHETIC_EVENT_MAGIC, K_CG_EVENT_KEY_DOWN, K_CG_EVENT_KEY_UP,
     K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, K_CG_EVENT_SOURCE_STATE_HID_SYSTEM,
     K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, K_CG_EVENT_SOURCE_USER_DATA, K_CG_EVENT_TARGET_UNIX_PROCESS_ID,
@@ -46,6 +48,59 @@ const KEY_EVENTS: [u32; 2] = [K_CG_EVENT_KEY_DOWN, K_CG_EVENT_KEY_UP];
 const FOREGROUND_HID_EVENTS_MASK: u64 = 0x0000_0005_efdc_1cfe;
 /// After Escape KEY_DOWN the tap stays up only to swallow the paired KEY_UP, for at most this long.
 const ESCAPE_DRAIN_WINDOW: Duration = Duration::from_millis(250);
+
+/// Keys and button presses this process posted as hardware input that have yet to come out at the far end.
+static IN_FLIGHT: AtomicI64 = AtomicI64::new(0);
+/// Quartz times a key when it is delivered, which can be well after our own tap saw it.
+static LAST_DELIVERED_KEY: Mutex<Option<Instant>> = Mutex::new(None);
+/// Another program's event tap can hold our input this long between events, or swallow one for good.
+const DELIVERY_PATIENCE: Duration = Duration::from_millis(300);
+const DELIVERY_LIMIT: Duration = Duration::from_secs(5);
+const DELIVERED_EVENTS_MASK: u64 = 1 << K_CG_EVENT_KEY_DOWN | 1 << K_CG_EVENT_KEY_UP
+    | 1 << K_CG_EVENT_LEFT_MOUSE_DOWN | 1 << K_CG_EVENT_LEFT_MOUSE_UP
+    | 1 << K_CG_EVENT_RIGHT_MOUSE_DOWN | 1 << K_CG_EVENT_RIGHT_MOUSE_UP
+    | 1 << K_CG_EVENT_OTHER_MOUSE_DOWN | 1 << K_CG_EVENT_OTHER_MOUSE_UP;
+
+/// Post `event` as hardware input. It reaches whichever app is in front when it is delivered, not when it is posted.
+pub(super) fn post_hid(event: &CfRef) {
+    // SAFETY: `event` is an owned live CGEventRef.
+    unsafe {
+        if DELIVERED_EVENTS_MASK & 1 << CGEventGetType(event.as_mut_ptr()) != 0 {
+            IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+        }
+        CGEventPost(K_CG_HID_EVENT_TAP, event.as_mut_ptr());
+    }
+}
+
+/// Listens after every other tap, where an event goes to its app.
+extern "C" fn delivered_tap_cb(_: *mut c_void, event_type: u32, event: *mut c_void, _: *mut c_void) -> *mut c_void {
+    if !event.is_null()
+        // SAFETY: Quartz passes a live event, or null when it disables the tap.
+        && unsafe { CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_UNIX_PROCESS_ID) } == i64::from(std::process::id())
+    {
+        IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+        if KEY_EVENTS.contains(&event_type)
+            && let Ok(mut at) = LAST_DELIVERED_KEY.lock()
+        {
+            *at = Some(Instant::now());
+        }
+    }
+    event
+}
+
+/// Wait until nothing of ours is on its way, for as long as it keeps moving.
+fn wait_for_delivery(stopped: &AtomicBool) {
+    let limit = Instant::now() + DELIVERY_LIMIT;
+    let mut left = IN_FLIGHT.load(Ordering::Acquire);
+    let mut moved = Instant::now();
+    while left > 0 && !stopped.load(Ordering::Acquire) && moved.elapsed() < DELIVERY_PATIENCE && Instant::now() < limit {
+        thread::sleep(Duration::from_millis(1));
+        let now = IN_FLIGHT.load(Ordering::Acquire);
+        if now != left {
+            (left, moved) = (now, Instant::now());
+        }
+    }
+}
 
 pub(super) type EscapeCallback = Arc<dyn Fn(String) + Send + Sync>;
 /// Latched `foreground_id` whose lock saw Escape.
@@ -363,6 +418,17 @@ impl ForegroundGuard {
                     })));
                 }
                 tap_ctx.tap_port.store(tap as usize, Ordering::Release);
+                IN_FLIGHT.store(0, Ordering::Release);
+                // Without this tap, input is only as safe as before: letting go waits `DELIVERY_PATIENCE` at most.
+                // SAFETY: The callback uses no context. Both handles are released after the run loop ends.
+                let (delivered, delivered_src) = unsafe {
+                    let tap = CGEventTapCreate(
+                        K_CG_ANNOTATED_SESSION_EVENT_TAP, K_CG_TAIL_APPEND_EVENT_TAP, K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
+                        DELIVERED_EVENTS_MASK, delivered_tap_cb, ptr::null_mut(),
+                    );
+                    let src = if tap.is_null() { ptr::null_mut() } else { CFMachPortCreateRunLoopSource(ptr::null(), tap, 0) };
+                    (tap, src)
+                };
 
                 // SAFETY: `tap`/`src` are live; the run loop is retained with `CfRef` before sharing
                 // across threads and released only after removal/invalidation.
@@ -375,6 +441,10 @@ impl ForegroundGuard {
                     }
                     CFRunLoopAddSource(rl, src, kCFRunLoopDefaultMode);
                     CGEventTapEnable(tap, 1);
+                    if !delivered_src.is_null() {
+                        CFRunLoopAddSource(rl, delivered_src, kCFRunLoopDefaultMode);
+                        CGEventTapEnable(delivered, 1);
+                    }
                     signal(Ok(()));
                     while !tap_ctx.stop_flag.load(Ordering::Acquire) || tap_ctx.draining() {
                         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, 0);
@@ -382,6 +452,13 @@ impl ForegroundGuard {
                     CGEventTapEnable(tap, 0);
                     CFRunLoopRemoveSource(rl, src, kCFRunLoopDefaultMode);
                     CFMachPortInvalidate(tap);
+                    if !delivered.is_null() {
+                        CFMachPortInvalidate(delivered);
+                        CFRelease(delivered.cast());
+                    }
+                    if !delivered_src.is_null() {
+                        CFRelease(delivered_src.cast());
+                    }
                     if let Ok(mut guard) = rl_clone.lock() {
                         *guard = None;
                     }
@@ -390,7 +467,10 @@ impl ForegroundGuard {
                     CFRelease(tap.cast());
                 }
                 if let Ok(mut history) = LAST_KEYBOARD.lock() {
-                    *history = Some(tap_ctx.keyboard.get());
+                    let mut keyboard = tap_ctx.keyboard.get();
+                    let delivered = LAST_DELIVERED_KEY.lock().ok().and_then(|at| *at);
+                    keyboard.last_agent = keyboard.last_agent.map(|at| delivered.map_or(at, |late| late.max(at)));
+                    *history = Some(keyboard);
                 }
                 if tap_ctx.escape_down.get().is_some() {
                     restore_saved_cursor(&cursor_clone);
@@ -437,6 +517,8 @@ impl ForegroundGuard {
 
     pub(super) fn stop_tap(&mut self) {
         let Some(handle) = self.thread.take() else { return };
+        // Keys still on their way would go to the user's app once it is back in front.
+        wait_for_delivery(&self.stop_flag);
         self.stop_flag.store(true, Ordering::Release);
         let retained_rl = self.run_loop.lock().ok().and_then(|mut guard| guard.take());
         if let Some(rl) = retained_rl {
@@ -523,6 +605,15 @@ fn classify_hid_activity(elapsed_secs: f64, idle_secs: f64, since_self_secs: Opt
 fn session_idle_secs(event_type: u32) -> f64 {
     // SAFETY: Pure read of Quartz combined session idle time since the specified event type.
     unsafe { CGEventSourceSecondsSinceLastEventType(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, event_type) }
+}
+
+/// True when the person at the machine may have changed the front app since `since_epoch_ms`: a mouse press, or a
+/// modifier released in the last 250 ms (Cmd+Tab switches on release). Plain typing changes no front app.
+pub(super) fn user_switched_app_since(since_epoch_ms: u64) -> bool {
+    // SAFETY: Pure reads of the hardware event state, which events posted to one process do not touch.
+    let idle = |kind| unsafe { CGEventSourceSecondsSinceLastEventType(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM, kind) };
+    let elapsed = now_epoch_ms().saturating_sub(since_epoch_ms) as f64 / 1000.0;
+    idle(K_CG_EVENT_LEFT_MOUSE_DOWN) < elapsed || idle(K_CG_EVENT_FLAGS_CHANGED) < 0.25
 }
 
 pub(super) fn hid_interacted_since(since_epoch_ms: u64, last_self_input: Option<Instant>) -> bool {

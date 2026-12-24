@@ -67,10 +67,6 @@ export function installOptionsWithLaunch<T extends InstallOptions>(
   };
 }
 
-export function applyInstallWithLaunch(client: InstallClient, options: ApplyInstallOptions, launch: InstallLaunch): string {
-  return applyInstallConfig(client, installOptionsWithLaunch(options, launch));
-}
-
 function packageVersion(): string | undefined {
   try {
     const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version?: unknown };

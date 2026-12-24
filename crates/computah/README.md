@@ -1,6 +1,6 @@
 # `computah`
 
-The native computer use driver. It calls the macOS, Windows and Linux (X11) accessibility, window, capture and input APIs and serves a bounded NDJSON protocol on stdio or a Unix socket (`--serve-socket`), plus one-shot CLI methods.
+The native computer use driver. It calls the macOS, Windows and Linux (X11 and supported Wayland compositors) accessibility, window, capture and input APIs and serves a bounded NDJSON protocol on stdio or a Unix socket (`--serve-socket`), plus one-shot CLI methods.
 
 - **`SurfaceDriver` (`src/driver.rs`)**: the platform trait, implemented by `MacOsDriver`, `WindowsDriver` and `LinuxDriver`.
 - **`ComputerEngine` (`src/engine/`)**: app leases, snapshot pinning and element tokens, revocation, and the safety floor from `src/policy.rs`.

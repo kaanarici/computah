@@ -37,7 +37,7 @@ use crate::driver::{DriverError, clamp_screenshot_region};
 use crate::lease::WINDOW_MOVED_TOLERANCE_PT;
 use crate::platform::planner::{WindowOverlayRecord, collect_composited_window_ids, compute_downscale_dimensions};
 use crate::policy::plain_label;
-use crate::protocol::{CapturedImage, DisplayInfo, OcrBox, Rect, WindowInfo};
+use crate::protocol::{CapturedImage, DisplayInfo, Rect, WindowInfo};
 use crate::receipt::RefusalCode;
 
 use super::cf_helpers::{
@@ -82,9 +82,13 @@ impl CaptureLock {
     const POLL_SLICE: Duration = Duration::from_millis(5);
 
     fn acquire() -> Option<Self> {
+        Self::acquire_for(Self::MAX_WAIT)
+    }
+
+    fn acquire_for(timeout: Duration) -> Option<Self> {
         let path = std::env::temp_dir().join("computah-macos-capture.lock");
         let file = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&path).ok()?;
-        let deadline = Instant::now() + Self::MAX_WAIT;
+        let deadline = Instant::now() + timeout;
         loop {
             // SAFETY: `file` is an open file descriptor owned by this struct for its lifetime.
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -153,6 +157,7 @@ fn parse_window_dict(
     let selectable = is_selectable_cg_window(&title, on_screen, alpha, bounds);
 
     Some(WindowInfo {
+        dialog: false,
         window_id,
         pid,
         title,
@@ -331,15 +336,20 @@ pub(super) fn list_windows(filter_pid: Option<u32>) -> Result<Vec<WindowInfo>, D
     Ok(out)
 }
 
+/// Match the substantial-window threshold used by AX default selection.
+pub(super) fn is_untitled_helper(window: &WindowInfo) -> bool {
+    !window.dialog && window.title.trim().is_empty() && (window.bounds.width < 200.0 || window.bounds.height < 120.0)
+}
+
 /// The one window both `listWindows` and a default `read` treat as an app's focused window.
 /// `windows` is front-to-back. The AX-focused window wins unless a newer (higher `CGWindowID`)
 /// same-PID layer-0 window sits at the CG z-top and overlaps it: a dialog stacked over a parent
 /// that a stray background click made key. Without an AX-focused window, the CG z-top wins.
 #[must_use]
 pub(super) fn preferred_focused_window(windows: &[WindowInfo], ax_focused: Option<u64>) -> Option<u64> {
-    let mut visible = windows.iter().filter(|window| window.on_screen && window.selectable);
+    let mut visible = windows.iter().filter(|w| w.on_screen && w.selectable && !is_untitled_helper(w));
     let top = visible.clone().find(|window| window.layer == 0).or_else(|| visible.next());
-    let Some(focused) = ax_focused.and_then(|id| windows.iter().find(|w| w.window_id == id)) else {
+    let Some(focused) = ax_focused.and_then(|id| windows.iter().find(|w| w.window_id == id && !is_untitled_helper(w))) else {
         return top.map(|w| w.window_id);
     };
     match top {
@@ -348,7 +358,6 @@ pub(super) fn preferred_focused_window(windows: &[WindowInfo], ax_focused: Optio
                 && top.layer == 0
                 && top.pid == focused.pid
                 && top.window_id > focused.window_id
-                && (!top.title.trim().is_empty() || (top.bounds.width >= 120.0 && top.bounds.height >= 60.0))
                 && top.bounds.intersects(&focused.bounds) =>
         {
             Some(top.window_id)
@@ -425,6 +434,11 @@ pub(super) fn find_any_layer_window_by_id(pid: u32, window_id: u64) -> Result<Op
 /// and menus, excluding negative desktop/wallpaper layers).
 pub(super) fn find_nonnegative_layer_window_by_id(pid: u32, window_id: u64) -> Result<Option<WindowInfo>, DriverError> {
     lookup_window_by_id(Some(pid), window_id, |layer| layer >= 0)
+}
+
+/// The process that owns a window, on screen or not.
+pub(super) fn window_owner_pid(window_id: u64) -> Option<u32> {
+    Some(lookup_window_by_id(None, window_id, |_| true).ok()??.pid)
 }
 
 pub(super) fn panel_service_pid(pid: u32, host_id: u64, proxy_id: u64) -> Option<u32> {
@@ -666,27 +680,15 @@ pub(super) fn capture_window(
     capture_window_with_backend(pid, window_id, max_side, jpeg_quality, CaptureBackendPreference::Auto)
 }
 
-/// Capture an occlusion-proof window screenshot with optional full-resolution Retina crop and
-/// on-device Apple Vision OCR (run on the full-resolution `CGImage` before downscale).
+/// Capture a window screenshot with an optional full-resolution Retina crop.
 pub(super) fn capture_window_with_options(
     pid: u32,
     window_id: u64,
     max_side: u32,
     jpeg_quality: f64,
-    include_ocr: bool,
     region: Option<Rect>,
-    ocr_timeout: Duration,
-) -> Result<(CapturedImage, Vec<OcrBox>, Option<Rect>), DriverError> {
-    capture_window_impl(
-        pid,
-        window_id,
-        max_side,
-        jpeg_quality,
-        CaptureBackendPreference::Auto,
-        include_ocr,
-        region,
-        ocr_timeout,
-    )
+) -> Result<(CapturedImage, Option<Rect>), DriverError> {
+    capture_window_impl(pid, window_id, max_side, jpeg_quality, CaptureBackendPreference::Auto, region)
 }
 
 /// Capture a window screenshot with an explicit backend preference (used by production `Auto`
@@ -698,30 +700,18 @@ pub fn capture_window_with_backend(
     jpeg_quality: f64,
     preference: CaptureBackendPreference,
 ) -> Result<CapturedImage, DriverError> {
-    let (img, _, _) = capture_window_impl(
-        pid,
-        window_id,
-        max_side,
-        jpeg_quality,
-        preference,
-        false,
-        None,
-        super::ocr::DEFAULT_OCR_TIMEOUT,
-    )?;
+    let (img, _) = capture_window_impl(pid, window_id, max_side, jpeg_quality, preference, None)?;
     Ok(img)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn capture_window_impl(
     pid: u32,
     window_id: u64,
     max_side: u32,
     jpeg_quality: f64,
     preference: CaptureBackendPreference,
-    include_ocr: bool,
     region: Option<Rect>,
-    ocr_timeout: Duration,
-) -> Result<(CapturedImage, Vec<OcrBox>, Option<Rect>), DriverError> {
+) -> Result<(CapturedImage, Option<Rect>), DriverError> {
     let before = find_nonnegative_layer_window_by_id(pid, window_id)?.ok_or_else(|| {
         DriverError::refused(RefusalCode::WindowMoved, "target window not found or ownership changed")
     })?;
@@ -742,7 +732,7 @@ fn capture_window_impl(
         capture_via_screencapturekit(pid, wid_u32, before.on_screen, bounds_before, max_side)
             .map(|img| (img, "screencapturekit"))
     };
-    let cg = || capture_via_cg_window_list(wid_u32).map(|img| (img, "cg_window_list"));
+    let cg = || capture_via_cg_window_list(wid_u32, None).map(|img| (img, "cg_window_list"));
 
     let (cg_image, backend_name) = {
         let _capture_lock = CaptureLock::acquire();
@@ -827,9 +817,7 @@ fn capture_window_impl(
         // SAFETY: `cg_image` is a valid live CGImageRef; `CGImageCreateWithImageInRect` returns an owned (+1) CGImageRef.
         let cropped = CfRef::from_owned(unsafe { CGImageCreateWithImageInRect(cg_image.as_mut_ptr(), crop_rect).cast_const() })
             .ok_or_else(|| DriverError::new("failed to crop full-resolution window image"))?;
-        // On 1x displays, narrow column/icon zoom crops (e.g. 40x140) are too small for both
-        // vision models and Apple Vision OCR; upscale cleanly (2x-3x, clamped to `max_side`) while
-        // preserving full-window calibrated coordinates.
+        // Enlarge small crops on 1x displays while preserving full-window coordinates.
         let crop_w = crop_rect.size.width.round() as u32;
         let crop_h = crop_rect.size.height.round() as u32;
         let crop_max = crop_w.max(crop_h).max(1);
@@ -844,28 +832,6 @@ fn capture_window_impl(
     } else {
         (cg_image, None)
     };
-    let ocr_boxes = if include_ocr {
-        let area = applied_region.unwrap_or(Rect {
-            x: 0.0, y: 0.0, width: f64::from(full_out_w), height: f64::from(full_out_h),
-        });
-        let single_scale = f64::from(src_w) == bounds_before.width && f64::from(src_h) == bounds_before.height;
-        let enlarged = if applied_region.is_none() && single_scale && src_w.max(src_h) <= max_side / 2 {
-            resize_cg_image(encode_source.as_mut_ptr(), src_w * 2, src_h * 2)
-        } else {
-            None
-        };
-        super::ocr::recognize_text_in_cg_image_region_with_timeout(
-            enlarged.as_ref().unwrap_or(&encode_source).as_mut_ptr(),
-            area.width,
-            area.height,
-            area.x,
-            area.y,
-            ocr_timeout,
-        )
-    } else {
-        Vec::new()
-    };
-
     let (jpeg_bytes, out_w, out_h) = downscale_and_encode_jpeg(&encode_source, max_side, jpeg_quality)?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
 
@@ -882,7 +848,6 @@ fn capture_window_impl(
             frame_hash: None,
             unchanged: false,
         },
-        ocr_boxes,
         applied_region,
     ))
 }
@@ -918,10 +883,6 @@ fn capture_via_skylight(pid: u32, wid: u32, bounds: Rect) -> Option<CfRef> {
     if SKYLIGHT_STALLED.load(Ordering::Acquire) {
         return None;
     }
-    let spis = optional_spis();
-    let cid_fn = spis.sls_main_connection_id?;
-    let cap_fn = spis.sls_hw_capture_window_list?;
-
     let above = query_above_window_records_for_pid(wid, pid);
     let mut ids = collect_composited_window_ids(wid, pid, bounds, &above);
     // Only incur an AX IPC round-trip for attached AXSheets if a sheet-sized same-PID window
@@ -948,46 +909,9 @@ fn capture_via_skylight(pid: u32, wid: u32, bounds: Rect) -> Option<CfRef> {
         }
     }
     let bounds_by_id: HashMap<u32, Rect> = above.iter().map(|r| (r.window_id, r.bounds)).collect();
-    let count = i32::try_from(ids.len()).ok()?;
-
-    // Run `SLSHWCaptureWindowListInRect` with a bounded 1.5 s timeout so a SkyLight WindowServer
-    // surface stall never deadlocks the caller or wedges `--serve-socket` while holding `CaptureLock`.
-    if SKYLIGHT_STALLED.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
-        return None;
-    }
-    let ids_for_thread = ids.clone();
-    let rect_for_thread = CGRect::from_rect(bounds);
-    let (tx, rx) = mpsc::sync_channel::<usize>(1);
-    if thread::Builder::new()
-        .name("computah-skylight-cap".to_string())
-        .spawn(move || {
-            // SAFETY: Runtime-probed SkyLight SPIs with verified macOS C ABI signature; returns
-            // an owned CFArrayRef (+1) transferred to the caller via raw pointer address (or
-            // released here if the caller already timed out).
-            let raw = unsafe {
-                let cid = cid_fn();
-                cap_fn(cid, ids_for_thread.as_ptr(), count, K_SLS_HW_CAPTURE_OPTIONS, rect_for_thread)
-            };
-            SKYLIGHT_STALLED.store(false, Ordering::Release);
-            if tx.send(raw as usize).is_err() {
-                drop(CfRef::from_owned(raw));
-            }
-        })
-        .is_err()
-    {
-        SKYLIGHT_STALLED.store(false, Ordering::Release);
-        return None;
-    }
-    let Ok(arr_addr) = rx.recv_timeout(SKYLIGHT_CAPTURE_TIMEOUT) else {
-        // Leave `SKYLIGHT_STALLED = true` until the stalled SkyLight call unblocks so at most one
-        // thread can ever wait in SkyLight while callers fall straight through to ScreenCaptureKit.
-        return None;
-    };
-    let arr_raw = arr_addr as *const std::ffi::c_void;
-
-    // SAFETY: `arr_raw` is an owned CFArrayRef (+1) transferred from the capture worker above.
+    let arr = skylight_images(&ids, bounds, SKYLIGHT_CAPTURE_TIMEOUT)?;
+    // SAFETY: Validate the owned array and each image before borrowing.
     let img = unsafe {
-        let arr = CfRef::from_owned(arr_raw)?;
         if CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID() {
             return None;
         }
@@ -1036,6 +960,118 @@ fn capture_via_skylight(pid: u32, wid: u32, bounds: Rect) -> Option<CfRef> {
     // SAFETY: `img` is a live CGImageRef.
     let (w, h) = unsafe { (CGImageGetWidth(img.as_mut_ptr()) as f64, CGImageGetHeight(img.as_mut_ptr()) as f64) };
     skylight_image_matches(w, h, bounds).then_some(img)
+}
+
+fn skylight_images(ids: &[u32], bounds: Rect, timeout: Duration) -> Option<CfRef> {
+    let spis = optional_spis();
+    let cid_fn = spis.sls_main_connection_id?;
+    let cap_fn = spis.sls_hw_capture_window_list?;
+
+    let count = i32::try_from(ids.len()).ok()?;
+
+    // Run `SLSHWCaptureWindowListInRect` with a bounded timeout so a SkyLight WindowServer
+    // surface stall never deadlocks the caller or wedges `--serve-socket` while holding `CaptureLock`.
+    if SKYLIGHT_STALLED.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return None;
+    }
+    let ids_for_thread = ids.to_vec();
+    let rect_for_thread = CGRect::from_rect(bounds);
+    let (tx, rx) = mpsc::sync_channel(1);
+    if thread::Builder::new()
+        .name("computah-skylight-cap".to_string())
+        .spawn(move || {
+            // SAFETY: Runtime-probed SkyLight SPIs with verified macOS C ABI signature; returns
+            // an owned CFArrayRef (+1) transferred via the channel (or
+            // released here if the caller already timed out).
+            let raw = unsafe {
+                let cid = cid_fn();
+                cap_fn(cid, ids_for_thread.as_ptr(), count, K_SLS_HW_CAPTURE_OPTIONS, rect_for_thread)
+            };
+            SKYLIGHT_STALLED.store(false, Ordering::Release);
+            drop(tx.send(CfRef::from_owned(raw)));
+        })
+        .is_err()
+    {
+        SKYLIGHT_STALLED.store(false, Ordering::Release);
+        return None;
+    }
+    let Ok(array) = rx.recv_timeout(timeout) else {
+        // Leave `SKYLIGHT_STALLED = true` until the stalled SkyLight call unblocks so at most one
+        // thread can ever wait in SkyLight while callers fall straight through to ScreenCaptureKit.
+        return None;
+    };
+    array
+}
+
+const SAMPLE_SIDE: usize = 160;
+
+/// Retain only row and column fingerprints between calls. A narrow blinking
+/// caret should not wake even if it spans many rows of the sampled image.
+pub(super) struct WaitFrame {
+    rows: Vec<u64>,
+    columns: Vec<u64>,
+}
+
+impl WaitFrame {
+    fn from_pixels(mut pixels: Vec<u8>) -> Self {
+        use std::hash::{DefaultHasher, Hasher};
+        for byte in &mut pixels {
+            *byte >>= 4;
+        }
+        let mut columns = vec![DefaultHasher::new(); SAMPLE_SIDE];
+        let mut rows = Vec::with_capacity(SAMPLE_SIDE);
+        for row in pixels.chunks_exact(SAMPLE_SIDE * 4) {
+            let mut hash = DefaultHasher::new();
+            hash.write(row);
+            rows.push(hash.finish());
+            for (column, pixel) in columns.iter_mut().zip(row.chunks_exact(4)) {
+                column.write(pixel);
+            }
+        }
+        Self { rows, columns: columns.iter().map(Hasher::finish).collect() }
+    }
+
+    pub(super) fn repainted(&self, after: &Self) -> bool {
+        let changed = |a: &[u64], b: &[u64]| a.iter().zip(b).filter(|(x, y)| x != y).nth(2).is_some();
+        changed(&self.rows, &after.rows) && changed(&self.columns, &after.columns)
+    }
+}
+
+#[test]
+fn caret_and_small_pixel_noise_do_not_wake_a_visual_wait() {
+    let mut pixels = vec![0; SAMPLE_SIDE * SAMPLE_SIDE * 4];
+    let before = WaitFrame::from_pixels(pixels.clone());
+    pixels.fill(1);
+    for row in pixels.chunks_exact_mut(SAMPLE_SIDE * 4).take(40) {
+        row[4..12].fill(255);
+    }
+    assert!(!before.repainted(&WaitFrame::from_pixels(pixels.clone())));
+    pixels.fill(128);
+    assert!(before.repainted(&WaitFrame::from_pixels(pixels)));
+}
+
+/// A private thumbnail of the target alone. Never prompt for permission, queue
+/// behind a screenshot, launch a fallback, or encode/send an image for a wait.
+pub(super) fn wait_frame(pid: u32, window_id: u64, deadline: Instant) -> Option<WaitFrame> {
+    // SAFETY: Preflight only, no arguments or retained handles.
+    if unsafe { super::ffi::CGPreflightScreenCaptureAccess() } == 0 {
+        return None;
+    }
+    let _lock = CaptureLock::acquire_for(Duration::ZERO)?;
+    let win = find_nonnegative_layer_window_by_id(pid, window_id).ok()??;
+    let remaining = deadline.checked_duration_since(Instant::now())?;
+    let arr = skylight_images(&[u32::try_from(window_id).ok()?], win.bounds, remaining.min(Duration::from_millis(32)))?;
+    // SAFETY: Validate the owned array, then retain the one borrowed CGImage.
+    let img = unsafe {
+        if CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID() || CFArrayGetCount(arr.as_ptr()) != 1 {
+            return None;
+        }
+        let raw = CFArrayGetValueAtIndex(arr.as_ptr(), 0);
+        if raw.is_null() || CFGetTypeID(raw) != CGImageGetTypeID() { return None; }
+        CfRef::retain_borrowed(raw)?
+    };
+    verify_window_unchanged(pid, window_id, win.bounds).ok()?;
+    sample_image(&img, SAMPLE_SIDE).map(WaitFrame::from_pixels)
 }
 
 /// Convert top-left macOS logical overlay `Rect` into CoreGraphics bottom-left bitmap coordinates
@@ -1180,7 +1216,7 @@ static CG_CAPTURE_STALLED: AtomicBool = AtomicBool::new(false);
 /// backing store comes back as a blank frame instead of an error). Bounded with a 1.5 s timeout
 /// because macOS 15+ proxies `CGWindowListCreateImage` through ScreenCaptureKit / `replayd` with
 /// no internal deadline.
-fn capture_via_cg_window_list(wid: u32) -> Option<CfRef> {
+fn capture_via_cg_window_list(wid: u32, desktop: Option<Rect>) -> Option<CfRef> {
     if CG_CAPTURE_STALLED.load(Ordering::Acquire) {
         return None;
     }
@@ -1195,8 +1231,8 @@ fn capture_via_cg_window_list(wid: u32) -> Option<CfRef> {
             // SAFETY: Dynamically resolved `CGWindowListCreateImage` returns an owned (+1) CGImageRef or NULL.
             let raw = unsafe {
                 cap_fn(
-                    CGRect::NULL,
-                    K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW,
+                    desktop.map_or(CGRect::NULL, CGRect::from_rect),
+                    if desktop.is_some() { K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY } else { K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW },
                     wid,
                     K_CG_WINDOW_IMAGE_BOUNDS_IGNORE_FRAMING | K_CG_WINDOW_IMAGE_BEST_RESOLUTION,
                 )
@@ -1217,34 +1253,46 @@ fn capture_via_cg_window_list(wid: u32) -> Option<CfRef> {
     CfRef::from_owned(raw_addr as *const std::ffi::c_void).filter(image_has_visible_pixels)
 }
 
+/// Capture the union of active displays in Quartz global coordinates.
+pub(super) fn capture_desktop(bounds: Rect) -> Result<CapturedImage, DriverError> {
+    let _lock = CaptureLock::acquire().ok_or_else(|| DriverError::new("desktop capture busy"))?;
+    let image = capture_via_cg_window_list(0, Some(bounds)).filter(image_has_visible_pixels)
+        .ok_or_else(|| DriverError::new("desktop capture failed; check Screen Recording permission"))?;
+    let (bytes, width, height) = downscale_and_encode_jpeg(&image, crate::protocol::MAX_OBSERVE_SCREENSHOT_SIDE, crate::OBSERVE_JPEG_QUALITY)?;
+    Ok(CapturedImage {
+        data_url: format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)),
+        width, height, scale_x: bounds.width / f64::from(width), scale_y: bounds.height / f64::from(height),
+        window_id: 0, captured_bounds: bounds, capture_backend: Some("desktop".into()), frame_hash: None, unchanged: false,
+    })
+}
+
 /// Downsample to 32x32 RGBA and report whether any byte is non-zero.
 fn image_has_visible_pixels(img: &CfRef) -> bool {
-    const SIDE: usize = 32;
-    let mut buf = vec![0u8; SIDE * SIDE * 4];
+    sample_image(img, 32).is_some_and(|buf| buf.iter().any(|&b| b != 0))
+}
+
+fn sample_image(img: &CfRef, side: usize) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; side * side * 4];
     // SAFETY: `buf` outlives the bitmap context that draws `img` into it; all CF handles are owned.
     unsafe {
-        let Some(cs) = CfRef::from_owned(CGColorSpaceCreateDeviceRGB().cast_const()) else {
-            return false;
-        };
-        let Some(ctx) = CfRef::from_owned(
+        let cs = CfRef::from_owned(CGColorSpaceCreateDeviceRGB().cast_const())?;
+        let ctx = CfRef::from_owned(
             CGBitmapContextCreate(
                 buf.as_mut_ptr().cast(),
-                SIDE,
-                SIDE,
+                side,
+                side,
                 8,
-                SIDE * 4,
+                side * 4,
                 cs.as_mut_ptr(),
                 K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
             )
             .cast_const(),
-        ) else {
-            return false;
-        };
+        )?;
         let rect =
-            CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: SIDE as f64, height: SIDE as f64 } };
+            CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: side as f64, height: side as f64 } };
         CGContextDrawImage(ctx.as_mut_ptr(), rect, img.as_mut_ptr());
     }
-    buf.iter().any(|&b| b != 0)
+    Some(buf)
 }
 
 /// Downscale `cg_image` to fit `<= max_side` using sRGB + high-quality CoreGraphics resampling,
@@ -1463,6 +1511,7 @@ mod tests {
         }
 
         let make = |layer: i32, on_screen: bool, selectable: bool, w: f64, h: f64| WindowInfo {
+            dialog: false,
             window_id: 42,
             pid: 1000,
             title: "Panel".into(),
@@ -1493,6 +1542,7 @@ mod tests {
 
     fn win(window_id: u64, pid: u32, layer: i32, bounds: Rect) -> crate::protocol::WindowInfo {
         crate::protocol::WindowInfo {
+            dialog: false,
             window_id,
             pid,
             title: String::new(),
@@ -1521,6 +1571,18 @@ mod tests {
         windows[0].selectable = false;
         assert_eq!(preferred_focused_window(&windows, Some(111)), Some(111));
         assert_eq!(preferred_focused_window(&windows, None), Some(111));
+    }
+
+    #[test]
+    fn short_untitled_notice_does_not_displace_document() {
+        let doc = win(41, 7, 0, Rect { x: 0.0, y: 0.0, width: 760.0, height: 540.0 });
+        let tip = win(53, 7, 0, Rect { x: 2.0, y: 5.0, width: 310.0, height: 97.0 });
+        let mut windows = [tip, doc];
+        assert_eq!(super::preferred_focused_window(&windows, Some(41)), Some(41));
+        assert_eq!(super::preferred_focused_window(&windows, None), Some(41));
+        assert_eq!(super::preferred_focused_window(&windows, Some(53)), Some(41));
+        windows[0].dialog = true;
+        assert_eq!(super::preferred_focused_window(&windows, Some(41)), Some(53));
     }
 
     #[test]

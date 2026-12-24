@@ -249,6 +249,75 @@ fn read_electron_package_name_from_cmdline(cmdline: &[u8], cwd: &Path) -> Option
     None
 }
 
+/// How a running app was started. An app run from a script, an AppImage or a build folder has no launcher, so once the
+/// agent quits it this is the only way `open()` can bring it back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct StartedAs {
+    pub program: PathBuf,
+    pub args: Vec<std::ffi::OsString>,
+    pub cwd: PathBuf,
+    pub env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+}
+
+pub(super) fn started_as(pid: u32) -> Option<StartedAs> {
+    use std::os::unix::ffi::OsStringExt;
+    let os = |bytes: &[u8]| std::ffi::OsString::from_vec(bytes.to_vec());
+    let read = |what: &str| fs::read(format!("/proc/{pid}/{what}")).ok();
+    let cwd = fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+    let env: Vec<_> = read("environ")?
+        .split(|&b| b == 0)
+        .filter_map(|pair| {
+            let at = pair.iter().position(|&b| b == b'=').filter(|&at| at > 0)?;
+            Some((os(&pair[..at]), os(&pair[at + 1..])))
+        })
+        .collect();
+    // An AppImage's own executable is on a mount that goes away with it.
+    let image = env.iter().find(|(key, _)| key == "APPIMAGE").map(|(_, path)| PathBuf::from(path));
+    let program = image.filter(|path| is_executable_file(path)).or_else(|| fs::read_link(format!("/proc/{pid}/exe")).ok())?;
+    let args = command_args(&read("cmdline").filter(|line| line.len() <= 128 * 1024)?, &program, &cwd);
+    is_executable_file(&program).then_some(StartedAs { program, args, cwd, env })
+}
+
+/// The options a second launch needs to reach this running browser. Without them it starts another profile, or crashes.
+pub(super) fn browser_args(pid: u32) -> Vec<std::ffi::OsString> {
+    let Some(started) = started_as(pid).filter(|started| is_chromium_or_electron_exe(&started.program.to_string_lossy())) else {
+        return Vec::new();
+    };
+    started.args.into_iter().filter(|arg| is_browser_arg(&arg.to_string_lossy())).collect()
+}
+
+fn is_browser_arg(arg: &str) -> bool {
+    arg == "--no-sandbox" || arg.starts_with("--user-data-dir=") || arg.starts_with("--profile-directory=")
+}
+
+/// The arguments of a command line. Chromium and Electron rewrite theirs into one space-joined string, so a lone entry
+/// is split on spaces, and pieces that name an existing path only together are joined again.
+fn command_args(line: &[u8], program: &Path, cwd: &Path) -> Vec<std::ffi::OsString> {
+    use std::os::unix::ffi::OsStringExt;
+    let line = line.strip_suffix(b"\0").unwrap_or(line);
+    let trimmed = &line[..line.iter().rposition(|&b| b != 0).map_or(0, |at| at + 1)];
+    if trimmed.contains(&0) {
+        return line.split(|&b| b == 0).skip(1).map(|arg| std::ffi::OsString::from_vec(arg.to_vec())).collect();
+    }
+    let joined = String::from_utf8_lossy(trimmed);
+    let rest = joined.strip_prefix(&*program.to_string_lossy()).filter(|rest| rest.is_empty() || rest.starts_with(' '));
+    let tokens: Vec<&str> = rest.unwrap_or_else(|| joined.split_once(' ').map_or("", |(_, rest)| rest)).split(' ').filter(|t| !t.is_empty()).collect();
+    let mut args = Vec::new();
+    let mut at = 0;
+    while at < tokens.len() {
+        let end = (at + 1..=tokens.len().min(at + 16)).rev().find(|&end| {
+            let text = tokens[at..end].join(" ");
+            // `--flag=<path with spaces>` is one piece, but a bare flag never takes in what follows it.
+            let path = if text.starts_with('-') { tokens[at].contains('=').then(|| text.split_once('=').map(|(_, value)| value)).flatten() } else { Some(&*text) };
+            end > at + 1 && path.is_some_and(|path| cwd.join(path).exists())
+        });
+        let end = end.unwrap_or(at + 1);
+        args.push(tokens[at..end].join(" ").into());
+        at = end;
+    }
+    args
+}
+
 fn package_name_at(app: &Path) -> Option<String> {
     let dir = if app.is_dir() { app } else { app.parent().filter(|_| app.is_file())? };
     let pkg_path = dir.join("package.json");
@@ -592,9 +661,9 @@ pub fn evaluate_screen_locked(inputs: ScreenLockInputs) -> bool {
 /// Checks Linux desktop lock-screen state via cached session `ScreenSaver.GetActive` (GNOME,
 /// freedesktop, MATE, Cinnamon, XFCE) and cached system `org.freedesktop.login1` `LockedHint`,
 /// strictly bounded by `SCREEN_LOCK_BUDGET` (450 ms).
-pub(super) fn is_screen_locked(pool: &DbusPool, verified_xvfb: bool, display_reachable: bool) -> bool {
+pub(super) fn is_screen_locked(pool: &DbusPool, verified_xvfb: bool, display_reachable: bool, compositor_unlocked: bool) -> bool {
     let deadline = Instant::now() + SCREEN_LOCK_BUDGET;
-    let mut inputs = ScreenLockInputs { verified_xvfb, display_reachable, ..ScreenLockInputs::default() };
+    let mut inputs = ScreenLockInputs { verified_xvfb, display_reachable, any_locker_unlocked: compositor_unlocked, ..ScreenLockInputs::default() };
 
     let rem = || deadline.saturating_duration_since(Instant::now());
     if let Ok(session) = pool.session_within(rem()) {
@@ -1658,6 +1727,42 @@ mod tests {
         assert_eq!((raw_chrome.app_id.as_str(), raw_chrome.name.as_str()), ("chrome", "Chromium"));
         let gchrome = app(604, "/opt/google/chrome/chrome", Some("chrome"), Some("Google Chrome"), Some("Google-chrome"), true);
         assert_eq!((gchrome.app_id.as_str(), gchrome.name.as_str()), ("chrome", "Google Chrome"));
+    }
+
+    #[test]
+    fn a_file_opens_in_the_running_browser_profile() {
+        let kept = |args: &[&'static str]| args.iter().copied().filter(|arg| super::is_browser_arg(arg)).collect::<Vec<_>>();
+        assert_eq!(
+            kept(&["--no-sandbox", "--user-data-dir=/tmp/my profile", "--app=http://a/", "--headless", "--profile-directory=Work", "/tmp/a.html"]),
+            ["--no-sandbox", "--user-data-dir=/tmp/my profile", "--profile-directory=Work"]
+        );
+    }
+
+    #[test]
+    fn a_running_app_can_be_started_again_the_same_way() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("computah started as {}", std::process::id()));
+        std::fs::create_dir_all(dir.join("My App"))?;
+        let (exe, app) = (std::path::Path::new("/opt/electron/electron"), dir.join("My App"));
+        let args = |line: String| super::command_args(line.as_bytes(), exe, &dir);
+        // As the kernel keeps it, as Electron rewrites it, and with a relative path.
+        let want = ["--no-sandbox".to_string(), format!("--user-data-dir={}", app.display()), app.display().to_string()];
+        assert_eq!(args(format!("electron\0{}\0", want.join("\0"))), want.clone().map(Into::<std::ffi::OsString>::into));
+        assert_eq!(args(format!("{} {}\0", exe.display(), want.join(" "))), want.map(Into::<std::ffi::OsString>::into));
+        assert_eq!(args("/opt/electron/electron My App --flag\0".to_string()), ["My App", "--flag"]);
+        assert_eq!(args("/opt/electron/electron\0".to_string()), Vec::<std::ffi::OsString>::new());
+        // An empty argument is kept.
+        assert_eq!(args("electron\0--name\0\0".to_string()), ["--name", ""]);
+        std::fs::remove_dir_all(&dir)?;
+
+        let mut child = std::process::Command::new("/bin/sleep").arg("30").env("COMPUTAH_TEST", "a=b").current_dir("/").spawn()?;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let started = super::started_as(child.id());
+        child.kill()?;
+        child.wait()?;
+        let started = started.ok_or_else(|| std::io::Error::other("no start record"))?;
+        assert_eq!((started.args, started.cwd), (vec!["30".into()], "/".into()));
+        assert!(started.env.contains(&("COMPUTAH_TEST".into(), "a=b".into())));
+        Ok(())
     }
 
     #[test]

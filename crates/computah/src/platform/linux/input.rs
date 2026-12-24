@@ -521,9 +521,11 @@ pub(super) fn rebind_stale_atspi_element(
     }
     let deadline = Instant::now() + REBIND_DEADLINE;
     let want_label = expected_label.trim();
+    // A web page in a helper process has its own connection: search the window's and the stale element's, no others.
+    let same_side = |bus: &str| bus == win.bus || bus == stale.obj.bus;
 
     let inspect_live = |cand: &Obj| -> Option<(String, String, Option<Rect>)> {
-        if cand.bus != win.bus {
+        if !same_side(&cand.bus) {
             return None;
         }
         let (live_role, st) = live_guard(conn, cand, editable).ok()?;
@@ -573,7 +575,7 @@ pub(super) fn rebind_stale_atspi_element(
                     break;
                 };
                 let p = path.as_str();
-                if bus.is_empty() || p.is_empty() || p == "/org/a11y/atspi/null" || bus != win.bus {
+                if bus.is_empty() || p.is_empty() || p == "/org/a11y/atspi/null" || !same_side(&bus) {
                     break;
                 }
                 cur = Obj::new(bus, p);
@@ -613,7 +615,7 @@ pub(super) fn rebind_stale_atspi_element(
             continue;
         }
         for child in atspi::children(conn, &node) {
-            if child.bus == win.bus && !visited.contains(&(child.bus.clone(), child.path.clone())) {
+            if same_side(&child.bus) && !visited.contains(&(child.bus.clone(), child.path.clone())) {
                 queue.push_back((child, depth + 1));
             }
         }
@@ -648,12 +650,86 @@ pub(super) fn resolve_live_or_rebind(
     }
 }
 
-fn action_index(conn: &Connection, o: &Obj, wanted: &[&str]) -> Option<i32> {
+/// Whether `item` is a GTK command that opens a dialog. An app that waits for it in `gtk_dialog_run` answers no accessibility
+/// call until it closes, so in the background nothing could read or close it. LibreOffice draws with GTK but keeps answering.
+pub(super) fn opens_gtk_dialog(conn: &Connection, app_id: &str, item: &Obj, label: &str) -> bool {
+    (label.ends_with('…') || label.ends_with("..."))
+        && app_id != super::identity::LIBREOFFICE_APP_ID
+        && atspi::prop::<String>(conn, &Obj::new(&item.bus, atspi::ROOT_PATH), "org.a11y.atspi.Application", "ToolkitName").as_deref()
+            == Some("gtk")
+}
+
+pub(super) fn gtk_dialog_refused() -> ActionEffect {
+    let reason = "a GTK dialog can block accessibility; use foreground() and its shortcut or visible button";
+    refused(RefusalCode::BackgroundUnavailable, reason)
+}
+
+pub(super) fn invoke_menu(
+    conn: &Connection, root: &Obj, path: &[String], ctx: &crate::driver::ActionContext<'_>, allow_popup: bool,
+) -> Result<ActionEffect, ActionEffect> {
+    use crate::platform::menu::{invalid, linux_item, resolve};
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let stale = || refused(RefusalCode::StaleElement, "Could not verify the complete AT-SPI menu level");
+    let (kind, states) = live_guard(conn, root, false)?;
+    if ctx.resolved_element.is_none_or(|el| el.role != kind)
+        || (kind != "menu bar" && !states.has(state::SHOWING)) {
+        return Err(stale());
+    }
+    let children = |parent: &Obj, _| {
+        ctx.fence.check()?;
+        let (kids, clipped) = atspi::children_bounded(conn, parent);
+        if clipped { return Err(stale()); }
+        let mut items = Vec::new();
+        for child in kids {
+            if child.bus != root.bus || Instant::now() >= deadline { return Err(stale()); }
+            let (_, role) = atspi::live_role(conn, &child).ok_or_else(stale)?;
+            if linux_item(&role) {
+                let label = option_label(conn, &child).ok_or_else(stale)?;
+                items.push((label, child));
+            }
+        }
+        Ok(items)
+    };
+    let (label, item) = resolve(root.clone(), path, ctx.delivery_mode, children, |item, label, leaf| {
+        let (role, st) = live_guard(conn, item, false)?;
+        if !linux_item(&role) || option_label(conn, item).as_deref() != Some(label) { return Err(stale()); }
+        if !st.has(state::ENABLED) { return Err(invalid(format!("Disabled menu item {label:?}"))); }
+        if leaf && (role == "menu" || st.has(state::EXPANDABLE)) {
+            return Err(invalid("The path ends at a submenu. Specify its command."));
+        }
+        if leaf && !allow_popup && opens_gtk_dialog(conn, &ctx.lease.app.app_id, item, label) {
+            return Err(gtk_dialog_refused());
+        }
+        Ok(())
+    })?;
+    let index = action_index(conn, &item, &["activate", "click", "press", "toggle", "select"])
+        .ok_or_else(|| invalid("No native menu action is available"))?;
+    if let Some(keys) = call::<String>(conn, &item, ACTION_IFACE, "GetKeyBinding", &(index,)) {
+        for chord in keys.split(';') {
+            let chord = chord.replace('<', "").replace('>', "+");
+            if let Some(reason) = crate::policy::blocked_menu_item_reason_in_mode("menu_item", "", Some(&chord), ctx.delivery_mode) {
+                return Err(refused(RefusalCode::BlockedKeyChord, reason));
+            }
+        }
+    }
+    let (role, st) = live_guard(conn, &item, false)?;
+    if !linux_item(&role) || !st.has(state::ENABLED) || option_label(conn, &item).as_ref() != Some(&label) {
+        return Err(stale());
+    }
+    ctx.fence.check()?;
+    match call::<bool>(conn, &item, ACTION_IFACE, "DoAction", &(index,)) {
+        Some(true) => Ok(ActionEffect::unverifiable("AT-SPI menu action dispatched")),
+        Some(false) => Err(invalid("AT-SPI refused the menu action")),
+        None => Ok(ActionEffect::unverifiable("No AT-SPI reply. Inspect state before retrying.")),
+    }
+}
+
+pub(super) fn action_index(conn: &Connection, o: &Obj, wanted: &[&str]) -> Option<i32> {
     let names = atspi::action_names(conn, o);
     wanted.iter().find_map(|w| names.iter().position(|n| n.eq_ignore_ascii_case(w))).and_then(|i| i32::try_from(i).ok())
 }
 
-fn do_action(conn: &Connection, o: &Obj, index: i32, fence: &RevocationFence) -> Result<bool, ActionEffect> {
+pub(super) fn do_action(conn: &Connection, o: &Obj, index: i32, fence: &RevocationFence) -> Result<bool, ActionEffect> {
     fence.check()?;
     call::<bool>(conn, o, ACTION_IFACE, "DoAction", &(index,))
         .ok_or_else(|| refused(RefusalCode::BackgroundUnavailable, format!("AT-SPI2 DoAction({index}) failed")))
@@ -2194,6 +2270,8 @@ pub(super) fn select_option(
 }
 
 /// Move AT-SPI2 keyboard focus to an element before element-targeted XTest typing.
+const FOCUS_SETTLE: Duration = Duration::from_millis(60);
+
 pub(super) fn grab_focus(
     conn: &Connection,
     o: &Obj,
@@ -2207,6 +2285,8 @@ pub(super) fn grab_focus(
     fence.check()?;
     let granted = call::<bool>(conn, o, "org.a11y.atspi.Component", "GrabFocus", &()).unwrap_or(false);
     if granted && poll_state(conn, o, |s| s.has(state::FOCUSED)).is_some_and(|s| s.has(state::FOCUSED)) {
+        // A focus handler may hand focus on. Give it a moment to run before the caller relies on this field.
+        thread::sleep(FOCUS_SETTLE);
         Ok(())
     } else {
         Err(refused(RefusalCode::BackgroundUnavailable, "AT-SPI2 GrabFocus could not focus the target element"))
@@ -2299,6 +2379,52 @@ pub(super) struct XTarget<'a> {
     pub pid: u32,
     pub fence: &'a RevocationFence,
     pub escape_gate: Option<&'a SelfEscapeGate>,
+    pub field: Option<FieldFocus<'a>>,
+}
+
+/// The text field the keys are meant for. A page can move focus at any time.
+#[derive(Clone, Copy)]
+pub(super) enum FieldFocus<'a> {
+    /// It reported focus itself, so it is read again before every character.
+    Own(&'a Connection, &'a Obj),
+    /// It never did: a composite such as a date editor focuses an inner part, and some apps report nothing. Typing goes
+    /// ahead unless another field of the window (second object) holds focus.
+    Silent(&'a Connection, &'a Obj, &'a Obj),
+}
+
+impl<'a> FieldFocus<'a> {
+    pub(super) fn of(conn: &'a Connection, win: &'a Obj, field: &'a Obj) -> Self {
+        if atspi::states(conn, field).is_some_and(|s| s.has(state::EDITABLE) && s.has(state::FOCUSED)) {
+            Self::Own(conn, field)
+        } else {
+            Self::Silent(conn, win, field)
+        }
+    }
+
+    fn check(self) -> Result<(), ActionEffect> {
+        let (conn, win, field) = match self {
+            Self::Own(conn, field) => return verify_focused_control(conn, field),
+            Self::Silent(conn, win, field) => (conn, win, field),
+        };
+        let deadline = Instant::now() + Duration::from_millis(400);
+        let Some(mut cur) = atspi::find_descendant(conn, win, &[], &[state::FOCUSED, state::EDITABLE], 40, deadline) else {
+            return Ok(());
+        };
+        for _ in 0..40 {
+            if cur == *field {
+                return Ok(());
+            }
+            let Some(up) = atspi::parent(conn, &cur).filter(|up| up != win) else { break };
+            cur = up;
+        }
+        Err(refused(RefusalCode::StaleElement, "focus moved from this field to another one; read again and check which field to use"))
+    }
+}
+
+impl XTarget<'_> {
+    fn check_field(&self) -> Result<(), ActionEffect> {
+        self.field.map_or(Ok(()), FieldFocus::check)
+    }
 }
 
 /// Buttons and keys currently held down; every one is released (in reverse order) on drop, so an
@@ -2406,11 +2532,11 @@ impl Drop for ScratchKeyGuard<'_> {
 /// Check the fence, then post one native event.
 fn post(t: &XTarget<'_>, send: impl FnOnce() -> bool) -> Result<(), ActionEffect> {
     t.fence.check()?;
-    if send() {
-        Ok(())
-    } else {
-        Err(refused(RefusalCode::BackgroundUnavailable, "the X server rejected an XTest event"))
-    }
+    sent(send())
+}
+
+fn sent(ok: bool) -> Result<(), ActionEffect> {
+    ok.then_some(()).ok_or_else(|| refused(RefusalCode::BackgroundUnavailable, "the X server rejected an XTest event"))
 }
 
 /// Move the pointer to `point`. A same-PID tooltip already showing stays where the pointer was when
@@ -2467,6 +2593,22 @@ fn wait_for(conn: &XConn, done: impl Fn() -> bool) {
     }
 }
 
+/// Say which part of the window is covered, in the window's own coordinates, so the next attempt can avoid it.
+pub(super) fn covered(t: &XTarget<'_>, x: i32, y: i32) -> ActionEffect {
+    let window = t.conn.geometry(t.xid).map(|g| g.bounds);
+    let area = window.and_then(|w| {
+        let over = t.conn.occluders(t.xid, w)?.into_iter().find(|r| r.contains(f64::from(x), f64::from(y)))?;
+        Some(covered_area(over, w))
+    });
+    refused(RefusalCode::CoveredTarget, area.unwrap_or_else(|| "another window covers this point; setFrame() can move this window clear of it".into()))
+}
+
+fn covered_area(over: Rect, window: Rect) -> String {
+    let (left, top) = (over.x - window.x, over.y - window.y);
+    format!("another window covers x {left:.0} to {:.0}, y {top:.0} to {:.0} of this window. Stay outside that area, or move this window clear of it with setFrame()",
+        left + over.width, top + over.height)
+}
+
 /// Resolve a target point to root pixels, requiring it inside the live window and unobstructed.
 fn checked_point(t: &XTarget<'_>, point: Option<(f64, f64)>) -> Result<(i32, i32), ActionEffect> {
     let (x, y) = point.ok_or_else(|| refused(RefusalCode::InvalidCoordinate, "action requires an in-window point"))?;
@@ -2484,7 +2626,7 @@ fn checked_point(t: &XTarget<'_>, point: Option<(f64, f64)>) -> Result<(i32, i32
     let px = (x.round() as i32).clamp(b.x as i32, (b.x + b.width) as i32 - 1);
     let py = (y.round() as i32).clamp(b.y as i32, (b.y + b.height) as i32 - 1);
     if !t.conn.point_hits(t.xid, t.pid, px, py) {
-        return Err(refused(RefusalCode::CoveredTarget, format!("another window covers ({px}, {py})")));
+        return Err(covered(t, px, py));
     }
     Ok((px, py))
 }
@@ -2576,6 +2718,11 @@ fn focus_calc_cell(target: &XTarget<'_>, conn: &Connection, cell: &AtSpiRef) -> 
 
 /// Prove keyboard focus is inside the target top-level, moving it there first if needed.
 fn ensure_keyboard_focus(t: &XTarget<'_>) -> Result<(), ActionEffect> {
+    focus_window(t)?;
+    t.check_field()
+}
+
+fn focus_window(t: &XTarget<'_>) -> Result<(), ActionEffect> {
     if has_proven_keyboard_focus(t) {
         return Ok(());
     }
@@ -2629,7 +2776,7 @@ pub(super) fn dispatch_xtest(
         if let Err(effect) = click(t, point, MouseButton::Left, 1, &[]) {
             return effect;
         }
-        thread::sleep(Duration::from_millis(30));
+        thread::sleep(FOCUS_SETTLE);
     }
     let result = match kind {
         ActionKind::Click { target, button, click_count, modifiers } => match (calc_cell, target) {
@@ -2720,6 +2867,103 @@ fn click(
     Ok(ActionEffect::unverifiable(format!("XTest {button:?} click x{count} delivered at ({x}, {y})")))
 }
 
+pub(super) fn verify_pointer_control(conn: &Connection, window: &Obj, x: f64, y: f64) -> Result<(), ActionEffect> {
+    live_guard(conn, &deepest_atspi_node_at_point(conn, window, x, y), true).map(|_| ())
+}
+
+/// Whether `chord` types a character rather than running a shortcut or moving around.
+pub(super) fn types_character(chord: &str) -> bool {
+    chord_keysyms(chord).is_ok_and(|(mods, key)| {
+        mods.iter().all(|m| *m == XK_SHIFT_L) && !(0xff00..0x0100_0000).contains(&key)
+    })
+}
+
+/// Refuse text with no named target when the focused control is a password or other secret field. `last` is the control
+/// focused at the last read, which skips the search while it still holds focus.
+pub(super) fn refuse_focused_secret(conn: &Connection, win: &Obj, last: Option<&Obj>, secrets: &[Obj]) -> Result<(), ActionEffect> {
+    let focused = |o: &Obj| atspi::states(conn, o).is_some_and(|s| s.has(state::FOCUSED));
+    let secret = |o: &Obj| match live_guard(conn, o, true) {
+        Err(e) if matches!(e.refusal_code(), Some(RefusalCode::PasswordField | RefusalCode::SensitiveField)) => Err(e),
+        _ => Ok(()),
+    };
+    if let Some(o) = secrets.iter().find(|o| focused(o)) {
+        return secret(o);
+    }
+    if let Some(o) = last.filter(|o| atspi::states(conn, o).is_some_and(|s| s.has(state::FOCUSED) && s.has(state::EDITABLE))) {
+        return secret(o);
+    }
+    let deadline = Instant::now() + Duration::from_millis(400);
+    atspi::find_descendant(conn, win, &[], &[state::FOCUSED, state::EDITABLE], 40, deadline).map_or(Ok(()), |o| secret(&o))
+}
+
+pub(super) fn verify_focused_control(conn: &Connection, obj: &Obj) -> Result<(), ActionEffect> {
+    if !live_guard(conn, obj, true)?.1.has(state::FOCUSED) {
+        return Err(refused(RefusalCode::StaleElement, "focused control changed; read again"));
+    }
+    Ok(())
+}
+
+fn button_number(button: MouseButton) -> u32 {
+    match button { MouseButton::Left => 1, MouseButton::Middle => 2, MouseButton::Right => 3 }
+}
+
+pub(crate) fn emergency_release(r: crate::input_batch::Release) {
+    use crate::input_batch::Release;
+    let Some(display) = crate::StartupEnv::capture().linux.display else { return };
+    if let Ok(c) = XConn::open(&display, false) {
+        match r {
+            Release::Key(code) => c.fake_key(code as u8, false),
+            Release::Button(b) => c.fake_button(button_number(b), false),
+        };
+        c.sync();
+    }
+}
+
+pub(super) fn batch(t: &XTarget<'_>, ctx: &crate::ActionContext<'_>, events: &[crate::InputEvent],
+    verify: impl Fn(Option<(f64, f64)>) -> Result<(), ActionEffect>) -> ActionEffect {
+    use crate::input_batch::{self, Event, Release};
+    let c = t.conn;
+    let failed = || refused(RefusalCode::InvalidAction, "XTest unavailable, key already held or target changed");
+    let mut codes = std::collections::HashMap::new();
+    input_batch::run(ctx, events, |guard, event| {
+        if !c.has_xtest() || c.window_pid(t.xid) != Some(t.pid) { return Err(failed()); }
+        let send = |ok| if ok { c.sync(); Ok(()) } else { Err(failed()) };
+        match event {
+            Event::Move(p) => {
+                let (x, y) = checked_point(t, Some(p))?;
+                guard.check()?;
+                send(c.fake_motion(x, y))
+            }
+            Event::Button(b, down, p) => {
+                if down {
+                    if !codes.is_empty() { verify(Some(p))?; }
+                    if c.pointer_position() != Some(checked_point(t, Some(p))?) { return Err(failed()); }
+                }
+                guard.change(Release::Button(b), down, || send(c.fake_button(button_number(b), down)))
+            }
+            Event::Key(key, down) => {
+                let code = if down {
+                    let sym = modifier_keysym(&key).or_else(|| key_keysym(&key)).ok_or_else(failed)?;
+                    let (code, shifted) = keycode_for(c, sym).ok_or_else(failed)?;
+                    if shifted || c.key_is_pressed(code) { return Err(failed()); }
+                    verify(None)?;
+                    if !c.focus_within(t.xid) { return Err(failed()); }
+                    codes.insert(key, code);
+                    code
+                } else { codes.remove(&key).ok_or_else(failed)? };
+                guard.change(Release::Key(code.into()), down, || send(c.fake_key(code, down)))
+            }
+        }
+    }).unwrap_or_else(|e| e)
+}
+
+/// Drag without the user's pointer, for background mode on a desktop someone else may be using.
+pub(super) fn background_drag(t: &XTarget<'_>, from: Option<(f64, f64)>, to: Option<(f64, f64)>) -> ActionEffect {
+    checked_point(t, from)
+        .and_then(|from| super::spare_pointer::drag(t, from, checked_point(t, to)?))
+        .unwrap_or_else(std::convert::identity)
+}
+
 fn drag(t: &XTarget<'_>, from: Option<(f64, f64)>, to: Option<(f64, f64)>) -> Result<ActionEffect, ActionEffect> {
     let (fx, fy) = checked_point(t, from)?;
     let (tx, ty) = checked_point(t, to)?;
@@ -2795,6 +3039,7 @@ fn type_text(
     let mut held = Held::new(t.conn);
     let mut scratch: Option<ScratchKeyGuard<'_>> = None;
     let mut typed = 0usize;
+    let mut may_move_focus = false;
     for c in text.chars() {
         let fail_or_partial = |err: ActionEffect| {
             if typed > 0 {
@@ -2811,6 +3056,12 @@ fn type_text(
                 "keyboard focus left the target X11 window during typing",
             )));
         }
+        // Tab and Enter are asked to move focus or submit, so what follows them is not tied to the first field.
+        if !may_move_focus && matches!(t.field, Some(FieldFocus::Own(..))) {
+            t.check_field().map_err(fail_or_partial)?;
+        }
+        may_move_focus |= c == '\t'
+            || (matches!(c, '\n' | '\r') && newline_mode != crate::protocol::NewlineMode::ShiftEnter);
         let sym = char_keysym(c);
         let (code, raw_shifted) = match keycode_for(t.conn, sym) {
             Some((code, shifted)) if !t.conn.key_is_pressed(code) => (code, shifted),
@@ -2838,6 +3089,9 @@ fn type_text(
         } else {
             effective_shift_for_caps_lock(raw_shifted, c, caps_lock)
         };
+        t.fence.check().map_err(fail_or_partial)?;
+        // The user may bring another app forward at any moment: no client can move the focus between this read and the key.
+        let frozen = t.conn.freeze();
         if !has_proven_keyboard_focus(t) {
             return Err(fail_or_partial(refused(
                 RefusalCode::CoveredTarget,
@@ -2851,14 +3105,14 @@ fn type_text(
                     "keyboard has no Shift keycode",
                 )));
             }
-            post(t, || held.key_down(shift)).map_err(fail_or_partial)?;
+            sent(held.key_down(shift)).map_err(fail_or_partial)?;
         }
-        post(t, || held.key_down(code)).map_err(fail_or_partial)?;
+        sent(held.key_down(code)).map_err(fail_or_partial)?;
         held.key_up(code);
         if shifted {
             held.key_up(shift);
         }
-        t.conn.flush();
+        drop(frozen);
         typed += 1;
         thread::sleep(KEY_GAP);
     }
@@ -2884,13 +3138,19 @@ fn press_chord(t: &XTarget<'_>, chord: &str) -> Result<ActionEffect, ActionEffec
         .map_err(|e| refused(RefusalCode::BackgroundUnavailable, e))?;
     ensure_keyboard_focus(t)?;
     let _esc_guard = (key == XK_ESCAPE).then(|| t.escape_gate.map(SelfEscapeGate::begin_synthetic_escape)).flatten();
+    t.fence.check()?;
+    let frozen = t.conn.freeze();
+    if !has_proven_keyboard_focus(t) {
+        return Err(refused(RefusalCode::CoveredTarget, "keyboard focus left the target X11 window before the key"));
+    }
     let mut held = Held::new(t.conn);
     for code in &codes {
-        post(t, || held.key_down(*code))?;
+        sent(held.key_down(*code))?;
     }
-    post(t, || held.key_down(key_code))?;
+    sent(held.key_down(key_code))?;
     held.key_up(key_code);
     drop(held);
+    drop(frozen);
     t.conn.sync();
     Ok(ActionEffect::unverifiable(format!("XTest key chord \"{chord}\" delivered")))
 }
@@ -2899,9 +3159,12 @@ fn press_chord(t: &XTarget<'_>, chord: &str) -> Result<ActionEffect, ActionEffec
 // Foreground X11 CLIPBOARD paste with fail-closed backup & conditional restore
 // ---------------------------------------------------------------------------------------------
 
+// Target atom, actual property type and bytes. Aliases can have different encodings.
+type SelectionData = Vec<(u64, u64, Vec<u8>)>;
+
 enum ClipboardBackup {
     Empty,
-    Text(Vec<u8>),
+    Data(SelectionData),
 }
 
 /// Outcome of `paste_x11`: the action effect plus an already-handed-off background clipboard
@@ -2925,7 +3188,7 @@ impl ClipboardRestoreHolder {
     /// Atomically hand off `CLIPBOARD` ownership from `expected_prev_owner` (still alive!) to a
     /// dedicated restore holder window. If another client already claimed `CLIPBOARD` before the
     /// holder acquires it, aborts cleanly without overwriting the user's new clipboard.
-    pub(super) fn handoff(display: &str, expected_prev_owner: u64, require_xvfb: bool, text: Vec<u8>) -> Option<Self> {
+    pub(super) fn handoff(display: &str, expected_prev_owner: u64, require_xvfb: bool, data: SelectionData) -> Option<Self> {
         let (wake_read, wake_write) = new_wake_pipe()?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop);
@@ -2984,7 +3247,7 @@ impl ClipboardRestoreHolder {
                                 if owner == helper.window && selection == atoms.clipboard =>
                             {
                                 let req = SelectionReq { requestor, selection, target, property, time };
-                                let _ = serve_text_request(helper.conn, &atoms, req, &text);
+                                let _ = serve_request(helper.conn, &atoms, req, &data);
                             }
                             SelectionEvent::Notify { requestor, selection, target, .. }
                                 if requestor == helper.window
@@ -3038,11 +3301,6 @@ struct ClipboardAtoms {
     clipboard_manager: u64,
     save_targets: u64,
     targets: u64,
-    utf8_string: u64,
-    string: u64,
-    text: u64,
-    text_plain_utf8: u64,
-    text_plain: u64,
     incr: u64,
     transfer_prop: u64,
 }
@@ -3054,31 +3312,12 @@ impl ClipboardAtoms {
             clipboard_manager: conn.intern_atom("CLIPBOARD_MANAGER"),
             save_targets: conn.intern_atom("SAVE_TARGETS"),
             targets: conn.intern_atom("TARGETS"),
-            utf8_string: conn.intern_atom("UTF8_STRING"),
-            string: conn.intern_atom("STRING"),
-            text: conn.intern_atom("TEXT"),
-            text_plain_utf8: conn.intern_atom("text/plain;charset=utf-8"),
-            text_plain: conn.intern_atom("text/plain"),
             incr: conn.intern_atom("INCR"),
             transfer_prop: conn.intern_atom("COMPUTAH_CLIPBOARD_TRANSFER"),
         }
     }
 
-    fn supported_targets(&self) -> Vec<u64> {
-        [self.targets, self.utf8_string, self.string, self.text, self.text_plain_utf8, self.text_plain]
-            .into_iter()
-            .filter(|&a| a != 0)
-            .collect()
-    }
 
-    fn is_text_target(&self, target: u64) -> bool {
-        target != 0
-            && (target == self.utf8_string
-                || target == self.string
-                || target == self.text
-                || target == self.text_plain_utf8
-                || target == self.text_plain)
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -3090,13 +3329,14 @@ struct SelectionReq {
     time: c_ulong,
 }
 
-fn serve_text_request(conn: &XConn, atoms: &ClipboardAtoms, req: SelectionReq, text_bytes: &[u8]) -> bool {
+fn serve_request(conn: &XConn, atoms: &ClipboardAtoms, req: SelectionReq, data: &SelectionData) -> bool {
     let dest_prop = if req.property != 0 { req.property } else { req.target };
     let (prop, served_text) = if req.target == atoms.targets {
-        let wrote = conn.set_property_atoms(req.requestor, dest_prop, &atoms.supported_targets());
+        let targets: Vec<_> = std::iter::once(atoms.targets).chain(data.iter().map(|d| d.0)).collect();
+        let wrote = conn.set_property_atoms(req.requestor, dest_prop, &targets);
         (if wrote { dest_prop } else { 0 }, false)
-    } else if atoms.is_text_target(req.target) {
-        let wrote = conn.set_property_bytes(req.requestor, dest_prop, req.target, text_bytes);
+    } else if let Some((_, ty, bytes)) = data.iter().find(|d| d.0 == req.target) {
+        let wrote = conn.set_property_bytes(req.requestor, dest_prop, *ty, bytes);
         (if wrote { dest_prop } else { 0 }, wrote)
     } else {
         (0, false)
@@ -3164,10 +3404,7 @@ fn read_selection_property(
     ))
 }
 
-fn backup_clipboard(conn: &mut XConn, atoms: &ClipboardAtoms, win: u64) -> Result<ClipboardBackup, ActionEffect> {
-    if conn.selection_owner(atoms.clipboard) == 0 {
-        return Ok(ClipboardBackup::Empty);
-    }
+fn selection_targets(conn: &mut XConn, atoms: &ClipboardAtoms, win: u64) -> Result<Vec<u64>, ActionEffect> {
     let (_, format, raw_targets) =
         read_selection_property(conn, atoms, win, atoms.targets, MAX_CLIPBOARD_TARGETS_BYTES)?;
     if format != 32 {
@@ -3183,6 +3420,39 @@ fn backup_clipboard(conn: &mut XConn, atoms: &ClipboardAtoms, win: u64) -> Resul
         .map(|a| c_ulong::from_ne_bytes(*a))
         .filter(|&a| a != 0)
         .collect();
+    Ok(target_atoms)
+}
+
+pub(super) fn read_clipboard(conn: &mut XConn) -> Option<Vec<crate::ClipboardItem>> {
+    let atoms = ClipboardAtoms::intern(conn);
+    let owner = conn.selection_owner(atoms.clipboard);
+    if owner == 0 { return Some(Vec::new()); }
+    let win = conn.create_helper_window_raw()?;
+    let helper = MutHelperWindow { conn, window: win };
+    let targets = selection_targets(helper.conn, &atoms, win).ok()?;
+    let mut remaining = MAX_CLIPBOARD_BACKUP_BYTES;
+    let mut items: Vec<crate::ClipboardItem> = Vec::new();
+    for &(name, format) in crate::clipboard::X11_FORMATS {
+        let atom = helper.conn.intern_atom(name);
+        if !targets.contains(&atom) || items.iter().any(|i| i.format == format) { continue; }
+        let (_, bits, bytes) = read_selection_property(helper.conn, &atoms, win, atom, remaining).ok()?;
+        if bits != 8 || helper.conn.selection_owner(atoms.clipboard) != owner { return None; }
+        remaining = remaining.checked_sub(bytes.len())?;
+        let item = crate::ClipboardItem::from_bytes(format, bytes)?;
+        if format == crate::ClipboardFormat::FileUrl {
+            for uri in item.data.lines().filter(|l| l.starts_with("file:///")) {
+                items.push(crate::ClipboardItem { format, data: uri.to_owned() });
+            }
+        } else {
+            items.push(item);
+        }
+    }
+    Some(items)
+}
+
+fn backup_clipboard(conn: &mut XConn, atoms: &ClipboardAtoms, win: u64) -> Result<ClipboardBackup, ActionEffect> {
+    if conn.selection_owner(atoms.clipboard) == 0 { return Ok(ClipboardBackup::Empty); }
+    let target_atoms = selection_targets(conn, atoms, win)?;
     let names: Vec<String> = target_atoms.iter().filter_map(|&a| conn.atom_name(a)).collect();
     let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
     if names.len() != target_atoms.len() || !is_restorable_clipboard_targets(&name_refs) {
@@ -3191,24 +3461,21 @@ fn backup_clipboard(conn: &mut XConn, atoms: &ClipboardAtoms, win: u64) -> Resul
             "existing X11 CLIPBOARD contains non-text formats that cannot be losslessly restored; use type_text",
         ));
     }
-    let read_target = if target_atoms.contains(&atoms.utf8_string) {
-        atoms.utf8_string
-    } else if target_atoms.contains(&atoms.string) {
-        atoms.string
-    } else {
-        return Err(refused(
-            RefusalCode::BackgroundUnavailable,
-            "existing X11 CLIPBOARD exposes no readable UTF8_STRING/STRING target; refusing paste",
-        ));
-    };
-    let (_, text_fmt, bytes) = read_selection_property(conn, atoms, win, read_target, MAX_CLIPBOARD_BACKUP_BYTES)?;
-    if text_fmt != 8 || bytes.len() > MAX_CLIPBOARD_BACKUP_BYTES {
-        return Err(refused(
-            RefusalCode::BackgroundUnavailable,
-            "existing X11 CLIPBOARD payload exceeds safe backup limits; use type_text",
-        ));
+    let mut saved = Vec::new();
+    let mut remaining = MAX_CLIPBOARD_BACKUP_BYTES;
+    for (target, name) in target_atoms.into_iter().zip(names) {
+        if !is_restorable_clipboard_targets(&[&name]) { continue; } // protocol metadata
+        if saved.len() >= 16 {
+            return Err(refused(RefusalCode::BackgroundUnavailable, "too many clipboard representations"));
+        }
+        let (ty, bits, bytes) = read_selection_property(conn, atoms, win, target, remaining)?;
+        if bits != 8 || bytes.len() > remaining {
+            return Err(refused(RefusalCode::BackgroundUnavailable, "cannot restore X11 clipboard representation"));
+        }
+        remaining -= bytes.len();
+        saved.push((target, ty, bytes));
     }
-    Ok(ClipboardBackup::Text(bytes))
+    Ok(ClipboardBackup::Data(saved))
 }
 
 struct MutHelperWindow<'a> {
@@ -3240,7 +3507,7 @@ fn finish_clipboard_restore(
             }
             None
         }
-        ClipboardBackup::Text(bytes) => {
+        ClipboardBackup::Data(bytes) => {
             // Perform restore handoff WHILE `helper.window` is still alive and owns CLIPBOARD so
             // there is no gap where CLIPBOARD becomes unowned before the restore holder claims it.
             display.and_then(|d| ClipboardRestoreHolder::handoff(d, helper.window, require_xvfb, bytes))
@@ -3248,17 +3515,19 @@ fn finish_clipboard_restore(
     }
 }
 
-/// Foreground-only X11 paste: fail-closed clipboard backup -> re-verify focus -> serve UTF-8
+/// Foreground-only X11 paste: fail-closed clipboard backup -> re-verify focus -> serve typed
 /// `CLIPBOARD` -> re-verify focus right before `Ctrl+V` -> wait for selection transfer ->
 /// atomically hand off restored clipboard while `temp_win` is still alive.
+#[allow(clippy::too_many_arguments, reason = "proven window, payload, fence and target field")]
 pub(super) fn paste_x11(
     conn: &mut XConn,
     display: Option<&str>,
     require_xvfb: bool,
     xid: u64,
     pid: u32,
-    text: &str,
+    payload: &crate::PastePayload,
     fence: &RevocationFence,
+    field: Option<FieldFocus<'_>>,
 ) -> PasteOutcome {
     let fail = |eff: ActionEffect| PasteOutcome { effect: eff, restore_holder: None };
     if !conn.has_xtest() {
@@ -3268,7 +3537,7 @@ pub(super) fn paste_x11(
         return fail(refused(RefusalCode::SurfaceIdentityUnproven, "X11 window is no longer owned by the leased PID"));
     }
     {
-        let target = XTarget { conn, xid, pid, fence, escape_gate: None };
+        let target = XTarget { conn, xid, pid, fence, escape_gate: None, field };
         if let Err(eff) = ensure_keyboard_focus(&target) {
             return fail(eff);
         }
@@ -3284,7 +3553,14 @@ pub(super) fn paste_x11(
         ));
     }
     let atoms = ClipboardAtoms::intern(conn);
-    if atoms.clipboard == 0 || atoms.targets == 0 || atoms.utf8_string == 0 {
+    let Some((names, bytes)) = crate::clipboard::x11_payload(payload) else {
+        return fail(refused(RefusalCode::InvalidAction, "invalid clipboard payload"));
+    };
+    let data: SelectionData = names.into_iter().map(|name| {
+        let atom = conn.intern_atom(name);
+        (atom, atom, bytes.clone())
+    }).collect();
+    if atoms.clipboard == 0 || atoms.targets == 0 || data.iter().any(|d| d.0 == 0) {
         return fail(refused(RefusalCode::BackgroundUnavailable, "failed to intern X11 CLIPBOARD atoms"));
     }
     let Some(win) = conn.create_helper_window_raw() else {
@@ -3293,6 +3569,7 @@ pub(super) fn paste_x11(
     let helper = MutHelperWindow { conn, window: win };
 
     // 1. Fail-closed backup of any existing clipboard contents before touching CLIPBOARD.
+    let prior_owner = helper.conn.selection_owner(atoms.clipboard);
     let backup = match backup_clipboard(helper.conn, &atoms, helper.window) {
         Ok(b) => b,
         Err(eff) => return fail(eff),
@@ -3314,6 +3591,9 @@ pub(super) fn paste_x11(
     }
 
     // 2. Claim CLIPBOARD ownership, then re-verify PID, focus, and fence right BEFORE Ctrl+V.
+    if helper.conn.selection_owner(atoms.clipboard) != prior_owner {
+        return fail(refused(RefusalCode::UserActive, "clipboard changed during backup"));
+    }
     if !helper.conn.set_selection_owner(atoms.clipboard, helper.window)
         || helper.conn.selection_owner(atoms.clipboard) != helper.window
     {
@@ -3327,7 +3607,7 @@ pub(super) fn paste_x11(
     } else if !helper.conn.focus_is_owned_or_transient_popup(xid, pid) {
         Some(refused(RefusalCode::CoveredTarget, "keyboard focus left the target X11 window before Ctrl+V paste"))
     } else {
-        None
+        field.and_then(|field| field.check().err())
     };
     if let Some(eff) = pre_paste_err {
         let restore_holder = finish_clipboard_restore(&helper, &atoms, display, require_xvfb, backup, false);
@@ -3335,7 +3615,7 @@ pub(super) fn paste_x11(
     }
 
     let paste_send = {
-        let target = XTarget { conn: helper.conn, xid, pid, fence, escape_gate: None };
+        let target = XTarget { conn: helper.conn, xid, pid, fence, escape_gate: None, field: None };
         let mut held = Held::new(target.conn);
         post(&target, || held.key_down(ctrl_code)).and_then(|()| post(&target, || held.key_down(v_code))).map(|()| {
             held.key_up(v_code);
@@ -3348,8 +3628,7 @@ pub(super) fn paste_x11(
         return PasteOutcome { effect: eff, restore_holder };
     }
 
-    // 3. Serve SelectionRequest events for our UTF-8 payload until transferred or deadline expires.
-    let payload = text.as_bytes();
+    // 3. Serve SelectionRequest events for the prepared payload until transferred or deadline expires.
     let mut transferred = false;
     let mut ownership_lost = false;
     let mut deadline = Instant::now() + CLIPBOARD_SERVE_TIMEOUT;
@@ -3369,7 +3648,7 @@ pub(super) fn paste_x11(
                 if owner == helper.window && selection == atoms.clipboard =>
             {
                 let req = SelectionReq { requestor, selection, target, property, time };
-                let sent = serve_text_request(helper.conn, &atoms, req, payload);
+                let sent = serve_request(helper.conn, &atoms, req, &data);
                 if sent && !transferred {
                     transferred = true;
                     let grace = Instant::now() + CLIPBOARD_POST_TRANSFER_GRACE;
@@ -3389,7 +3668,7 @@ pub(super) fn paste_x11(
     let effect = if fence.is_revoked() {
         refused(RefusalCode::LeaseRevoked, "foreground lock was revoked during X11 paste")
     } else if transferred {
-        ActionEffect::unverifiable(format!("X11 foreground paste delivered {} bytes via CLIPBOARD", text.len()))
+        ActionEffect::unverifiable(format!("X11 foreground paste delivered {} bytes via CLIPBOARD", bytes.len()))
     } else {
         ActionEffect::suspected_noop("target application did not request X11 CLIPBOARD data after Ctrl+V")
     };
@@ -3404,6 +3683,13 @@ mod tests {
         scroll_action_names_for_direction, scroll_action_repeat_count, splice_at_offset,
     };
     use crate::protocol::ScrollDirection;
+
+    #[test]
+    fn a_covered_area_is_given_in_window_coordinates() {
+        let rect = |x, y, width, height| crate::protocol::Rect { x, y, width, height };
+        let text = super::covered_area(rect(445.0, 300.0, 380.0, 240.0), rect(65.0, 109.0, 760.0, 540.0));
+        assert!(text.contains("x 380 to 760, y 191 to 431 of this window"), "{text}");
+    }
 
     #[test]
     fn unfocused_background_typing_appends_unless_caret_was_placed() {

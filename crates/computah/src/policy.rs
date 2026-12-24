@@ -93,6 +93,27 @@ const BLOCKED_EXACT: &[(&str, &str)] = &[
     ("lxqt-openssh-askpass", "system passphrase prompt"),
 ];
 
+/// System Settings panes only the user may change, by the bundle ID of the pane's process.
+const BLOCKED_SETTINGS_PANES: &[(&str, &str)] = &[
+    ("com.apple.settings.privacysecurity.extension", "Privacy & Security"),
+    ("com.apple.home.privacysettingsextension", "Privacy & Security"),
+    ("com.apple.securityimprovements-settings.extension", "Privacy & Security"),
+    ("com.apple.profiles-settings.extension", "device management profiles"),
+    ("com.apple.touch-id-settings.extension", "Touch ID and the login password"),
+    ("com.apple.passwords-settings.extension", "passwords"),
+    ("com.apple.walletsettingsextension", "payment cards"),
+    ("com.apple.users-groups-settings.extension", "user accounts"),
+    ("com.apple.systempreferences.appleidsettings", "the Apple Account"),
+    ("com.apple.family-settings.extension", "family accounts"),
+    ("com.apple.internet-accounts-settings.extension", "internet accounts"),
+];
+
+/// What a System Settings pane controls, when agents may not change it.
+#[must_use]
+pub fn blocked_settings_pane(bundle_id: &str) -> Option<&'static str> {
+    BLOCKED_SETTINGS_PANES.iter().find(|(id, _)| bundle_id.eq_ignore_ascii_case(id)).map(|(_, what)| *what)
+}
+
 const SENSITIVE_FIELD_PATTERNS: &[&str] = &[
     "password",
     "passwort",
@@ -416,6 +437,10 @@ pub fn blocked_menu_item_reason_in_mode(
     if normalized.is_empty() {
         return None;
     }
+    // Only the menu bar has an Apple menu. Elsewhere "Apple" is an ordinary choice, such as a brand or a fruit.
+    if is_apple_menu_label(label) && !role.to_ascii_lowercase().contains("bar") {
+        return None;
+    }
     if BLOCKED_MENU_EXACT.contains(&normalized.as_str())
         || BLOCKED_MENU_PREFIXES.iter().any(|prefix| normalized.starts_with(prefix))
     {
@@ -667,18 +692,4 @@ fn is_stripped_char(ch: char) -> bool {
             | 0xFFA0
             | 0xE0000..=0xE007F
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::normalize_key_chord;
-
-    #[test]
-    fn numpad_enter_aliases_normalize_to_return() {
-        for raw in ["NumpadEnter", "numpadenter", "KP_Enter", "kp_enter", "kpenter", "Enter", "return"] {
-            assert_eq!(normalize_key_chord(raw).as_deref(), Ok("return"), "{raw}");
-        }
-        assert_eq!(normalize_key_chord("Ctrl+NumpadEnter").as_deref(), Ok("ctrl+return"));
-        assert_eq!(normalize_key_chord("Shift+KP_Enter").as_deref(), Ok("shift+return"));
-    }
 }

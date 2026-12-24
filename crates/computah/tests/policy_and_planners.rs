@@ -1,5 +1,7 @@
 //! Tests for security policy and portable Windows 11 / Linux cross-OS planners.
 
+mod common;
+
 use computah::platform::planner::{
     LinuxCaptureMethod, LinuxDispatchPlan, LinuxDisplayBackend, LinuxEnvSnapshot, LinuxSurfaceIdentity,
     VirtualCompositor, WgcCaptureDecision, WindowsDispatchPlan, WindowsTargetMeta, classify_linux_backend,
@@ -11,6 +13,8 @@ use computah::policy::{
     normalize_key_chord, refused_key_chord_for_platform, refused_key_chord_in_mode_for_platform,
 };
 use computah::{ActionKind, ActionTarget, DeliveryMode, ElementTarget, MouseButton, Rect, RefusalCode};
+
+use common::{click, win_meta};
 
 #[test]
 fn policy_blocks_sensitive_apps_chords_and_strips_bidi_spoofing() {
@@ -46,6 +50,17 @@ fn policy_blocks_sensitive_apps_chords_and_strips_bidi_spoofing() {
     }
     // Normal apps (including System Settings, browsers, editors, terminals) are NOT hard-blocked.
     assert!(blocked_app_reason("com.apple.SystemSettings").is_none());
+    for pane in [
+        "com.apple.settings.PrivacySecurity.extension",
+        "com.apple.Touch-ID-Settings.extension",
+        "com.apple.Passwords-Settings.extension",
+        "com.apple.Users-Groups-Settings.extension",
+        "com.apple.systempreferences.AppleIDSettings",
+        "com.apple.Profiles-Settings.extension",
+    ] {
+        assert!(computah::policy::blocked_settings_pane(pane).is_some(), "{pane} must stay with the user");
+    }
+    assert!(computah::policy::blocked_settings_pane("com.apple.Sound-Settings.extension").is_none());
     assert!(blocked_app_reason("com.google.Chrome").is_none());
     assert!(blocked_app_reason("com.apple.Safari").is_none());
     assert!(blocked_app_reason("com.apple.Terminal").is_none());
@@ -118,31 +133,26 @@ fn policy_blocks_sensitive_apps_chords_and_strips_bidi_spoofing() {
     }
 }
 
+fn menu() -> ActionKind {
+    ActionKind::InvokeMenu {
+        target: ElementTarget { element_id: 11, element_token: "menu".into() },
+        path: vec!["File".into(), "New".into()],
+    }
+}
+
 #[test]
 fn windows_planner_uses_uia_cache_background_invoke_and_never_steals_focus() {
     let bounds = Rect { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 };
-    let click = ActionKind::Click {
-        target: ActionTarget::Element(ElementTarget { element_id: 11, element_token: "el-11".to_string() }),
-        button: MouseButton::Left,
-        click_count: 1,
-        modifiers: Vec::new(),
-    };
+    let click = click(ActionTarget::Element(ElementTarget { element_id: 11, element_token: "el-11".to_string() }));
 
     // Background WinUI3 with InvokePattern -> BackgroundUiaInvoke (ZERO focus steal / taskbar flash).
     let winui_invoke = WindowsTargetMeta {
-        pid: 400,
         hwnd: 0x10042,
-        window_bounds: bounds,
-        is_minimized: false,
         is_occluded: true,
         is_uwp_or_winui3: true,
-        local_drag_only: false,
-        is_password: false,
         element_id: Some(11),
         supports_invoke: true,
-        supports_value: false,
-        supports_toggle: false,
-        supports_scroll: false,
+        ..win_meta(bounds)
     };
     assert_eq!(
         plan_windows_action(&winui_invoke, DeliveryMode::Background, &click, None),
@@ -150,6 +160,10 @@ fn windows_planner_uses_uia_cache_background_invoke_and_never_steals_focus() {
     );
 
     // Background WinUI3 WITHOUT InvokePattern -> structured BackgroundUnavailable (NEVER silent focus steal!).
+    for mode in [DeliveryMode::Background, DeliveryMode::Foreground] {
+        assert_eq!(plan_windows_action(&winui_invoke, mode, &menu(), Some((25., 30.))),
+            WindowsDispatchPlan::UiaMenu { hwnd: 0x10042 });
+    }
     let unsupported = WindowsTargetMeta { supports_invoke: false, ..winui_invoke.clone() };
     assert!(matches!(
         plan_windows_action(&unsupported, DeliveryMode::Background, &click, Some((200.0, 200.0))),
@@ -176,6 +190,20 @@ fn windows_planner_uses_uia_cache_background_invoke_and_never_steals_focus() {
 
     // Background keys: plain navigation keys PostMessage; modifiers, UWP and password fields stay refused.
     let plain = WindowsTargetMeta { is_occluded: false, is_uwp_or_winui3: false, element_id: None, ..unsupported };
+    let hover = ActionKind::Hover { target: ActionTarget::Point { x: 32., y: 80. } };
+    let plan_hover = |meta: &WindowsTargetMeta| plan_windows_action(meta, DeliveryMode::Background, &hover, Some((32., 80.)));
+    assert_eq!(plan_hover(&plain), WindowsDispatchPlan::BackgroundWin32Hover);
+    for point in [None, Some((-10., 50.)), Some((f64::NAN, 5.))] {
+        assert!(matches!(plan_windows_action(&plain, DeliveryMode::Background, &hover, point),
+            WindowsDispatchPlan::Refuse { .. }));
+    }
+    for blocked in [
+        WindowsTargetMeta { is_uwp_or_winui3: true, ..plain.clone() },
+        WindowsTargetMeta { is_password: true, ..plain.clone() },
+        WindowsTargetMeta { is_minimized: true, ..plain.clone() },
+    ] {
+        assert!(matches!(plan_hover(&blocked), WindowsDispatchPlan::Refuse { .. }));
+    }
     let enter = ActionKind::PressKey { chord: "Enter".to_string(), target: None };
     let drag = ActionKind::Drag {
         from: ActionTarget::Point { x: 32.0, y: 80.0 },
@@ -242,12 +270,7 @@ fn windows_planner_uses_uia_cache_background_invoke_and_never_steals_focus() {
 
 #[test]
 fn linux_planner_enforces_surface_identity_unproven_and_routes_atspi_xvfb_wayland() {
-    let click = ActionKind::Click {
-        target: ActionTarget::Element(ElementTarget { element_id: 5, element_token: "el-5".to_string() }),
-        button: MouseButton::Left,
-        click_count: 1,
-        modifiers: Vec::new(),
-    };
+    let click = click(ActionTarget::Element(ElementTarget { element_id: 5, element_token: "el-5".to_string() }));
 
     // 1. Unproven surface identity ALWAYS refuses with SurfaceIdentityUnproven!
     let xvfb_backend = classify_linux_backend(&LinuxEnvSnapshot {
@@ -288,6 +311,18 @@ fn linux_planner_enforces_surface_identity_unproven_and_routes_atspi_xvfb_waylan
         LinuxDispatchPlan::HeadlessVirtualInput { compositor: VirtualCompositor::Xvfb, .. }
     ));
 
+    let hover = ActionKind::Hover { target: ActionTarget::Point { x: 32., y: 80. } };
+    let plan_hover = |backend, identity, password| plan_linux_action(backend, identity, DeliveryMode::Background, &hover, true, false, password);
+    let shared = classify_linux_backend(&LinuxEnvSnapshot { display: Some(":0".into()), ..LinuxEnvSnapshot::default() });
+    for backend in [&shared, &xvfb_backend] {
+        assert_eq!(plan_hover(backend, &verified_no_atspi, false),
+            LinuxDispatchPlan::BackgroundHover { private_pointer: false });
+    }
+    assert_eq!(plan_hover(&owned_xvfb, &verified_no_atspi, false),
+        LinuxDispatchPlan::BackgroundHover { private_pointer: true });
+    assert!(matches!(plan_hover(&shared, &unproven, false), LinuxDispatchPlan::Refuse { .. }));
+    assert!(matches!(plan_hover(&shared, &verified_no_atspi, true), LinuxDispatchPlan::Refuse { .. }));
+
     // 2. Verified AT-SPI2 node routes natively over D-Bus without focus steal.
     let verified = LinuxSurfaceIdentity::Verified {
         pid: 1234,
@@ -304,6 +339,13 @@ fn linux_planner_enforces_surface_identity_unproven_and_routes_atspi_xvfb_waylan
         }
     );
 
+    for mode in [DeliveryMode::Background, DeliveryMode::Foreground] {
+        assert!(matches!(plan_linux_action(&owned_xvfb, &verified, mode, &menu(), false, false, false),
+            LinuxDispatchPlan::AtSpiMenu { .. }));
+        assert!(matches!(plan_linux_action(&owned_xvfb, &verified_no_atspi, mode, &menu(), false, false, false),
+            LinuxDispatchPlan::Refuse { .. }));
+    }
+
     // 3. Wayland without RemoteDesktop+libei refuses BackgroundUnavailable; without ScreenCast refuses SurfaceIdentityUnproven!
     let wayland_no_portal = classify_linux_backend(&LinuxEnvSnapshot {
         wayland_display: Some("wayland-0".to_string()),
@@ -318,6 +360,10 @@ fn linux_planner_enforces_surface_identity_unproven_and_routes_atspi_xvfb_waylan
         plan_linux_action(&wayland_no_portal, &verified, DeliveryMode::Background, &click, false, false, false),
         LinuxDispatchPlan::Refuse { code: RefusalCode::BackgroundUnavailable, .. }
     ));
+    assert_eq!(plan_hover(&wayland_no_portal, &verified, false),
+        LinuxDispatchPlan::BackgroundHover { private_pointer: false });
+    assert!(matches!(plan_hover(&wayland_no_portal, &verified_no_atspi, false),
+        LinuxDispatchPlan::Refuse { code: RefusalCode::BackgroundUnavailable, .. }));
     assert_eq!(plan_linux_capture(&wayland_no_portal, &verified, false), Err(RefusalCode::SurfaceIdentityUnproven));
 
     // 4. Wayland WITH portals routes cleanly.
@@ -364,13 +410,9 @@ fn downscale_and_scale_factor_math_preserves_aspect_ratio() {
 fn foreground_target_allows_same_pid_overlays_and_sheets_but_rejects_siblings_and_foreign_apps() {
     use computah::platform::planner::{WindowOverlayRecord, is_same_pid_foreground_target};
     let bounds = Rect { x: 100.0, y: 100.0, width: 400.0, height: 300.0 };
-    let above = vec![
-        WindowOverlayRecord { window_id: 201, owner_pid: 500, layer: 3, bounds },
-        WindowOverlayRecord { window_id: 202, owner_pid: 500, layer: 0, bounds },
-        WindowOverlayRecord { window_id: 203, owner_pid: 999, layer: 3, bounds },
-    ];
+    let above = [(201, 500, 3), (202, 500, 0), (203, 999, 3)]
+        .map(|(window_id, owner_pid, layer)| WindowOverlayRecord { window_id, owner_pid, layer, bounds });
     let sheets = [204u64];
-
     // Exact match.
     assert!(is_same_pid_foreground_target(500, 100, Some((500, 100)), &above, &sheets));
     // Same-PID floating panel / popover / menu (`layer > 0`) above leased window.
@@ -397,8 +439,16 @@ fn punctuation_key_chords_normalize_and_are_permitted() {
     assert_eq!(normalize_key_chord("cmd+/").as_deref(), Ok("cmd+/"));
     assert_eq!(normalize_key_chord("ctrl+grave").as_deref(), Ok("ctrl+`"));
     assert!(refused_key_chord_for_platform("cmd+,", PlatformOs::current()).is_none());
-    // W3C key names and shifted punctuation.
+    // W3C key names, numpad Enter and shifted punctuation.
     for (raw, want) in [
+        ("NumpadEnter", "return"),
+        ("numpadenter", "return"),
+        ("KP_Enter", "return"),
+        ("kp_enter", "return"),
+        ("kpenter", "return"),
+        ("return", "return"),
+        ("Ctrl+NumpadEnter", "ctrl+return"),
+        ("Shift+KP_Enter", "shift+return"),
         ("ArrowDown", "down"),
         ("shift+ArrowRight", "shift+right"),
         ("*", "shift+8"),
@@ -411,6 +461,32 @@ fn punctuation_key_chords_normalize_and_are_permitted() {
     ] {
         assert_eq!(normalize_key_chord(raw).as_deref(), Ok(want), "{raw:?}");
     }
+}
+
+#[test]
+fn linux_background_text_and_drags_never_borrow_a_shared_desktops_input() -> Result<(), serde_json::Error> {
+    let verified = LinuxSurfaceIdentity::Verified { pid: 7, window_id: 9, atspi_bus_name: None, atspi_object_path: None };
+    let xvfb = |owned_virtual| LinuxDisplayBackend::HeadlessVirtual {
+        compositor: VirtualCompositor::Xvfb, display: ":99".into(), owned_virtual,
+    };
+    let x11 = LinuxDisplayBackend::X11 { display: ":0".into(), has_xcomposite: true };
+    let point = |x| ActionTarget::Point { x, y: 5.0 };
+    let drag = ActionKind::Drag { from: point(1.0), to: point(9.0) };
+    let text = serde_json::from_value(serde_json::json!({ "action": "type_text", "text": "a" }))?;
+    let plan = |backend: &LinuxDisplayBackend, mode, kind| plan_linux_action(backend, &verified, mode, kind, false, false, false);
+    for shared in [&x11, &xvfb(false)] {
+        assert_eq!(plan(shared, DeliveryMode::Background, &drag), LinuxDispatchPlan::BackgroundDrag);
+        // `set_value` is refused here too, so the refusal must not send the agent there.
+        let LinuxDispatchPlan::Refuse { reason, .. } = plan(shared, DeliveryMode::Background, &text) else {
+            panic!("background text on a shared desktop must be refused");
+        };
+        assert!(reason.contains("foreground()") && !reason.contains("set_value"), "{reason}");
+        assert_ne!(plan(shared, DeliveryMode::Foreground, &drag), LinuxDispatchPlan::BackgroundDrag);
+    }
+    for kind in [&drag, &text] {
+        assert!(matches!(plan(&xvfb(true), DeliveryMode::Background, kind), LinuxDispatchPlan::HeadlessVirtualInput { .. }));
+    }
+    Ok(())
 }
 
 #[test]

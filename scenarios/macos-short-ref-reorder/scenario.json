@@ -1,0 +1,9 @@
+{
+  "id": "macos-short-ref-reorder",
+  "class": "A short reference changes meaning after a list reorder",
+  "os": "darwin",
+  "fixture": "list",
+  "status": "pass",
+  "expected": "Refuse a reused row number, leave the replacement alone and allow a fresh reference.",
+  "strictWitness": true
+}

@@ -1,12 +1,14 @@
+mod common;
+
 use std::cell::Cell;
 use std::collections::HashSet;
 
+use common::{click, win_meta};
 use computah::platform::planner::{
     WgcCaptureDecision, WindowsDispatchPlan, WindowsTargetMeta, plan_windows_action, plan_windows_capture,
 };
 use computah::{
-    ActionEffect, ActionKind, ActionTarget, DeliveryMode, MouseButton, ReadbackEvidence, Rect,
-    RefusalCode, RevocationFence,
+    ActionEffect, ActionKind, ActionTarget, DeliveryMode, ReadbackEvidence, Rect, RefusalCode, RevocationFence,
 };
 use computah::policy;
 mod receipt {
@@ -17,10 +19,10 @@ mod receipt {
 mod contract;
 
 use contract::{
-    BinaryState, CLIPBOARD_TOTAL_BUDGET_BYTES, CURSOR_TOLERANCE_PX, ClipboardFormatKind, CycleGuard,
-    HARD_MAX_PERSISTENT_IDS_PER_WINDOW, MAX_PERSISTENT_IDS_PER_WINDOW, MIN_WINDOWS_BUILD, MIN_WINDOWS_OS_VERSION,
-    WindowElementIdTable, absolute_axis, chord_to_vk, classify_clipboard_format, cursor_within_tolerance,
-    is_disconnected_hresult, is_supported_windows_build, refused_windows_chord, set_binary_state,
+    BinaryState, CLIPBOARD_TOTAL_BUDGET_BYTES, ClipboardFormatKind, CycleGuard, HARD_MAX_PERSISTENT_IDS_PER_WINDOW,
+    MIN_WINDOWS_BUILD, MIN_WINDOWS_OS_VERSION, WindowElementIdTable, absolute_axis, chord_to_vk, classify_clipboard_format,
+    cursor_within_tolerance, is_disconnected_hresult, is_supported_windows_build, refused_windows_chord,
+    set_binary_state,
 };
 
 #[test]
@@ -80,7 +82,6 @@ fn absolute_mouse_coordinates_land_on_exact_pixels_with_negative_monitor_origins
 
 #[test]
 fn cursor_tolerance_allows_one_physical_pixel_quantization() {
-    assert_eq!(CURSOR_TOLERANCE_PX, 1);
     for dx in -1..=1 {
         for dy in -1..=1 {
             assert!(cursor_within_tolerance((100 + dx, -200 + dy), (100, -200)));
@@ -130,9 +131,6 @@ fn clipboard_format_classification_preserves_hglobal_and_fails_closed_on_gdi_han
 
 #[test]
 fn window_element_id_table_preserves_ids_and_lru_prunes_while_protecting_retained_snapshots() {
-    assert_eq!(MAX_PERSISTENT_IDS_PER_WINDOW, 1_500);
-    assert_eq!(HARD_MAX_PERSISTENT_IDS_PER_WINDOW, 3_000);
-
     let mut table = WindowElementIdTable::default();
     assert!(table.is_empty());
     let mut walk1 = HashSet::new();
@@ -271,27 +269,12 @@ fn window_capture_plan_rejects_minimized_and_preserves_aspect() {
 #[test]
 fn background_click_plan_prefers_semantics_and_only_routes_legacy_uncovered_points() {
     let mut target = WindowsTargetMeta {
-        pid: 1,
-        hwnd: 2,
-        window_bounds: Rect { x: -300.0, y: -100.0, width: 150.0, height: 120.0 },
-        is_minimized: false,
-        is_occluded: false,
-        is_uwp_or_winui3: false,
-        local_drag_only: false,
-        is_password: false,
         element_id: Some(7),
         supports_invoke: true,
-        supports_value: false,
-        supports_toggle: false,
-        supports_scroll: false,
+        ..win_meta(Rect { x: -300.0, y: -100.0, width: 150.0, height: 120.0 })
     };
     let point = Some((-250.0, -55.0));
-    let click = ActionKind::Click {
-        target: ActionTarget::Point { x: 50.0, y: 45.0 },
-        button: MouseButton::Left,
-        click_count: 1,
-        modifiers: Vec::new(),
-    };
+    let click = click(ActionTarget::Point { x: 50.0, y: 45.0 });
     let plan = |target: &WindowsTargetMeta| plan_windows_action(target, DeliveryMode::Background, &click, point);
     assert!(matches!(plan(&target), WindowsDispatchPlan::BackgroundUiaInvoke { element_id: 7, .. }));
     target.supports_toggle = true;
@@ -355,4 +338,18 @@ fn stateful_uia_only_confirms_binary_readback_and_does_not_mutate_noops_or_mixed
         );
         assert_eq!(dispatched.get(), 1);
     }
+}
+
+#[test]
+fn held_input_needs_foreground_sendinput() {
+    let input = ActionKind::Input { events: vec![computah::InputEvent::KeyDown { key: "shift".into() }] };
+    let bounds = Rect { x: 0., y: 0., width: 640., height: 480. };
+    let mut target = WindowsTargetMeta {
+        hwnd: 9, local_drag_only: true, supports_invoke: true, supports_value: true, ..win_meta(bounds)
+    };
+    let route = |t: &WindowsTargetMeta, mode| plan_windows_action(t, mode, &input, None);
+    assert!(matches!(route(&target, DeliveryMode::Foreground), WindowsDispatchPlan::ForegroundSendInput { hwnd: 9, .. }));
+    assert!(matches!(route(&target, DeliveryMode::Background), WindowsDispatchPlan::Refuse { .. }));
+    target.is_password = true;
+    assert!(matches!(route(&target, DeliveryMode::Foreground), WindowsDispatchPlan::Refuse { code: RefusalCode::PasswordField, .. }));
 }

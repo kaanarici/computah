@@ -16,12 +16,11 @@ use super::cf_helpers::{cf_string, frontmost_application_pid, optional_spis};
 use super::fence::check_fence;
 use super::ffi::{
     AXUIElementCreateApplication, AXUIElementPerformAction, CGEventCreateKeyboardEvent,
-    CGEventKeyboardSetUnicodeString, CGEventPost, CGEventPostToPid, CGEventSetFlags, CGEventSetIntegerValueField, CfRef,
+    CGEventKeyboardSetUnicodeString, CGEventPostToPid, CGEventSetFlags, CGEventSetIntegerValueField, CfRef,
     COMPUTAH_SYNTHETIC_EVENT_MAGIC,
     K_AX_ERROR_ACTION_UNSUPPORTED, K_AX_ERROR_ATTRIBUTE_UNSUPPORTED, K_AX_ERROR_SUCCESS,
     K_CG_EVENT_FLAG_MASK_ALTERNATE, K_CG_EVENT_FLAG_MASK_COMMAND, K_CG_EVENT_FLAG_MASK_CONTROL,
     K_CG_EVENT_FLAG_MASK_SHIFT, K_CG_EVENT_SOURCE_UNIX_PROCESS_ID, K_CG_EVENT_SOURCE_USER_DATA, K_CG_EVENT_WINDOW_ID,
-    K_CG_HID_EVENT_TAP,
 };
 use super::focus::{BackgroundFocusScope, MakeKeyState};
 use super::input::{create_synthetic_event_source, post_single_background_click};
@@ -94,7 +93,7 @@ pub(super) fn reverify_keyboard_target(
 
 /// Build a synthetic keyboard down/up pair isolated from physical HID modifier state, always
 /// stamping `flags` unconditionally (including `0`) and field 41 = self PID.
-fn build_keyboard_event_pair(
+pub(super) fn build_keyboard_event_pair(
     keycode: u16,
     flags: u64,
     unicode: Option<&[u16]>,
@@ -156,9 +155,18 @@ pub(super) fn post_key_pair(
                 CGEventSetIntegerValueField(ev.as_mut_ptr(), K_CG_EVENT_WINDOW_ID, wid_i64);
                 CGEventPostToPid(pid_i32, ev.as_mut_ptr());
             } else {
-                CGEventPost(K_CG_HID_EVENT_TAP, ev.as_mut_ptr());
+                super::foreground::post_hid(ev);
             }
         }
+    }
+    // A combo box can still report its editor as focused just after Return.
+    // Let the commit land before the next action pins that outgoing editor.
+    if keycode == 36 && flags == 0
+        && let Some(editor) = super::verify::keyboard_focus(pid, mode)
+        && let Some(parent) = super::ax_filters::copy_ax_ui_element(editor.as_ptr(), "AXParent")
+        && copy_ax_string(parent.as_ptr(), "AXRole").as_deref() == Some("AXComboBox")
+    {
+        thread::sleep(NAV_SETTLE_DELAY);
     }
     Ok(())
 }
@@ -339,6 +347,95 @@ fn split_text_segments(text: &str, newline_mode: NewlineMode) -> Vec<TextSegment
     out
 }
 
+/// What was typed since the last Tab or Return.
+fn text_since_control(segments: &[TextSegment]) -> String {
+    let start = segments.iter().rposition(|s| matches!(s, TextSegment::ControlKey(..))).map_or(0, |i| i + 1);
+    segments[start..].iter().map(|segment| match segment {
+        TextSegment::Ascii(text) => text.clone(),
+        TextSegment::Unicode(units) => String::from_utf16_lossy(units),
+        TextSegment::ControlKey(..) => String::new(),
+    }).collect()
+}
+
+/// Web editors store a typed space as a non-breaking one where a plain space would collapse.
+pub(super) fn plain_spaces(observed: String, typed: &str) -> String {
+    if typed.contains('\u{a0}') { observed } else { observed.replace('\u{a0}', " ") }
+}
+
+/// How long the next key waits for the last one to show in the field. A key sent while an earlier one is still on its
+/// way takes that one's late echo for its own, and every key after runs one ahead, into whatever field the app moves to.
+/// So wait as long as the field keeps answering with changes. A field that never shows one (a mask, a filter) costs
+/// `KEY_ECHO_PATIENCE` once per text.
+const KEY_ECHO: Duration = Duration::from_millis(35);
+const KEY_ECHO_PATIENCE: Duration = Duration::from_secs(1);
+
+/// AX ranges count UTF-16 units. Reject offsets inside a surrogate pair instead of rounding.
+fn expected_edit(value: &str, location: isize, length: isize, text: &str) -> Option<String> {
+    let start = usize::try_from(location).ok()?;
+    let end = start.checked_add(usize::try_from(length).ok()?)?;
+    let mut units = value.encode_utf16().collect::<Vec<_>>();
+    if end > units.len() {
+        return None;
+    }
+    units.splice(start..end, text.encode_utf16());
+    String::from_utf16(&units).ok()
+}
+
+fn expected_field_value(el: &CfRef, before: &str, text: &str) -> Option<String> {
+    if before.is_empty() {
+        return Some(text.to_owned());
+    }
+    let selection = super::ax::copy_ax_element(el.as_ptr(), "AXSelectedTextRange")?;
+    let range = super::cf_helpers::ax_value_range(selection.as_ptr())?;
+    expected_edit(before, range.location, range.length, text)
+}
+
+/// A spreadsheet completes what is typed from the cells above and stores that when the cell is left, so "Total" becomes
+/// "Total for May". Clear the suggestion, which the cell editor shows as a selection from the end of the typed text to
+/// the end of the cell. Only there: elsewhere, such as in an address field, people type for the suggestion.
+fn clear_cell_suggestion(pid: u32, window_id: u64, mode: DeliveryMode, typed: &str) -> Result<(), ActionEffect> {
+    const DELETE_FORWARD: u16 = 117;
+    let typed = typed.trim_start_matches('\'');
+    let deadline = Instant::now() + Duration::from_millis(200);
+    let mut cleared = false;
+    while Instant::now() < deadline {
+        check_fence()?;
+        let Some(focus) = super::verify::keyboard_focus(pid, mode) else { return Ok(()) };
+        match cell_edit(&focus) {
+            Some((text, true)) if text.trim_start_matches('\'') == typed && !cleared => {
+                post_key_pair(pid, window_id, mode, DELETE_FORWARD, 0, None)?;
+                cleared = true;
+            }
+            Some((text, false)) if text.trim_start_matches('\'') == typed => return Ok(()),
+            // The last keys, or the Delete, are still on their way.
+            Some(_) => {}
+            None if super::verify::element_inside_virtual_table(&focus) => {}
+            None => return Ok(()),
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+/// The text in an open spreadsheet cell without its suggestion, and whether it shows one.
+fn cell_edit(editor: &CfRef) -> Option<(String, bool)> {
+    let cell = super::ax_filters::copy_ax_ui_element(editor.as_ptr(), "AXParent")?;
+    let name = copy_ax_string(cell.as_ptr(), "AXTitle")?;
+    let address = name.rsplit(' ').next()?;
+    let row = address.trim_start_matches(|c: char| c.is_ascii_uppercase());
+    if row.is_empty() || row.len() == address.len() || !row.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let value = copy_ax_string(editor.as_ptr(), "AXValue")?;
+    let selection = super::ax::copy_ax_element(editor.as_ptr(), "AXSelectedTextRange")?;
+    let range = super::cf_helpers::ax_value_range(selection.as_ptr())?;
+    let to_the_end = usize::try_from(range.location.checked_add(range.length)?).ok()? == value.encode_utf16().count();
+    if range.length > 0 && to_the_end {
+        return Some((expected_edit(&value, range.location, range.length, "")?, true));
+    }
+    Some((value, false))
+}
+
 /// Deliver ASCII hardware-keycode text, Unicode text, and control keys onto an already-acquired
 /// and verified keyboard target. Caller must hold any active `BackgroundFocusScope` across the call.
 #[allow(clippy::too_many_arguments)]
@@ -358,19 +455,38 @@ pub(super) fn post_unicode_text_acquired(
     let folded = text.contains("\r\n").then(|| text.replace("\r\n", "\n"));
     let normalized = folded.as_deref().unwrap_or(text);
     let total_units = u32::try_from(normalized.encode_utf16().count()).unwrap_or(u32::MAX);
-    let target_el = readback_target.map(|(el, _)| el);
-    let before_val = readback_target.and_then(|(el, _)| copy_ax_string(el.as_ptr(), "AXValue"));
+    // A click followed by type(text) carries no explicit element. A field can auto-advance
+    // without a window change. Keep its AX identity until an intentional Tab or Return.
+    let implicit = if readback_target.is_none() {
+        super::verify::keyboard_focus(pid, mode).filter(|field| {
+            copy_ax_string(field.as_ptr(), "AXRole").is_some_and(|role| crate::policy::is_text_input_role(&role))
+                && !super::verify::element_inside_virtual_table(field)
+        })
+    } else {
+        None
+    };
+    let target_el = readback_target.map(|(el, _)| el).or(implicit.as_ref());
+    let read = |el: &CfRef| copy_ax_string(el.as_ptr(), "AXValue").map(|value| plain_spaces(value, text));
+    let before_val = readback_target.and_then(|(el, _)| read(el));
     let kept = readback_target.and_then(|(el, _)| kept_chars(el, before_val.as_deref()));
     let background = mode == DeliveryMode::Background;
     let in_virtual_table = target_el.is_some_and(super::verify::element_inside_virtual_table);
     let pin_field = background
         && !in_virtual_table
         && readback_target.is_some_and(|(_, summary)| crate::policy::is_text_input_role(&summary.role));
+    let expected = readback_target.filter(|_| !in_virtual_table && !text.contains(['\t', '\r', '\n']))
+        .and_then(|(el, _)| expected_field_value(el, before_val.as_deref()?, text));
     let mut prior = before_val.as_ref().filter(|v| pin_field && v.len() <= 4096).cloned();
     if let Err(eff) = recheck_keyboard_recipient(pid, window_id, background, target_el) {
         return eff;
     }
 
+    // AX focus can still point at the previous field while its keystroke is queued.
+    // For implicit background edits, wait for progress without reading field contents.
+    let field_length = || implicit.as_ref().filter(|_| background)
+        .and_then(|field| super::ax::copy_ax_i64(field.as_ptr(), "AXNumberOfCharacters"));
+    let mut prior_length = field_length();
+    let mut patience = KEY_ECHO_PATIENCE;
     let char_delay = if !background {
         FG_CHAR_DELAY
     } else if target_el.is_some() {
@@ -378,6 +494,9 @@ pub(super) fn post_unicode_text_acquired(
     } else {
         BG_CHAR_DELAY
     };
+    // A multi-line box never passes the caret on by itself, so its keys can go in small groups.
+    let multi_line = !in_virtual_table && readback_target.is_some_and(|(_, summary)| summary.role == "AXTextArea");
+    let echo_every = if background && multi_line { 8 } else { 1 };
     let mut delivered: u32 = 0;
     let mut since_check: usize = 0;
     let mut stopped: Option<ActionEffect> = None;
@@ -404,17 +523,43 @@ pub(super) fn post_unicode_text_acquired(
     };
 
     for (seg_idx, seg) in segments.iter().enumerate() {
+        let recipient = target_el.filter(|_| !navigated && !in_virtual_table);
+        let recheck = || {
+            if target_el.is_some() {
+                recheck_keyboard_recipient(pid, window_id, background, recipient)?;
+            }
+            Ok::<_, ActionEffect>(())
+        };
         let result: Result<(), ActionEffect> = match seg {
             TextSegment::Ascii(ascii) => ascii.bytes().try_for_each(|byte| {
                 check_mid_stream(false, &mut since_check)?;
-                if delivered > 0 {
+                if delivered > 1 && !delivered.is_multiple_of(echo_every) {
+                    thread::sleep(char_delay);
+                } else if delivered > 0 {
                     if let (Some(el), Some(last)) = (target_el.filter(|_| !navigated), prior.as_ref()) {
-                        let deadline = Instant::now() + Duration::from_millis(35);
+                        let deadline = Instant::now() + KEY_ECHO + patience;
                         loop {
                             check_fence()?;
-                            let current = copy_ax_string(el.as_ptr(), "AXValue");
-                            if current.as_ref() != Some(last) || Instant::now() >= deadline {
-                                prior = current.filter(|v| v != last && v.len() <= 4096);
+                            // No answer is a stalled app, not a change.
+                            let current = read(el);
+                            let changed = current.as_ref().is_some_and(|v| v != last);
+                            if changed || Instant::now() >= deadline {
+                                patience = if changed { KEY_ECHO_PATIENCE } else { Duration::ZERO };
+                                prior = current.filter(|v| changed && v.len() <= 4096);
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                    } else if let Some(last) = prior_length.filter(|_| !navigated) {
+                        thread::sleep(char_delay);
+                        let deadline = Instant::now() + KEY_ECHO + patience;
+                        loop {
+                            check_fence()?;
+                            let length = field_length();
+                            let changed = length.is_some_and(|n| n != last);
+                            if changed || Instant::now() >= deadline {
+                                patience = if changed { KEY_ECHO_PATIENCE } else { Duration::ZERO };
+                                prior_length = length;
                                 break;
                             }
                             thread::sleep(Duration::from_millis(1));
@@ -422,14 +567,7 @@ pub(super) fn post_unicode_text_acquired(
                     } else {
                         thread::sleep(char_delay);
                     }
-                    if background && target_el.is_some() {
-                        recheck_keyboard_recipient(
-                            pid,
-                            window_id,
-                            true,
-                            target_el.filter(|_| !navigated && !in_virtual_table),
-                        )?;
-                    }
+                    recheck()?;
                 }
                 let (keycode, flags) = macos_ascii_key(char::from(byte)).unwrap_or((0, 0));
                 post_key_pair(pid, window_id, mode, keycode, flags, Some(&[u16::from(byte)]))?;
@@ -441,6 +579,7 @@ pub(super) fn post_unicode_text_acquired(
                 check_mid_stream(true, &mut since_check)?;
                 if delivered > 0 {
                     thread::sleep(char_delay);
+                    recheck()?;
                 }
                 post_key_pair(pid, window_id, mode, 0, 0, Some(units))?;
                 delivered = delivered.saturating_add(units.len() as u32);
@@ -450,6 +589,11 @@ pub(super) fn post_unicode_text_acquired(
                 check_mid_stream(true, &mut since_check)?;
                 if delivered > 0 {
                     thread::sleep(char_delay);
+                    recheck()?;
+                }
+                let typed = text_since_control(&segments[..seg_idx]);
+                if !typed.is_empty() {
+                    clear_cell_suggestion(pid, window_id, mode, &typed)?;
                 }
                 post_key_pair(pid, window_id, mode, *keycode, *flags, None)?;
                 delivered = delivered.saturating_add(1);
@@ -483,29 +627,54 @@ pub(super) fn post_unicode_text_acquired(
     }
     if let (Some((el, summary)), Some(kept), false) = (readback_target, kept, navigated) {
         let want = TextWant::Inserted { kept, text };
-        let equiv = |s: &str| before_val.as_deref() != Some(s) && values_format_equivalent(text, s);
-        let after = poll_typed_value(
+        let equiv = |s: &str| in_virtual_table && before_val.as_deref() != Some(s) && values_format_equivalent(text, s);
+        // Replacing a selection with identical text can look successful before the first key lands.
+        let matches = |s: &str| {
+            before_val.as_deref() != Some(s)
+                && expected.as_deref().map_or_else(|| want.holds(s) || equiv(s), |v| s == v)
+        };
+        let mut after = poll_typed_value(
             || {
-                // An inline autocomplete suggestion stays selected after the caret; it is offered, not typed.
                 let raw = super::ax_filters::copy_ax_raw(el.as_ptr(), "AXValue")?;
-                let Some(value) = raw.and_then(|v| super::cf_helpers::cf_string_to_rust(v.as_ptr())) else {
-                    return Ok(None);
-                };
-                let offered = copy_ax_string(el.as_ptr(), "AXSelectedText").unwrap_or_default();
-                Ok(Some(value.strip_suffix(offered.as_str()).unwrap_or(&value).to_owned()))
+                Ok(raw.and_then(|v| super::cf_helpers::cf_string_to_rust(v.as_ptr())).map(|value| plain_spaces(value, text)))
             },
-            |s| want.holds(s) || equiv(s),
+            matches,
         );
-        if let Some(ref observed) = after
-            && equiv(observed)
-        {
-            return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
-                element_id: summary.element_id,
-                observed_value: observed.clone(),
-                expected_value: Some(text.to_string()),
-            });
+        // WebKit can publish the keystroke before the page's input handler rewrites it.
+        if !in_virtual_table && after.as_deref().is_some_and(matches) {
+            thread::sleep(Duration::from_millis(25));
+            after = check_fence().ok().and_then(|()| read(el));
+        }
+        if let Some(observed) = after.as_deref() {
+            if before_val.as_deref() == Some(observed) {
+                return ActionEffect::suspected_noop(
+                    "The field did not change. Check the selection before retrying.",
+                );
+            }
+            if let Some(expected) = expected.as_deref() {
+                if observed == expected {
+                    return text_readback(summary.element_id, &TextWant::Exact(expected), before_val.as_deref(), after);
+                }
+                if want.holds(observed) {
+                    return ActionEffect::suspected_noop(
+                        "Text differs at the original selection. Read the field and select the intended range before retrying.",
+                    );
+                }
+            } else if equiv(observed) {
+                return ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+                    element_id: summary.element_id,
+                    observed_value: observed.to_owned(),
+                    expected_value: Some(text.to_owned()),
+                });
+            }
         }
         return text_readback(summary.element_id, &want, before_val.as_deref(), after);
+    }
+    if readback_target.is_some() && !navigated && !in_virtual_table {
+        return ActionEffect::Unverifiable {
+            reason: "Could not verify the original field value. Inspect the field before retrying.".into(),
+            delivery_uncertain: true,
+        };
     }
     if let Some((el, summary)) = readback_target {
         // Bounded settle poll (<= 250 ms) so asynchronous Chromium/Electron text inputs finish
@@ -547,6 +716,16 @@ pub(super) fn post_unicode_text_acquired(
             )),
             None => ActionEffect::unverifiable("keys sent; verify the text in a screenshot"),
         };
+    }
+    // Apps take the last letters a moment after the keys are sent, and a read that follows would miss them.
+    let deadline = Instant::now() + Duration::from_millis(150);
+    while !navigated && check_fence().is_ok() && Instant::now() < deadline
+        && super::verify::keyboard_focus(pid, mode)
+            .filter(|el| super::ax::copy_ax_i64(el.as_ptr(), "AXNumberOfCharacters").is_none_or(|n| n <= super::ax::LONG_TEXT_THRESHOLD))
+            .and_then(|el| super::ax_filters::copy_ax_value_text(el.as_ptr()))
+            .is_some_and(|value| !plain_spaces(value, text).contains(text))
+    {
+        thread::sleep(Duration::from_millis(15));
     }
     ActionEffect::unverifiable("keys sent; verify the text in a screenshot")
 }
@@ -838,7 +1017,7 @@ pub(super) fn modifiers_to_cg_flags(mods: &[String]) -> u64 {
     flags
 }
 
-fn macos_virtual_keycode(key: &str) -> Option<u16> {
+pub(super) fn macos_virtual_keycode(key: &str) -> Option<u16> {
     let code = match key {
         "a" => 0,
         "s" => 1,
@@ -957,6 +1136,16 @@ mod tests {
             assert_eq!(got & MODIFIER_MASK, explicit, "explicit requested modifiers must be preserved");
         }
         Ok(())
+    }
+
+    #[test]
+    fn selection_edit_uses_utf16_offsets_and_preserves_combining_marks() {
+        let field = "🙂e\u{301}古いع";
+        assert_eq!(super::expected_edit(field, 4, 2, "新📦").as_deref(), Some("🙂e\u{301}新📦ع"));
+        assert_eq!(super::expected_edit(field, 1, 0, "x"), None);
+        assert_eq!(super::expected_edit(field, 0, 1, "x"), None);
+        assert_eq!(super::expected_edit(field, -1, 0, "x"), None);
+        assert_eq!(super::expected_edit(field, 8, 0, "x"), None);
     }
 
     #[test]

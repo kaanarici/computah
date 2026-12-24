@@ -1,0 +1,5 @@
+# Disposable X11 desktop with LibreOffice Calc and the Node the MCP server needs, for calc.py and menu.py.
+FROM node:22-trixie-slim
+RUN apt-get update -qq && apt-get install -y --no-install-recommends at-spi2-core dbus dbus-x11 fonts-noto-core \
+    gir1.2-gtk-3.0 libreoffice-calc libreoffice-gtk3 openbox python3-gi python3-uno x11-utils xauth xdotool xfwm4 xvfb && rm -rf /var/lib/apt/lists/*
+USER node

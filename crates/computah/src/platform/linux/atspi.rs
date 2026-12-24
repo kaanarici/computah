@@ -31,7 +31,7 @@ const MAX_CACHE_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub const ROLE_PASSWORD_TEXT: u32 = 40;
 
 const REGISTRY_BUS: &str = "org.a11y.atspi.Registry";
-const ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
+pub(super) const ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
 const CACHE_PATH: &str = "/org/a11y/atspi/cache";
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const CACHE_IFACE: &str = "org.a11y.atspi.Cache";
@@ -658,6 +658,72 @@ pub(super) fn bus_pid(conn: &Connection, bus: &str) -> Option<u32> {
     pid
 }
 
+/// Whether `pid` is `ancestor` or was started by it, read from the kernel's parent links.
+fn descends_from(pid: u32, ancestor: u32) -> bool {
+    let mut cur = pid;
+    for _ in 0..32 {
+        if cur == ancestor {
+            return true;
+        }
+        if cur <= 1 {
+            return false;
+        }
+        let Some(parent) = fs::read_to_string(format!("/proc/{cur}/stat")).ok().and_then(|s| parent_pid(&s)) else {
+            return false;
+        };
+        cur = parent;
+    }
+    false
+}
+
+/// Fourth field of `/proc/<pid>/stat`. The second is the process name, which may itself hold spaces and parentheses.
+fn parent_pid(stat: &str) -> Option<u32> {
+    stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Whether `bus` speaks for the app owning `win`: its own connection, or that of a helper process it started.
+/// `WebKitGTK` renders each page in such a helper. A helper's elements still need `in_window` before any input.
+pub(super) fn bus_in_app(conn: &Connection, win: &Obj, pid: u32, bus: &str) -> bool {
+    bus_pid(conn, &win.bus) == Some(pid)
+        && (bus == win.bus || bus_pid(conn, bus).is_some_and(|owner| owner != 0 && descends_from(owner, pid)))
+}
+
+/// Whether `o` really sits inside `win`. On the window's own connection the walk already proved it. An element on
+/// another connection only claims its parents, so where the chain crosses connections the outer side must also list
+/// the inner one as its child, and the chain must end at this window.
+pub(super) fn in_window(conn: &Connection, win: &Obj, o: &Obj) -> bool {
+    o.bus == win.bus || chain_reaches(win, o, |n| parent(conn, n), |outer, inner| {
+        // A page is listed under the name it registered but calls itself by its connection's own name.
+        children(conn, outer).iter().any(|kid| {
+            kid.path == inner.path && (kid.bus == inner.bus || same_connection(conn, &kid.bus, &inner.bus))
+        })
+    })
+}
+
+fn same_connection(conn: &Connection, a: &str, b: &str) -> bool {
+    let owner = |name: &str| -> Option<String> {
+        call(conn, &Obj::new("org.freedesktop.DBus", "/org/freedesktop/DBus"), "org.freedesktop.DBus", "GetNameOwner", &(name,))
+    };
+    owner(a).is_some_and(|name| owner(b).as_ref() == Some(&name))
+}
+
+fn chain_reaches(
+    win: &Obj, o: &Obj, parent: impl Fn(&Obj) -> Option<Obj>, lists: impl Fn(&Obj, &Obj) -> bool,
+) -> bool {
+    let mut cur = o.clone();
+    for _ in 0..128 {
+        if cur == *win {
+            return true;
+        }
+        let Some(up) = parent(&cur) else { return false };
+        if up.bus != cur.bus && !lists(&up, &cur) {
+            return false;
+        }
+        cur = up;
+    }
+    false
+}
+
 pub(super) fn read_proc_exe(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
@@ -878,6 +944,10 @@ pub(super) fn children_bounded(conn: &Connection, o: &Obj) -> (Vec<Obj>, bool) {
     let clipped = kids.len() > MAX_CHILDREN;
     let bounded = kids.into_iter().take(MAX_CHILDREN).map(|(bus, path)| Obj::new(bus, path.as_str())).collect();
     (bounded, clipped)
+}
+
+pub(super) fn description(conn: &Connection, o: &Obj) -> Option<String> {
+    prop(conn, o, ACCESSIBLE, "Description")
 }
 
 pub(super) fn name(conn: &Connection, o: &Obj) -> Option<String> {
@@ -2118,44 +2188,10 @@ impl<'a> Walk<'a> {
     }
 }
 
-/// Pure helper verifying cycle-breaking semantics for an arbitrary AT-SPI2 object graph.
-#[must_use]
-pub fn traverse_graph_cycle_safe<F>(
-    root: &(String, String),
-    max_nodes: usize,
-    max_depth: usize,
-    mut children_of: F,
-) -> Vec<(String, String)>
-where
-    F: FnMut(&(String, String)) -> Vec<(String, String)>,
-{
-    fn dfs<F: FnMut(&(String, String)) -> Vec<(String, String)>>(
-        node: &(String, String),
-        depth: usize,
-        max_nodes: usize,
-        max_depth: usize,
-        visited: &mut HashSet<(String, String)>,
-        out: &mut Vec<(String, String)>,
-        children_of: &mut F,
-    ) {
-        if out.len() >= max_nodes || depth > max_depth || !visited.insert(node.clone()) {
-            return;
-        }
-        out.push(node.clone());
-        for child in children_of(node) {
-            dfs(&child, depth + 1, max_nodes, max_depth, visited, out, children_of);
-        }
-    }
-    let mut visited = HashSet::new();
-    let mut out = Vec::new();
-    dfs(root, 0, max_nodes, max_depth, &mut visited, &mut out, &mut children_of);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        atspi_text_read_end, clean_atspi_text_value, sanitize_atspi_extents, should_read_node_extents,
+        Obj, atspi_text_read_end, chain_reaches, clean_atspi_text_value, descends_from, parent_pid, sanitize_atspi_extents, should_read_node_extents,
         strip_phantom_newline, tree_needs_web_settle,
     };
     use crate::protocol::Rect;
@@ -2175,6 +2211,33 @@ mod tests {
         assert_eq!(strip("", true), (String::new(), false));
         // GTK and other toolkits report the field's text as it is.
         assert_eq!(strip("trailing\n", false), ("trailing\n".into(), false));
+    }
+
+    #[test]
+    fn embedded_elements_need_the_window_to_vouch_for_them() {
+        let (win, socket) = (Obj::new(":1.0", "/win"), Obj::new(":1.0", "/socket"));
+        let (page, field) = (Obj::new(":1.2", "/page"), Obj::new(":1.2", "/field"));
+        let parent = |n: &Obj| match n.path.as_str() {
+            "/field" => Some(page.clone()),
+            "/page" => Some(socket.clone()),
+            "/socket" => Some(win.clone()),
+            _ => None,
+        };
+        assert!(chain_reaches(&win, &field, parent, |outer, inner| *outer == socket && *inner == page));
+        // A process can claim any parent. Without the window listing it back, it is not in the window.
+        assert!(!chain_reaches(&win, &field, parent, |_, _| false));
+        // Embedded in a different window of the same app.
+        assert!(!chain_reaches(&Obj::new(":1.0", "/other"), &field, parent, |_, _| true));
+        // Parent links that loop never reach the window.
+        assert!(!chain_reaches(&win, &field, |_| Some(field.clone()), |_, _| true));
+    }
+
+    #[test]
+    fn parent_pid_survives_process_names_with_parentheses() {
+        assert_eq!(parent_pid("76 (Web) 1 (x) S 32 1 1 0"), Some(32));
+        assert_eq!(parent_pid("garbage"), None);
+        assert!(descends_from(std::process::id(), std::process::id()));
+        assert!(!descends_from(1, std::process::id()));
     }
 
     #[test]

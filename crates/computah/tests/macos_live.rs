@@ -130,7 +130,6 @@ fn live_macos_escape_drain_and_strict_self_pid_hid_filter_proof() -> Result<(), 
 
     let hw = test_hid_tap_sequence(self_pid, &[(key_down, key_esc, 0)]).ok_or("hardware sequence failed")?;
     assert!(hw[0].escape_triggered && !hw[0].passed_through, "hardware Escape must also revoke");
-    eprintln!("[live:escape-drain] PASS: self passed, others blocked, Escape (remote+hardware) revoked + drained");
     Ok(())
 }
 
@@ -204,9 +203,6 @@ fn live_macos_focus_tap_keeps_keyboard_event_bits() -> Result<(), String> {
 #[test]
 fn live_macos_private_pasteboard_count_and_zero_byte_markers() -> Result<(), String> {
     let (after_clear, after_write, markers_preserved) = qualify_private_pasteboard_for_test()?;
-    eprintln!(
-        "[live:private-pasteboard] after_clear={after_clear} after_write={after_write} markers_preserved={markers_preserved}"
-    );
     assert_eq!(after_clear, after_write, "writeObjects: must not bump changeCount past clearContents");
     assert!(markers_preserved, "zero-byte ConcealedType/TransientType markers must survive snapshot + restore");
     Ok(())
@@ -322,12 +318,12 @@ fn live_macos_bogus_window_refuses_and_background_hover_scroll_never_steal_focus
     );
     assert_eq!(bogus.err().and_then(|e| e.refusal), Some(RefusalCode::WindowMoved));
 
-    // Our own background window (tests/fixtures/macos/build.sh): `list` orders it front without activating it.
-    let fixture = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/fixtures/macos/build/ComputahFixture.app/Contents/MacOS/ComputahFixture"
+    // Our own background window (tests/fixtures/macos/build.sh): `hover` orders it front without activating it.
+    let dir = std::path::Path::new("../../tests/fixtures/macos");
+    let child = KillOnDrop(
+        Command::new(dir.join("build/ComputahFixture.app/Contents/MacOS/ComputahFixture"))
+            .arg("hover").arg(dir.join("hover.html")).stdout(Stdio::null()).spawn().map_err(|e| e.to_string())?,
     );
-    let child = KillOnDrop(Command::new(fixture).arg("list").stdout(Stdio::null()).spawn().map_err(|e| e.to_string())?);
     let engine = ComputerEngine::new(create_native_driver(&StartupEnv::capture()));
     let win = (0..100)
         .find_map(|_| {
@@ -335,7 +331,7 @@ fn live_macos_bogus_window_refuses_and_background_hover_scroll_never_steal_focus
             let wins = engine.list_windows(&WindowsRequest::default()).ok()?;
             wins.into_iter().find(|w| w.pid == child.0.id() && w.selectable && w.on_screen)
         })
-        .ok_or("the list fixture's window never became selectable")?;
+        .ok_or("the hover fixture's window never became selectable")?;
     assert_ne!(frontmost_pid(), Some(win.pid), "the fixture must stay in the background");
     let st = engine
         .start(&StartRequest {
@@ -371,11 +367,11 @@ fn live_macos_bogus_window_refuses_and_background_hover_scroll_never_steal_focus
     let hover_target = fast
         .elements
         .iter()
-        .find(|e| e.element_id > 1 && !e.secure && e.bounds.is_none())
+        .find(|e| e.label == "Inbox row" && !e.secure && e.bounds.is_none())
         .map(|e| {
             ActionTarget::Element(ElementTarget { element_id: e.element_id, element_token: e.element_token.clone() })
         })
-        .unwrap_or(ActionTarget::Point { x: 40.0, y: 60.0 });
+        .ok_or("missing compact hover target")?;
     let act = |kind| {
         engine.act(&ActRequest {
             lease_id: st.lease_id.clone(),
@@ -396,7 +392,7 @@ fn live_macos_bogus_window_refuses_and_background_hover_scroll_never_steal_focus
     });
     assert_eq!(front_before, frontmost_pid(), "background hover+scroll on {} stole focus", st.app.app_id);
     assert!(
-        hover.effect.refusal_code().is_none() && scroll.effect.refusal_code().is_none(),
+        hover.effect.is_confirmed() && scroll.effect.refusal_code().is_none(),
         "background hover/scroll refused: hover={:?} scroll={:?}",
         hover.effect,
         scroll.effect

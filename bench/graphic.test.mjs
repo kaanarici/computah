@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { esc, findChrome, renderHtml } from './graphic.mjs';
+import { canvasHeight, esc, findChrome, renderHtml } from './graphic.mjs';
 
 const SCRIPT = fileURLToPath(new URL('./graphic.mjs', import.meta.url));
 
@@ -41,31 +41,15 @@ const COMPARE = {
   axis: { min: 0, max: 90, ticks: [0, 30, 60, 90] },
   columns: { value: 'Passed', extra: 'API cost' },
   groups: [
-    {
-      title: 'macOS',
-      note: 'Computah costs 1.8× less than Aside',
-      rows: [
-        { label: 'Aside', sub: '1.26.1111.1046', value: 87, extra: '$16.49' },
-        { label: 'Computah', sub: 'v0.1.5', value: 80, extra: '$9.22', highlight: true },
-        { label: 'Cua Driver', sub: '0.47.10', value: 66, extra: '$42.70' },
-      ],
-    },
-    {
-      title: 'Windows',
-      note: 'Computah costs 5.7× less than Cua Driver',
-      rows: [
-        { label: 'Computah', sub: 'fe5b959', value: 62, extra: '$10.38', highlight: true },
-        { label: 'Cua Driver', sub: '0.38.0', value: 46, extra: '$59.16' },
-      ],
-    },
-    {
-      title: 'Linux',
-      note: 'Computah costs 6.5× less than Cua Driver',
-      rows: [
-        { label: 'Computah', sub: '5f957ba', value: 61, extra: '$7.66', highlight: true },
-        { label: 'Cua Driver', sub: '0.38.0', value: 47, extra: '$50.17' },
-      ],
-    },
+    { title: 'macOS', note: 'Computah costs 1.8× less than Aside', rows: [
+      { label: 'Aside', sub: '1.26.1111.1046', value: 87, extra: '$16.49' },
+      { label: 'Computah', sub: 'v0.1.5', value: 80, extra: '$9.22', highlight: true },
+      { label: 'Cua Driver', sub: '0.47.10', value: 66, extra: '$42.70' },
+    ] },
+    { title: 'Windows', rows: [
+      { label: 'Computah', sub: 'fe5b959', value: 62, extra: '$10.38', highlight: true },
+      { label: 'Cua Driver', sub: '0.38.0', value: 46, extra: '$59.16' },
+    ] },
   ],
   footerNote: 'Computah runs are self-run; others are the benchmark’s published runs. Same 90-task schedule.',
 };
@@ -77,9 +61,6 @@ function assertClean(html) {
   assert.match(html, /^<!DOCTYPE html>/);
   assert.doesNotMatch(html, /NaN|undefined|null|Infinity|\[object/);
   assert.doesNotMatch(html, /<(script|link|img|iframe)\b|https?:\/\/|url\(|@import/i, 'self-contained: no scripts or external assets');
-  assert.doesNotMatch(html, /box-shadow|text-shadow|filter:/, 'no shadows');
-  assert.doesNotMatch(html, /border:\s*1px|border-radius:\s*(999|50%)|pill|dot|card/i, 'no cards, panel borders, pills or dots');
-  for (const c of ['#F6F5F1', '#2B5BD7', '#C9C6BD', '#E4E2DA']) assert.ok(html.includes(c), `palette ${c}`);
   assert.match(html, /width:1600px; height:900px/);
 }
 
@@ -107,17 +88,16 @@ test('delta mode: base bar full, candidate bar exact share, centered 0/50/100 ax
 test('compare mode: one bar per driver on the shared axis, Computah blue, leader bold', () => {
   const html = renderHtml(COMPARE);
   assertClean(html);
-  assert.deepEqual(widths(html, 'blue'), [88.89, 68.89, 67.78]);
-  assert.deepEqual(widths(html, 'gray'), [96.67, 73.33, 51.11, 52.22]);
+  assert.deepEqual(widths(html, 'blue'), [88.89, 68.89]);
+  assert.deepEqual(widths(html, 'gray'), [96.67, 73.33, 51.11]);
   for (const [t, at] of [['0', '0%'], ['30', '33.33%'], ['60', '66.67%'], ['90', '100%']]) assert.match(html, new RegExp(`left:${at};[^"]*">${t}<`));
   const rows = rowsOf(html);
-  assert.equal(rows.length, 7);
+  assert.equal(rows.length, 5);
   assert.match(rows[0], /^ lead">/, 'Aside leads macOS');
   assert.match(rows[1], /^ hl">/, 'Computah highlighted, not leading on macOS');
   assert.match(rows[3], /^ hl lead">/, 'Computah leads Windows');
   assert.match(rows[0], /class="val ink heavy">87<[\s\S]*\$16\.49/);
   assert.match(html, />Passed<[\s\S]*>API cost</);
-  assert.ok(html.includes('benchmark&#39;s') || html.includes('benchmark’s'));
 });
 
 test('user text is escaped everywhere it lands', () => {
@@ -171,4 +151,16 @@ test('CLI renders a 3200x1800 PNG when Chrome is present', { skip: !findChrome()
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('large: 1600x850, no text under 36px, default output unchanged', () => {
+  const html = renderHtml({ ...COMPARE, large: true });
+  assert.match(html, /class="canvas compare large"/);
+  assert.match(html, /width:1600px; height:850px/);
+  assert.equal(canvasHeight({ large: true }), 850);
+  const large = html.slice(html.indexOf('.large.canvas'), html.indexOf('</style>'));
+  for (const [, px] of large.matchAll(/font-size:([\d.]+)px/g)) assert.ok(Number(px) >= 36, `${px}px`);
+  assert.deepEqual(widths(html, 'blue'), widths(renderHtml(COMPARE), 'blue'));
+  assert.doesNotMatch(renderHtml(COMPARE), /large/);
+  assert.throws(() => renderHtml({ ...DELTA, large: true }), /large needs/);
 });

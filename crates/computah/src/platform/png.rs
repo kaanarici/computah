@@ -1,8 +1,8 @@
 use crate::driver::{DriverError, clamp_screenshot_region};
-use crate::protocol::{CapturedImage, OcrBox, Rect};
+use crate::protocol::{CapturedImage, Rect};
 use base64::{Engine, engine::general_purpose::STANDARD};
 
-pub type WindowCapture = (CapturedImage, Vec<OcrBox>, Option<Rect>);
+pub type WindowCapture = (CapturedImage, Option<Rect>);
 
 pub fn window_capture(
     window_id: u64, bounds: Rect, backend: &str, full: (u32, u32), region: Option<Rect>,
@@ -30,7 +30,7 @@ pub fn window_capture(
         data_url: format!("data:image/png;base64,{}", STANDARD.encode(png)), width, height, scale_x, scale_y,
         window_id, captured_bounds: bounds, capture_backend: Some(backend.to_string()), frame_hash: None, unchanged: false,
     };
-    Ok((image, Vec::new(), applied))
+    Ok((image, applied))
 }
 
 pub fn rgb_from_bgra(bgra: &[u8], source: (u32, u32), target: (u32, u32)) -> Option<Vec<u8>> {

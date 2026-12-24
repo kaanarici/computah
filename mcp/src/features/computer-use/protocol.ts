@@ -10,11 +10,14 @@ export type ForegroundState = {
 /** Exact NDJSON stdio RPC methods spoken by the `computah` helper. */
 export const HELPER_METHODS = [
   'status',
+  'desktop',
+  'clipboard_read',
   'displays',
   'create_display',
   'remove_display',
   'apps',
   'windows',
+  'settle',
   'start',
   'stop',
   'keepalive',

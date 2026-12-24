@@ -1,0 +1,9 @@
+{
+  "id": "macos-type-under-sibling-window",
+  "class": "typing refused under another document of the same app",
+  "os": "darwin",
+  "fixture": "two-documents",
+  "status": "pass",
+  "expected": "background typing reaches a document that another window of its app covers, and the covering window keeps its text",
+  "strictWitness": true
+}

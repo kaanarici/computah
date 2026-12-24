@@ -1,12 +1,9 @@
 //! Occlusion-proof per-window capture: XComposite backing pixmaps on X11/Xvfb, mask-driven `ZPixmap`
-//! decoding, area-filter downscaling, and PNG encoding. Wayland capture is probed through the
-//! ScreenCast portal and refused until an authorized PipeWire stream exists; never a desktop crop.
+//! decoding, consent-bound Wayland window streams, area-filter downscaling, and PNG encoding.
 
 use std::time::Duration;
 
-use zbus::blocking::Connection;
-
-use super::atspi::{Obj, prop};
+use super::wayland::{CONSENT_HINT, PortalSession};
 use super::x11::{Geometry, Redirect, XConn};
 use crate::driver::DriverError;
 use crate::lease::WINDOW_MOVED_TOLERANCE_PT;
@@ -399,27 +396,93 @@ fn composite_pixels(conn: &mut XConn, xid: u64, geo: &Geometry) -> Result<Vec<u8
     Ok(rgb)
 }
 
-/// Honest Wayland refusal: report what the ScreenCast portal offers, never substitute a desktop grab.
-pub(super) fn wayland_screencast_refusal(session: Option<&Connection>) -> DriverError {
-    let portal = Obj::new("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop");
-    let iface = "org.freedesktop.portal.ScreenCast";
-    let probe = session.and_then(|c| {
-        let version: u32 = prop(c, &portal, iface, "version")?;
-        let sources: u32 = prop(c, &portal, iface, "AvailableSourceTypes").unwrap_or(0);
-        Some((version, sources))
-    });
-    let detail = match probe {
-        Some((version, sources)) => format!(
-            "ScreenCast portal v{version} is present (source types {sources:#x}, window={}), but no user-authorized \
-             ScreenCast session or PipeWire stream is attached to this window",
-            sources & 2 != 0
-        ),
-        None => "the xdg-desktop-portal ScreenCast interface is unreachable on the session bus".to_string(),
-    };
-    DriverError::refused(
-        RefusalCode::SurfaceIdentityUnproven,
-        format!("Wayland window capture refused: {detail}; computah never substitutes a cropped desktop grab"),
-    )
+pub(super) fn unproven(detail: &str) -> DriverError {
+    DriverError::refused(RefusalCode::SurfaceIdentityUnproven, format!("Wayland window capture refused: {detail}"))
+}
+
+impl super::LinuxDriver {
+    pub(super) fn capture_wayland(&self, pid: u32, id: u64, max_side: u32, region: Option<Rect>)
+        -> Result<png::WindowCapture, DriverError> {
+        let session = self.portal_session(None).ok_or_else(|| unproven(CONSENT_HINT))?;
+        let kde = session.kde;
+        let source = if kde {
+            session.monitor_origin(pid, id, None).ok_or_else(|| unproven("expected one verified KWin window"))?;
+            let cast = session.window_stream(pid, id).map_err(|e| unproven(&e.to_string()))?;
+            if self.screen_locked(false) {
+                return Err(DriverError::refused(RefusalCode::ScreenLocked, "desktop locked during consent"));
+            }
+            cast
+        } else { session.clone() };
+        let [stream] = source.streams() else { return Err(unproven("expected one authorized window stream")) };
+        if stream.source_type != Some(2) {
+            return Err(unproven(&format!("PipeWire node {} has no frame consumer for monitor or unknown sources", stream.node_id)));
+        }
+        let bounds = session.window_bounds(pid, id)
+            .ok_or_else(|| unproven("select the focused window as the only window in the portal"))?;
+        let size = if kde {
+            let size = (bounds.width as i32, bounds.height as i32);
+            if stream.size.is_some_and(|s| s != size) { return Err(unproven("KWin stream size mismatch")); }
+            size
+        } else { stream.size.ok_or_else(|| unproven("missing stream size"))? };
+        let mut frame = window_pixels(&source, stream.node_id, size, bounds)?;
+        // PipeWire can finish the first connection during KDE chooser
+        // teardown without delivering a buffer. Never accept partial data.
+        if kde && frame.is_none() && !self.screen_locked(false) && session.monitor_origin(pid, id, None).is_some() {
+            frame = window_pixels(&source, stream.node_id, size, bounds)?;
+        }
+        let rgb = frame.ok_or_else(|| unproven("empty PipeWire read"))?;
+        let image = encode_region(&rgb, (bounds.width as u32, bounds.height as u32), bounds,
+            id, max_side, "wayland-screencast", region)?;
+        if self.screen_locked(false) {
+            return Err(DriverError::refused(RefusalCode::ScreenLocked, "desktop locked during capture"));
+        }
+        if !source.active() || session.window_bounds(pid, id) != Some(bounds)
+            || (kde && session.monitor_origin(pid, id, None).is_none())
+            || !self.portal_session(None).is_some_and(|live| std::sync::Arc::ptr_eq(&live, &session)) {
+            return Err(unproven("window or portal session changed during capture"));
+        }
+        Ok(image)
+    }
+}
+
+fn window_pixels(session: &PortalSession, node: u32, (w, h): (i32, i32), bounds: Rect) -> Result<Option<Vec<u8>>, DriverError> {
+    use std::process::Command;
+
+    // Mutter paints the window at the stream origin, padding the rest with
+    // transparency. Only accept 1:1, window-local AT-SPI coordinates.
+    if bounds.x != 0.0 || bounds.y != 0.0 || bounds.width > f64::from(w) || bounds.height > f64::from(h)
+        || i64::from(w) * i64::from(h) > 33_554_432 {
+        return Err(unproven("unsupported window or stream geometry"));
+    }
+    let fd = session.pipewire_fd().map_err(|e| unproven(&e.to_string()))?;
+    // Negotiate the actual size (no scaler), read a single packed frame through
+    // pipes and never let the consumer connect to the default PipeWire remote.
+    let output = Command::new("/usr/bin/timeout")
+        .args(["-k", "1", "4", "/usr/bin/gst-launch-1.0", "-q", "pipewiresrc", "fd=0",
+            &format!("path={node}"), "num-buffers=1", "!", &format!("video/x-raw,format=BGRA,width={w},height={h}"),
+            "!", "fdsink", "fd=1"])
+        .stdin(fd).output().map_err(|e| unproven(&format!("cannot run PipeWire reader: {e}")))?;
+    if output.status.success() && output.stdout.is_empty() { return Ok(None); }
+    if !output.status.success() || output.stdout.len() != w as usize * h as usize * 4 {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        return Err(unproven(&format!("PipeWire frame failed ({}, {} bytes for {w}x{h}): {}", output.status, output.stdout.len(),
+            detail.lines().next().unwrap_or("missing or incomplete BGRA frame"))));
+    }
+    let (width, height) = (bounds.width as usize, bounds.height as usize);
+    let mut rgb = Vec::with_capacity(width * height * 3);
+    let mut visible = false;
+    for (y, row) in output.stdout.chunks_exact(w as usize * 4).enumerate() {
+        let end = if y < height { width * 4 } else { 0 };
+        if row[end..].as_chunks::<4>().0.iter().any(|p| p[3] != 0) {
+            return Err(unproven("pixels outside the AT-SPI window"));
+        }
+        for &[b, g, r, a] in row[..end].as_chunks::<4>().0 {
+            visible |= a != 0;
+            rgb.extend(if a == 0 { [0, 0, 0] } else { [r, g, b] });
+        }
+    }
+    if !visible { return Err(unproven("empty window frame")); }
+    Ok(Some(rgb))
 }
 
 #[cfg(test)]

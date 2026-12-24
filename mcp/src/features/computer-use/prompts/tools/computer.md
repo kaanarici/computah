@@ -27,8 +27,7 @@ Next: use an exact ID from `await computer.listApps()` (pass `{ installed: true 
 
 ### unknown-ref
 
-{ref} is not from a recent read in this session, or it is too old.
-Next: read the app again and use a ref from that read.
+{ref} is ambiguous or unavailable. Re-read and use a fresh full ref like @3:e7.
 
 ### mixed
 
@@ -57,8 +56,13 @@ Next: read the app to see its current state.
 
 ### failed
 
-The action failed: {message}
-Next: read the app to inspect its current state before retrying.
+Failed: {message}
+Read the app before retrying.
+
+### failed-with-read
+
+{message}
+Check below before retrying.
 
 ### restart
 

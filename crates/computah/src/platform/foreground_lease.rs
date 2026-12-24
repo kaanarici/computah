@@ -68,6 +68,12 @@ fn open_lockfile(path: &Path) -> Result<File, DriverError> {
     })
 }
 
+/// Whether any agent on this desktop, in this process or another, holds the foreground now.
+#[cfg(target_os = "macos")]
+pub fn foreground_is_held(lock_path: &Path) -> bool {
+    open_lockfile(lock_path).is_ok_and(|file| matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock)))
+}
+
 fn read_holder_hint(file: &mut File) -> String {
     let mut buf = String::new();
     if file.seek(SeekFrom::Start(0)).is_ok() && file.read_to_string(&mut buf).is_ok() {
@@ -160,6 +166,18 @@ mod tests {
     fn unique_lock_path(tag: &str) -> std::path::PathBuf {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         std::env::temp_dir().join(format!("computah-fg-lease-test-{tag}-{}-{nanos}.lock", std::process::id()))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_held_foreground_is_seen_and_looking_does_not_take_it() -> Result<(), String> {
+        let path = unique_lock_path("seen");
+        assert!(!super::foreground_is_held(&path));
+        let lease = CrossAgentForegroundLease::acquire(&path, Duration::ZERO, "fg-1").map_err(|e| e.message)?;
+        assert!(super::foreground_is_held(&path));
+        drop(lease);
+        assert!(!super::foreground_is_held(&path));
+        CrossAgentForegroundLease::acquire(&path, Duration::ZERO, "fg-2").map(drop).map_err(|e| e.message)
     }
 
     #[test]

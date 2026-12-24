@@ -9,14 +9,14 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardOwner,
-    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
 use crate::driver::RevocationFence;
-use crate::platform::planner::clipboard_restore_allowed;
+use crate::{ClipboardFormat, ClipboardItem, DriverError, PastePayload};
 use crate::receipt::{ActionEffect, RefusalCode};
 
 use super::contract::{CLIPBOARD_TOTAL_BUDGET_BYTES, ClipboardFormatKind, classify_clipboard_format};
@@ -25,7 +25,8 @@ use super::window;
 const CF_UNICODETEXT: u32 = 13;
 const PASTE_READ_TIMEOUT: Duration = Duration::from_millis(1500);
 const PASTE_POLL_MS: u32 = 50;
-const RESTORE_LOCK_TIMEOUT: Duration = Duration::from_millis(300);
+/// The app may still hold the clipboard open after reading it. Giving up loses what the user had copied.
+const RESTORE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -57,7 +58,7 @@ struct Global(HGLOBAL);
 impl Global {
     fn allocate(bytes: usize) -> Option<Self> {
         // SAFETY: Allocates a movable global block, as required by SetClipboardData.
-        let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) }.ok()?;
+        let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes) }.ok()?;
         if handle.0.is_null() { None } else { Some(Self(handle)) }
     }
 
@@ -113,6 +114,45 @@ impl Drop for Locked {
     }
 }
 
+fn native_format(format: ClipboardFormat) -> u32 {
+    // SAFETY: Names are static null-terminated UTF-16 strings.
+    unsafe {
+        match format {
+            ClipboardFormat::Text | ClipboardFormat::Markdown => CF_UNICODETEXT,
+            ClipboardFormat::Html => RegisterClipboardFormatW(w!("HTML Format")),
+            ClipboardFormat::Png => RegisterClipboardFormatW(w!("PNG")),
+            ClipboardFormat::Jpeg => RegisterClipboardFormatW(w!("JFIF")),
+            ClipboardFormat::Tiff => 6, // CF_TIFF
+            ClipboardFormat::FileUrl => RegisterClipboardFormatW(w!("UniformResourceLocatorW")),
+        }
+    }
+}
+
+pub(super) fn read() -> Result<Vec<ClipboardItem>, DriverError> {
+    let unavailable = || DriverError::new("Windows clipboard unavailable or unreadable");
+    // SAFETY: OpenClipboard(NULL) is read-only here and closed by the guard.
+    unsafe { OpenClipboard(None) }.map_err(|_| unavailable())?;
+    let _open = Open;
+    let mut items = Vec::new();
+    let mut remaining = CLIPBOARD_TOTAL_BUDGET_BYTES;
+    for format in [ClipboardFormat::Text, ClipboardFormat::Html, ClipboardFormat::Png, ClipboardFormat::Jpeg,
+        ClipboardFormat::Tiff, ClipboardFormat::FileUrl] {
+        let id = native_format(format);
+        // SAFETY: Only documented HGLOBAL payloads are read, while the clipboard is open
+        // and the handle is locked. No ownership of clipboard memory is taken.
+        unsafe {
+            if id == 0 || IsClipboardFormatAvailable(id).is_err() { continue; }
+            let handle = HGLOBAL(GetClipboardData(id).map_err(|_| unavailable())?.0);
+            let size = GlobalSize(handle);
+            remaining = remaining.checked_sub(size).ok_or_else(unavailable)?;
+            let lock = Locked::new(handle).ok_or_else(unavailable)?;
+            let bytes = std::slice::from_raw_parts(lock.ptr.as_ptr(), size);
+            items.push(crate::clipboard::windows_item(format, bytes).ok_or_else(unavailable)?);
+        }
+    }
+    Ok(items)
+}
+
 fn copy_formats() -> Option<Vec<(u32, Global)>> {
     let mut formats = Vec::new();
     let mut format = 0;
@@ -160,11 +200,11 @@ fn copy_formats() -> Option<Vec<(u32, Global)>> {
 }
 
 struct Render<'a> {
+    format: u32,
     fence: &'a RevocationFence,
     target: HWND,
     pid: u32,
     payload: RefCell<Option<Global>>,
-    installed_sequence: Cell<Option<isize>>,
     armed: Cell<bool>,
     rendered: Cell<bool>,
 }
@@ -181,16 +221,15 @@ extern "system" fn owner_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) ->
         if message == WM_RENDERFORMAT {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Render<'_>;
             if let Some(render) = ptr.as_ref()
-                && w.0 == CF_UNICODETEXT as usize
+                && w.0 == render.format as usize
                 && render.armed.get()
                 && render.fence.check().is_ok()
                 && window::is_foreground_for(render.target, render.pid)
                 && GetClipboardOwner().ok() == Some(hwnd)
                 && let Ok(mut payload) = render.payload.try_borrow_mut()
                 && let Some(data) = payload.take()
-                && data.transfer(CF_UNICODETEXT)
+                && data.transfer(render.format)
             {
-                render.installed_sequence.set(Some(GetClipboardSequenceNumber() as isize));
                 render.rendered.set(true);
             }
             return LRESULT(0);
@@ -249,29 +288,27 @@ pub(super) struct PasteClipboard<'a> {
 
 impl<'a> PasteClipboard<'a> {
     pub(super) fn install(
-        text: &str,
+        payload: &PastePayload,
         target: HWND,
         pid: u32,
         fence: &'a RevocationFence,
     ) -> Result<Self, ActionEffect> {
-        if text.contains('\0') {
-            return Err(ActionEffect::refused(RefusalCode::InvalidAction, "Win32 clipboard text cannot contain NUL"));
-        }
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n");
-        let utf16: Vec<u16> = normalized.encode_utf16().chain(std::iter::once(0)).collect();
-        let memory_error = || unavailable("could not allocate Windows clipboard text");
-        let memory = Global::allocate(size_of_val(utf16.as_slice())).ok_or_else(memory_error)?;
+        let format = native_format(payload.parts().0);
+        if format == 0 { return Err(unavailable("Windows clipboard format unavailable")); }
+        let bytes = crate::clipboard::windows_payload(payload).ok_or_else(|| unavailable("invalid clipboard payload"))?;
+        let memory_error = || unavailable("could not allocate Windows clipboard data");
+        let memory = Global::allocate(bytes.len()).ok_or_else(memory_error)?;
         {
             let locked = memory.lock().ok_or_else(memory_error)?;
-            // SAFETY: Destination is locked and sized for the entire UTF-16 payload and terminator.
-            unsafe { std::ptr::copy_nonoverlapping(utf16.as_ptr(), locked.ptr.as_ptr().cast(), utf16.len()) };
+            // SAFETY: Destination is locked and sized for the entire encoded payload.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), locked.ptr.as_ptr(), bytes.len()) };
         }
         let render = Box::new(Render {
+            format,
             fence,
             target,
             pid,
             payload: RefCell::new(Some(memory)),
-            installed_sequence: Cell::new(None),
             armed: Cell::new(false),
             rendered: Cell::new(false),
         });
@@ -294,16 +331,14 @@ impl<'a> PasteClipboard<'a> {
             if exclude_fmt == 0 || history_fmt == 0 || cloud_fmt == 0 || EmptyClipboard().is_err() {
                 return Err(unavailable("could not reserve the Windows clipboard"));
             }
-            clipboard.render.installed_sequence.set(Some(GetClipboardSequenceNumber() as isize));
             let excluded = exclude_marker.transfer(exclude_fmt);
             let history_disabled = history_marker.transfer(history_fmt);
             let cloud_disabled = cloud_marker.transfer(cloud_fmt);
             // A null data handle advertises delayed rendering and normally returns NULL on success.
-            let _delayed = SetClipboardData(CF_UNICODETEXT, None);
-            let advertised = IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok();
-            clipboard.render.installed_sequence.set(Some(GetClipboardSequenceNumber() as isize));
+            let _delayed = SetClipboardData(format, None);
+            let advertised = IsClipboardFormatAvailable(format).is_ok();
             if !excluded || !history_disabled || !cloud_disabled || !advertised {
-                return Err(unavailable("could not install the Windows clipboard text"));
+                return Err(unavailable("could not install the Windows clipboard data"));
             }
         }
         Ok(clipboard)
@@ -337,20 +372,17 @@ impl<'a> PasteClipboard<'a> {
             }
             let wait_ms = remaining.as_millis().min(u128::from(PASTE_POLL_MS)) as u32;
             // SAFETY: Wakes immediately on sent messages (WM_RENDERFORMAT) or every 50ms to recheck
-            // the revocation fence and clipboard sequence number.
+            // the revocation fence and clipboard owner.
             let _wait = unsafe { MsgWaitForMultipleObjects(None, false, wait_ms, QS_SENDMESSAGE) };
         }
     }
 
+    /// Whether nobody has copied anything since our promise was installed. Anyone who does takes ownership by emptying the
+    /// clipboard. The sequence number can't tell: Windows also advances it when we, or the app reading our data, merely
+    /// close the clipboard, and mistaking that for a copy would throw the user's contents away.
     fn still_ours(&self) -> bool {
-        // SAFETY: Read-only queries of this window station's clipboard owner and sequence.
-        unsafe {
-            GetClipboardOwner().ok() == Some(self.hwnd)
-                && self.render.installed_sequence.get().is_some_and(|expected| {
-                    let current = GetClipboardSequenceNumber();
-                    clipboard_restore_allowed(expected, (current != 0).then_some(current as isize))
-                })
-        }
+        // SAFETY: Read-only query of this window station's clipboard owner.
+        unsafe { GetClipboardOwner() }.ok() == Some(self.hwnd)
     }
 }
 
@@ -360,7 +392,7 @@ impl Drop for PasteClipboard<'_> {
         let deadline = Instant::now() + RESTORE_LOCK_TIMEOUT;
         while self.still_ours() {
             if let Some(_open) = Open::clipboard(self.hwnd) {
-                // SAFETY: The sequence/owner are rechecked while holding the exclusive clipboard lock.
+                // SAFETY: The owner is rechecked while holding the exclusive clipboard lock.
                 if self.still_ours() && unsafe { EmptyClipboard() }.is_ok() {
                     for (format, data) in self.original.drain(..) {
                         data.transfer(format);

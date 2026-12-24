@@ -1,0 +1,10 @@
+{
+  "id": "macos-webkit-fields-keep-values",
+  "class": "typing overwrites the previously edited web field",
+  "os": "darwin",
+  "fixture": "web-form",
+  "status": "pass",
+  "expected": "text typed into one WebKit field in the background leaves every other field as it was",
+  "user": "textedit-front",
+  "strictWitness": true
+}

@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, EnumWindows,
     FindWindowExW, GA_ROOT, GUITHREADINFO, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect,
     GetForegroundWindow, GetGUIThreadInfo, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, SW_HIDE, SW_RESTORE,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, IsZoomed, SW_MAXIMIZE, SW_HIDE, SW_RESTORE,
     SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER,
     SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, WindowFromPoint,
 };
@@ -606,8 +606,53 @@ fn partial(effect: ActionEffect) -> ActionEffect {
         .unwrap_or(effect)
 }
 
+pub(super) fn close(ctx: &ActionContext<'_>, targets: &[u64], quit: bool, app_pid: u32) -> ActionEffect {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WPARAM};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    use windows::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW, WM_CLOSE};
+    let pid = ctx.lease.app.pid;
+    let process = if quit {
+        // SAFETY: Open by the verified lease PID, no handle inheritance.
+        let Ok(handle) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, app_pid) }) else {
+            return ActionEffect::refused(RefusalCode::PermissionDenied, "cannot verify process exit");
+        };
+        Some(handle)
+    } else { None };
+    let exited = || process.is_some_and(|h| {
+        // SAFETY: h remains open throughout close_windows.
+        unsafe { WaitForSingleObject(h, 0) == WAIT_OBJECT_0 }
+    });
+    let effect = crate::platform::window_control::close_windows(ctx.snapshot.window_id, targets, |id| {
+        let hwnd = verified_hwnd(id, pid).map_err(super::as_effect)?;
+        if super::desktop::screen_locked() {
+            return Err(ActionEffect::refused(RefusalCode::ScreenLocked, "Windows input desktop changed"));
+        }
+        if app_pid != pid && uwp_core_window_pid(hwnd) != Some(app_pid) {
+            return Err(ActionEffect::refused(RefusalCode::SurfaceIdentityUnproven, "hosted app changed"));
+        }
+        if quit && owner_is_disabled(hwnd, pid) {
+            return Err(ActionEffect::refused(RefusalCode::CoveredTarget, "resolve the app dialog first"));
+        }
+        if let Some(reason) = modal_block_reason(hwnd, pid) {
+            return Err(ActionEffect::refused(RefusalCode::CoveredTarget, reason));
+        }
+        ctx.fence.check()?;
+        // SAFETY: WM_CLOSE is a normal, vetoable request to the verified window. No pointers cross processes.
+        unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }
+            .map_err(|_| ActionEffect::refused(RefusalCode::PermissionDenied, "WM_CLOSE refused"))
+    }, |id| {
+        // SAFETY: Read-only handle lifetime check.
+        unsafe { !IsWindow(Some(HWND(id as usize as *mut c_void))).as_bool() }
+    }, if quit { Some(&exited) } else { None });
+    if let Some(h) = process {
+        // SAFETY: The sole owned process handle is no longer used.
+        unsafe { drop(CloseHandle(h)) };
+    }
+    effect
+}
+
 pub(super) fn perform(hwnd: HWND, ctx: &ActionContext<'_>, op: &WindowOperation) -> ActionEffect {
-    if ctx.delivery_mode != DeliveryMode::Foreground && matches!(op, WindowOperation::Raise | WindowOperation::Restore)
+    if ctx.delivery_mode != DeliveryMode::Foreground && crate::platform::window_control::windows_activates(op)
     {
         return ActionEffect::refused(
             RefusalCode::BackgroundUnavailable,
@@ -698,10 +743,12 @@ pub(super) fn perform(hwnd: HWND, ctx: &ActionContext<'_>, op: &WindowOperation)
             }
             op => {
                 let (command, state) = match op {
+                    WindowOperation::Maximize => (SW_MAXIMIZE, "maximized"),
                     WindowOperation::Minimize => (SW_SHOWMINNOACTIVE, "minimized"),
                     WindowOperation::Restore => (SW_RESTORE, "restored"),
                     WindowOperation::Hide => (SW_HIDE, "hidden"),
-                    _ => (SW_SHOWNOACTIVATE, "shown"),
+                    WindowOperation::Show => (SW_SHOWNOACTIVATE, "shown"),
+                    _ => return ActionEffect::refused(RefusalCode::InvalidAction, "unsupported show command"),
                 };
                 if let Err(effect) = check() {
                     return effect;
@@ -710,6 +757,7 @@ pub(super) fn perform(hwnd: HWND, ctx: &ActionContext<'_>, op: &WindowOperation)
                     return denied(state);
                 }
                 match poll(&check, || match op {
+                    WindowOperation::Maximize => shown() && IsZoomed(hwnd).as_bool(),
                     WindowOperation::Minimize => IsIconic(hwnd).as_bool(),
                     WindowOperation::Hide => !IsWindowVisible(hwnd).as_bool(),
                     _ => shown(),

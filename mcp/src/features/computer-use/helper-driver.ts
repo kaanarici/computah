@@ -1,5 +1,5 @@
 import { Effect, Layer } from 'effect';
-import { Driver, DriverError, type CallMeta, type Permissions, type Shot, type Step, type Surface, type Tree } from './driver.ts';
+import { Driver, DriverError, type CallMeta, type Permissions, type Shot, type Step, type Surface } from './driver.ts';
 import {
   asJsonObject, parseDisplay, parseHelperApps, parseHelperDisplays, parseHelperPermissions,
   parseHelperShot, parseHelperTree, pinnedActParams,
@@ -55,6 +55,15 @@ export function makeHelperDriver(supervisor: HelperSupervisor): Layer.Layer<Driv
       toEffect(async () => parseHelperPermissions(await supervisor.request('status', {}))).pipe(
         Effect.orElseSucceed((): Permissions => ({ accessibility: 'not-checked', screen: 'not-checked' })),
       ),
+    clipboardRead: () => toEffect(async () => {
+      const items = await supervisor.request('clipboard_read', {});
+      if (!Array.isArray(items)) throw new Error('Invalid clipboard response');
+      return items.map(item => {
+        const value = asJsonObject(item);
+        if (typeof value?.format !== 'string' || typeof value.data !== 'string') throw new Error('Invalid clipboard item');
+        return { format: value.format, data: value.data };
+      });
+    }),
     displays: () => toEffect(async () => parseHelperDisplays(await supervisor.request('displays', {}))),
     createDisplay: (opts) =>
       toEffect(async () => {
@@ -71,6 +80,10 @@ export function makeHelperDriver(supervisor: HelperSupervisor): Layer.Layer<Driv
     removeDisplay: (displayId) =>
       toEffect(async () => Boolean(asJsonObject(await supervisor.request('remove_display', { display_id: displayId }))?.removed)),
     apps: () => toEffect(async () => parseHelperApps(await supervisor.request('apps', {}))),
+    ...(process.platform === 'darwin' ? {
+      settle: (targetApp: string, meta: CallMeta, ms: number) =>
+        toEffect(() => supervisor.settle(sessionFor(targetApp, meta), meta.windowId, ms)),
+    } : {}),
     windows: (targetApp, meta) =>
       toEffect(() => supervisor.windows({ targetApp, sessionKey: sessionFor(targetApp, meta) })),
     open: (targetApp, meta) =>
@@ -121,16 +134,14 @@ export function makeHelperDriver(supervisor: HelperSupervisor): Layer.Layer<Driv
         const reply = await supervisor.observe({
           ...observeBase(targetApp, meta),
           includeScreenshot: true,
-          ...(meta?.includeOcr ? { includeOcr: true } : {}),
           ...(meta?.region ? { region: meta.region } : {}),
-          disableDiffing: true,
-          recordBaseline: false,
+          disableDiffing: meta?.disableDiffing ?? true,
+          recordBaseline: meta?.recordBaseline ?? false,
         });
         const shot = parseHelperShot(asJsonObject(reply)?.screenshot);
         const tree = parseHelperTree(reply);
         return {
           ...shot,
-          ...(tree.ocr ? { ocr: tree.ocr } : {}),
           ...(tree.screenshotRegion ? { region: tree.screenshotRegion } : {}),
           tree: {
             ...tree,
@@ -139,18 +150,5 @@ export function makeHelperDriver(supervisor: HelperSupervisor): Layer.Layer<Driv
           },
         };
       }),
-    ocr: (targetApp, meta) =>
-      toEffect(async (): Promise<Tree> =>
-        parseHelperTree(
-          await supervisor.observe({
-            ...observeBase(targetApp, meta),
-            includeScreenshot: false,
-            includeOcr: true,
-            ...(meta?.region ? { region: meta.region } : {}),
-            disableDiffing: true,
-            recordBaseline: false,
-          }),
-        ),
-      ),
   });
 }

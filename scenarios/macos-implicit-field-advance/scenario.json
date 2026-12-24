@@ -1,0 +1,10 @@
+{
+  "id": "macos-implicit-field-advance",
+  "class": "Focus changes during untargeted text entry",
+  "os": "darwin",
+  "fixture": "advance",
+  "status": "pass",
+  "expected": "Stop after the first field auto-advances and report partial delivery without writing to the next field.",
+  "strictWitness": true,
+  "user": "textedit-front"
+}

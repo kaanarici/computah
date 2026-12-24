@@ -78,7 +78,7 @@ pub(super) fn window_op(
                 return changed(window_id, "minimized");
             }
             send(fence, || conn.iconify(xid)).map(|()| {
-                if settle(conn, |c| c.minimized(xid) || !viewable(c, xid)) {
+                if settle(conn, |c| c.minimized(xid)) {
                     changed(window_id, "minimized")
                 } else if wm {
                     ActionEffect::suspected_noop("the window manager ignored the ICCCM iconify request")
@@ -108,7 +108,7 @@ pub(super) fn window_op(
                 return changed(window_id, "hidden");
             }
             send(fence, || conn.unmap(xid)).map(|()| {
-                if settle(conn, |c| !viewable(c, xid)) {
+                if settle(conn, |c| c.geometry(xid).is_some_and(|g| !g.viewable)) {
                     changed(window_id, "hidden")
                 } else {
                     ActionEffect::suspected_noop("window stayed mapped after XUnmapWindow")
@@ -126,6 +126,38 @@ pub(super) fn window_op(
                     ActionEffect::suspected_noop("window did not become viewable after XMapWindow")
                 }
             })
+        }
+        WindowOperation::Maximize => send(fence, || conn.request_maximize(xid)).map(|()| {
+            if settle(conn, |c| c.maximized(xid) && viewable(c, xid)) {
+                changed(window_id, "maximized")
+            } else {
+                ActionEffect::suspected_noop("window manager did not maximize both axes")
+            }
+        }),
+        WindowOperation::Close | WindowOperation::Quit => {
+            let quit = *op == WindowOperation::Quit;
+            let mut targets = vec![xid];
+            if quit {
+                targets.extend(conn.clients(Some(pid)).iter()
+                    .filter(|w| w.xid != xid && w.transient_for.is_none() && !w.modal)
+                    .map(|w| w.xid));
+            }
+            // A process its parent has not reaped yet has still exited.
+            let exited = || match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => stat.rsplit(')').next().is_some_and(|rest| rest.trim_start().starts_with(['Z', 'X'])),
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            };
+            return crate::platform::window_control::close_windows(window_id, &targets, |w| {
+                if conn.app_modal_window(pid, w).is_some() || (quit && conn.is_modal(w)) {
+                    return Err(ActionEffect::refused(RefusalCode::CoveredTarget, "resolve the app dialog first"));
+                }
+                fence.check()?;
+                if !conn.request_close(w, pid) {
+                    return Err(ActionEffect::refused(RefusalCode::BackgroundUnavailable,
+                        "could not send WM_DELETE_WINDOW to the verified client"));
+                }
+                Ok(())
+            }, |w| conn.destroyed(w), if quit { Some(&exited) } else { None });
         }
         WindowOperation::SetFrame { bounds } => set_frame(conn, xid, window_id, before.bounds, *bounds, fence),
     };
@@ -178,6 +210,11 @@ fn raise(
     })
 }
 
+fn correct(requested: i32, wanted: i32, got: f64) -> i32 {
+    let next = requested + wanted - got as i32;
+    if wanted >= 0 { next.max(requested.min(0)) } else { next }
+}
+
 fn set_frame(
     conn: &XConn,
     xid: u64,
@@ -208,8 +245,9 @@ fn set_frame(
         if g.bounds.width != target.width || g.bounds.height != target.height {
             break;
         }
-        req_x += x - g.bounds.x as i32;
-        req_y += y - g.bounds.y as i32;
+        // A window manager that keeps the title bar on screen can't be corrected past the edge: it would then let the
+        // window go off screen instead.
+        (req_x, req_y) = (correct(req_x, x, g.bounds.x), correct(req_y, y, g.bounds.y));
     }
     let after = conn.geometry(xid).map(|g| g.bounds).unwrap_or(before);
     Ok(if after.moved_beyond(&before, 1.0) {
@@ -217,4 +255,19 @@ fn set_frame(
     } else {
         ActionEffect::suspected_noop("window geometry did not change after XMoveResizeWindow")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::correct;
+
+    #[test]
+    fn a_window_kept_on_screen_is_not_pushed_off_it() {
+        // Asked for y 10 below a 23-pixel title bar: the window manager holds the frame at 0, so the window sits at 23.
+        assert_eq!(correct(-13, 10, 23.0), -13);
+        assert_eq!(correct(987, 1000, 1010.0), 977);
+        assert_eq!(correct(100, 100, 77.0), 123);
+        // Off screen on purpose.
+        assert_eq!(correct(-60, -50, -40.0), -70);
+    }
 }

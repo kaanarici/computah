@@ -10,35 +10,33 @@ use std::sync::{Arc, Mutex};
 use computah::platform::planner::clipboard_restore_allowed;
 use computah::{
     ActRequest, ActionKind, ActionTarget, AxTree, ComputerEngine, DeliveryMode, DriverError, ForegroundRequest,
-    ObserveRequest, ObserveSurface, RefusalCode, RootKind, StartRequest, SurfaceDriver, TreeOutputMode,
+    ObserveRequest, ObserveSurface, RefusalCode, RootKind, SurfaceDriver, TreeOutputMode,
 };
 
-use common::{HarnessDriver, start_and_observe, start_req};
+use common::{
+    HarnessDriver, act_req, engine, observe, observe_req, refusal, set_value, start_and_observe, start_req,
+};
 
 fn drag(lease: &str, generation: u64, snap: &str, mode: Option<DeliveryMode>) -> ActRequest {
+    let kind = ActionKind::Drag {
+        from: ActionTarget::Point { x: 100.0, y: 200.0 },
+        to: ActionTarget::Point { x: 300.0, y: 250.0 },
+    };
     ActRequest {
-        lease_id: lease.to_string(),
-        snapshot_id: snap.to_string(),
         generation: Some(generation),
         permission_fingerprint: Some("fp-v1".to_string()),
         delivery_mode: mode,
         tool_call_id: Some("drag-1".to_string()),
-        kind: ActionKind::Drag {
-            from: ActionTarget::Point { x: 100.0, y: 200.0 },
-            to: ActionTarget::Point { x: 300.0, y: 250.0 },
-        },
+        ..act_req(lease, snap, kind)
     }
 }
 
 #[test]
 fn focus_notice_names_its_action_and_is_reported_once() -> Result<(), String> {
     let d = HarnessDriver::new();
-    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
+    let e = engine(&d);
     let (lease, generation, snap, target) = start_and_observe(&e)?;
-    let set = |value: &str| ActRequest {
-        kind: ActionKind::SetValue { target: target.clone(), value: value.to_string() },
-        ..drag(&lease, generation, &snap, None)
-    };
+    let set = |value: &str| act_req(&lease, &snap, set_value(&target, value));
     let note = |action: &str, text: &str| {
         d.focus_notices.lock().map(|mut g| g.push((action.to_string(), text.to_string()))).map_err(|e| e.to_string())
     };
@@ -54,7 +52,7 @@ fn focus_notice_names_its_action_and_is_reported_once() -> Result<(), String> {
 #[test]
 fn sharing_stopped_mid_action_trips_fence_and_never_returns_success() -> Result<(), String> {
     let d = HarnessDriver::new();
-    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
+    let e = engine(&d);
     let (lease, generation, snap, _) = start_and_observe(&e)?;
     if let Ok(mut g) = d.revoke_during_action.lock() {
         *g = Some(lease.clone());
@@ -71,7 +69,7 @@ fn sharing_stopped_mid_action_trips_fence_and_never_returns_success() -> Result<
 #[test]
 fn escape_mid_foreground_action_trips_fence_and_releases_lock() -> Result<(), String> {
     let d = HarnessDriver::new();
-    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
+    let e = engine(&d);
     let (lease, generation, snap, _) = start_and_observe(&e)?;
     let fg = e
         .foreground(&ForegroundRequest { lease_id: lease.clone(), reason: "drag".to_string(), ..ForegroundRequest::default() })
@@ -91,14 +89,14 @@ fn escape_mid_foreground_action_trips_fence_and_releases_lock() -> Result<(), St
 #[test]
 fn sharing_stopped_during_foreground_engage_never_leaks_native_lock() -> Result<(), String> {
     let d = HarnessDriver::new();
-    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
+    let e = engine(&d);
     let (lease, _, _, _) = start_and_observe(&e)?;
     if let Ok(mut g) = d.revoke_during_enter.lock() {
         *g = Some(lease.clone());
     }
 
     let res = e.foreground(&ForegroundRequest { lease_id: lease, reason: "race".to_string(), ..ForegroundRequest::default() });
-    assert_eq!(res.err().and_then(|err| err.refusal), Some(RefusalCode::LeaseRevoked), "must be refused, not active");
+    assert_eq!(refusal(res), Some(RefusalCode::LeaseRevoked), "must be refused, not active");
     let entered = HarnessDriver::list(&d.entered_ids);
     assert_eq!(entered.len(), 1);
     assert!(
@@ -112,38 +110,24 @@ fn sharing_stopped_during_foreground_engage_never_leaks_native_lock() -> Result<
 #[test]
 fn paste_without_target_is_allowed() -> Result<(), String> {
     let d = HarnessDriver::new();
-    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
-    let (lease, generation, snap, _) = start_and_observe(&e)?;
+    let e = engine(&d);
+    let (lease, _, snap, _) = start_and_observe(&e)?;
     // Authorized target-less paste dispatches to the currently focused non-secure element.
-    let receipt = e.act(&ActRequest {
-        lease_id: lease,
-        snapshot_id: snap,
-        generation: Some(generation),
-        permission_fingerprint: Some("fp-v1".to_string()),
-        delivery_mode: None,
-        tool_call_id: None,
-        kind: ActionKind::Paste { text: "payload".to_string(), target: None },
-    });
+    let receipt = e.act(&act_req(&lease, &snap, ActionKind::Paste { text: "payload".into(), target: None }));
     assert_eq!(receipt.effect.refusal_code(), None);
     assert_eq!(d.dispatched(), 1);
-
     Ok(())
 }
 
 #[test]
 fn replacing_a_lease_stops_the_replaced_lease_indicator() -> Result<(), String> {
     let d = HarnessDriver::new();
-    let e = ComputerEngine::new(Arc::clone(&d) as Arc<dyn SurfaceDriver>);
-    let start = |reset| StartRequest { reset_user_stop: reset, ..start_req("sess-1", "com.example.notes", Some(42), "fp-v1") };
-    let first = e.start(&start(false)).map_err(|err| err.message)?;
-    let second = e.start(&start(false)).map_err(|err| err.message)?;
+    let e = engine(&d);
+    let start = || e.start(&start_req("sess-1", "com.example.notes", Some(42), "fp-v1")).map_err(|err| err.message);
+    let (first, second) = (start()?, start()?);
     assert_ne!(first.lease_id, second.lease_id);
     assert!(second.generation > first.generation);
-    assert_eq!(
-        HarnessDriver::list(&d.stopped_leases),
-        vec![first.lease_id],
-        "replaced lease must get on_lease_stopped"
-    );
+    assert_eq!(HarnessDriver::list(&d.stopped_leases), vec![first.lease_id], "replaced lease must get on_lease_stopped");
     assert_eq!(e.active_lease_count(), 1);
     Ok(())
 }
@@ -162,11 +146,8 @@ struct SurfaceCaptureDriver {
 
 impl SurfaceDriver for SurfaceCaptureDriver {
     crate::delegate!(
-        inner: platform_name, minimum_os, capabilities, permissions, list_apps, list_windows, window_bounds, verify_app_identity, observe_tree, capture_window, perform_action, enter_foreground
+        inner: platform_name, minimum_os, capabilities, permissions, list_apps, list_windows, window_bounds, verify_app_identity, observe_tree, capture_window, perform_action, enter_foreground, leave_foreground, human_interacted_since
     );
-    fn human_interacted_since(&self, _: u32, _: u64, _: u64) -> bool {
-        false
-    }
     fn observe_surface_tree(
         &self,
         p: u32,
@@ -186,9 +167,6 @@ impl SurfaceDriver for SurfaceCaptureDriver {
             tree.title = "Menu Bar".to_string();
         }
         Ok(tree)
-    }
-    fn leave_foreground(&self, f: &str) {
-        self.inner.leave_foreground(f);
     }
 }
 
@@ -213,41 +191,18 @@ fn p0_4_observe_surface_deserializes_forwards_and_isolates_diff_baselines() -> R
     let driver = Arc::new(SurfaceCaptureDriver { inner: HarnessDriver::new(), surfaces: Mutex::new(Vec::new()) });
     let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
     let started = engine.start(&start_req("surf-1", "com.example.notes", Some(42), "fp-v1")).map_err(|e| e.message)?;
+    let look = |surface, include_screenshot| {
+        observe(&engine, &ObserveRequest { surface, include_screenshot, ..observe_req(&started.lease_id) })
+    };
 
-    let win_obs = engine
-        .observe(&ObserveRequest {
-            lease_id: started.lease_id.clone(),
-            generation: Some(started.generation),
-            permission_fingerprint: Some("fp-v1".to_string()),
-            surface: ObserveSurface::Window,
-            ..ObserveRequest::default()
-        })
-        .map_err(|e| e.message)?;
-    assert_eq!(win_obs.root_kind, RootKind::Window);
-    assert_eq!(win_obs.output_mode, TreeOutputMode::Full);
+    let win_obs = look(ObserveSurface::Window, false)?;
+    assert_eq!((win_obs.root_kind, win_obs.output_mode), (RootKind::Window, TreeOutputMode::Full));
 
-    let bar_first = engine
-        .observe(&ObserveRequest {
-            lease_id: started.lease_id.clone(),
-            generation: Some(started.generation),
-            permission_fingerprint: Some("fp-v1".to_string()),
-            surface: ObserveSurface::Menubar,
-            include_screenshot: true,
-            ..ObserveRequest::default()
-        })
-        .map_err(|e| e.message)?;
+    let bar_first = look(ObserveSurface::Menubar, true)?;
     assert_eq!(bar_first.root_kind, RootKind::Menu);
     assert_eq!(bar_first.output_mode, TreeOutputMode::Full, "distinct surface must not diff against window baseline");
 
-    let bar_second = engine
-        .observe(&ObserveRequest {
-            lease_id: started.lease_id,
-            generation: Some(started.generation),
-            permission_fingerprint: Some("fp-v1".to_string()),
-            surface: ObserveSurface::Menubar,
-            ..ObserveRequest::default()
-        })
-        .map_err(|e| e.message)?;
+    let bar_second = look(ObserveSurface::Menubar, false)?;
     assert_eq!(bar_second.output_mode, TreeOutputMode::Unchanged, "same surface keeps its own diff baseline");
     assert_eq!(
         driver.surfaces.lock().map(|g| g.clone()).unwrap_or_default(),

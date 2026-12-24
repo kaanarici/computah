@@ -9,10 +9,12 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+use windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, VK_BACK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CWP_SKIPINVISIBLE, ChildWindowFromPointEx, FindWindowExW, GA_ROOT, GetAncestor, GetDlgCtrlID, GetParent,
-    PostMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_COMMAND, WM_SETTEXT, WS_CHILD,
+    CWP_SKIPINVISIBLE, ChildWindowFromPointEx, FindWindowExW, GA_ROOT, GetAncestor, GetDlgCtrlID, GetForegroundWindow, GetParent,
+    PostMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_ACTIVATE, WM_CHAR, WM_COMMAND, WM_KEYDOWN, WM_KEYUP,
+    WM_KILLFOCUS, WM_SETFOCUS,
+    WM_SETTEXT, WS_CHILD,
 };
 use windows::core::{BSTR, Interface, PCWSTR, w};
 
@@ -31,7 +33,7 @@ use super::logic::{
     DWM_BORDER_TOLERANCE_PX, LiveCheckFailure, RebindCandidate, RebindTarget, WindowRootParentKind,
     background_type_text_next_value, can_accept_container_ancestor_hit, can_dispatch_semantic_click,
     can_fallback_semantic_click_for_chrome_obstruction, element_needs_scroll_into_view,
-    evaluate_value_pattern_readback, hwnd_matches_target, is_native_win32_checkbox, is_native_win32_combobox_class,
+    evaluate_value_pattern_readback, hwnd_matches_target, is_chromium_class, is_native_win32_checkbox, is_native_win32_combobox_class,
     is_native_richedit_class, is_native_win32_edit_class, is_native_win32_pushbutton, is_native_win32_radiobutton,
     is_win32_edit_writable_non_password, normalize_uia_name, option_label_matches, point_in_rect_with_tolerance,
     point_to_screen_pixel_with_dwm_tolerance, select_rebind_candidate, splice_text_pattern_selection,
@@ -77,6 +79,8 @@ fn create_uia_instance() -> Result<IUIAutomation, DriverError> {
     unsafe {
         let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).map_err(os_error)?;
         let options = uia.cast::<IUIAutomation2>().map_err(os_error)?;
+        // On by default: every pattern call first focuses its target, which brings a browser's window to the front.
+        options.SetAutoSetFocus(false).map_err(os_error)?;
         options.SetConnectionTimeout(750).map_err(os_error)?;
         options.SetTransactionTimeout(1500).map_err(os_error)?;
         Ok(uia)
@@ -127,7 +131,7 @@ fn build_cache_request(uia: &IUIAutomation) -> windows::core::Result<IUIAutomati
     unsafe {
         let request = uia.CreateCacheRequest()?;
         request.SetTreeFilter(&uia.ControlViewCondition()?)?;
-        request.SetTreeScope(TreeScope(TreeScope_Element.0 | TreeScope_Children.0))?;
+        request.SetTreeScope(TreeScope_Element)?;
         for &id in WINDOWS_UIA_CACHE_SPEC.property_ids {
             request.AddProperty(UIA_PROPERTY_ID(id))?;
         }
@@ -151,12 +155,77 @@ fn build_cache_request(uia: &IUIAutomation) -> windows::core::Result<IUIAutomati
     }
 }
 
+/// Reads Control View children one provider call at a time. A Children or Subtree scope makes the app build
+/// the whole answer in one call that UIA cannot cancel, so a list that never ends hangs the app for good.
+#[derive(Clone)]
+pub(super) struct ChildReader {
+    walker: IUIAutomationTreeWalker,
+    pub(super) request: IUIAutomationCacheRequest,
+}
+
+impl ChildReader {
+    pub(super) fn new(uia: &IUIAutomation, request: IUIAutomationCacheRequest) -> windows::core::Result<Self> {
+        // SAFETY: Creates a local read-only walker on this thread's client.
+        Ok(Self { walker: unsafe { uia.ControlViewWalker()? }, request })
+    }
+
+    /// The first child of `parent`, or the sibling after `previous`. A successful null pointer means no more.
+    pub(super) fn next(
+        &self, parent: &IUIAutomationElement, previous: Option<&IUIAutomationElement>,
+    ) -> windows::core::Result<Option<IUIAutomationElement>> {
+        let (table, walker, request) = (self.walker.vtable(), self.walker.as_raw(), self.request.as_raw());
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: Live COM pointers from one client. A non-null result transfers one reference to us.
+        unsafe {
+            match previous {
+                Some(el) => (table.GetNextSiblingElementBuildCache)(walker, el.as_raw(), request, &mut raw),
+                None => (table.GetFirstChildElementBuildCache)(walker, parent.as_raw(), request, &mut raw),
+            }
+            .ok()?;
+            Ok((!raw.is_null()).then(|| IUIAutomationElement::from_raw(raw)))
+        }
+    }
+}
+
+/// Breadth-first Control View search below `root`, stopping at `deadline` or the node limit. `Break` ends it early.
+/// Returns whether every descendant was visited.
+fn search_descendants(
+    reader: &ChildReader, root: &IUIAutomationElement, deadline: Instant,
+    mut visit: impl FnMut(IUIAutomationElement) -> std::ops::ControlFlow<()>,
+) -> bool {
+    let mut queue = std::collections::VecDeque::from([root.clone()]);
+    let mut remaining = WINDOWS_UIA_CACHE_SPEC.max_nodes;
+    let mut complete = true;
+    while let Some(parent) = queue.pop_front() {
+        let mut previous = None;
+        loop {
+            if remaining == 0 || Instant::now() >= deadline {
+                return false;
+            }
+            remaining -= 1;
+            let child = match reader.next(&parent, previous.as_ref()) {
+                Ok(Some(child)) => child,
+                Ok(None) => break,
+                Err(_) => {
+                    complete = false;
+                    break;
+                }
+            };
+            if visit(child.clone()).is_break() {
+                return false;
+            }
+            queue.push_back(child.clone());
+            previous = Some(child);
+        }
+    }
+    complete
+}
+
 /// Immutable request templates belong to this thread's client. Never retain elements between reads.
 #[derive(Clone)]
 pub(super) struct Observer {
     pub(super) uia: IUIAutomation,
-    pub(super) children: IUIAutomationCacheRequest,
-    pub(super) subtree: Option<IUIAutomationCacheRequest>,
+    pub(super) children: ChildReader,
 }
 
 impl Observer {
@@ -165,7 +234,7 @@ impl Observer {
             return Ok(observer);
         }
         let mut uia = cached_uia()?;
-        let children = match build_cache_request(&uia) {
+        let request = match build_cache_request(&uia) {
             Err(err) if is_disconnected_error(&err) => {
                 invalidate_uia();
                 uia = cached_uia()?;
@@ -173,9 +242,8 @@ impl Observer {
             }
             result => result.map_err(os_error)?,
         };
-        // SAFETY: COM Clone makes an independent request. Rust clone would mutate both scopes.
-        let subtree = unsafe { children.Clone().ok().filter(|req| req.SetTreeScope(TreeScope_Subtree).is_ok()) };
-        let observer = Self { uia, children, subtree };
+        let children = ChildReader::new(&uia, request).map_err(os_error)?;
+        let observer = Self { uia, children };
         THREAD_UIA_STATE.with_borrow_mut(|s| {
             if let Some(state) = s {
                 state.observer = Some(observer.clone());
@@ -197,7 +265,7 @@ impl Observer {
 
     pub(super) fn root(&mut self, hwnd: HWND, pid: u32) -> Result<IUIAutomationElement, DriverError> {
         // SAFETY: Read-only Control View request on the verified HWND.
-        let root = self.read(|client| unsafe { client.uia.ElementFromHandleBuildCache(hwnd, &client.children) })
+        let root = self.read(|client| unsafe { client.uia.ElementFromHandleBuildCache(hwnd, &client.children.request) })
             .map_err(|_| DriverError::refused(RefusalCode::SurfaceIdentityUnproven, "could not read the UIA HWND subtree"))?;
         if !verify_window_root(&self.uia, &root, hwnd, pid) {
             return Err(DriverError::refused(RefusalCode::SurfaceIdentityUnproven, "UIA window root does not match the native HWND"));
@@ -207,18 +275,13 @@ impl Observer {
 }
 
 #[test]
-fn observer_reuses_independent_request_scopes_until_reconnect() -> Result<(), DriverError> {
+fn observer_reuses_an_element_scoped_request_until_reconnect() -> Result<(), DriverError> {
     let first = Observer::new()?;
-    let second = Observer::new()?;
-    assert_eq!(first.children, second.children);
-    assert_eq!(first.subtree, second.subtree);
-    // SAFETY: Both request objects were created in this test thread's MTA.
-    unsafe {
-        assert_eq!(first.children.TreeScope().map_err(os_error)?.0, TreeScope_Element.0 | TreeScope_Children.0);
-        assert_eq!(first.subtree.and_then(|req| req.TreeScope().ok()), Some(TreeScope_Subtree));
-    }
+    assert_eq!(first.children.request, Observer::new()?.children.request);
+    // SAFETY: The request was created in this test thread's MTA.
+    assert_eq!(unsafe { first.children.request.TreeScope() }.map_err(os_error)?, TreeScope_Element);
     invalidate_uia();
-    assert_ne!(first.children, Observer::new()?.children);
+    assert_ne!(first.children.request, Observer::new()?.children.request);
     Ok(())
 }
 
@@ -432,7 +495,7 @@ fn element_nearest_hwnd(
 }
 
 /// True when `el` is a live dialog/alertdialog/modal UIA element (native or in-DOM ARIA dialog).
-fn is_dialog_element(el: &IUIAutomationElement) -> bool {
+pub(super) fn is_dialog_element(el: &IUIAutomationElement) -> bool {
     // SAFETY: Read-only live UIA property/pattern queries on a verified element.
     unsafe {
         if let Ok(aria) = el.CurrentAriaRole()
@@ -618,32 +681,26 @@ impl<'a> WindowRoot<'a> {
     /// Occlusion-independent check for whether `point` (physical screen pixels) falls inside any
     /// live UIA password field under `self.root`. Used by occluded background coordinate clicks
     /// instead of global `ElementFromPoint`.
-    pub(super) fn point_hits_password_control(&self, point: POINT) -> Result<bool, ActionEffect> {
+    pub(super) fn point_hits_password_control(&self, point: POINT, element_checked: bool) -> Result<bool, ActionEffect> {
         let pt = (f64::from(point.x), f64::from(point.y));
-        // SAFETY: Read-only subtree query for `IsPassword == true` elements within `self.root`.
-        unsafe {
-            let cond = self
-                .uia
-                .CreatePropertyCondition(UIA_IsPasswordPropertyId, &VARIANT::from(true))
-                .map_err(|_| refuse("could not query live UIA password controls"))?;
-            let Ok(matches) = self.root.FindAll(TreeScope_Subtree, &cond) else {
-                return Ok(false);
+        let reader = build_rebind_cache_request(self.uia).and_then(|request| ChildReader::new(self.uia, request))
+            .map_err(|_| refuse("could not query live UIA password controls"))?;
+        let mut hit = false;
+        let complete = search_descendants(&reader, &self.root, Instant::now() + Duration::from_millis(1500), |el| {
+            // SAFETY: Reads only properties in the element's cache.
+            hit = unsafe {
+                el.CachedIsPassword().is_ok_and(|v| v.as_bool())
+                    && !el.CachedIsOffscreen().is_ok_and(|v| v.as_bool())
+                    && el.CachedBoundingRectangle()
+                        .is_ok_and(|raw| point_in_rect_with_tolerance(pt, rect_from_raw(raw), 2.0))
             };
-            let count = matches.Length().unwrap_or(0).min(256);
-            for i in 0..count {
-                let Ok(el) = matches.GetElement(i) else { continue };
-                if el.CurrentIsOffscreen().is_ok_and(|b| b.as_bool()) {
-                    continue;
-                }
-                if let Ok(raw) = el.CurrentBoundingRectangle() {
-                    let rect = rect_from_raw(raw);
-                    if point_in_rect_with_tolerance(pt, rect, 2.0) {
-                        return Ok(true);
-                    }
-                }
-            }
-            Ok(false)
+            if hit { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
+        });
+        // `expected` was already checked live. A bare point needs the whole window ruled out.
+        if !hit && !complete && !element_checked {
+            return Err(refuse("window is too large to rule out a password field at this point; target an element instead"));
         }
+        Ok(hit)
     }
 
     /// Verify a pointer hit-test element `hit` at `point` against optional `expected` target:
@@ -779,7 +836,7 @@ fn stale_or_refuse(err: windows::core::Error, fallback_msg: &'static str) -> Act
     }
 }
 
-fn safe_control(el: &IUIAutomationElement, mode: DeliveryMode) -> Result<(), ActionEffect> {
+pub(super) fn safe_control(el: &IUIAutomationElement, mode: DeliveryMode) -> Result<(), ActionEffect> {
     // SAFETY: Reads live security properties immediately before the associated mutation.
     unsafe {
         match el.CurrentIsPassword() {
@@ -881,7 +938,6 @@ fn verify_resolved_element(
     props_match && rid_ok && element_in_verified_window(uia, verified_root, el, hwnd, pid)
 }
 
-const FALLBACK_MAX_QUEUED_NODES: usize = 2_048;
 const REBIND_MAX_CANDIDATES: usize = 256;
 const SUBTREE_FIND_MAX_RESULTS: i32 = 1_024;
 
@@ -927,12 +983,12 @@ fn verify_rebound_element(
     }
 }
 
-fn build_rebind_cache_request(uia: &IUIAutomation, scope: TreeScope) -> windows::core::Result<IUIAutomationCacheRequest> {
+fn build_rebind_cache_request(uia: &IUIAutomation) -> windows::core::Result<IUIAutomationCacheRequest> {
     // SAFETY: Read-only UIA cache request for runtime ID, PID, and rebind metadata.
     unsafe {
         let request = uia.CreateCacheRequest()?;
         request.SetTreeFilter(&uia.ControlViewCondition()?)?;
-        request.SetTreeScope(scope)?;
+        request.SetTreeScope(TreeScope_Element)?;
         for prop in [
             UIA_RuntimeIdPropertyId,
             UIA_ProcessIdPropertyId,
@@ -984,7 +1040,8 @@ fn cached_rebind_candidate(el: &IUIAutomationElement, control_type: UIA_CONTROLT
 /// Fast single-RPC UIA subtree search filtered by `ControlType == cached.control_type`:
 /// relocates exact `RuntimeId` matches across deep Chromium/Electron DOMs (even past thousands of
 /// wrapper `<div>`s or offscreen scroll offsets) and performs strict fail-closed rebinding when a
-/// dynamic re-render replaced `RuntimeId`.
+/// dynamic re-render replaced `RuntimeId`. Browser windows only: a page's elements all exist already, while a native
+/// list can make them up without end, and then this one call would hang the app.
 ///
 /// Returns `Some(found)` when the search completed cleanly (even if `found` is `None`), or `None`
 /// if the provider rejected `FindAllBuildCache` or truncated the result set (allowing BFS fallback).
@@ -1000,7 +1057,7 @@ fn find_by_control_type_subtree(
     if Instant::now() >= deadline {
         return None;
     }
-    let cache = build_rebind_cache_request(uia, TreeScope_Element).ok()?;
+    let cache = build_rebind_cache_request(uia).ok()?;
     // SAFETY: Read-only subtree search filtered by exact ControlType with cached element properties.
     let matches = unsafe {
         let cond =
@@ -1087,19 +1144,19 @@ fn find_by_runtime_id_or_rebind_bounded_walk(
     if Instant::now() >= deadline {
         return None;
     }
-    let cache = build_rebind_cache_request(uia, TreeScope(TreeScope_Element.0 | TreeScope_Children.0)).ok()?;
+    let reader = ChildReader::new(uia, build_rebind_cache_request(uia).ok()?).ok()?;
     // SAFETY: Minimal read-only cache prefetch rooted at the verified HWND.
-    let root = unsafe { uia.ElementFromHandleBuildCache(hwnd, &cache).ok()? };
+    let root = unsafe { uia.ElementFromHandleBuildCache(hwnd, &reader.request).ok()? };
     let core_pid = uwp_core_window_pid(hwnd);
     let mut visited = CycleGuard::default();
     let mut remaining = WINDOWS_UIA_CACHE_SPEC.max_nodes;
-    let mut level: Vec<(IUIAutomationElement, usize, bool)> = vec![(root, 0, true)];
+    let mut level = vec![(root, 0)];
     let mut rebind_els: Vec<IUIAutomationElement> = Vec::new();
     let mut rebind_metas: Vec<RebindCandidate> = Vec::new();
 
     while !level.is_empty() {
         let mut next_level = Vec::new();
-        for (el, depth, has_children_cached) in level {
+        for (el, depth) in level {
             if remaining == 0 || Instant::now() >= deadline {
                 return None;
             }
@@ -1141,17 +1198,11 @@ fn find_by_runtime_id_or_rebind_bounded_walk(
             if depth >= WINDOWS_UIA_CACHE_SPEC.max_depth {
                 continue;
             }
-            let Ok(Some((children, count))) = cached_children(&el, (!has_children_cached).then_some(&cache)) else {
-                continue;
-            };
-            for i in 0..count {
-                if Instant::now() >= deadline || remaining == 0 || next_level.len() >= FALLBACK_MAX_QUEUED_NODES {
-                    break;
-                }
-                // SAFETY: `i` is within `0..count` for the cached child array.
-                if let Ok(child) = unsafe { children.GetElement(i) } {
-                    next_level.push((child, depth + 1, false));
-                }
+            let mut previous = None;
+            while Instant::now() < deadline && next_level.len() < remaining {
+                let Ok(Some(child)) = reader.next(&el, previous.as_ref()) else { break };
+                previous = Some(child.clone());
+                next_level.push((child, depth + 1));
             }
         }
         level = next_level;
@@ -1224,14 +1275,13 @@ fn resolve_target_inner(
         }
     }
 
-    // Fallback 1: single-RPC native UIA subtree lookup by exact ControlType to relocate exact
-    // `runtime_id` matches across deep Chromium/Electron DOMs or safely rebind after re-render.
+    // Relocate the exact `runtime_id`, or safely rebind after a re-render, one element per call.
     let deadline = Instant::now() + FALLBACK_RESOLVE_TIMEOUT;
-    if let Some(found) = find_by_control_type_subtree(uia, &root, hwnd, pid, cached, mode, deadline) {
+    if is_chromium_class(&class_name(hwnd))
+        && let Some(found) = find_by_control_type_subtree(uia, &root, hwnd, pid, cached, mode, deadline)
+    {
         return found.ok_or_else(stale);
     }
-
-    // Fallback 2: bounded BFS fallback if the provider rejected or truncated `FindAllBuildCache`.
     if let Some(el) = find_by_runtime_id_or_rebind_bounded_walk(uia, &root, hwnd, pid, cached, mode, deadline) {
         return Ok(el);
     }
@@ -1602,6 +1652,179 @@ fn try_native_win32_edit_set_value(
     if combo || effect.is_confirmed() { Ok(Some(effect)) } else { Ok(None) }
 }
 
+fn is_chromium_edit(el: &IUIAutomationElement) -> bool {
+    // SAFETY: Read-only UIA queries on a verified element.
+    unsafe { el.CurrentFrameworkId().is_ok_and(|id| id == "Chrome") && el.CurrentControlType() == Ok(UIA_EditControlTypeId) }
+}
+
+/// Chromium lists the text of a rich text box as children. A plain text field has none, a date field has spinners.
+fn holds_rich_text(root: &WindowRoot<'_>, el: &IUIAutomationElement) -> bool {
+    // SAFETY: Read-only UIA queries on a verified element.
+    unsafe {
+        is_chromium_edit(el)
+            && build_rebind_cache_request(root.uia)
+                .and_then(|request| ChildReader::new(root.uia, request)?.next(el, None))
+                .is_ok_and(|child| child.is_some_and(|c| c.CurrentControlType() != Ok(UIA_SpinnerControlTypeId)))
+    }
+}
+
+/// Fill the day, month and year of a Chromium date field, which ignores `SetValue`, by key messages.
+fn type_date(
+    root: &WindowRoot<'_>, el: &IUIAutomationElement, element_id: u32, date: &str, mode: DeliveryMode, fence: &RevocationFence,
+) -> Option<Result<ActionEffect, ActionEffect>> {
+    if !is_chromium_edit(el) {
+        return None;
+    }
+    let [year, month, day] = crate::platform::planner::iso_date(date)?;
+    let reader = build_rebind_cache_request(root.uia).and_then(|request| ChildReader::new(root.uia, request)).ok()?;
+    let mut parts = Vec::new();
+    let mut previous = None;
+    for _ in 0..8 {
+        let Some(child) = reader.next(el, previous.as_ref()).ok()? else { break };
+        // SAFETY: Read-only range query on a child of the verified element.
+        if let Ok(range) = unsafe { child.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId) }
+            && let Ok(max) = unsafe { range.CurrentMaximum() }
+        {
+            let number = if max <= 12.0 { month } else if max <= 31.0 { day } else { year };
+            parts.push((child.clone(), range, number));
+        }
+        previous = Some(child);
+    }
+    if parts.len() != 3 {
+        return None;
+    }
+    if mode == DeliveryMode::Background {
+        return Some(Err(refuse("a date field in this browser needs foreground()")));
+    }
+    Some((|| {
+        for (part, range, number) in &parts {
+            // SAFETY: Moves the caret into this part of a window that is already in front.
+            fenced_mutate(root, part, mode, fence, "FocusDatePart", || unsafe { part.SetFocus() })?;
+            if !wait_until(fence, || has_keyboard(part)) {
+                return Err(refuse("the window's keyboard is not in this date field; call foreground() and click it first"));
+            }
+            for digit in number.to_string().encode_utf16() {
+                post_key(root, WM_CHAR, digit)?;
+            }
+            // SAFETY: Read-only range query on the same part.
+            if !wait_until(fence, || unsafe { range.CurrentValue() }.is_ok_and(|v| v == f64::from(*number))) {
+                return Ok(ActionEffect::suspected_noop("the date field did not take the date; read it before retrying"));
+            }
+        }
+        Ok(ActionEffect::confirmed_one(ReadbackEvidence::ValueReadback {
+            element_id, observed_value: date.to_owned(), expected_value: Some(date.to_owned()),
+        }))
+    })())
+}
+
+/// Tells a Chromium window behind others that it is active, for as long as this lives. Chromium drops key messages once
+/// its window has been left. Nothing moves, and the user's window keeps the real keyboard.
+struct Awake(Option<HWND>);
+
+impl Awake {
+    fn new(hwnd: HWND) -> Self {
+        // SAFETY: Read-only foreground query.
+        if unsafe { GetForegroundWindow() } == hwnd {
+            return Self(None);
+        }
+        send_msg_timeout(hwnd, WM_ACTIVATE, WPARAM(1), LPARAM(0));
+        send_msg_timeout(hwnd, WM_SETFOCUS, WPARAM(0), LPARAM(0));
+        Self(Some(hwnd))
+    }
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        // SAFETY: Read-only foreground query. A window the user has since opened is really active.
+        if let Some(hwnd) = self.0.filter(|&hwnd| unsafe { GetForegroundWindow() } != hwnd) {
+            send_msg_timeout(hwnd, WM_KILLFOCUS, WPARAM(0), LPARAM(0));
+            send_msg_timeout(hwnd, WM_ACTIVATE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Whether key messages to this window would reach `el`. True behind other windows too.
+fn has_keyboard(el: &IUIAutomationElement) -> bool {
+    // SAFETY: Read-only UIA query on a verified element.
+    unsafe { el.CurrentHasKeyboardFocus() }.is_ok_and(|v| v.as_bool())
+}
+
+fn post_key(root: &WindowRoot<'_>, message: u32, code: u16) -> Result<(), ActionEffect> {
+    let recipient = super::window::find_chromium_render_child(root.hwnd, root.pid).unwrap_or(root.hwnd);
+    // SAFETY: Posts one key message to the verified window.
+    unsafe { PostMessageW(Some(recipient), message, WPARAM(code.into()), LPARAM(1)) }
+        .map_err(|_| ActionEffect::unverifiable("the window stopped taking key messages"))
+}
+
+fn wait_until(fence: &RevocationFence, done: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !done() {
+        if Instant::now() >= deadline || fence.is_revoked() {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+/// Enter would send a half-typed chat message and Tab would leave the box.
+const NOT_BY_KEY: [char; 3] = ['\r', '\n', '\t'];
+
+/// Replace a Chromium rich text box by key messages. `SetValue` shows text there without telling the page, so an
+/// editor would lose it. Messages reach a window behind others, but go to whatever has its keyboard: prove that first.
+fn type_rich_text(
+    root: &WindowRoot<'_>,
+    el: &IUIAutomationElement,
+    element_id: u32,
+    value: &str,
+    before: Option<&str>,
+    mode: DeliveryMode,
+    fence: &RevocationFence,
+) -> Result<ActionEffect, ActionEffect> {
+    const CHUNK: usize = 32;
+    if value.contains(NOT_BY_KEY) {
+        return Err(refuse(
+            "this rich text box takes line breaks and tabs only as a paste; call foreground() and paste the text",
+        ));
+    }
+    let observed = || current_editable_value(el).unwrap_or_default().replace('\u{a0}', " ");
+    let _awake = Awake::new(root.hwnd);
+    fenced_mutate(root, el, mode, fence, "SelectAll", || {
+        // SAFETY: Selects this element's own text, which also moves the page's caret into it.
+        unsafe { el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)?.DocumentRange()?.Select() }
+    })?;
+    if !wait_until(fence, || has_keyboard(el)) {
+        return Err(refuse("the window's keyboard is not in this rich text box; call foreground() and click it first"));
+    }
+    if value.is_empty() {
+        post_key(root, WM_KEYDOWN, VK_BACK.0)?;
+        post_key(root, WM_KEYUP, VK_BACK.0)?;
+        wait_until(fence, || observed().trim().is_empty());
+    }
+    let mut sent = String::new();
+    let mut chars = value.chars().peekable();
+    while chars.peek().is_some() {
+        root.check(el, None, mode)?;
+        fence.check()?;
+        if !has_keyboard(el) {
+            break;
+        }
+        // The first one alone: it must replace the selection before the rest may follow.
+        let count = if sent.is_empty() { 1 } else { CHUNK };
+        for ch in chars.by_ref().take(count) {
+            sent.push(ch);
+            for unit in ch.encode_utf16(&mut [0; 2]) {
+                post_key(root, WM_CHAR, *unit)?;
+            }
+        }
+        if !wait_until(fence, || observed().trim_end() == sent.trim_end()) {
+            break;
+        }
+    }
+    let observed = observed();
+    Ok(evaluate_value_pattern_readback(element_id, value, before, Some(observed.as_str()), None))
+}
+
 fn set_value_with_readback(
     root: &WindowRoot<'_>,
     el: &IUIAutomationElement,
@@ -1612,6 +1835,9 @@ fn set_value_with_readback(
 ) -> Result<ActionEffect, ActionEffect> {
     if let Some(effect) = try_native_win32_edit_set_value(root, el, element_id, value, mode, fence)? {
         return Ok(effect);
+    }
+    if let Some(typed) = type_date(root, el, element_id, value, mode, fence) {
+        return typed;
     }
     let settle = |before: Option<&str>, write_err: &Option<ActionEffect>, read: &dyn Fn() -> Option<String>| {
         let check = || {
@@ -1646,12 +1872,23 @@ fn set_value_with_readback(
                 return Err(refuse("UIA value is read-only or writability could not be verified"));
             }
             let before = pattern.CurrentValue().ok().map(|v| v.to_string());
+            if holds_rich_text(root, el) {
+                return type_rich_text(root, el, element_id, value, before.as_deref(), mode, fence);
+            }
             let text = BSTR::from(value);
             let write_err = fenced_mutate(root, el, mode, fence, "SetValue", || pattern.SetValue(&text)).err();
             let observed = match settle(before.as_deref(), &write_err, &|| pattern.CurrentValue().ok().map(|v| v.to_string())) {
                 Ok(obs) => obs,
                 Err(unverifiable) => return Ok(unverifiable),
             };
+            // An empty rich box looks like a plain one until it holds something.
+            if holds_rich_text(root, el) {
+                if value.contains(NOT_BY_KEY) {
+                    // Refused below. Do not leave text on screen that the page never heard of.
+                    fenced_mutate(root, el, mode, fence, "SetValue", || pattern.SetValue(&BSTR::new()))?;
+                }
+                return type_rich_text(root, el, element_id, value, observed.as_deref(), mode, fence);
+            }
             return Ok(evaluate_value_pattern_readback(element_id, value, before.as_deref(), observed.as_deref(), write_err));
         }
         let legacy: IUIAutomationLegacyIAccessiblePattern = el
@@ -1933,11 +2170,11 @@ fn find_option_in_subtree(
     deadline: Instant,
 ) -> (Option<IUIAutomationElement>, bool) {
     // SAFETY: Bounded read-only BFS walk over immediate combo / ComboLBox descendants.
-    let Ok(cache) = (unsafe {
+    let Ok(reader) = (unsafe {
         let req = uia.CreateCacheRequest();
         req.and_then(|req| {
             req.SetTreeFilter(&uia.ControlViewCondition()?)?;
-            req.SetTreeScope(TreeScope(TreeScope_Element.0 | TreeScope_Children.0))?;
+            req.SetTreeScope(TreeScope_Element)?;
             req.AddProperty(UIA_RuntimeIdPropertyId)?;
             req.AddProperty(UIA_ProcessIdPropertyId)?;
             req.AddProperty(UIA_ControlTypePropertyId)?;
@@ -1945,7 +2182,7 @@ fn find_option_in_subtree(
             req.AddPattern(UIA_SelectionItemPatternId)?;
             req.AddPattern(UIA_InvokePatternId)?;
             req.AddPattern(UIA_LegacyIAccessiblePatternId)?;
-            Ok(req)
+            ChildReader::new(uia, req)
         })
     }) else {
         return (None, false);
@@ -1961,16 +2198,14 @@ fn find_option_in_subtree(
                 return (None, saw_any_option);
             }
             remaining -= 1;
-            let Ok(Some((children, count))) = cached_children(&node, Some(&cache)) else {
-                continue;
-            };
-            for i in 0..count {
-                if remaining == 0 || Instant::now() >= deadline {
+            let mut previous = None;
+            loop {
+                if Instant::now() >= deadline || next.len() >= WINDOWS_UIA_CACHE_SPEC.max_nodes {
                     return (None, saw_any_option);
                 }
-                // SAFETY: `i` is within `0..count` of the cached child array.
-                let Ok(child) = (unsafe { children.GetElement(i) }) else { continue };
-                // SAFETY: Properties/patterns were requested in `cache`.
+                let Ok(Some(child)) = reader.next(&node, previous.as_ref()) else { break };
+                previous = Some(child.clone());
+                // SAFETY: Properties/patterns were requested in the reader's cache request.
                 let (same_pid, rid, is_item_candidate, name) = unsafe {
                     let same_pid = child
                         .CachedProcessId()
@@ -2275,6 +2510,87 @@ fn select_option_dispatch(
         ));
     }
     Err(refuse("combo box exposed no selectable UIA options and no writable ValuePattern"))
+}
+
+pub(super) fn invoke_menu(
+    root: &WindowRoot<'_>, menu: IUIAutomationElement, path: &[String], ctx: &crate::driver::ActionContext<'_>,
+) -> Result<ActionEffect, ActionEffect> {
+    use crate::platform::menu::{invalid, resolve, windows_label};
+    let mode = ctx.delivery_mode;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let stale = || ActionEffect::refused(RefusalCode::StaleElement, "Could not verify the complete UIA menu level");
+    let mut opened = Vec::new();
+    // SAFETY: Only direct children of the pinned UIA menu are queried. All mutations recheck window ownership and fence.
+    unsafe {
+        let expected = if ctx.snapshot.surface == crate::protocol::ObserveSurface::Menubar {
+            UIA_MenuBarControlTypeId
+        } else { UIA_MenuControlTypeId };
+        if menu.CurrentControlType().ok() != Some(expected) { return Err(stale()); }
+        let reader = build_rebind_cache_request(root.uia).and_then(|request| ChildReader::new(root.uia, request))
+            .map_err(|_| stale())?;
+        let items = |parent: &IUIAutomationElement| {
+            let mut container = parent.clone();
+            for depth in 0..=1 {
+                let mut items = Vec::new();
+                let (mut submenu, mut previous) = (None, None);
+                for count in 0.. {
+                    if count > 512 || Instant::now() >= deadline { return Err(stale()); }
+                    let Some(child) = reader.next(&container, previous.as_ref()).map_err(|_| stale())? else { break };
+                    previous = Some(child.clone());
+                    let role = child.CurrentControlType().map_err(|_| stale())?;
+                    if role == UIA_MenuControlTypeId {
+                        if submenu.replace(child).is_some() || depth != 0 { return Err(stale()); }
+                    } else if role == UIA_MenuItemControlTypeId {
+                        let name = child.CurrentName().map_err(|_| stale())?.to_string();
+                        items.push((windows_label(&name), child));
+                    }
+                }
+                let Some(sub) = submenu else { return Ok(items) };
+                if !items.is_empty() { return Err(stale()); }
+                container = sub;
+            }
+            Err(stale())
+        };
+        let children = |parent: &IUIAutomationElement, level| {
+            ctx.fence.check()?;
+            let found = items(parent)?;
+            if level == 0 || !found.is_empty() { return Ok(found); }
+            let Ok(pattern) = parent.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+                else { return Ok(found); };
+            if pattern.CurrentExpandCollapseState().ok() != Some(ExpandCollapseState_Collapsed) { return Ok(found); }
+            if mode == DeliveryMode::Background {
+                return Err(refuse("This UIA submenu needs foreground() to expand"));
+            }
+            fenced_mutate(root, parent, mode, ctx.fence, "Expand", || pattern.Expand())?;
+            opened.push((parent.clone(), pattern));
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(25));
+                let found = items(parent)?;
+                if !found.is_empty() { return Ok(found); }
+            }
+            Ok(found)
+        };
+        let result = resolve(menu, path, mode, children, |item, label, leaf| {
+            root.check(item, None, mode)?;
+            if item.CurrentControlType().ok() != Some(UIA_MenuItemControlTypeId)
+                || windows_label(&item.CurrentName().map_err(|_| stale())?.to_string()) != label { return Err(stale()); }
+            if !item.CurrentIsEnabled().is_ok_and(|v| v.as_bool()) {
+                return Err(invalid(format!("Menu item {label:?} is disabled or unreadable")));
+            }
+            if leaf && let Ok(p) = item.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+                && p.CurrentExpandCollapseState().ok() != Some(ExpandCollapseState_LeafNode) {
+                return Err(invalid("The path ends at a submenu. Specify its command."));
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            for (parent, pattern) in opened.into_iter().rev() {
+                let _collapsed = fenced_mutate(root, &parent, mode, ctx.fence, "Collapse", || pattern.Collapse());
+            }
+        }
+        let (_, leaf) = result?;
+        Ok(dispatch(root, &leaf, ctx.resolved_element.map_or(0, |e| e.element_id), UiaOp::Invoke, mode, ctx.fence))
+    }
 }
 
 pub(super) fn dispatch(
@@ -2607,7 +2923,7 @@ pub(super) fn dispatch(
 }
 
 pub(super) struct TreeWalk<'a> {
-    refresh: Option<&'a IUIAutomationCacheRequest>,
+    children: &'a ChildReader,
     id_table: &'a mut WindowElementIdTable,
     cycle: CycleGuard,
     pid: u32,
@@ -2621,14 +2937,14 @@ pub(super) struct TreeWalk<'a> {
 
 impl<'a> TreeWalk<'a> {
     pub(super) fn new(
-        refresh: Option<&'a IUIAutomationCacheRequest>,
+        children: &'a ChildReader,
         id_table: &'a mut WindowElementIdTable,
         pid: u32,
         core_pid: Option<u32>,
         deadline: Instant,
     ) -> Self {
         Self {
-            refresh, id_table, pid, core_pid, deadline, cycle: CycleGuard::default(),
+            children, id_table, pid, core_pid, deadline, cycle: CycleGuard::default(),
             nodes: Vec::new(), metas: HashMap::new(), used_ids: HashSet::new(), complete: true,
         }
     }
@@ -2660,11 +2976,6 @@ impl<'a> TreeWalk<'a> {
             let label = name.as_deref().map_or_else(String::new, |name| plain_label(name, 120));
             let role = el.CachedControlType().ok();
             let control_type = role.unwrap_or_default();
-            // A Document in an otherwise native host must use the bounded incremental walk.
-            if self.refresh.is_none() && control_type == UIA_DocumentControlTypeId {
-                self.complete = false;
-                return;
-            }
             let secure = !el.CachedIsPassword().is_ok_and(|p| !p.as_bool());
             let enabled = el.CachedIsEnabled().is_ok_and(|b| b.as_bool());
             let offscreen = !el.CachedIsOffscreen().is_ok_and(|b| !b.as_bool());
@@ -2795,69 +3106,41 @@ impl<'a> TreeWalk<'a> {
         if protected || is_uia_leaf_control(control_type) {
             return;
         }
-        if Instant::now() >= self.deadline || self.nodes.len() >= WINDOWS_UIA_CACHE_SPEC.max_nodes {
-            self.complete = false;
-            return;
-        }
-        let refresh = if path.is_empty() { None } else { self.refresh };
-        let (children, count) = match cached_children(el, refresh) {
-            Ok(Some(result)) => result,
-            Ok(None) => return,
-            Err(err) => {
-                if is_disconnected_error(&err) {
-                    invalidate_uia();
-                }
+        let at_max_depth = path.len() >= WINDOWS_UIA_CACHE_SPEC.max_depth * 2
+            || next_parent.is_some_and(|i| self.nodes[i].depth >= WINDOWS_UIA_CACHE_SPEC.max_depth);
+        let child_in_web = in_web_doc || control_type == UIA_DocumentControlTypeId;
+        let mut previous = None;
+        for index in 0.. {
+            // Checked before every request, so a spent budget ends the app's work and not only our wait.
+            if Instant::now() >= self.deadline || self.nodes.len() >= WINDOWS_UIA_CACHE_SPEC.max_nodes {
                 self.complete = false;
                 return;
             }
-        };
-        if count > 0 && (path.len() >= WINDOWS_UIA_CACHE_SPEC.max_depth * 2
-            || next_parent.is_some_and(|i| self.nodes[i].depth >= WINDOWS_UIA_CACHE_SPEC.max_depth))
-        {
-            self.complete = false;
-            return;
-        }
-        let child_in_web = in_web_doc || control_type == UIA_DocumentControlTypeId;
-        for child in 0..count {
-            if self.refresh.is_none() && !self.complete {
-                break;
-            }
-            if Instant::now() >= self.deadline || self.nodes.len() >= WINDOWS_UIA_CACHE_SPEC.max_nodes {
+            let child = match self.children.next(el, previous.as_ref()) {
+                Ok(Some(child)) => child,
+                Ok(None) => return,
+                Err(err) => {
+                    if is_disconnected_error(&err) {
+                        invalidate_uia();
+                    }
+                    self.complete = false;
+                    return;
+                }
+            };
+            // Half the budget per native parent: controls after a list that never ends still get read.
+            if at_max_depth || (!child_in_web && index as usize >= WINDOWS_UIA_CACHE_SPEC.max_nodes / 2) {
                 self.complete = false;
-                break;
+                return;
             }
-            // SAFETY: Child index is within the cached array length.
-            if let Ok(element) = unsafe { children.GetElement(child) } {
-                path.push(child);
-                self.visit(&element, path, next_parent, child_in_web);
-                path.pop();
-            } else {
-                self.complete = false;
-            }
+            path.push(index);
+            self.visit(&child, path, next_parent, child_in_web);
+            path.pop();
+            previous = Some(child);
         }
     }
 }
 
-pub(super) fn cached_children(
-    el: &IUIAutomationElement,
-    refresh: Option<&IUIAutomationCacheRequest>,
-) -> windows::core::Result<Option<(IUIAutomationElementArray, i32)>> {
-    // SAFETY: Prefetched descendants need only local reads. A successful null array means a leaf.
-    unsafe {
-        let updated = refresh.map(|request| el.BuildUpdatedCache(request)).transpose()?;
-        let source = updated.as_ref().unwrap_or(el);
-        let mut raw = std::ptr::null_mut();
-        (source.vtable().GetCachedChildren)(source.as_raw(), &mut raw).ok()?;
-        if raw.is_null() {
-            return Ok(None);
-        }
-        let children = IUIAutomationElementArray::from_raw(raw);
-        let count = children.Length()?;
-        Ok(Some((children, count)))
-    }
-}
-
-/// Pure non-container UIA leaf controls whose `BuildUpdatedCache(TreeScope_Children)` round-trip
+/// Pure non-container UIA leaf controls whose child request
 /// never yields interactive descendants.
 #[allow(non_upper_case_globals, reason = "Win32 UIA SDK constant names")]
 fn is_uia_leaf_control(id: UIA_CONTROLTYPE_ID) -> bool {
@@ -2885,7 +3168,7 @@ fn is_web_structural_control(id: UIA_CONTROLTYPE_ID) -> bool {
 }
 
 #[allow(non_upper_case_globals, reason = "Win32 UIA SDK constant names")]
-fn role_name(id: UIA_CONTROLTYPE_ID) -> &'static str {
+pub(super) fn role_name(id: UIA_CONTROLTYPE_ID) -> &'static str {
     match id {
         UIA_WindowControlTypeId => "window",
         UIA_ButtonControlTypeId | UIA_SplitButtonControlTypeId => "button",
@@ -2944,7 +3227,7 @@ pub(super) fn find_scrollable_target(
     point: Option<(f64, f64)>,
     direction: ScrollDirection,
 ) -> Option<IUIAutomationElement> {
-    // SAFETY: Read-only UIA ancestor walk and bounded subtree FindAll within the verified window root.
+    // SAFETY: Read-only UIA ancestor walk and bounded descendant search within the verified window root.
     unsafe {
         let mut fallback: Option<IUIAutomationElement> = None;
         if let Some(el) = start {
@@ -2971,13 +3254,20 @@ pub(super) fn find_scrollable_target(
             }
         }
 
-        let cond = uia.CreatePropertyCondition(UIA_IsScrollPatternAvailablePropertyId, &VARIANT::from(true)).ok()?;
-        let matches = root.root.FindAll(TreeScope_Subtree, &cond).ok()?;
-        let count = matches.Length().unwrap_or(0).min(64);
+        let request = uia.CreateCacheRequest().ok()?;
+        request.SetTreeScope(TreeScope_Element).ok()?;
+        request.AddProperty(UIA_IsScrollPatternAvailablePropertyId).ok()?;
+        let reader = ChildReader::new(uia, request).ok()?;
+        let mut candidates = Vec::new();
+        search_descendants(&reader, &root.root, Instant::now() + Duration::from_millis(1500), |el| {
+            if el.GetCachedPropertyValue(UIA_IsScrollPatternAvailablePropertyId).is_ok_and(|v| bool::try_from(&v).unwrap_or(false)) {
+                candidates.push(el);
+            }
+            if candidates.len() < 64 { std::ops::ControlFlow::Continue(()) } else { std::ops::ControlFlow::Break(()) }
+        });
         let mut best_containing: Option<(bool, f64, IUIAutomationElement)> = None;
         let mut best_largest: Option<(bool, f64, IUIAutomationElement)> = None;
-        for i in 0..count {
-            let Ok(cand) = matches.GetElement(i) else { continue };
+        for cand in candidates {
             let pid_ok = cand
                 .CurrentProcessId()
                 .ok()
@@ -3014,5 +3304,149 @@ pub(super) fn find_scrollable_target(
             }
         }
         best_containing.map(|(_, _, el)| el).or_else(|| best_largest.map(|(_, _, el)| el))
+    }
+}
+
+/// A real UIA provider whose list never ends, like the one in Paint's "Edit colours" dialog.
+#[cfg(test)]
+#[allow(non_upper_case_globals, reason = "Win32 UIA SDK constant names")]
+mod endless_list {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::mpsc;
+
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::Com::SAFEARRAY;
+    use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayPutElement};
+    use windows::Win32::System::Variant::{VARIANT, VT_I4};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    use windows::core::{IUnknown, Result, implement, w};
+
+    use super::*;
+
+    static CALLS: AtomicI32 = AtomicI32::new(0);
+
+    /// Index -1 is the list itself.
+    #[implement(IRawElementProviderSimple, IRawElementProviderFragment, IRawElementProviderFragmentRoot)]
+    struct Node(isize, i32);
+
+    impl IRawElementProviderSimple_Impl for Node_Impl {
+        fn ProviderOptions(&self) -> Result<ProviderOptions> {
+            Ok(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading)
+        }
+        fn GetPatternProvider(&self, _: UIA_PATTERN_ID) -> Result<IUnknown> {
+            Err(windows::core::Error::empty())
+        }
+        fn GetPropertyValue(&self, id: UIA_PROPERTY_ID) -> Result<VARIANT> {
+            Ok(match id {
+                UIA_ControlTypePropertyId if self.1 < 0 => UIA_ListControlTypeId.0.into(),
+                UIA_ControlTypePropertyId => UIA_ListItemControlTypeId.0.into(),
+                UIA_IsControlElementPropertyId => true.into(),
+                UIA_NamePropertyId => "Empty".into(),
+                _ => VARIANT::default(),
+            })
+        }
+        fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> {
+            if self.1 >= 0 {
+                return Err(windows::core::Error::empty());
+            }
+            // SAFETY: The test window outlives its provider.
+            unsafe { UiaHostProviderFromHwnd(HWND(self.0 as *mut _)) }
+        }
+    }
+
+    impl IRawElementProviderFragment_Impl for Node_Impl {
+        fn Navigate(&self, direction: NavigateDirection) -> Result<IRawElementProviderFragment> {
+            let index = match direction {
+                NavigateDirection_Parent if self.1 >= 0 => -1,
+                NavigateDirection_FirstChild if self.1 < 0 => 0,
+                NavigateDirection_NextSibling if self.1 >= 0 => self.1 + 1,
+                _ => return Err(windows::core::Error::empty()),
+            };
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            Ok(Node(self.0, index).into())
+        }
+        fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
+            if self.1 < 0 {
+                return Ok(std::ptr::null_mut());
+            }
+            // SAFETY: Fills a two-integer array that UIA then owns.
+            unsafe {
+                let ids = SafeArrayCreateVector(VT_I4, 0, 2);
+                for (at, value) in [UiaAppendRuntimeId as i32, self.1].iter().enumerate() {
+                    SafeArrayPutElement(ids, &(at as i32), std::ptr::from_ref(value).cast())?;
+                }
+                Ok(ids)
+            }
+        }
+        fn BoundingRectangle(&self) -> Result<UiaRect> {
+            Ok(UiaRect::default())
+        }
+        fn GetEmbeddedFragmentRoots(&self) -> Result<*mut SAFEARRAY> {
+            Ok(std::ptr::null_mut())
+        }
+        fn SetFocus(&self) -> Result<()> {
+            Ok(())
+        }
+        fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> {
+            Ok(Node(self.0, -1).into())
+        }
+    }
+
+    impl IRawElementProviderFragmentRoot_Impl for Node_Impl {
+        fn ElementProviderFromPoint(&self, _: f64, _: f64) -> Result<IRawElementProviderFragment> {
+            Err(windows::core::Error::empty())
+        }
+        fn GetFocus(&self) -> Result<IRawElementProviderFragment> {
+            Err(windows::core::Error::empty())
+        }
+    }
+
+    unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        // SAFETY: Standard window procedure on the test's own window.
+        unsafe {
+            if msg == WM_GETOBJECT && lp.0 as i32 == UiaRootObjectId {
+                let list: IRawElementProviderSimple = Node(hwnd.0 as isize, -1).into();
+                return UiaReturnRawElementProvider(hwnd, wp, lp, &list);
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+    }
+
+    #[test]
+    fn reading_a_list_that_never_ends_leaves_the_app_responsive() -> std::result::Result<(), DriverError> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            // SAFETY: Creates and pumps one window on this thread until the test process exits.
+            unsafe {
+                let _com = CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+                let class = WNDCLASSW { lpfnWndProc: Some(window_proc), lpszClassName: w!("ComputahEndless"), ..Default::default() };
+                RegisterClassW(&class);
+                let hwnd = CreateWindowExW(WS_EX_NOACTIVATE, w!("ComputahEndless"), w!("Endless"),
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE, 50, 50, 300, 200, None, None, None, None);
+                drop(tx.send(hwnd.map(|h| h.0 as isize)));
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+            }
+        });
+        let hwnd = HWND(rx.recv().map_err(|e| DriverError::new(e.to_string()))?.map_err(os_error)? as *mut _);
+        let pid = std::process::id();
+        let mut observer = Observer::new()?;
+        let root = observer.root(hwnd, pid)?;
+        let mut table = WindowElementIdTable::default();
+        let mut walk = TreeWalk::new(&observer.children, &mut table, pid, None, Instant::now() + Duration::from_millis(400));
+        walk.visit(&root, &mut Vec::new(), None, false);
+        assert!(walk.nodes.len() > 2 && !walk.complete, "{} nodes", walk.nodes.len());
+        assert!(walk.nodes.len() < WINDOWS_UIA_CACHE_SPEC.max_nodes * 3 / 4, "one list used the whole budget");
+
+        let deadline = Instant::now() + Duration::from_millis(200);
+        assert!(!search_descendants(&observer.children, &root, deadline, |_| std::ops::ControlFlow::Continue(())));
+
+        let after_read = CALLS.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(CALLS.load(Ordering::SeqCst), after_read, "the app is still building the list");
+        assert!(send_msg_timeout(hwnd, WM_NULL, WPARAM(0), LPARAM(0)).is_some(), "the app stopped answering");
+        Ok(())
     }
 }

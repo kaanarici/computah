@@ -7,6 +7,8 @@
 // mode "compare": drivers on one numeric axis. spec.axis { min, max, ticks }, spec.columns { value, extra? };
 //                 per row { label, sub?, value, valueText?, extra?, highlight? }. highlight paints the row
 //                 Computah blue; the top value in each group is set in bold ink.
+// large: true     compare mode with columns.extra at 1600x850, with type that stays readable when shown about 330 px wide. Leaves out the axis, legend
+//                 and group notes; the footer is footerNote alone.
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -59,9 +61,36 @@ function compareRow(r, where, axis, best, hasExtra) {
   };
 }
 
+export const canvasHeight = (spec) => (spec.large ? 850 : 900);
+
+const LARGE = `
+  .large.canvas { padding:46px 64px 40px; }
+  .large .axis, .large .legend, .large .g-note { display:none; }
+  .large .brand { font-size:40px; }
+  .large .context { font-size:36px; }
+  .large .hero { margin-top:14px; font-size:72px; }
+  .large .table { margin-bottom:14px; }
+  .large .group, .large .head { grid-template-columns:200px 1fr; column-gap:24px; }
+  .large .head-right, .large .row { grid-template-columns:372px 1fr 122px 176px; }
+  .large .head-right { padding-bottom:10px; }
+  .large .head-right .val { font-size:36px; line-height:40px; grid-row:1; }
+  .large .head-right .val:nth-last-child(2) { grid-column:3; }
+  .large .head-right .val:last-child { grid-column:4; }
+  .large .g-left { padding:10px 0; }
+  .large .g-title { font-size:42px; margin:0; }
+  .large .g-right { padding:12px 0; gap:3px; }
+  .large .name { gap:12px; }
+  .large .name .main, .large .val, .large .val.heavy { font-size:40px; line-height:46px; }
+  .large .name .sub { font-size:36px; color:var(--muted); }
+  .large .track { height:22px; border-radius:11px; }
+  .large .foot { font-size:36px; padding-top:0; }
+  .large .foot > :first-child { display:none; }`;
+
 export function renderHtml(spec) {
   const mode = spec.mode ?? 'delta';
+  const height = canvasHeight(spec);
   if (mode !== 'delta' && mode !== 'compare') throw new Error(`mode must be "delta" or "compare", got ${JSON.stringify(mode)}`);
+  if (spec.large && !(mode === 'compare' && spec.columns?.extra)) throw new Error('large needs mode "compare" with columns.extra');
   if (!Array.isArray(spec.groups) || spec.groups.length === 0) throw new Error('spec.groups must be a non-empty array');
 
   let header;
@@ -130,8 +159,8 @@ export function renderHtml(spec) {
   :root { --bg:#F6F5F1; --ink:#141413; --muted:#7B7A74; --soft:#9C9A93; --rule:#E4E2DA; --gray:#C9C6BD; --track:#ECEAE3; --blue:#2B5BD7;
     --sans:-apple-system,BlinkMacSystemFont,"SF Pro Display","Helvetica Neue","Inter",Arial,sans-serif; }
   * { box-sizing:border-box; margin:0; padding:0; }
-  html, body { width:1600px; height:900px; overflow:hidden; background:var(--bg); color:var(--ink); font-family:var(--sans); -webkit-font-smoothing:antialiased; }
-  .canvas { width:1600px; height:900px; padding:68px 96px 56px; display:flex; flex-direction:column; }
+  html, body { width:1600px; height:${height}px; overflow:hidden; background:var(--bg); color:var(--ink); font-family:var(--sans); -webkit-font-smoothing:antialiased; }
+  .canvas { width:1600px; height:${height}px; padding:68px 96px 56px; display:flex; flex-direction:column; }
   .top { display:flex; justify-content:space-between; align-items:baseline; }
   .brand { font-size:21px; font-weight:600; letter-spacing:-0.015em; }
   .brand span { font-weight:400; color:var(--muted); margin-left:6px; }
@@ -174,11 +203,11 @@ export function renderHtml(spec) {
   .compare .val.heavy { font-size:16.5px; }
   .foot { display:flex; justify-content:space-between; align-items:baseline; gap:48px; font-size:14.5px; color:var(--muted); padding-top:6px; }
   .foot strong { color:var(--ink); font-weight:600; }
-  .foot .note { text-align:right; }
+  .foot .note { text-align:right; }${spec.large ? LARGE : ''}
 </style>
 </head>
 <body>
-<div class="canvas ${mode}">
+<div class="canvas ${mode}${spec.large ? ' large' : ''}">
   <div class="top">
     <div class="brand">${esc(spec.brand ?? 'Computah')}<span>${esc(spec.version)}</span></div>
     <div class="context">${esc(spec.context)}</div>
@@ -227,7 +256,7 @@ export function findChrome(env = process.env, platform = process.platform, exist
   return null;
 }
 
-export function renderPng(html, outPng, chrome = findChrome()) {
+export function renderPng(html, outPng, height = 900, chrome = findChrome()) {
   if (!chrome) throw new Error('no Chrome/Chromium found; set CHROME_PATH or pass --html-only');
   const dir = mkdtempSync(join(tmpdir(), 'computah-graphic-'));
   try {
@@ -235,7 +264,7 @@ export function renderPng(html, outPng, chrome = findChrome()) {
     writeFileSync(page, html);
     execFileSync(
       chrome,
-      ['--headless=new', '--disable-gpu', '--hide-scrollbars', '--force-device-scale-factor=2', '--window-size=1600,900', `--user-data-dir=${join(dir, 'profile')}`, `--screenshot=${resolve(outPng)}`, pathToFileURL(page).href],
+      ['--headless=new', '--disable-gpu', '--hide-scrollbars', '--force-device-scale-factor=2', `--window-size=1600,${height}`, `--user-data-dir=${join(dir, 'profile')}`, `--screenshot=${resolve(outPng)}`, pathToFileURL(page).href],
       { stdio: 'pipe' },
     );
   } finally {
@@ -250,8 +279,9 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
     process.stderr.write('usage: node bench/graphic.mjs <spec.json> <out.png | out.html --html-only>\n');
     process.exit(2);
   }
-  const html = renderHtml(JSON.parse(readFileSync(specPath, 'utf8')));
+  const spec = JSON.parse(readFileSync(specPath, 'utf8'));
+  const html = renderHtml(spec);
   if (htmlOnly) writeFileSync(out, html);
-  else renderPng(html, out);
+  else renderPng(html, out, canvasHeight(spec));
   console.log(`wrote ${resolve(out)}`);
 }

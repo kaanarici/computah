@@ -1,0 +1,16 @@
+<!doctype html>
+<title>Computah dialog check</title>
+<button id="ask">Ask for color</button>
+<a href="?done">Leave page</a>
+<p id="result"></p>
+<script>
+if (location.search === '?done') document.body.textContent = 'Navigation completed';
+else {
+  document.querySelector('#ask').onclick = () => {
+    const result = document.querySelector('#result');
+    try { result.textContent = 'Answer received: ' + window.prompt('Pick a color', 'red'); }
+    catch (error) { result.textContent = 'Prompt unavailable: ' + error.message; }
+  };
+  window.onbeforeunload = event => { event.preventDefault(); event.returnValue = ''; };
+}
+</script>

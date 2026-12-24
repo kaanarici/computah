@@ -7,10 +7,12 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use computah::platform::planner::WindowsTargetMeta;
 use computah::{
-    ActionContext, ActionEffect, ActionKind, AppInfo, AxFlags, AxNode, AxTree, CapturedImage, ComputerEngine,
-    DeliveryMode, DriverError, ElementTarget, ObserveRequest, PermissionStatus, PlatformCapabilities, ReadbackEvidence,
-    Rect, RefusalCode, RootKind, StartRequest, SurfaceDriver, WindowInfo,
+    ActRequest, ActionContext, ActionEffect, ActionKind, ActionTarget, AppInfo, AxFlags, AxNode, AxTree, CapturedImage,
+    ComputerEngine, DeliveryMode, DriverError, ElementSummary, ElementTarget, MouseButton, ObserveRequest,
+    ObserveResponse, PermissionStatus, PlatformCapabilities, ReadbackEvidence, Rect, RefusalCode, RootKind,
+    StartRequest, SurfaceDriver, WindowInfo,
 };
 
 /// Inside an `impl SurfaceDriver`, forward the named required methods unchanged to `self.$inner`,
@@ -87,6 +89,7 @@ pub struct HarnessDriver {
     pub dispatched_actions: AtomicUsize,
     pub foreground_entries: AtomicUsize,
     pub foreground_exits: AtomicUsize,
+    pub foreground_wait_ms: AtomicU64,
     /// `(pid, window_id)` passed to `activate_foreground_app`.
     pub foreground_activations: Mutex<Vec<(u32, Option<u64>)>>,
     /// The OS keeps another window in front: `activate_foreground_app` reports failure.
@@ -162,13 +165,11 @@ impl HarnessDriver {
             incomplete_reason: None,
         };
         let app = |app_id: &str, name: &str, pid, bundle_path: Option<&str>, code_identity: Option<&str>, active| AppInfo {
-            app_id: app_id.to_string(),
             name: name.to_string(),
-            pid,
             bundle_path: bundle_path.map(ToString::to_string),
             code_identity: code_identity.map(ToString::to_string),
             active,
-            hidden: false,
+            ..app(app_id, pid)
         };
 
         Arc::new(Self {
@@ -194,6 +195,7 @@ impl HarnessDriver {
             dispatched_actions: AtomicUsize::new(0),
             foreground_entries: AtomicUsize::new(0),
             foreground_exits: AtomicUsize::new(0),
+            foreground_wait_ms: AtomicU64::new(0),
             foreground_activations: Mutex::new(Vec::new()),
             activation_fails: AtomicBool::new(false),
             inherited_snapshots: Mutex::new(Vec::new()),
@@ -323,6 +325,7 @@ impl SurfaceDriver for HarnessDriver {
         }
         let bounds = self.window_bounds.lock().map(|g| *g).unwrap_or_default();
         Ok(vec![WindowInfo {
+            dialog: false,
             window_id: 42,
             pid: 5001,
             title: "Sample Notes".to_string(),
@@ -404,6 +407,9 @@ impl SurfaceDriver for HarnessDriver {
             _ => ActionEffect::unverifiable("dispatched"),
         }
     }
+    fn foreground_wait(&self) -> Duration {
+        Duration::from_millis(self.foreground_wait_ms.load(Ordering::SeqCst))
+    }
     fn enter_foreground(&self, foreground_id: &str, _reason: &str) -> Result<(), DriverError> {
         Self::push(&self.entered_ids, foreground_id.to_string());
         if let Some((tx, rx)) = Self::take_opt(&self.enter_gate) {
@@ -458,6 +464,10 @@ impl SurfaceDriver for HarnessDriver {
     }
 }
 
+pub fn engine(driver: &Arc<HarnessDriver>) -> ComputerEngine {
+    ComputerEngine::new(Arc::clone(driver) as Arc<dyn SurfaceDriver>)
+}
+
 pub fn start_req(session_id: &str, app_id: &str, window_id: Option<u64>, permission_fingerprint: &str) -> StartRequest {
     StartRequest {
         session_id: session_id.to_string(),
@@ -472,20 +482,107 @@ pub fn start_req(session_id: &str, app_id: &str, window_id: Option<u64>, permiss
     }
 }
 
+pub fn observe_req(lease_id: &str) -> ObserveRequest {
+    ObserveRequest { lease_id: lease_id.to_string(), ..ObserveRequest::default() }
+}
+
+pub fn observe(engine: &ComputerEngine, req: &ObserveRequest) -> Result<ObserveResponse, String> {
+    engine.observe(req).map_err(|e| e.message)
+}
+
+/// An action request with every optional field left out.
+pub fn act_req(lease_id: &str, snapshot_id: &str, kind: ActionKind) -> ActRequest {
+    ActRequest {
+        lease_id: lease_id.to_string(),
+        snapshot_id: snapshot_id.to_string(),
+        generation: None,
+        permission_fingerprint: None,
+        delivery_mode: None,
+        tool_call_id: None,
+        kind,
+    }
+}
+
+pub fn click(target: ActionTarget) -> ActionKind {
+    ActionKind::Click { target, button: MouseButton::Left, click_count: 1, modifiers: Vec::new() }
+}
+
+pub fn set_value(target: &ElementTarget, value: &str) -> ActionKind {
+    ActionKind::SetValue { target: target.clone(), value: value.to_string() }
+}
+
+pub fn target(el: &ElementSummary) -> ElementTarget {
+    ElementTarget { element_id: el.element_id, element_token: el.element_token.clone() }
+}
+
+pub fn refusal<T>(res: Result<T, DriverError>) -> Option<RefusalCode> {
+    res.err().and_then(|e| e.refusal)
+}
+
+pub fn app(app_id: &str, pid: u32) -> AppInfo {
+    AppInfo {
+        app_id: app_id.to_string(),
+        name: app_id.to_string(),
+        pid,
+        bundle_path: None,
+        code_identity: None,
+        active: false,
+        hidden: false,
+    }
+}
+
+pub fn ax_node(id: u32, parent_id: Option<u32>, depth: usize, role: &str, label: &str) -> AxNode {
+    AxNode {
+        id,
+        parent_id,
+        depth,
+        role: role.to_string(),
+        label: label.to_string(),
+        value: None,
+        value_total_chars: None,
+        bounds: None,
+        flags: AxFlags { enabled: true, ..AxFlags::default() },
+        shortcut: None,
+        secondary_actions: Vec::new(),
+        children: Vec::new(),
+    }
+}
+
+pub fn ax_tree(nodes: Vec<AxNode>) -> AxTree {
+    AxTree {
+        root_kind: RootKind::Window,
+        window_id: 42,
+        title: "Window".to_string(),
+        bounds: Rect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 },
+        nodes,
+        focused_id: None,
+        traversal_complete: true,
+        incomplete_reason: None,
+    }
+}
+
+/// An uncovered plain Win32 window with no element and no UIA patterns.
+pub fn win_meta(window_bounds: Rect) -> WindowsTargetMeta {
+    WindowsTargetMeta {
+        pid: 100,
+        hwnd: 0x44,
+        window_bounds,
+        is_minimized: false,
+        is_occluded: false,
+        is_uwp_or_winui3: false,
+        local_drag_only: false,
+        is_password: false,
+        element_id: None,
+        supports_invoke: false,
+        supports_value: false,
+        supports_toggle: false,
+        supports_scroll: false,
+    }
+}
+
 pub fn start_and_observe(engine: &ComputerEngine) -> Result<(String, u64, String, ElementTarget), String> {
     let st = engine.start(&start_req("sess-1", "com.example.notes", Some(42), "fp-v1")).map_err(|e| e.message)?;
-    let obs = engine
-        .observe(&ObserveRequest {
-            lease_id: st.lease_id.clone(),
-            include_screenshot: true,
-            ..ObserveRequest::default()
-        })
-        .map_err(|e| e.message)?;
+    let obs = observe(engine, &ObserveRequest { include_screenshot: true, ..observe_req(&st.lease_id) })?;
     let el = obs.elements.iter().find(|e| e.element_id == 2).ok_or_else(|| "missing element 2".to_string())?;
-    Ok((
-        st.lease_id,
-        st.generation,
-        obs.snapshot_id,
-        ElementTarget { element_id: el.element_id, element_token: el.element_token.clone() },
-    ))
+    Ok((st.lease_id, st.generation, obs.snapshot_id, target(el)))
 }

@@ -6,7 +6,6 @@ import {
   type DisplayInfo,
   type ElementPin,
   type Node,
-  type OcrBox,
   type Permissions,
   type Point,
   type Rect,
@@ -45,7 +44,7 @@ const VALID_OUTPUT_MODES: ReadonlySet<string> = new Set<TreeOutputMode>([
 const isOutputMode = (value: Json | undefined): value is TreeOutputMode =>
   typeof value === 'string' && VALID_OUTPUT_MODES.has(value);
 
-function parseRect(raw: Json | undefined): Rect | undefined {
+export function parseRect(raw: Json | undefined): Rect | undefined {
   const obj = asJsonObject(raw);
   if (
     !obj ||
@@ -66,18 +65,6 @@ function mapDefined<T, U>(items: readonly T[], fn: (item: T) => U | undefined): 
     if (value !== undefined) out.push(value);
   }
   return out;
-}
-
-function parseHelperOcr(raw: Json | undefined): readonly OcrBox[] | undefined {
-  if (!Array.isArray(raw)) return undefined;
-  const out = mapDefined(raw, (item): OcrBox | undefined => {
-    const obj = asJsonObject(item);
-    const rect = parseRect(item);
-    return obj && rect && typeof obj.text === 'string' && typeof obj.cx === 'number' && typeof obj.cy === 'number'
-      ? { text: obj.text, ...rect, cx: obj.cx, cy: obj.cy }
-      : undefined;
-  });
-  return out.length > 0 ? out : undefined;
 }
 
 function parseStringList(raw: Json | undefined): readonly string[] | undefined {
@@ -132,6 +119,7 @@ export function parseHelperWindows(raw: Json): readonly AppWindow[] {
       title: win.title,
       ...(bounds ? { bounds } : {}),
       focused: win.focused === true,
+      ...(win.dialog === true ? { dialog: true } : {}),
       minimized: win.minimized === true,
       ...(win.off_space === true ? { offSpace: true } : {}),
     };
@@ -182,7 +170,6 @@ export function parseHelperTree(raw: Json): Tree {
   const bounds = parseRect(obj?.bounds);
   const captureBackend =
     trimmedString(obj?.capture_backend) ?? trimmedString(asJsonObject(obj?.screenshot)?.capture_backend);
-  const ocr = parseHelperOcr(obj?.ocr);
   const screenshotRegion = parseRect(obj?.screenshot_region);
   const nodes = Array.isArray(obj?.elements) ? mapDefined(obj.elements, (item) => parseElement(item, pinBase)) : [];
 
@@ -207,7 +194,6 @@ export function parseHelperTree(raw: Json): Tree {
     ...(obj?.root === 'menu' ? { rootKind: 'menu' as const } : {}),
     ...(typeof obj?.tree_markdown === 'string' ? { treeMarkdown: obj.tree_markdown } : {}),
     ...(captureBackend !== undefined ? { captureBackend } : {}),
-    ...(ocr !== undefined ? { ocr } : {}),
     ...(screenshotRegion !== undefined ? { screenshotRegion } : {}),
   };
 }
@@ -250,6 +236,9 @@ export function buildActionKind(step: Step, element?: CachedElementRef, secondar
   switch (step.verb) {
     case 'hover':
       return { action: 'hover', target: wireActionTarget(element, step.point) };
+    case 'input':
+      if (!step.events?.length) throw new DriverError({ code: 'invalid_action', message: 'Missing input events.' });
+      return { action: 'input', events: [...step.events] };
     case 'drag':
       return {
         action: 'drag',
@@ -267,7 +256,7 @@ export function buildActionKind(step: Step, element?: CachedElementRef, secondar
       }
       return { action: 'set_value', target: elRef, value: step.value ?? '' };
     case 'paste':
-      return { action: 'paste', text: step.value ?? '', ...(elRef ? { target: elRef } : {}) };
+      return { action: 'paste', text: step.format ? { format: step.format, data: step.value ?? '' } : step.value ?? '', ...(elRef ? { target: elRef } : {}) };
     case 'press':
       return {
         action: 'press_key',
@@ -282,6 +271,8 @@ export function buildActionKind(step: Step, element?: CachedElementRef, secondar
       const amount = step.amount !== undefined ? Math.max(1, Math.min(20, Math.round(step.amount))) : 3;
       return { action: 'scroll', target: wireActionTarget(element, step.point), direction, amount };
     }
+    case 'invoke_menu':
+      return { action: 'invoke_menu', target: requireEl(), path: [...(step.path ?? [])] };
     case 'secondary_action':
       return { action: 'secondary_action', target: requireEl(), action_name: step.actionName ?? step.value ?? '' };
     case 'check':
@@ -302,6 +293,15 @@ export function buildActionKind(step: Step, element?: CachedElementRef, secondar
         ...(step.suffix !== undefined ? { suffix: step.suffix } : {}),
         mode: step.selectionMode ?? 'select',
       };
+    case 'minimize':
+    case 'restore':
+    case 'hide':
+    case 'show':
+    case 'raise':
+    case 'maximize':
+    case 'close':
+    case 'quit':
+      return { action: 'window_op', operation: { op: step.verb } };
     case 'set_frame': {
       if (!step.bounds) {
         throw new DriverError({ code: 'invalid_action', message: 'set_frame requires finite bounds { x, y, width, height }.' });

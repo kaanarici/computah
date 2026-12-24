@@ -15,6 +15,11 @@ use computah::{ComputerEngine, DEFAULT_IDLE_EXIT_SECS, NdjsonServer, ServerMessa
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
+    if args.as_slice() == ["--release-on-exit"] {
+        computah::release_on_exit();
+        return ExitCode::SUCCESS;
+    }
+
     // Optional macOS in-place self-disclaim re-exec (`POSIX_SPAWN_SETEXEC`, preserves PID!).
     #[cfg(target_os = "macos")]
     if args.iter().any(|a| a == "--disclaim") {
@@ -38,7 +43,7 @@ fn main() -> ExitCode {
     if matches!(filtered.first().copied(), Some("--help" | "-h")) {
         drop(writeln!(
             io::stdout(),
-            "computah {} — The native computer use driver.\n\nUsage:\n  computah                             Run NDJSON stdio driver daemon\n  computah --serve-socket <path>       Run shared multi-client Unix socket daemon\n  computah --no-shared-daemon          Disable macOS shared-daemon auto-bridge\n  computah --self-test                 Print OS capabilities and permissions JSON\n  computah <method> [--json <obj>]     Run one RPC method and exit\n  computah --disclaim [args...]        macOS TCC self-disclaim re-exec\n  computah --process-ancestors <pid>   Windows: print the process and its parents as JSON\n\nMethods: health, status, displays, create_display, remove_display, apps, windows, start, observe, act, preview, foreground, end_foreground, keepalive, stop, update_permissions, shutdown",
+            "computah {} — The native computer use driver.\n\nUsage:\n  computah                             Run NDJSON stdio driver daemon\n  computah --serve-socket <path>       Run shared multi-client Unix socket daemon\n  computah --no-shared-daemon          Disable macOS shared-daemon auto-bridge\n  computah --self-test                 Print OS capabilities and permissions JSON\n  computah <method> [--json <obj>]     Run one RPC method and exit\n  computah --disclaim [args...]        macOS TCC self-disclaim re-exec\n  computah --process-ancestors <pid>   Windows: print the process and its parents as JSON\n\nMethods: health, status, displays, desktop, create_display, remove_display, apps, windows, start, observe, settle, act, preview, foreground, end_foreground, keepalive, stop, update_permissions, shutdown",
             env!("CARGO_PKG_VERSION")
         ));
         return ExitCode::SUCCESS;

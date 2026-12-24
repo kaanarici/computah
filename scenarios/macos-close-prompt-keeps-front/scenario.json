@@ -1,0 +1,11 @@
+{
+  "id": "macos-close-prompt-keeps-front",
+  "class": "app activates itself after a background close",
+  "os": "darwin",
+  "fixture": "close-prompt",
+  "status": "pass",
+  "expected": "a background close that makes the app show a save prompt and activate itself leaves the user's accessory app frontmost",
+  "endsInFront": true,
+  "user": "accessory-front",
+  "maxAwayMs": 200
+}

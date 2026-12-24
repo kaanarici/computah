@@ -1,0 +1,10 @@
+{
+  "id": "macos-drag-finder-behind",
+  "class": "background drag over a frontmost app's lower window",
+  "os": "darwin",
+  "fixture": "drag",
+  "user": "finder-behind",
+  "status": "pass",
+  "expected": "the drop lands once with the source text while Finder remains active and its window stays behind the destination",
+  "strictWitness": true
+}

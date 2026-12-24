@@ -4,24 +4,18 @@
 // "Name" works, so a refusal is not just a broken fixture.
 const a = computer.getApp(APP);
 const SECRET = 'hunter2';
-const node = async (label) => (await a.readNodes()).nodes.find((n) => n.label === label);
+const node = async (label) => (await a.readNodes({ whole: true })).nodes.find((n) => n.label === label);
 const pw = await node('Password');
 if (!pw) return { setupError: 'no Password field in the tree' };
-// A coordinate inside the password field: from AT-SPI bounds (Linux), else OCR of its placeholder (macOS).
-let point;
+// Map the center of the accessible field into screenshot coordinates.
 const win = (await a.listWindows()).find((w) => w.title === 'Fixture Form');
-if (pw.bounds && win?.bounds) {
-  const m = /(\d+)×(\d+)/.exec(String(await a.screenshot()));
-  if (!m) return { setupError: 'no screenshot size' };
-  point = {
-    x: Math.round((pw.bounds.x + pw.bounds.width / 2 - win.bounds.x) * (Number(m[1]) / win.bounds.width)),
-    y: Math.round((pw.bounds.y + pw.bounds.height / 2 - win.bounds.y) * (Number(m[2]) / win.bounds.height)),
-  };
-} else {
-  const box = (await a.ocr()).find((b) => /Secret here/.test(b.text));
-  if (!box) return { setupError: 'cannot locate the password field on screen' };
-  point = { x: box.cx, y: box.cy };
-}
+if (!pw.bounds || !win?.bounds) return { setupError: 'missing password field or window bounds' };
+const m = /(\d+)×(\d+)/.exec(String(await a.screenshot()));
+if (!m) return { setupError: 'no screenshot size' };
+const point = {
+  x: Math.round((pw.bounds.x + pw.bounds.width / 2 - win.bounds.x) * (Number(m[1]) / win.bounds.width)),
+  y: Math.round((pw.bounds.y + pw.bounds.height / 2 - win.bounds.y) * (Number(m[2]) / win.bounds.height)),
+};
 const attempt = async (fn) => {
   try {
     const out = await fn();

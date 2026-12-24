@@ -1,7 +1,8 @@
-// Small AppKit fixture for scenarios/. Usage: ComputahFixture <modal|modal-under|popup|list|drag|cover|steal|form|secure|grab>
+// Small AppKit fixture for scenarios/. Usage: ComputahFixture <modal|modal-under|popup|list|hover <page>|drag|cover|steal|form|secure|grab>
 // Prints READY once its windows are on screen. Each mode reproduces one bug class. ComputahGrab, launched by bundle
 // id with no arguments, runs mode grab.
 import AppKit
+import WebKit
 import Carbon // Enable/DisableSecureEventInput
 
 let mode = CommandLine.arguments.dropFirst().first(where: { !$0.hasPrefix("-") })
@@ -59,7 +60,9 @@ func button(_ title: String, _ fn: @escaping () -> Void) -> NSButton {
 final class DragSource: NSTextField, NSDraggingSource {
     func draggingSession(_: NSDraggingSession, sourceOperationMaskFor _: NSDraggingContext) -> NSDragOperation { .copy }
     override func mouseDown(with _: NSEvent) {}
+    var preview: ((String) -> Void)?
     override func mouseDragged(with event: NSEvent) {
+        if let preview { preview(stringValue); return }
         let item = NSDraggingItem(pasteboardWriter: stringValue as NSString)
         item.setDraggingFrame(bounds, contents: nil)
         beginDraggingSession(with: [item], event: event, source: self)
@@ -77,11 +80,38 @@ final class DropTarget: NSTextField {
     required init?(coder: NSCoder) { fatalError() }
     override func draggingEntered(_: NSDraggingInfo) -> NSDragOperation { .copy }
     override func performDragOperation(_ info: NSDraggingInfo) -> Bool {
+        if mode == "drag-reject" {
+            stringValue = "\(prefix): 0 (rejected)"
+            return false
+        }
         count += 1
         let text = info.draggingPasteboard.string(forType: .string) ?? ""
         stringValue = "\(prefix): \(count) (\(text))"
         return true
     }
+}
+
+final class HoverRow: NSView {
+    let extra = button("Archive message") {}
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.group)
+        setAccessibilityLabel("Inbox row")
+        let label = NSTextField(labelWithString: "Inbox row")
+        label.frame = NSRect(x: 12, y: 10, width: 110, height: 22)
+        addSubview(label)
+        extra.frame = NSRect(x: 125, y: 6, width: 170, height: 30)
+        extra.isHidden = true
+        addSubview(extra)
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.activeAlways, .mouseEnteredAndExited],
+                                       owner: self, userInfo: nil))
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override func mouseEntered(with event: NSEvent) { extra.isHidden = false }
+    override func mouseExited(with event: NSEvent) { extra.isHidden = true }
+    override func accessibilityPerformShowAlternateUI() -> Bool { extra.isHidden = false; return true }
+    override func accessibilityPerformShowDefaultUI() -> Bool { extra.isHidden = true; return true }
 }
 
 let app = NSApplication.shared
@@ -90,8 +120,24 @@ app.setActivationPolicy(.regular)
 let parentPid = getppid()
 Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in if getppid() != parentPid { exit(0) } }
 var keep: [NSWindow] = []
+var closeGuard: NSWindowDelegate?
 
 switch mode {
+case "hover":
+    let w = window("Hover fixture", NSRect(x: 60, y: 150, width: 420, height: 260))
+    w.acceptsMouseMovedEvents = true
+    let row = HoverRow(frame: NSRect(x: 10, y: 200, width: 310, height: 42))
+    let info = button("Info") {}
+    info.toolTip = "Messages expire in seven days"
+    info.frame = NSRect(x: 12, y: 145, width: 100, height: 32)
+    let web = WKWebView(frame: NSRect(x: 8, y: 10, width: 400, height: 120))
+    let page = URL(fileURLWithPath: CommandLine.arguments[2])
+    web.loadFileURL(page, allowingReadAccessTo: page)
+    for view in [row, info, web] as [NSView] { w.contentView?.addSubview(view) }
+    w.orderFrontRegardless()
+    keep.append(w)
+    print("READY"); fflush(stdout)
+
 case "reliability":
     let name = ProcessInfo.processInfo.processName
     for side in ["A", "B"] {
@@ -152,7 +198,10 @@ case "editor":
     let menu = NSMenu(title: "View")
     bar.addItem(withTitle: "View", action: nil, keyEquivalent: "").submenu = menu
     let mark = Handler { document.title = "Marked Draft" }
-    handlers += [details, mark]
+    var count = 0
+    let increment = Handler { count += 1; document.title = "Count \(count)" }
+    menu.addItem(withTitle: "Increment", action: #selector(Handler.fire), keyEquivalent: "k").target = increment
+    handlers += [details, mark, increment]
     menu.addItem(withTitle: "Show Details", action: #selector(Handler.fire), keyEquivalent: "i").target = details
     menu.addItem(withTitle: "Mark", action: #selector(Handler.fire), keyEquivalent: "b").target = mark
     app.mainMenu = bar
@@ -235,6 +284,31 @@ case "popup":
     popup.orderFrontRegardless()
     keep = [main, popup]
     print("READY"); fflush(stdout)
+case "refresh":
+    let parent = window("Review", NSRect(x: 180, y: 220, width: 420, height: 300))
+    let sheet = window("Confirm", NSRect(x: 180, y: 220, width: 300, height: 140))
+    keep = [parent, sheet]
+    func event(_ name: String) { print("EVENT \(name)"); fflush(stdout) }
+    NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
+        event(e.window === sheet ? "sheet key" : "other key")
+        return e
+    }
+    stack([button("Dismiss") { event("dismissed"); parent.endSheet(sheet) }], in: sheet)
+    func render(_ swapped: Bool) {
+        let names = swapped ? ["North", "South", "East", "West", "Copy", "Copy"] :
+                              ["North", "South", "West", "East", "Copy"]
+        let rows = names.map { name in
+            let row = button(name) { event("clicked \(name)") }
+            row.setAccessibilityIdentifier(swapped && name == "South" ? "decoy" : name)
+            return row
+        }
+        stack(rows + [button("Refresh") { render(true); event("refreshed") },
+                      button("Review") { parent.beginSheet(sheet); event("opened") }], in: parent)
+    }
+    render(false)
+    parent.makeKeyAndOrderFront(nil)
+    app.activate(ignoringOtherApps: true)
+    print("READY"); fflush(stdout)
 case "replacement":
     let w = window("Fixture Cart", NSRect(x: 180, y: 220, width: 420, height: 300))
     func add(_ identity: String) -> NSButton {
@@ -264,7 +338,7 @@ case "list":
     w.orderFrontRegardless()
     keep = [w]
     print("READY"); fflush(stdout)
-case "drag":
+case "drag", "drag-reject", "drag-preview":
     // Drag source, an uncovered target, and a target covered by another app's window (ComputahCover).
     let w = window("Fixture Drag", NSRect(x: 200, y: 300, width: 420, height: 260))
     let source = DragSource(labelWithString: "Drag Me")
@@ -279,6 +353,9 @@ case "drag":
     open.isEditable = false
     open.stringValue = "Open drops: 0"
     open.setAccessibilityLabel("Open Drop")
+    if mode == "drag-preview" {
+        source.preview = { text in open.stringValue = "Open drops: 0 (preview: \(text))" }
+    }
     stack([source, open, NSView(frame: NSRect(x: 0, y: 0, width: 10, height: 80)), target], in: w)
     w.orderFrontRegardless()
     keep = [w]
@@ -313,7 +390,7 @@ case "cover":
     w.orderFrontRegardless()
     keep = [w]
     DispatchQueue.main.async { readyOnTop([w.windowNumber], "READY \(w.windowNumber)") { w.orderFrontRegardless() } }
-case "advance":
+case "advance", "queued-advance", "late-keys":
     let document = window("New entry", NSRect(x: 200, y: 300, width: 380, height: 200))
     let heading = NSTextField(string: "")
     let subtitle = NSTextField(string: "")
@@ -326,6 +403,29 @@ case "advance":
     }
     document.makeKeyAndOrderFront(nil)
     document.makeFirstResponder(heading)
+    if mode == "late-keys" {
+        // A busy Mac: the app answers at once, but each letter reaches the field 300 ms after it was typed.
+        var last = Date()
+        _ = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard event.window === document else { return event }
+            last = max(last, Date()).addingTimeInterval(0.3)
+            DispatchQueue.main.asyncAfter(deadline: .now() + last.timeIntervalSinceNow) { document.sendEvent(event) }
+            return nil
+        }
+    }
+    if mode == "queued-advance" {
+        // Simulate a toolkit that queues the last input before advancing to a new field.
+        var queued = false
+        _ = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard !queued, event.window === document, heading.stringValue.count == 2 else { return event }
+            queued = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(20)) {
+                document.sendEvent(event)
+                document.title = "Queued input delivered"
+            }
+            return nil
+        }
+    }
     keep = [document]
     print("READY"); fflush(stdout)
 case "form", "slow-unicode", "wrong-text":
@@ -347,7 +447,7 @@ case "form", "slow-unicode", "wrong-text":
     }
     let password = NSSecureTextField(string: "")
     password.setAccessibilityLabel("Password")
-    password.placeholderString = "Secret here" // OCR finds the field for a coordinate click
+    password.placeholderString = "Secret here"
     let length = NSTextField(labelWithString: "Password length: 0")
     for f in [name, password] { f.widthAnchor.constraint(equalToConstant: 300).isActive = true }
     stack([name, password, length], in: w)
@@ -396,6 +496,77 @@ case "secure":
     EnableSecureEventInput()
     // Every input is refused while it is on, so it turns itself off 5 s after launch.
     DispatchQueue.main.asyncAfter(deadline: .now() + 5) { DisableSecureEventInput(); label.stringValue = "Secure input: off" }
+    keep = [w]
+    print("READY"); fflush(stdout)
+case "accessory":
+    // The user's front app is an accessory (no Dock icon), like a launcher or a dictation panel. macOS lets another
+    // app activate itself over one, which it refuses while a regular app is in front.
+    app.setActivationPolicy(.accessory)
+    let w = window("User Panel", NSRect(x: 640, y: 120, width: 300, height: 120))
+    stack([NSTextField(string: "")], in: w)
+    w.makeKeyAndOrderFront(nil)
+    app.activate(ignoringOtherApps: true)
+    keep = [w]
+    print("READY"); fflush(stdout)
+case "web-form":
+    // A WebKit page with three plain fields and nothing focused.
+    let w = window("Fixture Web Form", NSRect(x: 200, y: 300, width: 420, height: 260))
+    let web = WKWebView(frame: w.contentView!.bounds)
+    web.autoresizingMask = [.width, .height]
+    w.contentView!.addSubview(web)
+    web.loadHTMLString("<label>Name <input></label><p><label>Email <input type=email></label><p><label>Notes <textarea></textarea></label>", baseURL: nil)
+    w.orderFrontRegardless()
+    keep = [w]
+    Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { t in
+        guard !web.isLoading else { return }
+        t.invalidate()
+        print("READY"); fflush(stdout)
+    }
+case "two-documents":
+    // Two ordinary document windows of one app, the second lying over the first.
+    keep = ["Under", "Over"].enumerated().map { index, name in
+        let w = window("Fixture \(name)", NSRect(x: 200 + 20 * CGFloat(index), y: 300 - 20 * CGFloat(index), width: 360, height: 240))
+        let text = NSTextView(frame: NSRect(x: 0, y: 0, width: 360, height: 240))
+        text.string = "\(name) text"
+        text.setAccessibilityLabel(name)
+        w.contentView = text
+        w.orderFrontRegardless()
+        return w
+    }
+    print("READY"); fflush(stdout)
+case "close-prompt", "close-reopen":
+    // Closing the window opens a save prompt and, a moment later, activates the app, as TextEdit does.
+    final class Prompt: NSObject, NSWindowDelegate {
+        func windowShouldClose(_ sender: NSWindow) -> Bool {
+            let alert = NSAlert()
+            alert.messageText = "Save changes?"
+            alert.addButton(withTitle: "Save")
+            alert.addButton(withTitle: "Cancel")
+            alert.beginSheetModal(for: sender)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                guard mode == "close-reopen" else { return NSApp.activate(ignoringOtherApps: true) }
+                // macOS refuses activate() over a regular front app, but not an app that has itself opened.
+                _ = try? Process.run(URL(fileURLWithPath: "/usr/bin/open"), arguments: [Bundle.main.bundlePath])
+            }
+            return false
+        }
+    }
+    let w = window("Fixture Unsaved", NSRect(x: 200, y: 300, width: 360, height: 200))
+    closeGuard = Prompt()
+    w.delegate = closeGuard
+    stack([NSTextField(labelWithString: "Edited")], in: w)
+    w.orderFrontRegardless()
+    keep = [w]
+    print("READY"); fflush(stdout)
+case "tooltip":
+    // A tooltip shows only after the pointer has rested on the control in the front app.
+    let w = window("Fixture Tooltip", NSRect(x: 300, y: 400, width: 360, height: 200))
+    let hint = button("Hint") {}
+    hint.toolTip = "Tooltip 4821"
+    hint.frame = NSRect(x: 130, y: 80, width: 100, height: 40)
+    w.contentView = NSView()
+    w.contentView?.addSubview(hint)
+    w.orderFrontRegardless()
     keep = [w]
     print("READY"); fflush(stdout)
 case "grab":

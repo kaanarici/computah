@@ -119,9 +119,14 @@ export function macWitness(w, run = execFile) {
       const base = await frontPid();
       const seen = new Set([base]);
       let on = true;
+      let awayMs = 0; // longest stretch another app was in front
       const poll = (async () => {
+        let left = 0;
         while (on) {
-          seen.add(await frontPid());
+          const pid = await frontPid();
+          seen.add(pid);
+          left = pid === base ? 0 : left || Date.now();
+          if (left) awayMs = Math.max(awayMs, Date.now() - left);
           await new Promise((r) => setTimeout(r, 50));
         }
       })();
@@ -132,7 +137,7 @@ export function macWitness(w, run = execFile) {
         on = false;
         await poll;
       }
-      return { ...watched, focusStole: seen.size > 1, frontPids: [...seen] };
+      return { ...watched, focusStole: seen.size > 1, awayMs, frontPids: [...seen] };
     },
     close: () => w.close(),
   };
@@ -442,6 +447,33 @@ const USER_ACTS = [
 const USER_TYPES = 'the user keeps typing in their own window ';
 
 const userStates = {
+  // Put Finder behind the fixture at the drop point while keeping Finder active.
+  'finder-behind': {
+    after: (pid) => {
+      const id = execFileSync('osascript', ['-e', 'tell application "Finder" to activate',
+        '-e', 'tell application "Finder" to return id of (make new Finder window)'], { encoding: 'utf8' }).trim();
+      const close = () => quietly('osascript', ['-e', `tell application "Finder" to close window id ${id}`]);
+      try {
+        const height = Number(execFileSync('osascript', ['-l', 'JavaScript', '-e', "ObjC.import('AppKit'); $.NSScreen.mainScreen.frame.size.height"]));
+        execFileSync('osascript', ['-e', `tell application "Finder" to set bounds of window id ${id} to {90, 75, 820, ${height - 150}}`]);
+        waitMacFront('com.apple.finder');
+        sleepSync(300);
+        process.kill(pid, 'SIGUSR1'); // orderFrontRegardless, without activating
+        sleepSync(300);
+        const stack = JSON.parse(execFileSync('osascript', ['-l', 'JavaScript', '-e', JXA_WINDOWS], { encoding: 'utf8' }))
+          .filter(w => w.kCGWindowLayer === 0);
+        const f = stack[0]?.kCGWindowBounds;
+        const b = stack.find(w => w.kCGWindowOwnerName === 'Finder')?.kCGWindowBounds;
+        if (stack[0]?.kCGWindowOwnerPID !== pid || !b || b.X > f.X || b.Y > f.Y ||
+            b.X + b.Width < f.X + f.Width || b.Y + b.Height < f.Y + f.Height)
+          throw new Error('expected the fixture above an overlapping Finder window');
+        return close;
+      } catch (e) {
+        close();
+        throw e;
+      }
+    },
+  },
   // The user sits on the macOS desktop: Finder frontmost with no Finder windows.
   'finder-no-windows': {
     after: () =>
@@ -465,6 +497,14 @@ const userStates = {
   'secure-input-front': {
     after: () => {
       execFileSync('open', ['-n', join(FIX, 'macos', 'build', 'ComputahSecure.app'), '--args', 'secure']);
+      waitMacFront('dev.computah.ComputahSecure');
+      return () => quietly('pkill', ['-x', 'ComputahSecure']);
+    },
+  },
+  // macOS: the user's front app is an accessory with no Dock icon, such as a launcher or dictation panel.
+  'accessory-front': {
+    after: () => {
+      execFileSync('open', ['-n', join(FIX, 'macos', 'build', 'ComputahSecure.app'), '--args', 'accessory']);
       waitMacFront('dev.computah.ComputahSecure');
       return () => quietly('pkill', ['-x', 'ComputahSecure']);
     },
@@ -565,7 +605,7 @@ async function runOne(s, { plant = false } = {}) {
   let leave;
   try {
     await fixture.ready;
-    leave = await state.after?.();
+    leave = await state.after?.(fixture.pid);
     await new Promise((r) => setTimeout(r, 500));
     // Without a user state the fixture's windows start uncovered; a window something else left on screen (a stuck
     // consent prompt, an app an earlier setup failed to quit) is a dirty desktop, not a driver result.
@@ -622,10 +662,14 @@ async function runOne(s, { plant = false } = {}) {
       result = 'fail';
       observed = { witness: `background run made other windows active: ${wit.activated.join(', ')}`, script: observed };
     }
-    if ((s.restoresFront || s.strictWitness) && wit.frontPids && [front.pid, ...wit.frontPids, wit.frontAfter.pid].includes(-1))
+    if ((s.restoresFront || s.endsInFront || s.strictWitness) && wit.frontPids && [front.pid, ...wit.frontPids, wit.frontAfter.pid].includes(-1))
       return { result: 'error', observed: 'frontmost-app probe failed (lsappinfo)', witness: wit };
     if (s.restoresFront && !wit.focusStole) return { result: 'error', observed: 'foreground() never took frontmost, so nothing was exercised', witness: wit };
-    if (s.restoresFront && result === 'pass' && front && wit.frontAfter?.pid !== front.pid) {
+    if (s.maxAwayMs !== undefined && result === 'pass' && !(wit.awayMs <= s.maxAwayMs)) {
+      result = 'fail';
+      observed = { witness: `the user's app was not in front for ${wit.awayMs} ms`, script: observed };
+    }
+    if ((s.restoresFront || s.endsInFront) && result === 'pass' && front && wit.frontAfter?.pid !== front.pid) {
       result = 'fail';
       observed = { witness: `frontmost app was pid ${front.pid}, ended as ${JSON.stringify(wit.frontAfter)}`, script: observed };
     }
@@ -831,7 +875,7 @@ function cmdGuard(argv) {
     const now = load(id);
     if (readFileSync(join(DIR, id, 'repl.js'), 'utf8') !== show(`scenarios/${id}/repl.js`))
       problems.push(`${id}: repl.js changed; the oracle is frozen, add a new scenario instead`);
-    for (const k of ['id', 'os', 'fixture', 'expected', 'class', 'strictWitness', 'stackWitness', 'activeWitness', 'restoresFront', 'user'])
+    for (const k of ['id', 'os', 'fixture', 'expected', 'class', 'strictWitness', 'stackWitness', 'activeWitness', 'restoresFront', 'endsInFront', 'maxAwayMs', 'user'])
       if (JSON.stringify(old[k]) !== JSON.stringify(now[k])) problems.push(`${id}: "${k}" changed; the oracle is frozen`);
     if (old.status === 'pass' && now.status !== 'pass') problems.push(`${id}: pass -> ${now.status}; fix the regression instead`);
     const named = new RegExp(`(^|[^a-z0-9-])${id}([^a-z0-9-]|$)`).test(prText);

@@ -38,22 +38,22 @@ export async function createCodeModeSandbox(options: SandboxOptions): Promise<Sa
     { CodemodeSandboxBase },
     { QuickJS, JSException },
     { PRELUDE_SOURCE },
-    { inlineLauncher },
-    { CODE_MODE_HELPER_PRELUDE, CODE_MODE_INTERRUPT_BUDGET, CODE_MODE_MEMORY_LIMIT_BYTES, prepareCodeModeScript },
+    { CODE_MODE_HELPER_PRELUDE, CODE_MODE_INTERRUPT_BUDGET, CODE_MODE_MEMORY_LIMIT_BYTES },
   ] = await Promise.all([
     import('@earendil-works/pi-codemode'),
     import('@earendil-works/pi-codemode/portable'),
     import('quickjs-wasi'),
     import(new URL('./runtime/prelude-source.js', piEntryUrl).href) as Promise<{ PRELUDE_SOURCE: string }>,
-    import(new URL('./runtime/inline.js', piEntryUrl).href) as Promise<{
-      inlineLauncher: (wasm: Promise<WebAssembly.Module>, interruptBudget?: number) => VmLauncher;
-    }>,
     import('./code-mode-helpers.ts'),
   ]);
 
   const wasmPromise = loadQuickJSWasm();
   const interruptBudget = options.interruptBudget ?? CODE_MODE_INTERRUPT_BUDGET;
-  const coldLaunch = inlineLauncher(wasmPromise, interruptBudget);
+  // The library runs one script per VM. `reset` lets the next script use the same one, with everything the last one left.
+  const prelude = PRELUDE_SOURCE.replace('\treturn {\n\t\tsettle(',
+    '\treturn {\n\t\treset() { finished = false; outputChars = outputItems = 0; pending.clear(); writes.clear(); },\n\t\tsettle(');
+  if (prelude === PRELUDE_SOURCE) throw new Error('pi-codemode changed: its prelude no longer fits this launcher.');
+  let kept: Snapshot | undefined;
 
   const getSnapshot = (wasm: WebAssembly.Module, toolsJson: string, globalsJson: string, memoryLimit?: number) => {
     const key = `${memoryLimit ?? 'none'}\0${toolsJson}\0${globalsJson}`;
@@ -66,7 +66,7 @@ export async function createCodeModeSandbox(options: SandboxOptions): Promise<Sa
           const api = vm.withScope((scope) =>
             scope.escape(
               vm.callFunction(
-                vm.evalCode(PRELUDE_SOURCE, 'codemode-prelude.js'),
+                vm.evalCode(prelude, 'codemode-prelude.js'),
                 vm.undefined, placeholder, vm.newString(toolsJson), vm.newString(globalsJson), vm.newString('{}'),
               ),
             ),
@@ -90,21 +90,17 @@ export async function createCodeModeSandbox(options: SandboxOptions): Promise<Sa
   };
 
   const launcher: VmLauncher = async (data, events) => {
-    // The snapshot fixes QuickJS's Math.random seed, so code that may use it gets a fresh VM.
-    if (data.deterministic || Object.keys(data.store).length > 0 || /random/.test(data.code)) {
-      return coldLaunch({ ...data, code: prepareCodeModeScript(data.code) }, events);
-    }
     const wasm = await wasmPromise.catch((error) => {
       throw new Error(`Failed to load QuickJS: ${error instanceof Error ? error.message : String(error)}`);
     });
     const { snapshot, apiToken } = await getSnapshot(wasm, JSON.stringify(data.tools), JSON.stringify(data.globals), data.memoryLimitBytes);
 
-    let stopped = false, settled = false, polls = 0, exhausted = false, disposed = false;
+    let stopped = false, settled = false, clean = false, polls = 0, exhausted = false, disposed = false;
     const shouldInterrupt = () => stopped || settled || exhausted || (++polls > interruptBudget ? (exhausted = true) : false);
     const post = (message: { readonly type: string; [key: string]: unknown }) => {
       const terminal = message.type === 'done' || message.type === 'crash';
       if (terminal && settled) return;
-      if (terminal) settled = true;
+      if (terminal) { settled = true; clean = message.type === 'done'; }
       queueMicrotask(() => {
         if (stopped) return;
         if (exhausted && terminal) {
@@ -115,7 +111,7 @@ export async function createCodeModeSandbox(options: SandboxOptions): Promise<Sa
       });
     };
 
-    const vm = await QuickJS.restore(snapshot, {
+    const vm = await QuickJS.restore(kept ?? snapshot, {
       wasm, memoryLimit: data.memoryLimitBytes, maxStackSize: INLINE_MAX_STACK_SIZE,
       interruptHandler: shouldInterrupt, wasi: discardOutput,
     });
@@ -143,6 +139,9 @@ export async function createCodeModeSandbox(options: SandboxOptions): Promise<Sa
     try {
       api = vm.importHandle(apiToken);
       settle = api.getProp('settle'), run = api.getProp('run'), stalled = api.getProp('stalled');
+      // A new session starts from the shared image, whose random numbers would be the same every time.
+      if (!kept) vm.evalCode(`for (let i = ${Math.floor(Math.random() * 20_000)}; i--;) Math.random();`, 'seed.js').dispose();
+      vm.withScope(() => vm.callFunction(api!.getProp('reset'), api!));
     } catch (error) {
       vm.dispose();
       throw error;
@@ -158,7 +157,11 @@ export async function createCodeModeSandbox(options: SandboxOptions): Promise<Sa
     const stop = async () => {
       if (stopped) return;
       stopped = true;
-      if (!disposed) { disposed = true; vm.dispose(); }
+      if (disposed) return;
+      disposed = true;
+      // A script that finished hands its variables to the next one. One cut short leaves them as they were.
+      if (clean && !exhausted) kept = vm.snapshot();
+      vm.dispose();
     };
 
     try {

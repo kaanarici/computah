@@ -1,0 +1,18 @@
+<!doctype html><meta charset="utf-8"><title>Language Check</title>
+<style>input,textarea,#rich{display:block;width:420px;margin:8px;font-size:16px}textarea{height:50px}#rich{height:34px;border:1px solid}</style>
+<input aria-label="Language field" id="one">
+<textarea aria-label="Notes field" id="notes"></textarea>
+<div id="rich" contenteditable role="textbox" aria-label="Rich field"></div>
+<input aria-label="Rewriting field" id="rewrite">
+<input aria-label="Jumping field" id="jump">
+<input aria-label="Decoy field" id="decoy">
+<input type="password" aria-label="Secret box" id="secret">
+<script>
+const $ = (id) => document.getElementById(id), ids = ['one', 'notes', 'rewrite', 'jump', 'decoy', 'secret'];
+const report = () => fetch('/state', { method: 'POST', body: JSON.stringify({ ...Object.fromEntries(ids.map((id) => [id, $(id).value])),
+  rich: $('rich').textContent, active: document.activeElement.id }) });
+$('rewrite').addEventListener('input', () => { $('rewrite').value = 'rewritten'; });
+$('jump').addEventListener('focus', () => setTimeout(() => $('decoy').focus(), 0));
+for (const type of ['input', 'focusin', 'focusout']) document.addEventListener(type, () => setTimeout(report, 0));
+report();
+</script>

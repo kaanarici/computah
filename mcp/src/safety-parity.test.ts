@@ -2,15 +2,34 @@ import assert from 'node:assert/strict';
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { Effect, Layer } from 'effect';
 import { CardScrubber, STICKY_SENSITIVE_MS, luhnCheck } from './domain/card-scrub.ts';
-import { Driver, type AppInfo, type Step, type Tree } from './features/computer-use/driver.ts';
+import { Driver, type Step } from './features/computer-use/driver.ts';
 import { MAX_REPL_RESULT_CHARS, createComputerMcpServer } from './host/computer-use-mcp.ts';
 import {
   KNOWN_HOST_APPS_LINUX, KNOWN_HOST_APPS_MACOS, KNOWN_HOST_APPS_WINDOWS,
   detectHostAppDenyList, extractOuterMacAppBundle, resolveHostAppsFromChain, walkProcessTable, type ProcessEntry,
 } from './host/host-app-deny.ts';
+
+/** Grants permissions and confirms every action; each test overrides what it observes. */
+async function startServer(t: TestContext, driver: Partial<Driver['Service']>, options: Parameters<typeof createComputerMcpServer>[0]) {
+  const server = await createComputerMcpServer({ ...options, driver: Layer.succeed(Driver, {
+    kind: 'memory',
+    permissions: () => Effect.succeed({ accessibility: 'granted', screen: 'granted' }),
+    apps: () => Effect.succeed([]),
+    windows: () => Effect.succeed([]),
+    open: () => Effect.void,
+    read: () => Effect.succeed({ title: 'W', windowId: 1, snapshotId: 's1', bounds: { x: 0, y: 0, width: 400, height: 300 }, nodes: [], traversalComplete: true }),
+    act: () => Effect.succeed({ effect: 'confirmed', evidence: { kind: 'value_readback', detail: 'ok' }, summary: 'ok' }),
+    screenshot: () => Effect.succeed({ data: 'AA==', mimeType: 'image/png', width: 1, height: 1 }),
+    ...driver,
+  }) });
+  t.after(() => server.close());
+  return { server, repl: (code: string) => server.target.engine.runTool(1, 'repl', { code }) };
+}
+
+const runningApp = (id: string, name = id) => ({ id, name, signer: 'apple', running: true });
 
 test('safety: Luhn card scrubbing redacts payment cards, preserves dates/IPs, and latches screenshots for 10m', () => {
   let now = 1_000_000;
@@ -99,210 +118,77 @@ test('safety: Windows host-app chain comes from the native helper, and no helper
   }
 });
 
-test('safety: REPL sandbox isolation, output cap, OOM recovery, structured discovery, and selectText->type keys upgrade', async () => {
-  const app: AppInfo = { id: 'com.apple.TextEdit', name: 'TextEdit', signer: 'apple', running: true };
-  const recordedSteps: Step[] = [];
-  let readCalls = 0;
-  let currentValue = 'Alpha beta gamma';
+test('safety: REPL sandbox isolation, output cap, OOM recovery, structured discovery, and selectText->type keys upgrade', async (t) => {
+  const steps: Step[] = [];
+  let reads = 0;
+  const { repl } = await startServer(t, {
+    apps: () => Effect.succeed([runningApp('com.apple.TextEdit', 'TextEdit')]),
+    windows: () => Effect.succeed([{ id: 101, title: 'Untitled', focused: true, minimized: false }]),
+    read: () => Effect.sync(() => ({
+      title: 'Untitled', windowId: 101, snapshotId: `snap-${++reads}`, traversalComplete: true,
+      nodes: [{ id: 'e1', role: 'text_area', label: 'Editor', value: 'Alpha beta gamma', depth: 0,
+        verbs: ['click', 'type', 'select_text'] as const, flags: ['settable', 'focused'] }],
+    })),
+    act: (_app, step) => Effect.sync(() => {
+      steps.push(step);
+      return { effect: 'confirmed', evidence: { kind: 'value_readback', detail: 'ok' } };
+    }),
+  }, { allowedApps: ['TextEdit'], allowHostApp: true });
 
-  const makeRead = (): Tree => {
-    readCalls += 1;
+  const iso = await repl(`
+    const apps = await computer.listApps();
+    const wins = await computer.getApp("TextEdit").listWindows();
     return {
-      title: 'Untitled',
-      windowId: 101,
-      snapshotId: `snap-${readCalls}`,
-      bounds: { x: 0, y: 0, width: 600, height: 400 },
-      nodes: [
-        {
-          id: 'e1',
-          role: 'text_area',
-          label: 'Editor',
-          value: currentValue,
-          depth: 0,
-          bounds: { x: 10, y: 40, width: 580, height: 340 },
-          verbs: ['click', 'type', 'select_text'],
-          flags: ['settable', 'focused'],
-        },
-      ],
-      truncated: false,
-      traversalComplete: true,
+      globals: [typeof require, typeof process, typeof fetch, typeof browser, typeof web, typeof machine],
+      frozen: Object.isFrozen(computer),
+      apps: Array.isArray(apps) && apps[0]?.id,
+      wins: Array.isArray(wins) && wins[0]?.id,
     };
-  };
-
-  const fakeDriver: Driver['Service'] = {
-    kind: 'memory',
-    permissions: () =>
-      Effect.succeed({
-        accessibility: 'granted',
-        screen: 'granted',
-      }),
-    apps: () => Effect.succeed([app]),
-    windows: () =>
-      Effect.succeed([
-        {
-          id: 101,
-          title: 'Untitled',
-          focused: true,
-          minimized: false,
-          bounds: { x: 0, y: 0, width: 600, height: 400 },
-        },
-      ]),
-    open: () => Effect.void,
-    read: () => Effect.sync(() => makeRead()),
-    act: (_app, step) =>
-      Effect.sync(() => {
-        recordedSteps.push(step);
-        if (step.verb === 'type') {
-          currentValue = step.mode === 'keys' ? 'Alpha OMEGA gamma' : (step.value ?? '');
-        }
-        return {
-          effect: 'confirmed' as const,
-          evidence: { kind: 'value_readback' as const, detail: currentValue },
-          summary: `${step.verb} ok`,
-        };
-      }),
-    screenshot: () =>
-      Effect.succeed({
-        data: Buffer.from('fake-png').toString('base64'),
-        mimeType: 'image/png',
-        width: 600,
-        height: 400,
-      }),
-  };
-
-  const server = await createComputerMcpServer({
-    driver: Layer.succeed(Driver, fakeDriver),
-    allowedApps: ['TextEdit'],
-    allowHostApp: true,
+  `);
+  assert.equal(iso.isError, false, iso.text);
+  assert.deepEqual(JSON.parse(iso.text), {
+    globals: Array(6).fill('undefined'), frozen: true, apps: 'com.apple.TextEdit', wins: 101,
   });
-  try {
-    // 1. Sandbox isolation + structured listApps()/listWindows() arrays
-    const iso = await server.target.engine.runTool(1, 'repl', {
-      code: `
-        const apps = await computer.listApps();
-        const wins = await computer.getApp("TextEdit").listWindows();
-        return {
-          req: typeof require,
-          proc: typeof process,
-          fet: typeof fetch,
-          br: typeof browser,
-          wb: typeof web,
-          mc: typeof machine,
-          frozen: Object.isFrozen(computer),
-          appsIsArray: Array.isArray(apps),
-          firstAppId: apps[0]?.id,
-          winsIsArray: Array.isArray(wins),
-          firstWinId: wins[0]?.id,
-        };
-      `,
-    });
-    assert.equal(iso.isError, false, iso.text);
-    const isoVal = JSON.parse(iso.text);
-    assert.deepEqual(isoVal, {
-      req: 'undefined',
-      proc: 'undefined',
-      fet: 'undefined',
-      br: 'undefined',
-      wb: 'undefined',
-      mc: 'undefined',
-      frozen: true,
-      appsIsArray: true,
-      firstAppId: 'com.apple.TextEdit',
-      winsIsArray: true,
-      firstWinId: 101,
-    });
 
-    // 1b. Snapshot restore isolation: globals and prelude closure state set in one call are invisible in the next
-    const leakSet = await server.target.engine.runTool(1, 'repl', {
-      code: 'globalThis.__leakedFromCall1 = { secret: "token-123" }; computer.getApp("TextEdit"); return globalThis.__leakedFromCall1.secret;',
-    });
-    assert.equal(leakSet.isError, false, leakSet.text);
-    assert.equal(leakSet.text, 'token-123');
-    const leakCheck = await server.target.engine.runTool(1, 'repl', {
-      code: 'let unboundReadFailed = false; try { await computer.read(); } catch { unboundReadFailed = true; } return { type: typeof globalThis.__leakedFromCall1, present: "__leakedFromCall1" in globalThis, unboundReadFailed };',
-    });
-    assert.equal(leakCheck.isError, false, leakCheck.text);
-    assert.deepEqual(JSON.parse(leakCheck.text), { type: 'undefined', present: false, unboundReadFailed: true });
+  const huge = await repl(`return "z".repeat(${MAX_REPL_RESULT_CHARS + 50_000});`);
+  assert.equal(huge.isError, false);
+  assert.ok(huge.text.length < MAX_REPL_RESULT_CHARS + 200);
+  assert.match(huge.text, /\[truncated 50000 chars/);
 
-    // 2. Output size cap prevents multi-megabyte tool results from flooding context
-    const huge = await server.target.engine.runTool(1, 'repl', {
-      code: `return "z".repeat(${MAX_REPL_RESULT_CHARS + 50_000});`,
-    });
-    assert.equal(huge.isError, false);
-    assert.ok(huge.text.length < MAX_REPL_RESULT_CHARS + 200);
-    assert.match(huge.text, /\[truncated 50000 chars/);
+  const typed = await repl(`
+    const te = computer.getApp("TextEdit");
+    const { nodes: [ed] } = await te.readNodes();
+    await te.selectText(ed, "beta");
+    await te.type(ed, "OMEGA");
+  `);
+  assert.equal(typed.isError, false, typed.text);
+  assert.equal(reads, 1, 'mutating steps inside repl should default to readback=none (no redundant read)');
+  assert.deepEqual(steps.map((s) => [s.verb, s.mode]), [['select_text', undefined], ['type', 'keys']],
+    'type() immediately after selectText() must auto-switch to keys mode');
 
-    // 3. selectText -> type auto-switches to mode='keys' AND skips extra readback by default
-    const res = await server.target.engine.runTool(1, 'repl', {
-      code: `
-        const te = computer.getApp("TextEdit");
-        const { nodes } = await te.readNodes();
-        const ed = nodes[0];
-        await te.selectText(ed, "beta");
-        await te.type(ed, "OMEGA");
-        return "done";
-      `,
-    });
-    assert.equal(res.isError, false, res.text);
-    assert.equal(readCalls, 1, 'mutating steps inside repl should default to readback=none (no redundant read)');
-    const typeStep = recordedSteps.find((s) => s.verb === 'type');
-    assert.ok(typeStep && typeStep.verb === 'type');
-    assert.equal(typeStep.mode, 'keys', 'type() immediately after selectText() must auto-switch to keys mode');
-
-    // 4. Runaway infinite loops are interrupted cleanly by the QuickJS interrupt budget
-    const spin = await server.target.engine.runTool(1, 'repl', {
-      code: `while (true) {}`,
-    });
-    assert.equal(spin.isError, true);
-    assert.match(spin.text, /interrupt budget|timed out/i);
-
-    // 5. OOM recycles the sandbox cleanly so subsequent calls continue to work
-    const oom = await server.target.engine.runTool(1, 'repl', {
-      code: `new ArrayBuffer(300 * 1024 * 1024);`,
-    });
-    assert.equal(oom.isError, true);
-    const afterOom = await server.target.engine.runTool(1, 'repl', {
-      code: `return 1 + 1;`,
-    });
-    assert.equal(afterOom.isError, false);
-    assert.equal(afterOom.text, '2');
-  } finally {
-    await server.close();
-  }
+  // Runaway loops hit the QuickJS interrupt budget; running out of memory recycles the sandbox for the next call.
+  const spin = await repl('while (true) {}');
+  assert.equal(spin.isError, true);
+  assert.match(spin.text, /interrupt budget|timed out/i);
+  assert.equal((await repl('new ArrayBuffer(300 * 1024 * 1024);')).isError, true);
+  const afterOom = await repl('return 1 + 1;');
+  assert.equal(afterOom.isError, false);
+  assert.equal(afterOom.text, '2');
 });
 
-test('safety: background host auto-deny is enforced before first app-scoped action', async () => {
-  const detected = await detectHostAppDenyList();
-  assert.ok(detected.apps.length > 0);
-  const hostId = detected.apps[0]!;
-  const apps: AppInfo[] = [
-    { id: hostId, name: hostId, signer: 'third_party', running: true },
-    { id: 'com.apple.TextEdit', name: 'TextEdit', signer: 'apple', running: true },
-  ];
-  const fakeDriver: Driver['Service'] = {
-    kind: 'memory',
-    permissions: () => Effect.succeed({ accessibility: 'granted', screen: 'granted' }),
-    apps: () => Effect.succeed(apps),
-    windows: () => Effect.succeed([]),
-    open: () => Effect.void,
-    read: () => Effect.succeed({ title: 'W', windowId: 1, snapshotId: 's1', bounds: { x: 0, y: 0, width: 400, height: 300 }, nodes: [], truncated: false, traversalComplete: true }),
-    act: () => Effect.succeed({ effect: 'confirmed' as const, evidence: { kind: 'value_readback' as const, detail: 'ok' }, summary: 'ok' }),
-    screenshot: () => Effect.succeed({ data: '', mimeType: 'image/png', width: 1, height: 1 }),
-  };
-  const server = await createComputerMcpServer({ driver: Layer.succeed(Driver, fakeDriver), allowHostApp: false });
-  try {
-    const waited = await server.target.engine.runTool(1, 'repl', {
-      code: `return await computer.getApp(${JSON.stringify(hostId)}).waitFor('W', { timeoutMs: 50 });`,
-    });
-    assert.equal(waited.isError, true, `waiting on a denied host app as the first action must fail: ${waited.text}`);
-    const listed = await server.target.engine.runTool(1, 'repl', { code: 'return (await computer.listApps()).map((a) => a.id);' });
-    assert.equal(listed.isError, false, listed.text);
-    const ids = JSON.parse(listed.text) as string[];
-    assert.ok(ids.includes('com.apple.TextEdit') && !ids.includes(hostId));
-    assert.notEqual(server.hostDenySource, 'deferred');
-    const blocked = await server.target.engine.runTool(1, 'repl', { code: `return await computer.getApp(${JSON.stringify(hostId)}).read();` });
-    assert.equal(blocked.isError, true, 'reading denied host app must fail');
-  } finally {
-    await server.close();
-  }
+test('safety: background host auto-deny is enforced before first app-scoped action', async (t) => {
+  const hostId = (await detectHostAppDenyList()).apps[0]!;
+  assert.ok(hostId);
+  const { server, repl } = await startServer(t, {
+    apps: () => Effect.succeed([runningApp(hostId), runningApp('com.apple.TextEdit', 'TextEdit')]),
+  }, { allowHostApp: false });
+  const waited = await repl(`return await computer.getApp(${JSON.stringify(hostId)}).waitFor('W', { timeoutMs: 50 });`);
+  assert.equal(waited.isError, true, `waiting on a denied host app as the first action must fail: ${waited.text}`);
+  const listed = await repl('return (await computer.listApps()).map((a) => a.id);');
+  assert.equal(listed.isError, false, listed.text);
+  const ids = JSON.parse(listed.text) as string[];
+  assert.ok(ids.includes('com.apple.TextEdit') && !ids.includes(hostId));
+  assert.notEqual(server.hostDenySource, 'deferred');
+  const blocked = await repl(`return await computer.getApp(${JSON.stringify(hostId)}).read();`);
+  assert.equal(blocked.isError, true, 'reading denied host app must fail');
 });

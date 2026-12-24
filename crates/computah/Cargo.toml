@@ -1,6 +1,6 @@
 [package]
 name = "computah"
-version = "0.1.9"
+version = "0.1.10"
 description = "Native computer use driver for macOS, Windows and Linux (X11) desktop apps."
 edition.workspace = true
 rust-version.workspace = true
@@ -42,6 +42,9 @@ windows = { version = "0.62", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+windows-core = "0.62" # the UIA provider in the endless-list test
 
 [lints]
 workspace = true

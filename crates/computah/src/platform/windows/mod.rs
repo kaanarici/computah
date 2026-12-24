@@ -7,6 +7,7 @@ mod clipboard;
 mod contract;
 mod desktop;
 mod input;
+pub(crate) use input::emergency_release;
 mod logic;
 mod runtime_id;
 mod surface;
@@ -52,6 +53,7 @@ use crate::receipt::{ActionEffect, RefusalCode};
 use crate::tree::AxTree;
 
 use self::contract::WindowElementIdTable;
+pub(crate) use contract::refused_windows_chord;
 use self::logic::FocusWatch;
 use self::uia::{CachedWinElement, UiaOp};
 
@@ -846,6 +848,10 @@ impl SurfaceDriver for WindowsDriver {
         }
     }
 
+    fn read_clipboard(&self) -> Result<Vec<crate::ClipboardItem>, DriverError> {
+        clipboard::read()
+    }
+
     fn list_apps(&self) -> Result<Vec<AppInfo>, DriverError> {
         let windows = self.list_windows(None)?;
         Ok(logic::build_windows_apps(&windows, query_process_identity, |pid| {
@@ -862,6 +868,10 @@ impl SurfaceDriver for WindowsDriver {
                 exe.as_deref().and_then(query_pe_product_name)
             }
         }))
+    }
+
+    fn desktop(&self, apps: &[AppInfo], screenshot: bool, target: Option<(&crate::desktop::Item, &crate::RevocationFence)>) -> Result<crate::desktop::Desktop, DriverError> {
+        desktop::observe(self, apps, screenshot, target)
     }
 
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, DriverError> {
@@ -963,6 +973,7 @@ impl SurfaceDriver for WindowsDriver {
                     return BOOL(1);
                 }
                 ctx.out.push(WindowInfo {
+                    dialog: false,
                     window_id: hwnd.0 as usize as u64,
                     pid,
                     title,
@@ -1150,7 +1161,7 @@ impl SurfaceDriver for WindowsDriver {
     }
 
     fn capture_window_with_options(
-        &self, pid: u32, window_id: u64, max_side: u32, _: f64, _: bool, region: Option<Rect>,
+        &self, pid: u32, window_id: u64, max_side: u32, _: f64, region: Option<Rect>,
     ) -> Result<crate::platform::png::WindowCapture, DriverError> {
         capture::capture(pid, window_id, max_side, region)
     }
@@ -1173,8 +1184,7 @@ impl SurfaceDriver for WindowsDriver {
             ActionKind::TypeText { target: None, .. } =>
                 "Windows type_text without a target element is foreground-only; pass an element ref or use set_value",
             ActionKind::PressKey { chord, .. } if !contract::is_background_postable_key(chord) => foreground_only,
-            ActionKind::Hover { .. }
-            | ActionKind::WindowOp { operation: WindowOperation::Raise | WindowOperation::Restore } => foreground_only,
+            ActionKind::WindowOp { operation } if super::window_control::windows_activates(operation) => foreground_only,
             _ => return Ok(()),
         };
         Err(DriverError::refused(RefusalCode::BackgroundUnavailable, reason))
@@ -1204,6 +1214,10 @@ impl SurfaceDriver for WindowsDriver {
             guard.dispatched = effect.refusal_code().is_none();
         }
         effect
+    }
+
+    fn foreground_wait(&self) -> Duration {
+        self.foreground_lease_cfg.wait_duration()
     }
 
     fn enter_foreground(&self, foreground_id: &str, _reason: &str) -> Result<(), DriverError> {
@@ -1402,7 +1416,9 @@ impl WindowsDriver {
         let pid = ctx.lease.app.pid;
         let id = ctx.snapshot.window_id;
         let hwnd = window::verified_hwnd(id, pid).map_err(as_effect)?;
-        if window::bounds(hwnd).is_none_or(|b| b.moved_beyond(&ctx.snapshot.window_bounds, WINDOW_MOVED_TOLERANCE_PT)) {
+        if !matches!(ctx.kind, ActionKind::WindowOp { .. })
+            && window::bounds(hwnd).is_none_or(|b| b.moved_beyond(&ctx.snapshot.window_bounds, WINDOW_MOVED_TOLERANCE_PT))
+        {
             return Err(ActionEffect::refused(RefusalCode::WindowMoved, "HWND moved after observation"));
         }
         let activated = || {
@@ -1414,8 +1430,23 @@ impl WindowsDriver {
             }
         };
         if let ActionKind::WindowOp { operation } = ctx.kind {
+            let app = &ctx.lease.app;
+            let shared = app.app_id.starts_with("uwp:") || app.bundle_path.as_deref().is_some_and(|path|
+                logic::windows_exe_file_and_stem(path).1.is_some_and(|stem| stem.eq_ignore_ascii_case("ApplicationFrameHost")));
+            let app_pid = super::window_control::windows_app_pid(
+                pid, shared, &app.name, &window::title(hwnd), window::uwp_core_window_pid(hwnd),
+            ).ok_or_else(|| ActionEffect::refused(RefusalCode::SurfaceIdentityUnproven, "unverified hosted app frame"))?;
+            if matches!(operation, WindowOperation::Quit | WindowOperation::Close) {
+                let quit = *operation == WindowOperation::Quit;
+                let mut targets = vec![id];
+                if quit && !shared {
+                    targets.extend(self.list_windows(Some(pid)).map_err(as_effect)?.into_iter()
+                        .filter(|w| w.layer == 0 && w.window_id != id).map(|w| w.window_id));
+                }
+                return Ok(window::close(ctx, &targets, quit, app_pid));
+            }
             let result = window::perform(hwnd, ctx, operation);
-            if matches!(operation, WindowOperation::Raise | WindowOperation::Restore)
+            if super::window_control::windows_activates(operation)
                 && window::is_foreground_for(hwnd, pid)
             {
                 activated();
@@ -1588,6 +1619,13 @@ impl WindowsDriver {
             && ctx.delivery_mode == DeliveryMode::Background
         {
             match ctx.kind {
+                ActionKind::Hover { .. } => {
+                    let expected = resolve(primary.as_ref())?;
+                    let (_, _, point) = input::background_endpoint(hwnd, ctx, uia, expected.as_ref(), ctx.resolved_point)?;
+                    meta.is_occluded = false;
+                    meta.is_uwp_or_winui3 = false;
+                    planned = plan_windows_action(&meta, ctx.delivery_mode, ctx.kind, Some((point.x.into(), point.y.into())));
+                }
                 ActionKind::Click { button: MouseButton::Left, click_count: 1 | 2, modifiers, .. }
                     if modifiers.is_empty() =>
                 {
@@ -1618,6 +1656,13 @@ impl WindowsDriver {
             }
         }
         match planned {
+            WindowsDispatchPlan::UiaMenu { .. } => {
+                let ActionKind::InvokeMenu { path, .. } = ctx.kind else {
+                    return Err(ActionEffect::refused(RefusalCode::InvalidAction, "unexpected UIA menu plan"));
+                };
+                let menu = uia::resolve_target(uia, hwnd, pid, primary.as_ref(), ctx.delivery_mode)?;
+                uia::invoke_menu(&uia::WindowRoot::new(uia, hwnd, pid)?, menu, path, ctx)
+            }
             WindowsDispatchPlan::Refuse { code, reason } => Err(ActionEffect::refused(code, reason)),
             WindowsDispatchPlan::BackgroundUiaInvoke { element_id, .. } => dispatch(UiaOp::Invoke, element_id),
             WindowsDispatchPlan::BackgroundUiaToggle { element_id, .. } => dispatch(UiaOp::Toggle, element_id),
@@ -1635,6 +1680,22 @@ impl WindowsDriver {
                 resolve(secondary.as_ref())?.as_ref(),
                 activated,
             )),
+            WindowsDispatchPlan::BackgroundWin32Hover => {
+                use crate::platform::hover;
+                let expected = resolve(primary.as_ref())?;
+                let (_, _, point) = input::background_endpoint(hwnd, ctx, uia, expected.as_ref(), ctx.resolved_point)?;
+                // SAFETY: background_endpoint checked the live UIA root and password state.
+                let help = expected.as_ref().and_then(|el| unsafe { el.CurrentHelpText() }.ok()).map(|s| s.to_string());
+                if window::is_chromium_or_webview_window(hwnd, pid) {
+                    return Err(hover::unavailable("Posted pointer input can activate this Chromium window", help.as_deref()));
+                }
+                Ok(hover::verify(self, ctx, (point.x.into(), point.y.into()), help.as_deref(), || {
+                    match input::background_pointer(hwnd, ctx, uia, expected.as_ref(), None, 0) {
+                        ActionEffect::Unverifiable { .. } => Ok(()),
+                        other => Err(other),
+                    }
+                }))
+            }
             WindowsDispatchPlan::BackgroundWin32Drag { .. } => Ok(input::background_pointer(
                 hwnd, ctx, uia, resolve(primary.as_ref())?.as_ref(), resolve(secondary.as_ref())?.as_ref(), 1,
             )),

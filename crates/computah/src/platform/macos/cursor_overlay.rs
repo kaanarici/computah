@@ -6,10 +6,13 @@
 //! prohibited activation policy and borderless click-through windows, so it never takes focus,
 //! never moves the real pointer and never receives input.
 //!
-//! Each agent gets a multiplayer-style cursor: an arrow and a name pill in its own color with a
-//! white edge and a soft shadow. Two critically damped springs glide it between points and keep
-//! their velocity when retargeted mid-flight. A click presses the arrow on arrival and sends out one
-//! ring; a drag holds the press until it lands. Cursors fade in where they act and fade out after a
+//! Each agent gets a wide, rounded dart in its own color with a white rim and a soft shadow. Its name shows
+//! as it appears and then fades; it stays while several agents share this overlay. Two critically
+//! damped springs glide the cursor between points and keep their velocity when retargeted mid-flight.
+//! As in Cua Driver, a new cursor starts a short way up-left of its first target, and one that had
+//! faded comes back where it last was, so it is always seen travelling to what it acts on.
+//! A click presses the arrow on arrival and sends out one thin ring; a drag holds the press until it
+//! lands. Cursors fade in where they act and fade out after a
 //! quiet spell. Reduce Motion drops the glide and the ring's growth. The frame timer runs only while
 //! something moves, so an idle overlay costs no wakeups.
 
@@ -28,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::ffi::{CGDisplayBounds, CGMainDisplayID, CGPoint, CGRect, CGSize, CfRef, kCFRunLoopDefaultMode};
+use super::ffi::{CGDisplayBounds, CGGetDisplaysWithPoint, CGMainDisplayID, CGPoint, CGRect, CGSize, CfRef, kCFRunLoopDefaultMode};
 use super::objc_rt::{
     AutoreleasePool, class_addMethod, ensure_appkit_loaded, objc_allocateClassPair, objc_class, objc_getClass,
     objc_msgSend, objc_registerClassPair, objc_sel, responds_to_selector,
@@ -205,13 +208,19 @@ impl AgentCursorOverlay {
 /// never finds the overlay covering the target it is clicking.
 const CURSOR_WINDOW_OFFSET: f64 = 1.0;
 /// The arrow's tip inside the cursor window (y down); with the offset, the tip draws ~2 pt from the point.
-const TIP: (f64, f64) = (0.9, 0.9);
-const PILL_AT: (f64, f64) = (14.0, 20.5);
-const PILL_H: f64 = 20.0;
+const TIP: (f64, f64) = (3.4, 3.4);
+/// The dart from its tip: two wings and the control point of the curved back edge between them.
+const WING: (f64, f64) = (6.2, 20.2);
+const BACK: f64 = 9.0;
+/// Round-joined strokes over that outline: the color's rounds its corners, the white one adds the rim.
+const ROUNDING: f64 = 2.4;
+const RIM: f64 = 1.8;
+const PILL_AT: (f64, f64) = (18.0, 25.0);
+const PILL_H: f64 = 18.0;
 const PILL_PAD: f64 = 8.0;
 const SHADOW_ROOM: f64 = 6.0;
 const RING_WINDOW: f64 = 64.0;
-const RING_D: f64 = 40.0;
+const RING_D: f64 = 36.0;
 
 /// Critically damped (Apple damping 1.0); settles in about the response time.
 const GLIDE_RESPONSE_SECS: f64 = 0.36;
@@ -223,6 +232,10 @@ const PRESS_DOWN_SECS: f64 = 0.07;
 const PRESS_UP_SECS: f64 = 0.2;
 const RING_SECS: f64 = 0.45;
 const IDLE_FADE_SECS: f64 = 8.0;
+/// How far from its first target a new cursor appears, per axis.
+const FIRST_GLIDE_PT: f64 = 140.0;
+const NAME_SECS: f64 = 2.0;
+const NAME_FADE_SECS: f64 = 0.4;
 /// Frame clock when the window display link (macOS 14+) is unavailable.
 const TICK_SECS: f64 = 1.0 / 60.0;
 // CanJoinAllSpaces | Stationary | IgnoresCycle | FullScreenAuxiliary
@@ -234,6 +247,7 @@ pub(super) const WINDOW_LEVEL: isize = 1000;
 #[link(name = "QuartzCore", kind = "framework")]
 unsafe extern "C" {
     static kCALineJoinRound: *const c_void;
+    static kCAGradientLayerRadial: *const c_void;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -241,6 +255,7 @@ unsafe extern "C" {
     fn CGPathCreateMutable() -> *mut c_void;
     fn CGPathMoveToPoint(path: *mut c_void, m: *const c_void, x: f64, y: f64);
     fn CGPathAddLineToPoint(path: *mut c_void, m: *const c_void, x: f64, y: f64);
+    fn CGPathAddQuadCurveToPoint(path: *mut c_void, m: *const c_void, cx: f64, cy: f64, x: f64, y: f64);
     fn CGPathCloseSubpath(path: *mut c_void);
     fn CGPathCreateWithEllipseInRect(rect: CGRect, transform: *const c_void) -> *const c_void;
     fn CGPathCreateWithRoundedRect(rect: CGRect, cw: f64, ch: f64, transform: *const c_void) -> *const c_void;
@@ -353,9 +368,30 @@ fn window_origin(x: f64, y: f64, main_h: f64, (dx, dy): (f64, f64), h: f64) -> (
     (x + dx, main_h - (y + dy) - h)
 }
 
+/// Up-left of `target`, inside its display; from the display's top-left corner, down-right of it.
+fn first_position(target: [f64; 2], display: CGRect) -> [f64; 2] {
+    let (origin, size) = ([display.origin.x, display.origin.y], [display.size.width, display.size.height]);
+    let from = |offset: f64| {
+        std::array::from_fn(|i| (target[i] + offset).min(origin[i] + size[i] - 2.0).max(origin[i] + 2.0))
+    };
+    let start: [f64; 2] = from(-FIRST_GLIDE_PT);
+    if (0..2).all(|i| (start[i] - target[i]).abs() < 8.0) { from(FIRST_GLIDE_PT) } else { start }
+}
+
+fn display_at(point: [f64; 2]) -> CGRect {
+    let (mut display, mut count) = (0, 0);
+    // SAFETY: Reads display geometry into two live locals.
+    unsafe {
+        let rc = CGGetDisplaysWithPoint(CGPoint { x: point[0], y: point[1] }, 1, &raw mut display, &raw mut count);
+        CGDisplayBounds(if rc == 0 && count > 0 { display } else { CGMainDisplayID() })
+    }
+}
+
 struct Cursor {
     window: CfRef,
     group: *mut c_void,
+    /// The name pill and its text.
+    tag: *mut c_void,
     size: (f64, f64),
     ring_window: CfRef,
     ring: *mut c_void,
@@ -365,12 +401,14 @@ struct Cursor {
     placed: [f64; 2],
     opacity: Tween,
     scale: Tween,
+    name: Tween,
+    name_until: Instant,
     release_at: Option<Instant>,
     ring_start: Option<Instant>,
     pending: Gesture,
     last_event: Instant,
     shown: bool,
-    applied: (f32, f64),
+    applied: (f32, f64, f32),
 }
 
 fn rgba(r: f64, g: f64, b: f64, a: f64) -> Option<CfRef> {
@@ -403,6 +441,30 @@ unsafe fn make_window(w: f64, h: f64) -> Option<(CfRef, *mut c_void)> {
     }
 }
 
+/// A new layer inside `parent`, which keeps it alive.
+unsafe fn add_layer(parent: *mut c_void, class: &str, frame: CGRect) -> *mut c_void {
+    // SAFETY: Main-thread Core Animation calls; `parent` retains the new layer.
+    unsafe {
+        let layer = msg!(cls(class), "new"; -> *mut c_void);
+        msg!(layer, "setFrame:", frame => CGRect);
+        msg!(parent, "addSublayer:", layer => *mut c_void);
+        msg!(layer, "release");
+        layer
+    }
+}
+
+/// Two colors between two points, both in units of the layer with y up.
+unsafe fn set_gradient(layer: *mut c_void, colors: [&CfRef; 2], from: (f64, f64), to: (f64, f64)) {
+    let colors = colors.map(CfRef::as_ptr);
+    // SAFETY: Main-thread Core Animation calls; the array retains both colors and the layer retains the array.
+    unsafe {
+        let array = msg!(cls("NSArray"), "arrayWithObjects:count:", colors.as_ptr() => *const *const c_void, 2usize => usize; -> *mut c_void);
+        msg!(layer, "setColors:", array => *mut c_void);
+        msg!(layer, "setStartPoint:", CGPoint { x: from.0, y: from.1 } => CGPoint);
+        msg!(layer, "setEndPoint:", CGPoint { x: to.0, y: to.1 } => CGPoint);
+    }
+}
+
 unsafe fn add_shape(parent: *mut c_void, path: &CfRef, fill: &CfRef, stroke: &CfRef, width: f64, shadow: bool) -> *mut c_void {
     // SAFETY: Main-thread Core Animation calls; `parent` retains the new layer.
     unsafe {
@@ -415,9 +477,9 @@ unsafe fn add_shape(parent: *mut c_void, path: &CfRef, fill: &CfRef, stroke: &Cf
         msg!(layer, "setLineJoin:", kCALineJoinRound => *const c_void);
         if shadow {
             msg!(layer, "setShadowPath:", path.as_ptr() => *const c_void);
-            msg!(layer, "setShadowOpacity:", 0.3f32 => f32);
-            msg!(layer, "setShadowRadius:", 2.5 => f64);
-            msg!(layer, "setShadowOffset:", CGSize { width: 0.0, height: -1.0 } => CGSize);
+            msg!(layer, "setShadowOpacity:", 0.24f32 => f32);
+            msg!(layer, "setShadowRadius:", 3.5 => f64);
+            msg!(layer, "setShadowOffset:", CGSize { width: 0.0, height: -1.5 } => CGSize);
         }
         msg!(parent, "addSublayer:", layer => *mut c_void);
         msg!(layer, "release");
@@ -426,7 +488,7 @@ unsafe fn add_shape(parent: *mut c_void, path: &CfRef, fill: &CfRef, stroke: &Cf
 }
 
 impl Cursor {
-    /// Arrow and name pill in the agent's color with a white edge, plus a separate ring window.
+    /// Arrow and name pill in the agent's color, plus a separate ring window.
     fn build(color: (f64, f64, f64), label: &str, now: Instant) -> Option<Self> {
         let (r, g, b) = color;
         let fill = rgba(r, g, b, 1.0)?;
@@ -460,38 +522,53 @@ impl Cursor {
             let arrow = CfRef::from_owned(CGPathCreateMutable())?;
             let a = arrow.as_ptr().cast_mut();
             CGPathMoveToPoint(a, ptr::null(), TIP.0, up(TIP.1));
-            for (dx, dy) in [(0.0, 20.1), (5.6, 15.3), (14.0, 15.0)] {
-                CGPathAddLineToPoint(a, ptr::null(), TIP.0 + dx, up(TIP.1 + dy));
-            }
+            CGPathAddLineToPoint(a, ptr::null(), TIP.0 + WING.0, up(TIP.1 + WING.1));
+            CGPathAddQuadCurveToPoint(a, ptr::null(), TIP.0 + BACK, up(TIP.1 + BACK), TIP.0 + WING.1, up(TIP.1 + WING.0));
             CGPathCloseSubpath(a);
-            add_shape(group, &arrow, &fill, &white, 1.5, true);
+            // A hairline keeps the white rim visible on white.
+            let hairline = rgba(0.0, 0.0, 0.0, 0.13)?;
+            add_shape(group, &arrow, &hairline, &hairline, ROUNDING + 2.0 * RIM + 1.0, true);
+            add_shape(group, &arrow, &white, &white, ROUNDING + 2.0 * RIM, false);
+            let whole = CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: w, height: h } };
+            let body = add_layer(group, "CALayer", whole);
+            let shape = add_shape(body, &arrow, &fill, &fill, ROUNDING, false);
+            msg!(body, "setMask:", shape => *mut c_void);
+            let toward = |to: f64, by: f64| rgba(r + (to - r) * by, g + (to - g) * by, b + (to - b) * by, 1.0);
+            let span = WING.1 + 2.0 * TIP.0;
+            let square = CGRect { origin: CGPoint { x: 0.0, y: up(span) }, size: CGSize { width: span, height: span } };
+            let shade = add_layer(body, "CAGradientLayer", square);
+            set_gradient(shade, [&toward(1.0, 0.16)?, &toward(0.0, 0.16)?], (0.1, 0.9), (0.75, 0.25));
+            let light = add_layer(body, "CAGradientLayer", square);
+            msg!(light, "setType:", kCAGradientLayerRadial => *const c_void);
+            set_gradient(light, [&rgba(1.0, 1.0, 1.0, 0.34)?, &rgba(1.0, 1.0, 1.0, 0.0)?], (0.3, 0.72), (0.68, 0.34));
+
+            let tag = add_layer(group, "CALayer", whole);
 
             let pill_rect = CGRect {
                 origin: CGPoint { x: PILL_AT.0, y: up(PILL_AT.1 + PILL_H) },
                 size: CGSize { width: pill_w, height: PILL_H },
             };
             let pill = CfRef::from_owned(CGPathCreateWithRoundedRect(pill_rect, PILL_H / 2.0, PILL_H / 2.0, ptr::null()))?;
-            add_shape(group, &pill, &fill, &white, 1.25, true);
+            add_shape(tag, &pill, &fill, &fill, 0.0, true);
             let text_frame = CGRect {
                 origin: CGPoint { x: PILL_AT.0 + PILL_PAD, y: pill_rect.origin.y + (PILL_H - text_size.height) / 2.0 },
                 size: text_size,
             };
             msg!(text, "setFrame:", text_frame => CGRect);
-            msg!(group, "addSublayer:", text => *mut c_void);
+            msg!(tag, "addSublayer:", text => *mut c_void);
 
             let (ring_window, ring_root) = make_window(RING_WINDOW, RING_WINDOW)?;
             let inset = (RING_WINDOW - RING_D) / 2.0;
             let circle = CGRect { origin: CGPoint { x: inset, y: inset }, size: CGSize { width: RING_D, height: RING_D } };
             let ring_path = CfRef::from_owned(CGPathCreateWithEllipseInRect(circle, ptr::null()))?;
-            let ring_layer = msg!(cls("CALayer"), "new"; -> *mut c_void);
-            msg!(ring_layer, "setFrame:", CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: RING_WINDOW, height: RING_WINDOW } } => CGRect);
-            msg!(ring_root, "addSublayer:", ring_layer => *mut c_void);
-            msg!(ring_layer, "release");
-            add_shape(ring_layer, &ring_path, &rgba(r, g, b, 0.16)?, &rgba(r, g, b, 0.9)?, 2.0, false);
+            let ring_box = CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: RING_WINDOW, height: RING_WINDOW } };
+            let ring_layer = add_layer(ring_root, "CALayer", ring_box);
+            add_shape(ring_layer, &ring_path, &rgba(r, g, b, 0.07)?, &rgba(r, g, b, 0.75)?, 1.5, false);
 
             Some(Self {
                 window,
                 group,
+                tag,
                 size: (w, h),
                 ring_window,
                 ring: ring_layer,
@@ -501,12 +578,14 @@ impl Cursor {
                 placed: [f64::NAN; 2],
                 opacity: Tween::still(0.0, now),
                 scale: Tween::still(1.0, now),
+                name: Tween::still(1.0, now),
+                name_until: now,
                 release_at: None,
                 ring_start: None,
                 pending: Gesture::None,
                 last_event: now,
                 shown: false,
-                applied: (0.0, 1.0),
+                applied: (0.0, 1.0, 1.0),
             })
         }
     }
@@ -514,9 +593,12 @@ impl Cursor {
     fn act(&mut self, at: [f64; 2], g: Gesture, now: Instant, main_h: f64, reduce: bool) {
         self.last_event = now;
         if !self.shown {
-            self.pos = at;
-            self.vel = [0.0; 2];
+            if self.placed[0].is_nan() {
+                self.pos = first_position(at, display_at(at));
+            }
             self.scale = Tween::still(0.92, now);
+            self.name = Tween::still(1.0, now);
+            self.name_until = now + Duration::from_secs_f64(NAME_SECS);
             self.shown = true;
             // SAFETY: Main-thread AppKit call on our own window.
             unsafe { msg!(self.window.as_ptr().cast_mut(), "orderFrontRegardless") };
@@ -564,9 +646,13 @@ impl Cursor {
     }
 
     /// Advances one frame; returns whether anything is still moving.
-    fn step(&mut self, now: Instant, dt: f64, main_h: f64, reduce: bool) -> bool {
+    fn step(&mut self, now: Instant, dt: f64, main_h: f64, reduce: bool, alone: bool) -> bool {
         if !self.shown {
             return false;
+        }
+        let name = f64::from(!alone || now < self.name_until);
+        if self.name.to != name {
+            self.name.retarget(name, NAME_FADE_SECS, now);
         }
         if self.opacity.to > 0.0 && now.duration_since(self.last_event).as_secs_f64() > IDLE_FADE_SECS {
             self.fade_out(now);
@@ -612,13 +698,17 @@ impl Cursor {
                 self.placed = self.pos;
             }
             let (opacity, scale) = (self.opacity.value(now) as f32, self.scale.value(now));
+            let name = self.name.value(now) as f32;
             if opacity != self.applied.0 {
                 msg!(self.group, "setOpacity:", opacity => f32);
             }
             if scale != self.applied.1 {
                 msg!(self.group, "setTransform:", CATransform3D::scale(scale) => CATransform3D);
             }
-            self.applied = (opacity, scale);
+            if name != self.applied.2 {
+                msg!(self.tag, "setOpacity:", name => f32);
+            }
+            self.applied = (opacity, scale, name);
 
             let ring_win = self.ring_window.as_ptr().cast_mut();
             if let Some(started) = self.ring_start {
@@ -627,7 +717,7 @@ impl Cursor {
                     msg!(ring_win, "orderOut:", ptr::null_mut::<c_void>() => *mut c_void);
                     self.ring_start = None;
                 } else {
-                    let grow = if reduce { 1.0 } else { 0.5 + 0.5 * ease_out(t) };
+                    let grow = if reduce { 1.0 } else { 0.25 + 0.75 * ease_out(t) };
                     msg!(self.ring, "setTransform:", CATransform3D::scale(grow) => CATransform3D);
                     msg!(self.ring, "setOpacity:", (1.0 - t) as f32 => f32);
                 }
@@ -643,6 +733,7 @@ impl Cursor {
             || self.pending != Gesture::None
             || !self.opacity.done(now)
             || !self.scale.done(now)
+            || !self.name.done(now)
             || self.release_at.is_some()
             || self.ring_start.is_some()
     }
@@ -709,10 +800,14 @@ impl Render {
         }
         let mut busy = false;
         let mut wait: Option<f64> = None;
+        let alone = self.cursors.values().filter(|c| c.shown).count() < 2;
         for c in self.cursors.values_mut() {
-            busy |= c.step(now, dt, main_h, self.reduce);
+            busy |= c.step(now, dt, main_h, self.reduce, alone);
             if c.shown && c.opacity.to > 0.0 {
-                let left = IDLE_FADE_SECS - now.duration_since(c.last_event).as_secs_f64();
+                let mut left = IDLE_FADE_SECS - now.duration_since(c.last_event).as_secs_f64();
+                if alone && c.name.to > 0.0 {
+                    left = left.min(c.name_until.saturating_duration_since(now).as_secs_f64());
+                }
                 wait = Some(wait.map_or(left, |w| w.min(left)));
             }
         }
@@ -945,6 +1040,14 @@ mod tests {
         // Back to CG (top-left origin), as CGWindowList reports bounds; the hit test is inclusive.
         let (left, top) = (cx, main_h - (cy + h));
         assert!(left > x && top > y);
+    }
+
+    #[test]
+    fn a_new_cursor_starts_near_its_target_on_the_same_display() {
+        let display = CGRect { origin: CGPoint { x: -1600.0, y: 0.0 }, size: CGSize { width: 1600.0, height: 900.0 } };
+        assert_eq!(first_position([-800.0, 400.0], display), [-940.0, 260.0]);
+        assert_eq!(first_position([-1500.0, 400.0], display), [-1598.0, 260.0]);
+        assert_eq!(first_position([-1597.0, 3.0], display), [-1457.0, 143.0]);
     }
 
     #[test]

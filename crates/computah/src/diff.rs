@@ -18,18 +18,6 @@ pub struct DiffStats {
     pub reordered_ancestors: usize,
 }
 
-impl DiffStats {
-    /// Percentage reduction vs full markdown (`0.0..=100.0`).
-    #[must_use]
-    pub fn byte_reduction_pct(&self) -> f64 {
-        if self.full_bytes == 0 || self.output_bytes >= self.full_bytes {
-            return 0.0;
-        }
-        let saved = self.full_bytes.saturating_sub(self.output_bytes) as f64;
-        (saved / self.full_bytes as f64) * 100.0
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffOutput {
     pub mode: TreeOutputMode,

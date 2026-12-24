@@ -263,6 +263,7 @@ pub struct WindowsTargetMeta {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WindowsDispatchPlan {
+    UiaMenu { hwnd: u64 },
     BackgroundUiaInvoke {
         hwnd: u64,
         element_id: u32,
@@ -287,6 +288,7 @@ pub enum WindowsDispatchPlan {
         click_count: u8,
         modifiers: Vec<String>,
     },
+    BackgroundWin32Hover,
     BackgroundWin32Drag {
         hwnd: u64,
     },
@@ -387,6 +389,9 @@ pub fn plan_windows_action(
         };
     }
 
+    if matches!(kind, ActionKind::InvokeMenu { .. }) {
+        return WindowsDispatchPlan::UiaMenu { hwnd: meta.hwnd };
+    }
     if mode == DeliveryMode::Foreground {
         let (button, click_count, modifiers) = extract_click_meta(kind);
         return WindowsDispatchPlan::ForegroundSendInput { hwnd: meta.hwnd, button, click_count, modifiers };
@@ -469,10 +474,15 @@ pub fn plan_windows_action(
                 }
             }
         }
+        ActionKind::Hover { .. } if !meta.is_uwp_or_winui3 && !meta.is_occluded
+            && resolved_point.and_then(|pt| meta.window_bounds.contained_point(pt)).is_some() =>
+        {
+            WindowsDispatchPlan::BackgroundWin32Hover
+        }
         ActionKind::Drag { .. } if !meta.is_uwp_or_winui3 && meta.local_drag_only => {
             WindowsDispatchPlan::BackgroundWin32Drag { hwnd: meta.hwnd }
         }
-        ActionKind::Drag { .. } | ActionKind::Hover { .. } => WindowsDispatchPlan::Refuse {
+        ActionKind::Input { .. } | ActionKind::Drag { .. } | ActionKind::Hover { .. } => WindowsDispatchPlan::Refuse {
             code: RefusalCode::BackgroundUnavailable,
             reason: "Windows pointer action requires foreground() to avoid interacting with another window".into(),
         },
@@ -491,6 +501,7 @@ pub fn plan_windows_action(
         ActionKind::SetChecked { .. } | ActionKind::SetExpanded { .. } | ActionKind::SelectText { .. } => {
             unreachable!("handled above")
         }
+        ActionKind::InvokeMenu { .. } => unreachable!("handled above"),
         ActionKind::WindowOp { .. } => WindowsDispatchPlan::ForegroundSendInput {
             hwnd: meta.hwnd,
             button: None,
@@ -648,6 +659,10 @@ pub enum LinuxSurfaceIdentity {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinuxDispatchPlan {
+    BackgroundHover { private_pointer: bool },
+    /// Drag with a second X11 pointer on a desktop the user may be using.
+    BackgroundDrag,
+    AtSpiMenu { bus_name: String, object_path: String },
     BackgroundAtSpiAction {
         bus_name: String,
         object_path: String,
@@ -664,6 +679,8 @@ pub enum LinuxDispatchPlan {
         click_count: u8,
         modifiers: Vec<String>,
     },
+    HyprlandShortcut,
+    WaylandRemoteDesktop,
     WaylandLibeiPortal {
         window_id: u64,
         button: Option<MouseButton>,
@@ -714,6 +731,38 @@ pub fn plan_linux_action(
         }
     };
 
+    if matches!(kind, ActionKind::InvokeMenu { .. }) {
+        return match (bus_name, object_path) {
+            (Some(bus_name), Some(object_path)) => LinuxDispatchPlan::AtSpiMenu { bus_name, object_path },
+            _ => LinuxDispatchPlan::Refuse {
+                code: RefusalCode::BackgroundUnavailable,
+                reason: "menu invocation requires AT-SPI2".into(),
+            },
+        };
+    }
+    if matches!(kind, ActionKind::Input { .. })
+        && (mode != DeliveryMode::Foreground || !matches!(backend, LinuxDisplayBackend::X11 { .. }
+            | LinuxDisplayBackend::HeadlessVirtual { compositor: VirtualCompositor::Xvfb, .. }))
+    {
+        return LinuxDispatchPlan::Refuse {
+            code: RefusalCode::BackgroundUnavailable,
+            reason: "held input requires foreground() on X11 or Xvfb".into(),
+        };
+    }
+    if mode == DeliveryMode::Background && matches!(kind, ActionKind::Hover { .. }) {
+        let private_pointer = matches!(backend, LinuxDisplayBackend::HeadlessVirtual {
+            compositor: VirtualCompositor::Xvfb, owned_virtual: true, ..
+        });
+        let x11 = matches!(backend, LinuxDisplayBackend::X11 { .. }
+            | LinuxDisplayBackend::HeadlessVirtual { compositor: VirtualCompositor::Xvfb, .. });
+        if !x11 && (bus_name.is_none() || object_path.is_none()) {
+            return LinuxDispatchPlan::Refuse {
+                code: RefusalCode::BackgroundUnavailable,
+                reason: "Background hover requires an AT-SPI element or verified X11 window".into(),
+            };
+        }
+        return LinuxDispatchPlan::BackgroundHover { private_pointer };
+    }
     // 1. Prefer native D-Bus AT-SPI2 semantic action/value (zero Python, zero focus steal).
     if let (Some(bus), Some(path)) = (bus_name, object_path) {
         match kind {
@@ -749,9 +798,27 @@ pub fn plan_linux_action(
             reason: "stateful check/expand/select_text read-back is not supported on Linux".to_string(),
         };
     }
-    if mode == DeliveryMode::Background && matches!(kind, ActionKind::TypeText { .. } | ActionKind::Paste { .. }) {
-        let (code, reason) = insertion_refusal();
+    // Nobody else uses a private Xvfb, so text is typed there with real keys, as `set_value` already is.
+    let private_typing = matches!(kind, ActionKind::TypeText { .. })
+        && matches!(backend, LinuxDisplayBackend::HeadlessVirtual {
+            compositor: VirtualCompositor::Xvfb, owned_virtual: true, ..
+        });
+    if mode == DeliveryMode::Background && !private_typing
+        && matches!(kind, ActionKind::TypeText { .. } | ActionKind::Paste { .. })
+    {
+        let (code, mut reason) = insertion_refusal();
+        if !supports_atspi_editable {
+            reason = "this field can't be typed into in the background; call foreground() and repeat the action".into();
+        }
         return LinuxDispatchPlan::Refuse { code, reason };
+    }
+
+    if mode == DeliveryMode::Background
+        && matches!(kind, ActionKind::Drag { .. })
+        && matches!(backend, LinuxDisplayBackend::X11 { .. }
+            | LinuxDisplayBackend::HeadlessVirtual { compositor: VirtualCompositor::Xvfb, owned_virtual: false, .. })
+    {
+        return LinuxDispatchPlan::BackgroundDrag;
     }
 
     let (button, click_count, modifiers) = extract_click_meta(kind);
@@ -775,13 +842,17 @@ pub fn plan_linux_action(
                 }
             }
         }
+        LinuxDisplayBackend::Wayland { desktop, .. } if matches!(kind, ActionKind::PressKey { .. })
+            && desktop.split(':').any(|d| d.eq_ignore_ascii_case("Hyprland")) => LinuxDispatchPlan::HyprlandShortcut,
+        LinuxDisplayBackend::Wayland { has_remote_desktop_portal: true, has_screencast_portal: true, .. }
+            if mode == DeliveryMode::Foreground => LinuxDispatchPlan::WaylandRemoteDesktop,
         LinuxDisplayBackend::Wayland { has_libei, has_remote_desktop_portal, .. } => {
             if *has_libei && *has_remote_desktop_portal {
                 LinuxDispatchPlan::WaylandLibeiPortal { window_id, button, click_count, modifiers }
             } else {
                 LinuxDispatchPlan::Refuse {
                     code: RefusalCode::BackgroundUnavailable,
-                    reason: "Wayland input requires RemoteDesktop portal + libei session".to_string(),
+                    reason: "Wayland input requires foreground() and a RemoteDesktop portal grant".to_string(),
                 }
             }
         }
@@ -848,5 +919,22 @@ pub fn plan_linux_capture(
             }
         }
         LinuxDisplayBackend::Unavailable => Err(RefusalCode::UnsupportedPlatform),
+    }
+}
+
+/// Year, month and day of a `YYYY-MM-DD` date, the form a web date field takes whatever order it shows.
+#[allow(dead_code, reason = "used on macOS and Windows")]
+pub(crate) fn iso_date(date: &str) -> Option<[u32; 3]> {
+    let mut parts = date.trim().split('-').map(|part| part.parse::<u32>().ok());
+    let [year, month, day] = [parts.next()??, parts.next()??, parts.next()??];
+    (parts.next().is_none() && (1000..=9999).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day))
+        .then_some([year, month, day])
+}
+
+#[test]
+fn a_date_is_year_month_day_or_nothing() {
+    assert_eq!(iso_date(" 2026-02-05 "), Some([2026, 2, 5]));
+    for wrong in ["05/02/2026", "2026-13-01", "2026-02", "26-02-05", "2026-02-05-1", ""] {
+        assert_eq!(iso_date(wrong), None, "{wrong}");
     }
 }

@@ -1,0 +1,11 @@
+{
+  "id": "macos-close-prompt-keeps-desktop",
+  "class": "app activates itself after a background close",
+  "os": "darwin",
+  "fixture": "close-reopen",
+  "status": "pass",
+  "expected": "a background close that makes the app show a save prompt and activate itself leaves the user on the desktop",
+  "user": "finder-no-windows",
+  "endsInFront": true,
+  "maxAwayMs": 200
+}

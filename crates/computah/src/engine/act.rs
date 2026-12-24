@@ -5,7 +5,7 @@ use std::time::Instant;
 use crate::driver::ActionContext;
 use crate::lease::LeaseManager;
 use crate::policy::blocked_app_info_reason;
-use crate::protocol::{ActRequest, DeliveryMode, ObserveRequest, ObserveSurface};
+use crate::protocol::{ActRequest, ActionKind, DeliveryMode, ObserveRequest, ObserveSurface, WindowOperation};
 use crate::receipt::{ActionEffect, ActionReceipt, RefusalCode};
 
 use super::ComputerEngine;
@@ -92,7 +92,7 @@ impl ComputerEngine {
         if !(snapshot.surface == ObserveSurface::Menubar && snapshot.window_id == 0) {
             match self.inner.driver.window_bounds(lease.app.pid, snapshot.window_id) {
                 Ok(Some(live_bounds)) => {
-                    if !matches!(req.kind, crate::protocol::ActionKind::WindowOp { .. }) {
+                    if !matches!(req.kind, ActionKind::WindowOp { .. }) {
                         if uses_point_target {
                             if let Err(v) = LeaseManager::check_window_bounds(&snapshot, &live_bounds) {
                                 return fail(v.code, v.reason);
@@ -113,6 +113,8 @@ impl ComputerEngine {
                         }
                     }
                 }
+                Ok(None) if matches!(req.kind, ActionKind::WindowOp { .. })
+                    && self.inner.driver.has_unmapped_window(lease.app.pid, snapshot.window_id) => {}
                 Ok(None) => {
                     return fail(RefusalCode::WindowMoved, format!("window {} is no longer present", snapshot.window_id));
                 }
@@ -183,11 +185,21 @@ impl ComputerEngine {
                 RefusalCode::LeaseRevoked,
                 "lease or foreground lock was revoked during dispatch; input may be partially delivered, do not replay",
             );
+        } else if matches!(effect, ActionEffect::Confirmed { .. })
+            && let ActionKind::WindowOp { operation: op @ (WindowOperation::Close | WindowOperation::Quit) } = &req.kind
+        {
+            let closed = (*op == WindowOperation::Close).then_some(snapshot.window_id);
+            let evicted = self.inner.leases.lock().map(|mut g| g.forget_closed_windows(&lease.lease_id, closed));
+            if let Ok(ids) = evicted {
+                for id in ids {
+                    self.inner.driver.release_snapshot(&id);
+                }
+            }
         } else if effect.refusal_code().is_none()
             && matches!(
                 req.kind,
-                crate::protocol::ActionKind::WindowOp {
-                    operation: crate::protocol::WindowOperation::SetFrame { .. }
+                ActionKind::WindowOp {
+                    operation: WindowOperation::SetFrame { .. }
                 }
             )
             && let Ok(Some(new_bounds)) = self.inner.driver.window_bounds(lease.app.pid, snapshot.window_id)

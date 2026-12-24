@@ -104,6 +104,15 @@ impl Held {
     }
 }
 
+pub(crate) fn emergency_release(r: crate::input_batch::Release) {
+    use crate::input_batch::Release;
+    let held = match r {
+        Release::Key(code) => Held::Key(VIRTUAL_KEY(code)),
+        Release::Button(b) => Held::Mouse(b),
+    };
+    send_native(&[held.event(true)]);
+}
+
 fn send_native(inputs: &[INPUT]) -> usize {
     // SAFETY: Every INPUT is initialized using its matching union field, and the slice lives for the call.
     unsafe { SendInput(inputs, size_of::<INPUT>() as i32) as usize }
@@ -600,6 +609,43 @@ pub(super) fn foreground(
                 let actual = check_cursor(ctx, point)?;
                 check_pointer(actual, primary)?;
             }
+            ActionKind::Input { events } => {
+                use crate::input_batch::{self, Event, Release};
+                activate(&session)?;
+                return input_batch::run(ctx, events, |guard, event| {
+                    let (release, held, down) = match event {
+                        Event::Move(p) => {
+                            let point = resolve_point(Some(p), None)?;
+                            guard.check()?;
+                            return session.move_to(point);
+                        }
+                        Event::Button(b, down, p) => {
+                            if down {
+                                let actual = check_cursor(ctx, resolve_point(Some(p), None)?)?;
+                                check_pointer(actual, None)?;
+                            }
+                            (Release::Button(b), Held::Mouse(b), down)
+                        }
+                        Event::Key(key, down) => {
+                            let code = match key.as_str() {
+                                "shift" => VK_SHIFT, "ctrl" => VK_CONTROL, "alt" => VK_MENU,
+                                "cmd" => return Err(invalid_action("Windows shell keys are blocked")),
+                                _ => VIRTUAL_KEY(chord_to_vk(&key).map_err(invalid_action)?[0]),
+                            };
+                            if down {
+                                verify_focus(None)?;
+                                // SAFETY: Query the individual virtual key without disturbing held modifiers.
+                                if unsafe { GetAsyncKeyState(i32::from(code.0)) } < 0 { return Err(covered()); }
+                            }
+                            (Release::Key(code.0), Held::Key(code), down)
+                        }
+                    };
+                    if down { session.check_foreground()?; }
+                    guard.change(release, down, || {
+                        if send_native(&[held.event(!down)]) == 1 { Ok(()) } else { Err(denied()) }
+                    })
+                });
+            }
             ActionKind::Drag { .. } => {
                 let start = resolve_point(ctx.resolved_point, primary)?;
                 let end = resolve_point(ctx.secondary_point, secondary)?;
@@ -660,7 +706,7 @@ pub(super) fn foreground(
                 type_text(&mut session, text, *newline_mode, focus, primary, verify_focus)?;
             }
             ActionKind::Paste { text, .. } => {
-                if text.is_empty() {
+                if text.parts().1.is_empty() {
                     return Ok(ActionEffect::suspected_noop("empty paste payload"));
                 }
                 let focus = focus_target(&session)?;
@@ -685,7 +731,8 @@ pub(super) fn foreground(
                     return Err(denied());
                 }
                 if !clipboard.wait_for_read(ctx.fence)? {
-                    return Ok(ActionEffect::unverifiable("Ctrl+V sent but Windows did not observe a clipboard read"));
+                    // Our data is handed over only when the app asks for it, so no request means nothing was pasted.
+                    return Ok(ActionEffect::suspected_noop("the app ignored Ctrl+V, so nothing was pasted; the clipboard is as the user left it"));
                 }
             }
             _ => return Err(invalid_action("action does not use foreground SendInput")),
@@ -757,7 +804,7 @@ pub(super) fn background_endpoint(
     let root = WindowRoot::new(uia, hwnd, pid)?;
     let point = if let Some(el) = expected {
         root.check(el, None, ctx.delivery_mode)?;
-        if matches!(ctx.kind, ActionKind::Drag { .. }) {
+        if matches!(ctx.kind, ActionKind::Drag { .. } | ActionKind::Hover { .. }) {
             uia::live_element_point(el, bounds, true).ok_or_else(invalid_point)?
         } else {
             match uia::resolve_live_element_point(&root, el, bounds, ctx.delivery_mode, ctx.fence)? {
@@ -771,7 +818,7 @@ pub(super) fn background_endpoint(
     if let Some(refusal) = snapshot_point_protection_refusal(ctx, point) {
         return Err(refusal);
     }
-    if root.point_hits_password_control(point)? {
+    if root.point_hits_password_control(point, expected.is_some())? {
         return Err(ActionEffect::refused(
             RefusalCode::PasswordField,
             "live UIA target at background pointer coordinate is a password field",
@@ -802,7 +849,7 @@ pub(super) fn background_endpoint(
     let (visible, minimized, enabled) = window_state(hwnd);
     let count = match ctx.kind {
         ActionKind::Click { button: MouseButton::Left, click_count, modifiers, .. } if modifiers.is_empty() => *click_count,
-        ActionKind::Drag { .. } => 1,
+        ActionKind::Drag { .. } | ActionKind::Hover { .. } => 1,
         _ => return Err(invalid_point()),
     };
     if !can_background_post_click(uwp, visible, minimized, enabled, false, true, count, true) {
@@ -919,6 +966,10 @@ pub(super) fn background_pointer(
             // SAFETY: Carries only client coordinates or a verified control notification (no pointers).
             unsafe { PostMessageW(Some(recipient), message, wparam, position) }.map_err(|_| denied())
         };
+        if matches!(ctx.kind, ActionKind::Hover { .. }) {
+            post_to(target_hwnd, WM_MOUSEMOVE, WPARAM(0), from)?;
+            return Ok("WM_MOUSEMOVE queued to child HWND");
+        }
         if end.is_none() && expected.is_none() && target_hwnd != hwnd
             && !window::hit_is_in_window(hwnd, pid, origin)
             && super::logic::is_winforms_button_class(&window::class_name(target_hwnd))

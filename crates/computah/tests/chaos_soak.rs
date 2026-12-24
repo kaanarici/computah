@@ -19,6 +19,7 @@ use computah::{
     PermissionStatus, PlatformCapabilities, Rect, RefusalCode, RootKind, ServerMessage, SurfaceDriver, WindowInfo,
 };
 use computah::{AsyncEvent, ProtocolError, SelfTestReport};
+use computah::{EMPTY_TREE_NOTICE, TREE_INCOMPLETE_NOTICE};
 use computah::{MAX_LABEL_CHARS, MAX_VALUE_CHARS, project_query, render_tree, summarize_elements};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -96,6 +97,7 @@ enum Fault {
     Act,
     Windows,
     Capture,
+    Health,
 }
 
 type EscapeHook = Arc<dyn Fn(String) + Send + Sync>;
@@ -156,6 +158,7 @@ impl SurfaceDriver for Driver {
         }
     }
     fn permissions(&self) -> PermissionStatus {
+        self.fail_if_armed(Fault::Health);
         PermissionStatus {
             accessibility_trusted: true,
             screen_recording_trusted: true,
@@ -179,6 +182,7 @@ impl SurfaceDriver for Driver {
     fn list_windows(&self, pid: Option<u32>) -> Result<Vec<WindowInfo>, DriverError> {
         self.fail_if_armed(Fault::Windows);
         Ok(vec![WindowInfo {
+            dialog: false,
             window_id: WINDOW,
             pid: pid.unwrap_or(PID),
             title: "Chaos fixture".into(),
@@ -496,7 +500,6 @@ fn live_mixed_rpc_soak_bounds_snapshots_and_fds() {
     #[cfg(unix)]
     let before = fd_count();
     let mut live = Live::new(engine);
-    let begun = Instant::now();
     let mut peak_slots = 0;
     const CYCLES: usize = 10;
     for cycle in 0..CYCLES {
@@ -552,30 +555,23 @@ fn live_mixed_rpc_soak_bounds_snapshots_and_fds() {
         );
         live.events.clear();
     }
-    let elapsed = begun.elapsed();
-    let rpc_count = live.sequence;
     let expected_rpcs = CYCLES * (8 + (MAX_RETAINED_SNAPSHOTS_PER_WINDOW + 2) + 6);
-    assert_eq!(rpc_count, expected_rpcs);
+    assert_eq!(live.sequence, expected_rpcs);
     assert_eq!(driver.actions.load(Relaxed), CYCLES * 6);
     assert_eq!(peak_slots, MAX_RETAINED_SNAPSHOTS_PER_WINDOW);
     #[cfg(unix)]
-    let after = fd_count();
-    #[cfg(unix)]
-    assert!(after - before <= 4, "open FD count grew from {before} to {after}");
+    {
+        let after = fd_count();
+        assert!(after - before <= 4, "open FD count grew from {before} to {after}");
+    }
 
     shutdown(&mut live);
     live.finish();
     #[cfg(unix)]
-    let closed = fd_count();
-    #[cfg(unix)]
-    assert!(closed - before <= 4, "open FD count after shutdown grew from {before} to {closed}");
-    eprintln!(
-        "soak: {rpc_count} RPCs in {:.3}s ({:.0} RPC/s), peak {peak_slots} slots",
-        elapsed.as_secs_f64(),
-        rpc_count as f64 / elapsed.as_secs_f64()
-    );
-    #[cfg(unix)]
-    eprintln!("soak: open FDs {before} -> {after} -> {closed} (post-soak delta {:+})", after - before);
+    {
+        let closed = fd_count();
+        assert!(closed - before <= 4, "open FD count after shutdown grew from {before} to {closed}");
+    }
 }
 
 #[test]
@@ -585,38 +581,37 @@ fn driver_panics_are_structured_and_do_not_zombify_live_server() {
     let mut live = Live::new(engine);
     let lease = start(&mut live, PID);
     let mut snap = live.call("observe", observe(&lease, json!({})));
-    let faults = [Fault::Walk, Fault::Act, Fault::Windows, Fault::Capture];
-    for round in 0..1 {
-        for offset in 0..faults.len() {
-            let fault = faults[(round + offset) % faults.len()];
-            let (method, params) = match fault {
-                Fault::Walk => ("observe", observe(&lease, json!({}))),
-                Fault::Act => ("act", act(&lease, &snap, "fault", "background")),
-                Fault::Windows => ("windows", json!({"lease_id": lease["lease_id"]})),
-                Fault::Capture => ("observe", observe(&lease, json!({"include_screenshot": true}))),
-            };
-            driver.fault.store(fault as u8, Relaxed);
-            let id = live.send(method, params.clone());
-            let Err(error) = live.reply(&id) else { panic!("{fault:?} panic returned success") };
-            assert_eq!(error.code, "driver_error");
-            assert!(error.message.contains(&format!("injected {fault:?} fault")));
-            assert_eq!(error.message.contains("delivery uncertain"), matches!(fault, Fault::Act));
-            assert_eq!(driver.fault.load(Relaxed), 0);
-            assert_eq!(live.call("health", Value::Null)["active_leases"], 1);
-            assert_eq!(live.call("keepalive", json!({"lease_id": lease["lease_id"]}))["alive"], true);
+    let faults = [Fault::Walk, Fault::Act, Fault::Windows, Fault::Capture, Fault::Health];
+    for fault in faults {
+        let (method, params) = match fault {
+            Fault::Walk => ("observe", observe(&lease, json!({}))),
+            Fault::Act => ("act", act(&lease, &snap, "fault", "background")),
+            Fault::Windows => ("windows", json!({"lease_id": lease["lease_id"]})),
+            Fault::Capture => ("observe", observe(&lease, json!({"include_screenshot": true}))),
+            Fault::Health => ("health", Value::Null),
+        };
+        driver.fault.store(fault as u8, Relaxed);
+        let id = live.send(method, params.clone());
+        let Err(error) = live.reply(&id) else { panic!("{fault:?} panic returned success") };
+        assert_eq!(error.code, "driver_error");
+        assert!(error.message.contains(&format!("injected {fault:?} fault")));
+        assert_eq!(error.message.contains("delivery uncertain"), matches!(fault, Fault::Act));
+        assert_eq!(driver.fault.load(Relaxed), 0);
+        assert_eq!(live.call("health", Value::Null)["active_leases"], 1);
+        assert_eq!(live.call("keepalive", json!({"lease_id": lease["lease_id"]}))["alive"], true);
 
-            let recovered = live.call(method, params);
-            match fault {
-                Fault::Walk | Fault::Capture => {
-                    assert_ne!(recovered["snapshot_id"], snap["snapshot_id"]);
-                    if matches!(fault, Fault::Capture) {
-                        assert_eq!(recovered["screenshot"]["data_url"], PNG);
-                    }
-                    snap = recovered;
+        let recovered = live.call(method, params);
+        match fault {
+            Fault::Walk | Fault::Capture => {
+                assert_ne!(recovered["snapshot_id"], snap["snapshot_id"]);
+                if matches!(fault, Fault::Capture) {
+                    assert_eq!(recovered["screenshot"]["data_url"], PNG);
                 }
-                Fault::Windows => assert_eq!(recovered[0]["pid"], PID),
-                Fault::Act => assert_eq!(recovered["effect"], "unverifiable"),
+                snap = recovered;
             }
+            Fault::Windows => assert_eq!(recovered[0]["pid"], PID),
+            Fault::Act => assert_eq!(recovered["effect"], "unverifiable"),
+            Fault::Health => assert_eq!(recovered["ok"], true),
         }
     }
     assert_eq!(driver.actions.load(Relaxed), 1);
@@ -809,6 +804,9 @@ fn deep_cyclic_trees_render_diff_project_and_summarize_within_limits() {
     assert_eq!(elements.len(), 10_000);
     assert_eq!(elements.last().map(|el| el.depth), Some(9_999));
 
+    assert!(!before.traversal_complete && before.markdown.contains(TREE_INCOMPLETE_NOTICE));
+    assert_eq!(render_tree(&tree(vec![]), BUDGET).markdown, EMPTY_TREE_NOTICE);
+
     graph.nodes[0].label.push_str(" changed");
     let after = render_tree(&graph, BUDGET);
     let diff = diff_trees(&before, &after);
@@ -920,6 +918,9 @@ fn malformed_and_oversized_ndjson_recover_at_next_line() {
         assert!(message.contains(expected) && message.len() < 512, "case {i}: {message}");
         assert_eq!(check(live.reply(&recovery))["protocol_version"], 1);
     }
+    let id = live.send("unknown_op", Value::Null);
+    let Err(error) = live.reply(&id) else { panic!("an unknown method returned success") };
+    assert_eq!(error.code, "unknown_method");
     shutdown(&mut live);
     live.finish();
 }
@@ -1059,7 +1060,5 @@ fn sigterm_exits_idle_native_daemon_with_stdin_still_open() {
     assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
     assert_eq!(parse_line(&daemon.line()), ServerMessage::Event(AsyncEvent::ShutdownAck));
     assert!(daemon.finish(DEADLINE.saturating_sub(signaled.elapsed())).success());
-    let elapsed = signaled.elapsed();
-    assert!(elapsed < DEADLINE);
-    eprintln!("standalone SIGTERM: clean exit in {:.3} s", elapsed.as_secs_f64());
+    assert!(signaled.elapsed() < DEADLINE);
 }

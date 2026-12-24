@@ -312,6 +312,8 @@ pub struct RemoveDisplayResponse {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WindowInfo {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dialog: bool,
     #[serde(with = "window_id_wire")]
     pub window_id: u64,
     pub pid: u32,
@@ -418,6 +420,18 @@ pub struct StopResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettleRequest {
+    pub lease_id: String,
+    pub timeout_ms: u64,
+    #[serde(
+        default,
+        serialize_with = "window_id_wire::serialize_optional",
+        deserialize_with = "window_id_wire::optional"
+    )]
+    pub window_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeepaliveRequest {
     pub lease_id: String,
     #[serde(default)]
@@ -471,8 +485,6 @@ pub struct ObserveRequest {
     pub skip_diff_baseline: bool,
     #[serde(default)]
     pub include_screenshot: bool,
-    #[serde(default)]
-    pub include_ocr: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screenshot_region: Option<Rect>,
     #[serde(default)]
@@ -527,17 +539,6 @@ pub struct ElementSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OcrBox {
-    pub text: String,
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
-    pub cx: f64,
-    pub cy: f64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CapturedImage {
     pub data_url: String,
     pub width: u32,
@@ -574,14 +575,14 @@ pub struct ObserveResponse {
     pub output_mode: TreeOutputMode,
     pub tree_markdown: String,
     pub traversal_complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<String>,
     pub truncated: bool,
     pub total_nodes: usize,
     pub shown_nodes: usize,
     pub elements: Vec<ElementSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub screenshot: Option<CapturedImage>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ocr: Vec<OcrBox>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screenshot_region: Option<Rect>,
     pub elapsed_ms: u64,
@@ -705,6 +706,9 @@ pub enum WindowOperation {
     Restore,
     Hide,
     Show,
+    Maximize,
+    Close,
+    Quit,
     SetFrame { bounds: Rect },
 }
 
@@ -731,6 +735,11 @@ pub enum NewlineMode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum ActionKind {
+    Input { events: Vec<crate::InputEvent> },
+    InvokeMenu {
+        target: ElementTarget,
+        path: Vec<String>,
+    },
     Click {
         target: ActionTarget,
         #[serde(default)]
@@ -759,7 +768,7 @@ pub enum ActionKind {
         newline_mode: NewlineMode,
     },
     Paste {
-        text: String,
+        text: crate::PastePayload,
         #[serde(default)]
         target: Option<ElementTarget>,
     },

@@ -1,0 +1,9 @@
+{
+  "id": "macos-drag-preview",
+  "class": "drag preview without a native drop",
+  "os": "darwin",
+  "fixture": "drag-preview",
+  "status": "pass",
+  "expected": "showing the source text in a preview without starting a native drag does not confirm a drop",
+  "strictWitness": true
+}

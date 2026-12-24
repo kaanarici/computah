@@ -1,0 +1,8 @@
+{
+  "id": "macos-foreground-tooltip",
+  "class": "A wait that ends before what it waits for",
+  "os": "darwin",
+  "fixture": "tooltip",
+  "status": "pass",
+  "expected": "app.wait(ms) and a wait at the end of app.input both last as long as asked, so a tooltip has time to appear while the pointer rests"
+}

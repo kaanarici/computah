@@ -330,112 +330,45 @@ test('PBT: prelude find() query fallback preserves exact agreement across string
 });
 
 test('Lifecycle: serveStdio finishes piped half-closed stdin calls cleanly and exits promptly on peer disconnect/abort', async () => {
-  // 1. Clean half-closed stdin EOF (piped CLI): in-flight call must finish and emit its response.
-  {
-    const input = new PassThrough();
-    const output = new PassThrough();
-    let outText = '';
-    output.on('data', (c) => (outText += String(c)));
-    const target = {
-      instructions: 'test',
-      engine: {
-        toolCatalog: async () => [{ name: 'slow', description: 'slow', parameters: { type: 'object', properties: {} } }],
-        runTool: async () => {
-          await new Promise((r) => setTimeout(r, 300));
-          return { text: 'completed-after-eof' };
-        },
-      },
-    };
-    const serving = serveStdio(target, { input, output });
-    input.end(`${JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'slow', arguments: {} } })}\n`);
-    await serving;
-    assert.match(outText, /completed-after-eof/, 'half-closed piped stdin must wait for in-flight reply');
-  }
-
-  // 2. Peer disconnect / AbortSignal during a hung tool call: must exit within bounded drain (~250ms).
-  {
+  const start = (runTool) => {
     const input = new PassThrough();
     const output = new PassThrough();
     const ac = new AbortController();
     const target = {
       instructions: 'test',
-      engine: {
-        toolCatalog: async () => [{ name: 'hang', description: 'hang', parameters: { type: 'object', properties: {} } }],
-        runTool: () => new Promise(() => {}),
-      },
+      engine: { toolCatalog: async () => [{ name: 'tool', description: 'tool', parameters: { type: 'object', properties: {} } }], runTool },
     };
-    const serving = serveStdio(target, { input, output, signal: ac.signal });
-    input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'hang', arguments: {} } })}\n`);
-    await new Promise((r) => setTimeout(r, 30));
-    const t0 = performance.now();
-    ac.abort();
-    await serving;
-    const elapsedMs = performance.now() - t0;
-    assert.ok(elapsedMs < 1_500, `serveStdio hung ${elapsedMs}ms after disconnect/abort`);
-  }
+    return { input, output, abort: () => ac.abort(), serving: serveStdio(target, { input, output, signal: ac.signal }) };
+  };
+  const call = (id) => `${JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'tool', arguments: {} } })}\n`;
 
-  // 3. Clean stdin EOF followed by post-EOF abort must still settle within bounded drain.
-  {
-    const input = new PassThrough();
-    const output = new PassThrough();
-    const ac = new AbortController();
-    const target = {
-      instructions: 'test',
-      engine: {
-        toolCatalog: async () => [{ name: 'hang', description: 'hang', parameters: { type: 'object', properties: {} } }],
-        runTool: () => new Promise(() => {}),
-      },
-    };
-    const serving = serveStdio(target, { input, output, signal: ac.signal });
-    input.end(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'hang', arguments: {} } })}\n`);
-    await new Promise((r) => setTimeout(r, 40));
-    const t0 = performance.now();
-    ac.abort();
-    await serving;
-    assert.ok(performance.now() - t0 < 1_500, 'post-EOF abort hung serveStdio');
-  }
+  // Clean half-closed stdin EOF (piped CLI): the in-flight call must finish and emit its response.
+  const piped = start(async () => {
+    await new Promise((r) => setTimeout(r, 300));
+    return { text: 'completed-after-eof' };
+  });
+  let outText = '';
+  piped.output.on('data', (c) => (outText += String(c)));
+  piped.input.end(call(7));
+  await piped.serving;
+  assert.match(outText, /completed-after-eof/, 'half-closed piped stdin must wait for in-flight reply');
 
-  // 4. Clean stdin EOF followed by stdout destroy must still settle within bounded drain.
-  {
-    const input = new PassThrough();
-    const output = new PassThrough();
-    const target = {
-      instructions: 'test',
-      engine: {
-        toolCatalog: async () => [{ name: 'hang', description: 'hang', parameters: { type: 'object', properties: {} } }],
-        runTool: () => new Promise(() => {}),
-      },
-    };
-    const serving = serveStdio(target, { input, output });
-    input.end(`${JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'hang', arguments: {} } })}\n`);
-    await new Promise((r) => setTimeout(r, 40));
-    const t0 = performance.now();
-    output.destroy();
-    await serving;
-    assert.ok(performance.now() - t0 < 1_500, 'post-EOF stdout destroy hung serveStdio');
-  }
-
-  // 5. Full in-flight capacity (64 stuck requests + 65th waiting) followed by abort must not hang.
-  {
-    const input = new PassThrough();
-    const output = new PassThrough();
-    const ac = new AbortController();
-    const target = {
-      instructions: 'test',
-      engine: {
-        toolCatalog: async () => [{ name: 'hang', description: 'hang', parameters: { type: 'object', properties: {} } }],
-        runTool: () => new Promise(() => {}),
-      },
-    };
-    const serving = serveStdio(target, { input, output, signal: ac.signal });
-    for (let i = 1; i <= 65; i++) {
-      input.write(`${JSON.stringify({ jsonrpc: '2.0', id: i, method: 'tools/call', params: { name: 'hang', arguments: {} } })}\n`);
-    }
+  // With a tool call that never returns, every way of losing the client must settle within the bounded drain (~250ms).
+  for (const [name, send, disconnect] of [
+    ['abort', (s) => s.input.write(call(1)), (s) => s.abort()],
+    ['abort after stdin EOF', (s) => s.input.end(call(2)), (s) => s.abort()],
+    ['stdout destroyed after stdin EOF', (s) => s.input.end(call(3)), (s) => s.output.destroy()],
+    // 64 stuck requests fill the in-flight capacity and the 65th waits.
+    ['abort at capacity', (s) => { for (let id = 1; id <= 65; id++) s.input.write(call(id)); }, (s) => s.abort()],
+  ]) {
+    const session = start(() => new Promise(() => {}));
+    send(session);
     await new Promise((r) => setTimeout(r, 60));
     const t0 = performance.now();
-    ac.abort();
-    await serving;
-    assert.ok(performance.now() - t0 < 1_500, 'capacity-blocked serveStdio hung on abort');
+    disconnect(session);
+    await session.serving;
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 1_500, `${name}: serveStdio hung ${elapsedMs}ms`);
   }
 });
 

@@ -11,8 +11,7 @@ A metric regresses when the pooled candidate p50 is over 1.20 × base p50, more 
 
 ```bash
 scripts/perf.sh revyl                  # macOS on a Revyl M5 Pro: HEAD vs main, exit 1 on regression
-scripts/perf.sh boat                   # Linux on a Boat VM (Xvfb + openbox + AT-SPI2 + GTK fixture)
-scripts/perf.sh boat-win               # Windows 11 (QEMU/KVM) on a Boat VM, WinForms fixture
+PERF_MACHINE=<name> scripts/perf.sh here   # Linux, on a machine with nothing else running
 scripts/perf.sh revyl --base main --cand main --publish   # refresh bench/receipts/macos.json
 node bench/claims.mjs                  # check; --write regenerates the README table
 node bench/lib.mjs --self-test         # witness self-test

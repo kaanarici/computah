@@ -13,6 +13,14 @@ mod macos_proxy_sigterm {
     use serde_json::Value;
 
     struct TempDirGuard(PathBuf);
+    impl TempDirGuard {
+        /// Short, so the Unix domain socket path stays well below macOS's 104-byte sun_path limit.
+        fn new(tag: &str) -> Result<Self, String> {
+            let dir = PathBuf::from(format!("/tmp/c-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            Ok(Self(dir))
+        }
+    }
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
             drop(std::fs::remove_dir_all(&self.0));
@@ -25,8 +33,15 @@ mod macos_proxy_sigterm {
     }
 
     impl ProcessGuard {
-        const fn new() -> Self {
-            Self { children: Vec::new(), daemon_pid: None }
+        /// The daemon behind the first proxy, which this guard then stops on drop.
+        fn first_daemon_pid(&mut self) -> Result<u32, String> {
+            let daemon_pid = daemon_pid_of(&mut self.children[0])?;
+            let proxy_pid = self.children[0].id();
+            if !computah::platform::macos::is_self_responsible() {
+                assert_ne!(daemon_pid, proxy_pid, "expected the proxy to bridge to a separate shared daemon");
+            }
+            self.daemon_pid = (daemon_pid != proxy_pid).then_some(daemon_pid);
+            Ok(daemon_pid)
         }
     }
 
@@ -58,58 +73,46 @@ mod macos_proxy_sigterm {
         }
     }
 
-    fn send_health(child: &mut Child) -> Result<Value, String> {
+    fn spawn_proxy(tmp: &TempDirGuard, idle_exit_secs: &str) -> Result<Child, String> {
+        Command::new(env!("CARGO_BIN_EXE_computah"))
+            .env("TMPDIR", &tmp.0)
+            .env("COMPUTAH_IDLE_EXIT_SECS", idle_exit_secs)
+            .env_remove("COMPUTAH_SHARED_DAEMON")
+            .env_remove("COMPUTAH_FOREGROUND_LOCK")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("failed to spawn computah: {e}"))
+    }
+
+    fn rpc(child: &mut Child, method: &str) -> Result<Value, String> {
         let stdin = child.stdin.as_mut().ok_or("missing child stdin")?;
-        writeln!(stdin, r#"{{"request_id":"h1","method":"health","params":{{}}}}"#).map_err(|e| e.to_string())?;
+        writeln!(stdin, r#"{{"request_id":"r1","method":"{method}","params":{{}}}}"#).map_err(|e| e.to_string())?;
         stdin.flush().map_err(|e| e.to_string())?;
-        let stdout = child.stdout.as_mut().ok_or("missing child stdout")?;
-        let mut reader = BufReader::new(stdout);
         let mut line = String::new();
-        reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        serde_json::from_str(&line).map_err(|e| format!("invalid health JSON {line:?}: {e}"))
+        BufReader::new(child.stdout.as_mut().ok_or("missing child stdout")?)
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?;
+        serde_json::from_str(&line).map_err(|e| format!("invalid {method} JSON {line:?}: {e}"))
+    }
+
+    fn daemon_pid_of(proxy: &mut Child) -> Result<u32, String> {
+        let health = rpc(proxy, "health")?;
+        assert_eq!(health["ok"], true);
+        u32::try_from(health["result"]["pid"].as_u64().ok_or("missing daemon pid")?).map_err(|e| e.to_string())
     }
 
     #[test]
     #[allow(unsafe_code)]
     fn macos_shared_daemon_proxy_exits_on_sigterm_with_stdin_open() -> Result<(), String> {
-        // Keep TMPDIR short so the Unix domain socket path stays well below macOS's 104-byte sun_path limit.
-        let tmp_dir = PathBuf::from(format!("/tmp/c-pt-{}", std::process::id()));
-        std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
-        let _tmp_guard = TempDirGuard(tmp_dir.clone());
-        let mut procs = ProcessGuard::new();
-
-        let bin = env!("CARGO_BIN_EXE_computah");
-        let spawn_proxy = || -> Result<Child, String> {
-            Command::new(bin)
-                .env("TMPDIR", &tmp_dir)
-                .env("COMPUTAH_IDLE_EXIT_SECS", "30")
-                .env_remove("COMPUTAH_NO_SHARED_DAEMON")
-                .env_remove("COMPUTAH_FOREGROUND_LOCK_PATH")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| format!("failed to spawn computah: {e}"))
-        };
-
-        procs.children.push(spawn_proxy()?);
-        let health1 = send_health(&mut procs.children[0])?;
-        assert_eq!(health1["ok"], true);
-        let daemon_pid =
-            u32::try_from(health1["result"]["pid"].as_u64().ok_or("missing daemon pid")?).map_err(|e| e.to_string())?;
+        let tmp = TempDirGuard::new("pt")?;
+        let mut procs = ProcessGuard { children: vec![spawn_proxy(&tmp, "30")?], daemon_pid: None };
+        let daemon_pid = procs.first_daemon_pid()?;
         let proxy1_pid = procs.children[0].id();
-        if !computah::platform::macos::is_self_responsible() {
-            assert_ne!(daemon_pid, proxy1_pid, "expected proxy1 to bridge to a separate shared daemon");
-        }
-        if daemon_pid != proxy1_pid {
-            procs.daemon_pid = Some(daemon_pid);
-        }
 
-        procs.children.push(spawn_proxy()?);
-        let health2 = send_health(&mut procs.children[1])?;
-        assert_eq!(health2["ok"], true);
-        let proxy2_daemon_pid = u32::try_from(health2["result"]["pid"].as_u64().ok_or("missing proxy2 daemon pid")?)
-            .map_err(|e| e.to_string())?;
+        procs.children.push(spawn_proxy(&tmp, "30")?);
+        let proxy2_daemon_pid = daemon_pid_of(&mut procs.children[1])?;
         if daemon_pid != proxy1_pid {
             assert_eq!(proxy2_daemon_pid, daemon_pid, "both proxies should share one daemon");
         }
@@ -141,9 +144,7 @@ mod macos_proxy_sigterm {
         assert!(status.success(), "expected clean exit status on SIGTERM, got {status:?}");
 
         // Sibling proxy 2 must continue communicating with the shared daemon cleanly.
-        let health2_after = send_health(&mut procs.children[1])?;
-        assert_eq!(health2_after["ok"], true);
-        assert_eq!(health2_after["result"]["pid"].as_u64(), Some(u64::from(proxy2_daemon_pid)));
+        assert_eq!(daemon_pid_of(&mut procs.children[1])?, proxy2_daemon_pid);
 
         // Close proxy 2 cleanly before RAII shuts down the private test daemon.
         drop(procs.children[1].stdin.take());
@@ -154,43 +155,12 @@ mod macos_proxy_sigterm {
     #[test]
     #[allow(unsafe_code)]
     fn macos_shared_daemon_exits_promptly_after_last_client_shutdown() -> Result<(), String> {
-        let tmp_dir = PathBuf::from(format!("/tmp/c-sh-{}", std::process::id()));
-        std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
-        let _tmp_guard = TempDirGuard(tmp_dir.clone());
-        let mut procs = ProcessGuard::new();
+        let tmp = TempDirGuard::new("sh")?;
+        let mut procs = ProcessGuard { children: vec![spawn_proxy(&tmp, "300")?], daemon_pid: None };
+        let daemon_pid = procs.first_daemon_pid()?;
 
-        let bin = env!("CARGO_BIN_EXE_computah");
-        let mut child = Command::new(bin)
-            .env("TMPDIR", &tmp_dir)
-            .env("COMPUTAH_IDLE_EXIT_SECS", "300")
-            .env_remove("COMPUTAH_SHARED_DAEMON")
-            .env_remove("COMPUTAH_FOREGROUND_LOCK")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("failed to spawn computah: {e}"))?;
-
-        let health = send_health(&mut child)?;
-        assert_eq!(health["ok"], true);
-        let daemon_pid =
-            u32::try_from(health["result"]["pid"].as_u64().ok_or("missing daemon pid")?).map_err(|e| e.to_string())?;
-        if !computah::platform::macos::is_self_responsible() {
-            assert_ne!(daemon_pid, child.id(), "expected proxy to bridge to a separate shared daemon");
-        }
-        if daemon_pid != child.id() {
-            procs.daemon_pid = Some(daemon_pid);
-        }
-
-        let stdin = child.stdin.as_mut().ok_or("missing child stdin")?;
-        writeln!(stdin, r#"{{"request_id":"s1","method":"shutdown","params":{{}}}}"#).map_err(|e| e.to_string())?;
-        stdin.flush().map_err(|e| e.to_string())?;
-        let mut line = String::new();
-        BufReader::new(child.stdout.as_mut().ok_or("missing stdout")?)
-            .read_line(&mut line)
-            .map_err(|e| e.to_string())?;
-        let reply: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-        assert_eq!(reply["ok"], true);
+        assert_eq!(rpc(&mut procs.children[0], "shutdown")?["ok"], true);
+        let mut child = procs.children.remove(0);
         drop(child.stdin.take());
         let status = child.wait().map_err(|e| e.to_string())?;
         assert!(status.success(), "proxy exited abnormally: {status:?}");

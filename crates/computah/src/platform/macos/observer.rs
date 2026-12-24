@@ -5,130 +5,157 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::ax_filters::{copy_ax_element, copy_ax_ui_element};
+use super::capture::{WaitFrame, wait_frame};
 use super::cf_helpers::{cf_string, cf_string_to_rust};
-use super::fence::check_fence;
 use super::ffi::{
     AXObserverAddNotification, AXObserverCreate, AXObserverGetRunLoopSource, AXObserverRef,
     AXObserverRemoveNotification, AXUIElementCopyAttributeValue, AXUIElementCreateApplication, AXUIElementRef,
-    AXUIElementSetMessagingTimeout, CFRunLoopAddSource, CFRunLoopGetCurrent, CFRunLoopRemoveSource,
-    CFRunLoopRunInMode, CFRunLoopStop, CFStringRef, CfRef, K_AX_ERROR_SUCCESS, kCFRunLoopDefaultMode,
+    AXUIElementSetMessagingTimeout, CFRunLoopAddSource, CFRunLoopGetCurrent, CFRunLoopRemoveSource, CFRunLoopRunInMode,
+    CFRunLoopStop, CFStringRef, CfRef, K_AX_ERROR_SUCCESS, kCFRunLoopDefaultMode,
 };
+use crate::driver::RevocationFence;
+use crate::lease::LeaseRecord;
 
 const AX_NOTIFICATIONS: &[&str] = &[
-    "AXWindowCreated", "AXFocusedWindowChanged", "AXFocusedUIElementChanged", "AXValueChanged",
-    "AXSelectedChildrenChanged", "AXSelectedChildrenMoved", "AXSelectedRowsChanged", "AXSelectedCellsChanged",
-    "AXRowCountChanged", "AXSelectedTextChanged", "AXLayoutChanged", "AXMoved", "AXResized", "AXTitleChanged",
-    "AXUIElementDestroyed", "AXMenuOpened", "AXMenuClosed",
+    "AXWindowCreated",
+    "AXSheetCreated",
+    "AXFocusedWindowChanged",
+    "AXFocusedUIElementChanged",
+    "AXValueChanged",
+    "AXSelectedChildrenChanged",
+    "AXSelectedChildrenMoved",
+    "AXSelectedRowsChanged",
+    "AXSelectedCellsChanged",
+    "AXRowCountChanged",
+    "AXSelectedTextChanged",
+    "AXLayoutChanged",
+    "AXMoved",
+    "AXResized",
+    "AXTitleChanged",
+    "AXUIElementDestroyed",
+    "AXMenuOpened",
+    "AXMenuClosed",
 ];
 
 const SHARING_PILL_NAME: &str = "WindowSharingSessionButton";
 const STARTUP_WAIT: Duration = Duration::from_millis(250);
-const POLL_SLICE_MS: u64 = 20;
-const RECENT_INPUT_WINDOW_MS: u64 = 2_000;
-const INITIAL_CHANGE_WAIT_MS: u64 = 200;
-const QUIET_NORMAL_MS: u64 = 150;
-const QUIET_NAV_MS: u64 = 300;
-const MAX_SETTLE_NORMAL_MS: u64 = 1_000;
-const MAX_SETTLE_NAV_MS: u64 = 1_500;
-
-fn monotonic_ms() -> u64 {
-    static START: OnceLock<Instant> = OnceLock::new();
-    u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX - 1).saturating_add(1)
-}
+const NORMAL: Duration = Duration::from_millis(200);
+const NAVIGATION: Duration = Duration::from_millis(1_500);
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 #[derive(Default)]
 struct ObserverState {
-    changed_at_ms: AtomicU64,
-    invalidated_at_ms: AtomicU64,
-    input_began_at_ms: AtomicU64,
-    input_ended_at_ms: AtomicU64,
-    input_was_nav: AtomicBool,
-    pending_settle: AtomicBool,
+    events: Mutex<Events>,
+    wake: Condvar,
     menu_open: AtomicBool,
-    attach_failed: AtomicBool,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Events {
+    sequence: u64,
+    dialog: u64,
 }
 
 impl ObserverState {
-    fn record_notification(&self, name: &str, now_ms: u64) {
-        self.changed_at_ms.store(now_ms, Ordering::Release);
+    fn record_notification(&self, name: &str) {
+        let Ok(mut events) = self.events.lock() else { return };
+        events.sequence += 1;
         match name {
-            "AXMenuOpened" => {
-                self.menu_open.store(true, Ordering::Release);
-                self.invalidated_at_ms.store(now_ms, Ordering::Release);
-            }
-            "AXMenuClosed" => {
-                self.menu_open.store(false, Ordering::Release);
-                self.invalidated_at_ms.store(now_ms, Ordering::Release);
-            }
-            "AXWindowCreated" | "AXFocusedWindowChanged" | "AXLayoutChanged" | "AXRowCountChanged"
-            | "AXUIElementDestroyed" => {
-                self.invalidated_at_ms.store(now_ms, Ordering::Release);
-            }
+            "AXMenuOpened" => self.menu_open.store(true, Ordering::Release),
+            "AXMenuClosed" => self.menu_open.store(false, Ordering::Release),
+            "AXWindowCreated" | "AXFocusedWindowChanged" | "AXSheetCreated" => events.dialog += 1,
             _ => {}
         }
+        self.wake.notify_all();
+    }
+}
+
+// Compare focus and selection without retaining field contents or reading AXValue.
+#[derive(PartialEq)]
+struct Focus {
+    window: usize,
+    element: Option<usize>,
+    selection: Option<usize>,
+}
+
+fn focus(pid: u32) -> Option<Focus> {
+    let pid = i32::try_from(pid).ok()?;
+    // SAFETY: Owned app handle, bounded read-only AX calls on live objects.
+    let app = CfRef::from_owned(unsafe { AXUIElementCreateApplication(pid) })?;
+    // SAFETY: All handles are retained across the synchronous reads and hashes.
+    unsafe {
+        AXUIElementSetMessagingTimeout(app.as_ptr(), 0.005);
+        let window = copy_ax_ui_element(app.as_ptr(), "AXFocusedWindow")?;
+        let element = copy_ax_ui_element(app.as_ptr(), "AXFocusedUIElement");
+        let selection = element.as_ref().and_then(|el| {
+            AXUIElementSetMessagingTimeout(el.as_ptr(), 0.005);
+            copy_ax_element(el.as_ptr(), "AXSelectedTextRange")
+        });
+        Some(Focus {
+            window: super::ffi::CFHash(window.as_ptr()),
+            element: element.map(|el| super::ffi::CFHash(el.as_ptr())),
+            selection: selection.map(|v| super::ffi::CFHash(v.as_ptr())),
+        })
+    }
+}
+
+pub(super) struct Pending {
+    window_id: u64,
+    fence: RevocationFence,
+    events: Events,
+    menu: bool,
+    focus: Option<Focus>,
+    frame: Option<WaitFrame>,
+    navigation: bool,
+    ended: Instant,
+}
+
+impl Pending {
+    fn deadline(&self, events: Events, limit: Instant) -> Instant {
+        let extended = self.navigation || events.dialog != self.events.dialog;
+        limit.min(self.ended + if extended { NAVIGATION } else { NORMAL })
     }
 
-    fn snapshot(&self) -> SettleSnapshot {
-        SettleSnapshot {
-            pending_settle: self.pending_settle.load(Ordering::Acquire),
-            input_began_at_ms: self.input_began_at_ms.load(Ordering::Acquire),
-            input_ended_at_ms: self.input_ended_at_ms.load(Ordering::Acquire),
-            input_was_nav: self.input_was_nav.load(Ordering::Acquire),
-            changed_at_ms: self.changed_at_ms.load(Ordering::Acquire),
-            invalidated_at_ms: self.invalidated_at_ms.load(Ordering::Acquire),
+    fn wait(self, state: &ObserverState, stop: &AtomicBool, pid: u32, limit: Instant) {
+        let mut seen = self.events.sequence;
+        let mut next_sample = Instant::now();
+        while !stop.load(Ordering::Acquire) && !self.fence.is_revoked() {
+            let Ok(events) = state.events.lock() else { return };
+            let deadline = self.deadline(*events, limit);
+            let now = Instant::now();
+            if now >= deadline {
+                return;
+            }
+            if events.sequence == seen && now < next_sample {
+                drop(state.wake.wait_timeout(events, next_sample.min(deadline) - now));
+                continue;
+            }
+            let notified = events.sequence != seen;
+            seen = events.sequence;
+            drop(events);
+            if notified
+                && (state.menu_open.load(Ordering::Acquire) != self.menu
+                    || focus(pid).is_some_and(|current| Some(current) != self.focus))
+            {
+                return;
+            }
+            if now >= next_sample {
+                if let Some(before) = &self.frame
+                    && let Some(after) = wait_frame(pid, self.window_id, deadline)
+                    && before.repainted(&after)
+                {
+                    return;
+                }
+                next_sample = Instant::now() + FRAME_INTERVAL;
+            }
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SettleSnapshot {
-    pending_settle: bool,
-    input_began_at_ms: u64,
-    input_ended_at_ms: u64,
-    input_was_nav: bool,
-    changed_at_ms: u64,
-    invalidated_at_ms: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SettleStep {
-    Done,
-    Wait(Duration),
-}
-
-fn evaluate_settle(snap: SettleSnapshot, now_ms: u64) -> SettleStep {
-    if !snap.pending_settle || snap.input_began_at_ms == 0 {
-        return SettleStep::Done;
-    }
-    let ref_ms = snap.input_ended_at_ms.max(snap.input_began_at_ms);
-    let since_input = now_ms.saturating_sub(ref_ms);
-    let cap_ms = if snap.input_was_nav { MAX_SETTLE_NAV_MS } else { MAX_SETTLE_NORMAL_MS };
-    if since_input > RECENT_INPUT_WINDOW_MS || since_input >= cap_ms {
-        return SettleStep::Done;
-    }
-    if snap.changed_at_ms < snap.input_began_at_ms {
-        if since_input >= INITIAL_CHANGE_WAIT_MS {
-            return SettleStep::Done;
-        }
-        let rem = INITIAL_CHANGE_WAIT_MS.saturating_sub(since_input).min(cap_ms - since_input);
-        return SettleStep::Wait(Duration::from_millis(rem.clamp(1, POLL_SLICE_MS)));
-    }
-    let quiet_ms = if snap.input_was_nav || snap.invalidated_at_ms >= snap.input_began_at_ms {
-        QUIET_NAV_MS
-    } else {
-        QUIET_NORMAL_MS
-    };
-    let quiet_for = now_ms.saturating_sub(snap.changed_at_ms);
-    if quiet_for >= quiet_ms {
-        return SettleStep::Done;
-    }
-    let rem = quiet_ms.saturating_sub(quiet_for).min(cap_ms - since_input);
-    SettleStep::Wait(Duration::from_millis(rem.clamp(1, POLL_SLICE_MS)))
 }
 
 fn is_sharing_pill_element(element: AXUIElementRef) -> bool {
@@ -179,7 +206,7 @@ extern "C" fn ax_observer_callback(
     {
         return;
     }
-    ctx.state.record_notification(&name, monotonic_ms());
+    ctx.state.record_notification(&name);
 }
 
 struct AxObserverHandle {
@@ -194,7 +221,6 @@ impl AxObserverHandle {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let run_loop: Arc<Mutex<Option<CfRef>>> = Arc::new(Mutex::new(None));
         let Ok(pid_i32) = i32::try_from(pid) else {
-            state.attach_failed.store(true, Ordering::Release);
             return Self { state, stop_flag, run_loop };
         };
         let ready = Arc::new((Mutex::new(false), Condvar::new()));
@@ -217,7 +243,6 @@ impl AxObserverHandle {
             // SAFETY: Creates an owned (+1) application AXUIElementRef for `pid_i32`.
             let app_el = CfRef::from_owned(unsafe { AXUIElementCreateApplication(pid_i32) });
             let (Some(observer), Some(app_el)) = (observer, app_el) else {
-                state_bg.attach_failed.store(true, Ordering::Release);
                 signal_ready();
                 return;
             };
@@ -265,7 +290,6 @@ impl AxObserverHandle {
                     }
                 }
             } else {
-                state_bg.attach_failed.store(true, Ordering::Release);
                 signal_ready();
             }
             for cf_notif in &subscribed {
@@ -283,14 +307,13 @@ impl AxObserverHandle {
             && let Ok(guard) = ready.0.lock()
         {
             drop(ready.1.wait_timeout_while(guard, STARTUP_WAIT, |done| !*done));
-        } else if spawned.is_err() {
-            state.attach_failed.store(true, Ordering::Release);
         }
         Self { state, stop_flag, run_loop }
     }
 
     fn stop(&self) {
         self.stop_flag.store(true, Ordering::Release);
+        self.state.wake.notify_all();
         if let Some(rl) = self.run_loop.lock().ok().and_then(|mut g| g.take()) {
             // SAFETY: `rl` is CFRetain-owned; `CFRunLoopStop` wakes the detached observer thread.
             unsafe { CFRunLoopStop(rl.as_mut_ptr()) };
@@ -307,6 +330,7 @@ impl Drop for AxObserverHandle {
 #[derive(Default)]
 pub(super) struct AxObserverRegistry {
     handles: Mutex<HashMap<u32, AxObserverHandle>>,
+    pending: Mutex<HashMap<String, Pending>>,
 }
 
 impl AxObserverRegistry {
@@ -335,54 +359,73 @@ impl AxObserverRegistry {
         pair
     }
 
-    pub(super) fn note_input(&self, pid: u32, was_navigation: bool) {
+    pub(super) fn arm(
+        &self,
+        lease: &LeaseRecord,
+        window_id: u64,
+        navigation: bool,
+        fence: &RevocationFence,
+    ) -> Pending {
+        self.cancel(&lease.lease_id);
+        let pid = lease.app.pid;
         let (state, _) = self.state_for_pid(pid);
-        let now = monotonic_ms();
-        state.input_was_nav.store(was_navigation, Ordering::Release);
-        state.input_began_at_ms.store(now, Ordering::Release);
-        state.input_ended_at_ms.store(now, Ordering::Release);
-        state.pending_settle.store(true, Ordering::Release);
+        let frame = wait_frame(pid, window_id, Instant::now() + Duration::from_millis(32));
+        let focus = focus(pid);
+        Pending {
+            window_id,
+            fence: fence.clone(),
+            navigation,
+            focus,
+            frame,
+            events: state.events.lock().map(|e| *e).unwrap_or_default(),
+            menu: state.menu_open.load(Ordering::Acquire),
+            ended: Instant::now(),
+        }
     }
 
-    pub(super) fn note_input_finished(&self, pid: u32, delivered: bool) {
-        let state = self.handles.lock().ok().and_then(|map| map.get(&pid).map(|h| Arc::clone(&h.state)));
-        if let Some(state) = state {
-            if delivered {
-                state.input_ended_at_ms.store(monotonic_ms(), Ordering::Release);
-            } else {
-                state.pending_settle.store(false, Ordering::Release);
-            }
+    pub(super) fn finish(&self, lease: &LeaseRecord, mut input: Pending) {
+        input.ended = Instant::now();
+        if let Ok(mut map) = self.pending.lock()
+            && !input.fence.is_revoked()
+        {
+            map.insert(lease.lease_id.clone(), input);
+        }
+    }
+
+    pub(super) fn cancel(&self, lease_id: &str) {
+        if let Ok(mut map) = self.pending.lock() {
+            map.remove(lease_id);
         }
     }
 
     pub(super) fn is_menu_open(&self, pid: u32) -> bool {
-        self.handles.lock().ok().and_then(|m| m.get(&pid).map(|h| h.state.menu_open.load(Ordering::Acquire))).unwrap_or(false)
+        self.handles
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&pid).map(|h| h.state.menu_open.load(Ordering::Acquire)))
+            .unwrap_or(false)
     }
 
-    pub(super) fn settle_after_input(&self, pid: u32) {
-        let (state, stop_flag) = self.state_for_pid(pid);
-        if state.attach_failed.load(Ordering::Acquire) {
-            state.pending_settle.store(false, Ordering::Release);
-            return;
-        }
-        if !state.pending_settle.load(Ordering::Acquire) || state.input_began_at_ms.load(Ordering::Acquire) == 0 {
-            return;
-        }
-        loop {
-            if stop_flag.load(Ordering::Acquire) || check_fence().is_err() {
-                break;
+    pub(super) fn settle_after_input(&self, lease: &LeaseRecord, window_id: Option<u64>, ms: u64) -> bool {
+        let limit = Instant::now() + Duration::from_millis(ms.min(1500));
+        let input = self.pending.lock().ok().and_then(|mut map| {
+            let input = map.get(&lease.lease_id)?;
+            if window_id.is_some_and(|id| id != input.window_id) {
+                return None;
             }
-            let snap = state.snapshot();
-            match evaluate_settle(snap, monotonic_ms()) {
-                SettleStep::Done => {
-                    if state.input_began_at_ms.load(Ordering::Acquire) == snap.input_began_at_ms {
-                        state.pending_settle.store(false, Ordering::Release);
-                    }
-                    break;
-                }
-                SettleStep::Wait(dur) => thread::sleep(dur),
-            }
+            map.remove(&lease.lease_id)
+        });
+        let Some(input) = input else { return false };
+        let pid = lease.app.pid;
+        let handle = self
+            .handles
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&pid).map(|h| (h.state.clone(), h.stop_flag.clone())));
+        if let Some((state, stop)) = handle {
+            input.wait(&state, &stop, pid, limit);
         }
+        true
     }
 
     pub(super) fn stop_pid(&self, pid: u32) {
@@ -390,8 +433,12 @@ impl AxObserverRegistry {
     }
 
     pub(super) fn stop_all(&self) {
-        let handles: Vec<AxObserverHandle> =
-            self.handles.lock().ok().map(|mut map| map.drain().map(|(_, h)| h).collect()).unwrap_or_default();
+        let handles: Vec<AxObserverHandle> = self
+            .handles
+            .lock()
+            .ok()
+            .map(|mut map| map.drain().map(|(_, h)| h).collect())
+            .unwrap_or_default();
         drop(handles);
     }
 }
@@ -404,46 +451,58 @@ impl Drop for AxObserverRegistry {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use super::*;
 
-    use super::{
-        INITIAL_CHANGE_WAIT_MS, MAX_SETTLE_NAV_MS, MAX_SETTLE_NORMAL_MS, ObserverState, POLL_SLICE_MS, QUIET_NAV_MS,
-        QUIET_NORMAL_MS, SettleSnapshot, SettleStep, evaluate_settle,
-    };
+    fn pending(ended: Instant) -> Pending {
+        Pending {
+            window_id: 1,
+            fence: RevocationFence::new(),
+            events: Events::default(),
+            menu: false,
+            focus: None,
+            frame: None,
+            navigation: false,
+            ended,
+        }
+    }
 
     #[test]
-    fn settle_waits_for_initial_change_quiet_windows_caps_and_long_inputs() {
-        let base = SettleSnapshot {
-            pending_settle: true,
-            input_began_at_ms: 1_000,
-            input_ended_at_ms: 1_000,
-            input_was_nav: false,
-            changed_at_ms: 500,
-            invalidated_at_ms: 0,
-        };
-        assert_eq!(evaluate_settle(base, 1_000), SettleStep::Wait(Duration::from_millis(POLL_SLICE_MS)));
-        assert_eq!(evaluate_settle(base, 1_000 + INITIAL_CHANGE_WAIT_MS), SettleStep::Done);
+    fn silence_waits_until_the_caller_limit_but_revocation_does_not_wait() {
+        let state = ObserverState::default();
+        let stopped = AtomicBool::new(false);
+        let now = Instant::now();
+        let limit = now + Duration::from_millis(25);
+        pending(now).wait(&state, &stopped, 0, limit);
+        assert!(Instant::now() >= limit);
 
-        // Quiet windows: 150 ms normal vs 300 ms nav/structural.
-        let changed = SettleSnapshot { changed_at_ms: 1_050, ..base };
-        assert_eq!(evaluate_settle(changed, 1_050 + QUIET_NORMAL_MS), SettleStep::Done);
-        assert_eq!(evaluate_settle(SettleSnapshot { input_was_nav: true, ..changed }, 1_050 + QUIET_NORMAL_MS), SettleStep::Wait(Duration::from_millis(POLL_SLICE_MS)));
-        assert_eq!(evaluate_settle(SettleSnapshot { invalidated_at_ms: 1_050, ..changed }, 1_050 + QUIET_NAV_MS), SettleStep::Done);
-
-        // Long input (>2 s typing) still settles relative to input_ended_at_ms.
-        let long_type = SettleSnapshot { input_began_at_ms: 1_000, input_ended_at_ms: 4_500, changed_at_ms: 4_520, ..base };
-        assert_eq!(evaluate_settle(long_type, 4_550), SettleStep::Wait(Duration::from_millis(POLL_SLICE_MS)));
-        assert_eq!(evaluate_settle(long_type, 4_520 + QUIET_NORMAL_MS), SettleStep::Done);
-
-        // Caps at 1.0 s normal / 1.5 s nav; non-pending is 0 ms.
-        assert_eq!(evaluate_settle(SettleSnapshot { changed_at_ms: 1_000 + MAX_SETTLE_NORMAL_MS - 5, ..base }, 1_000 + MAX_SETTLE_NORMAL_MS), SettleStep::Done);
-        assert_eq!(evaluate_settle(SettleSnapshot { input_was_nav: true, changed_at_ms: 1_000 + MAX_SETTLE_NAV_MS - 5, ..base }, 1_000 + MAX_SETTLE_NAV_MS), SettleStep::Done);
-        assert_eq!(evaluate_settle(SettleSnapshot { pending_settle: false, ..changed }, 1_060), SettleStep::Done);
-
-        let st = ObserverState::default();
-        st.record_notification("AXMenuOpened", 10);
-        assert!(st.menu_open.load(std::sync::atomic::Ordering::Acquire));
-        st.record_notification("AXMenuClosed", 20);
-        assert!(!st.menu_open.load(std::sync::atomic::Ordering::Acquire));
+        let now = Instant::now();
+        let mut input = pending(now);
+        input.navigation = true;
+        input.fence.revoke();
+        input.wait(&state, &stopped, 0, now + NAVIGATION);
+        assert!(now.elapsed() < NORMAL);
     }
+
+    #[test]
+    fn settle_caps_are_relative_to_input_completion_and_dialog_notifications_extend_them() {
+        let state = ObserverState::default();
+        let ended = Instant::now();
+        let mut input = pending(ended);
+        let limit = ended + Duration::from_secs(2);
+        assert_eq!(
+            input.deadline(Events::default(), limit),
+            ended + Duration::from_millis(200)
+        );
+        state.record_notification("AXMenuOpened");
+        assert!(state.menu_open.load(Ordering::Acquire));
+        state.record_notification("AXMenuClosed");
+        assert!(!state.menu_open.load(Ordering::Acquire));
+        state.record_notification("AXFocusedWindowChanged");
+        let events = *state.events.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(input.deadline(events, limit), ended + NAVIGATION);
+        input.navigation = true;
+        assert_eq!(input.deadline(Events::default(), limit), ended + NAVIGATION);
+        assert_eq!(input.deadline(events, ended + FRAME_INTERVAL), ended + FRAME_INTERVAL);
+    }
+
 }

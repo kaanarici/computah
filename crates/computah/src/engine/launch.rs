@@ -151,9 +151,19 @@ impl ComputerEngine {
         }
     }
 
-    /// Open `req.open_paths` in an already-running, leased app without activating it.
+    /// Open `req.open_paths` in an already-running, leased app without activating it. On macOS an app often runs with
+    /// no window at all; a launch then asks it to reopen, as clicking its Dock icon does, and it shows one.
     pub(super) fn open_paths_in_running_app(&self, req: &StartRequest, app: &AppInfo) -> Result<(), DriverError> {
         if req.open_paths.is_empty() {
+            if cfg!(target_os = "macos")
+                && req.launch_if_closed
+                && !self.inner.driver.list_windows(Some(app.pid))?.iter().any(|win| win.pid == app.pid && win.selectable)
+            {
+                let bundle_id = super::validate::strip_pid_suffix(&app.app_id);
+                self.preflight_launch(bundle_id, &[])?;
+                let deadline = Instant::now() + LAUNCH_WAIT;
+                self.inner.driver.launch_app_background(bundle_id, deadline, &self.inner.shutting_down)?;
+            }
             return Ok(());
         }
         let bundle_id = super::validate::strip_pid_suffix(&app.app_id);
@@ -183,9 +193,10 @@ mod tests {
                 .and_then(|e| e.refusal),
             Some(RefusalCode::InvalidAction)
         );
-        let manifest = env!("CARGO_MANIFEST_DIR").to_string();
+        // Not the source folder: a cross-built test runs on machines that do not have it.
+        let folder = std::env::temp_dir().to_string_lossy().into_owned();
         assert!(
-            canonicalize_open_paths(&[manifest])
+            canonicalize_open_paths(&[folder])
                 .is_ok_and(|paths| paths.len() == 1 && Path::new(&paths[0]).is_absolute())
         );
     }

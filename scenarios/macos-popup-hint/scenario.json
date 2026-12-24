@@ -1,0 +1,10 @@
+{
+  "id": "macos-popup-hint",
+  "class": "Background popup recovery",
+  "os": "darwin",
+  "fixture": "dropdown",
+  "user": "textedit-front",
+  "strictWitness": true,
+  "status": "pass",
+  "expected": "A refused popup click shows the current choice and how to select on a fresh reference, without stealing focus or changing the value."
+}

@@ -2,7 +2,11 @@
 
 pub mod foreground_lease;
 pub mod planner;
+mod menu;
+mod hover;
 pub mod png;
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+mod window_control;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -25,7 +29,6 @@ use crate::platform::planner::LinuxEnvSnapshot;
 pub struct StartupEnv {
     pub foreground_lock_path: Option<PathBuf>,
     pub foreground_lock_wait_ms: Option<u64>,
-    pub ocr_timeout_ms: Option<u64>,
     pub idle_exit_secs: Option<u64>,
     pub shared_daemon_disabled: bool,
     pub agent_cursor: bool,
@@ -33,6 +36,7 @@ pub struct StartupEnv {
     pub xdg_state_home: Option<PathBuf>,
     pub local_app_data: Option<PathBuf>,
     pub user_profile: Option<PathBuf>,
+    pub hypr_signature: Option<String>,
     pub linux: LinuxEnvSnapshot,
 }
 
@@ -52,7 +56,6 @@ impl StartupEnv {
         let non_empty = |key: &str| std::env::var(key).ok().filter(|s| !s.trim().is_empty());
         let foreground_lock_path = non_empty("COMPUTAH_FOREGROUND_LOCK").map(PathBuf::from);
         let foreground_lock_wait_ms = non_empty("COMPUTAH_FOREGROUND_WAIT_MS").and_then(|s| s.parse::<u64>().ok());
-        let ocr_timeout_ms = non_empty("COMPUTAH_OCR_TIMEOUT_MS").and_then(|s| s.parse::<u64>().ok());
         let idle_exit_secs = non_empty("COMPUTAH_IDLE_EXIT_SECS").and_then(|s| s.parse::<u64>().ok());
         let shared_daemon_disabled = non_empty("COMPUTAH_SHARED_DAEMON").as_deref() == Some("0");
         let agent_cursor = non_empty("COMPUTAH_AGENT_CURSOR")
@@ -67,7 +70,6 @@ impl StartupEnv {
         Self {
             foreground_lock_path,
             foreground_lock_wait_ms,
-            ocr_timeout_ms,
             idle_exit_secs,
             shared_daemon_disabled,
             agent_cursor,
@@ -75,6 +77,7 @@ impl StartupEnv {
             xdg_state_home,
             local_app_data,
             user_profile,
+            hypr_signature: non_empty("HYPRLAND_INSTANCE_SIGNATURE"),
             linux: LinuxEnvSnapshot {
                 display,
                 wayland_display,

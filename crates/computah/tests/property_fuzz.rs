@@ -4,15 +4,18 @@
 //! macOS, Windows, and Linux exercises edge cases across range collapsing, AX diffing,
 //! key-chord normalization & bypass resistance, and BiDi/invisible-char stripping.
 
+mod common;
+
 use std::collections::BTreeSet;
 
 use computah::policy::{
     PlatformOs, blocked_app_reason, is_clipboard_key_chord_for_platform, normalize_key_chord, plain_label,
     refused_key_chord_for_platform, refused_key_chord_in_mode_for_platform,
 };
-use computah::{AxFlags, AxNode, AxTree, project_query, render_tree};
-use computah::{DeliveryMode, Rect, RootKind, TreeOutputMode};
+use computah::{AxFlags, AxNode, AxTree, DeliveryMode, TreeOutputMode, project_query, render_tree};
 use computah::{diff_trees, format_changed_line, format_id_ranges};
+
+use common::{ax_node, ax_tree};
 
 /// Fast deterministic SplitMix64 PRNG so every fuzz failure is 100% reproducible.
 struct Rng(u64);
@@ -296,31 +299,9 @@ fn fuzz_diff_trees_size_and_unicode_invariants() {
             for _ in 0..parts {
                 label.push_str(chunks[rng.usize(chunks.len())]);
             }
-            nodes.push(AxNode {
-                id,
-                parent_id: None,
-                depth: 0,
-                role: "button".to_string(),
-                label,
-                value: None,
-                value_total_chars: None,
-                bounds: Some(Rect { x: 10.0, y: (i * 20) as f64, width: 100.0, height: 18.0 }),
-                flags: AxFlags { enabled: true, ..Default::default() },
-                shortcut: None,
-                secondary_actions: Vec::new(),
-                children: Vec::new(),
-            });
+            nodes.push(ax_node(id, None, 0, "button", &label));
         }
-        AxTree {
-            root_kind: RootKind::Window,
-            window_id: 1,
-            title: "Fuzz".to_string(),
-            bounds: Rect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 },
-            nodes,
-            focused_id: Some(1),
-            traversal_complete: true,
-            incomplete_reason: None,
-        }
+        AxTree { focused_id: Some(1), ..ax_tree(nodes) }
     };
 
     for _ in 0..250 {
@@ -375,30 +356,12 @@ fn fuzz_project_query_preserves_matching_refs_and_respects_budget() {
                 None
             };
             nodes.push(AxNode {
-                id,
-                parent_id,
-                depth,
-                role: roles[rng.usize(roles.len())].to_string(),
-                label,
                 value,
-                value_total_chars: None,
-                bounds: Some(Rect { x: 0.0, y: (i * 20) as f64, width: 120.0, height: 20.0 }),
                 flags: AxFlags { enabled: true, secure, ..Default::default() },
-                shortcut: None,
-                secondary_actions: Vec::new(),
-                children: Vec::new(),
+                ..ax_node(id, parent_id, depth, roles[rng.usize(roles.len())], &label)
             });
         }
-        let tree = AxTree {
-            root_kind: RootKind::Window,
-            window_id: 9,
-            title: "QueryFuzz".to_string(),
-            bounds: Rect { x: 0.0, y: 0.0, width: 900.0, height: 600.0 },
-            nodes,
-            focused_id: Some(1),
-            traversal_complete: true,
-            incomplete_reason: None,
-        };
+        let tree = AxTree { focused_id: Some(1), ..ax_tree(nodes) };
         let query = words[rng.usize(words.len())];
         let max_chars = 800 + rng.usize(4000);
         let proj = project_query(&tree, query, max_chars);

@@ -44,6 +44,8 @@ const buttons = async () => (await app.readNodes()).nodes.filter(node => node.ro
 const errors = [];
 await app.select((await buttons())[0], 'Ink');
 await app.select((await buttons())[0], 'Navy');
+await app.select((await buttons())[0], 'Ink');
+await app.select((await buttons())[0], 'Navy');
 const afterNavy = await buttons();
 if (afterNavy.map(node => node.value).join() !== 'Navy,White,Clear' || afterNavy.some(node => !node.flags.includes('collapsed'))) {
   errors.push(['Navy', afterNavy]);
@@ -62,7 +64,7 @@ for attempt in {1..50}; do grep -q '^samples ' "$work/observer" && break; sleep 
 cat "$work/observer"
 grep -qx verified "$work/observer"
 grep -qx verified "$work/background"
-diff -u <(printf 'changed:stock 2\n') <(grep '^changed:' "$work/events")
+diff -u <(printf 'changed:stock 2\nchanged:stock 1\nchanged:stock 2\n') <(grep '^changed:' "$work/events")
 node mcp/dist/host/computer-use-mcp-cli.js eval --json <<'JS' | jq -er '.text' | tee "$work/result"
 const app = computer.getApp('com.github.Electron');
 const buttons = async () => (await app.readNodes()).nodes.filter(node => node.role === 'AXPopUpButton');
@@ -92,4 +94,4 @@ try {
 } finally { await app.endForeground(); }
 JS
 grep -qx verified "$work/result"
-diff -u <(printf 'changed:stock 2\nchanged:border Navy\nchanged:stock 3\nchanged:stock 2\n') <(grep '^changed:' "$work/events")
+diff -u <(printf 'changed:stock 2\nchanged:stock 1\nchanged:stock 2\nchanged:border Navy\nchanged:stock 3\nchanged:stock 2\n') <(grep '^changed:' "$work/events")

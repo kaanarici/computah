@@ -4,12 +4,13 @@ import { combineKeyChord, normalizeAppId, plain } from './policy.ts';
 import { readWindowId, type WindowId } from './protocol.ts';
 import { describeNode, describeTarget } from './render.ts';
 import { snapshotWindowCenter, windowGeometry, type ObservationHistory, type Read } from './history.ts';
-import { VERBS, type Params, type StepArgs } from './schema.ts';
+import { isWindowControl, VERBS, type Params, type StepArgs } from './schema.ts';
 
 export type Refusal = {
   readonly code: string;
   readonly params?: Readonly<Record<string, string>>;
   readonly native?: string;
+  readonly inspectWindow?: boolean;
 };
 export const fail = (code: string, params?: Readonly<Record<string, string>>) => Effect.fail<Refusal>({ code, params });
 
@@ -49,9 +50,10 @@ function isSelectableOptionRole(role: string | undefined): boolean {
 }
 
 function verbLine(s: StepArgs, app: AppInfo, n?: Node, toN?: Node): string {
+  if (isWindowControl(s.action)) return s.action;
   const target = describeTarget(n, s.point, app);
   if (s.action === 'type') return `type ${JSON.stringify(plain(s.text ?? '', 60))} into ${target}`;
-  if (s.action === 'paste') return `paste ${JSON.stringify(plain(s.text ?? '', 60))} into ${target}`;
+  if (s.action === 'paste') return `paste ${s.format ?? 'text'} into ${target}`;
   if (s.action === 'press') return `press ${plain(combineKeyChord(s.key ?? '', s.modifiers), 40)} in ${target}`;
   if (s.action === 'select') return `choose “${plain(s.value ?? '', 60)}” in ${target}`;
   if (s.action === 'select_text') return `select ${JSON.stringify(plain(s.text ?? '', 40))} in ${target}`;
@@ -90,8 +92,13 @@ function validateStepFields(s: StepArgs, node?: Node): Refusal | undefined {
       (s.action === 'select' && node.verbs.includes('click') && isSelectableOptionRole(node.role)) ||
       (s.action === 'type' && s.mode === 'keys' && node.verbs.includes('press')) ||
       (s.action === 'paste' && node.verbs.includes('type')) ||
-      (s.action === 'select_text' && node.verbs.includes('type'));
+      (s.action === 'select_text' && node.verbs.includes('type')) ||
+      // Rows and cards that can be dragged are often plain text to accessibility. The driver finds and checks the point.
+      (s.action === 'drag' && !node.secure && !node.sensitive);
     if (!allowed) {
+      if (node.flags?.includes('disabled')) {
+        return { code: 'invalid', params: { message: `${describeNode(node)} is disabled, so it cannot ${s.action} until the app enables it` } };
+      }
       const hint =
         s.action === 'expand' && node.verbs.includes('select')
           ? '; use select(ref, value) to choose an option'
@@ -141,6 +148,8 @@ function buildStepObject(
     isSelectableOptionRole(node.role) &&
     !(val && val.trim().length > 0);
   return {
+    ...(s.action === 'paste' && s.format ? { format: s.format } : {}),
+    ...(s.action === 'input' && s.events ? { events: s.events } : {}),
     verb: directOptionClick ? 'click' : s.action,
     ...(node ? { node: node.id } : {}),
     ...(!directOptionClick && val !== undefined ? { value: val } : {}),
@@ -207,10 +216,12 @@ function planSingleStep(
         node = hit.node;
       }
     } else if (
+      s.action === 'input' ||
       s.action === 'press' ||
       s.action === 'type' ||
       s.action === 'paste' ||
       s.action === 'scroll' ||
+      isWindowControl(s.action) ||
       s.action === 'set_frame' ||
       (POINT_VERBS.has(s.action) && s.point !== undefined)
     ) {
@@ -257,6 +268,11 @@ function planSingleStep(
         }
       } else if (s.toPoint === undefined) {
         return yield* fail('invalid', { message: 'drag needs toRef or toPoint' });
+      } else if (node && read && !windowGeometry(read, false)) {
+        // The point comes from a screenshot taken after the read that named the element.
+        const rebound = ctx.reads.rebind(read, node, 'drag');
+        read = rebound.read;
+        node = rebound.node;
       }
     }
 
@@ -272,14 +288,18 @@ function planSingleStep(
       const nativeScaleY = positive(read?.nativeScaleY) ?? positive(read?.scaleY) ?? 1;
       point = snapshotWindowCenter(geometry.bounds, nativeScaleX, nativeScaleY);
     }
+    if (s.action === 'input' && (!s.events?.length || !read?.snapshotPin || s.ref !== undefined)) {
+      return yield* fail('invalid', { message: 'input needs events and a recent window read or screenshot' });
+    }
     const points = [
+      ...(s.action === 'input' ? s.events?.filter(e => e.op === 'mouseMove') ?? [] : []),
       !centeredScroll && !node && POINT_VERBS.has(s.action) ? point : undefined,
       s.action === 'drag' && !toNode ? s.toPoint : undefined,
     ].filter((p) => p !== undefined);
     if (points.length > 0) {
       if (!geometry) {
         return yield* fail('invalid', {
-          message: 'Coordinate actions need a calibrated screenshot. Take a new screenshot of the app.',
+          message: 'x,y points come from a screenshot: call await app.screenshot() first and use its coordinates, or use refs.',
         });
       }
       if (points.some(({ x, y }) => x < 0 || y < 0 || x > geometry.imageWidth || y > geometry.imageHeight)) {
@@ -320,14 +340,20 @@ export function planCall(ctx: PlanContext, p: Params) {
         message: 'windowId only applies to a read, screenshot, wait, foreground, or pinned action',
       });
     }
-    if (p.query !== undefined && p.action !== 'read' && p.action !== 'screenshot' && p.action !== 'ocr') {
+    if (p.query !== undefined && p.action !== 'read') {
       return yield* fail('invalid', { message: 'query is read-only. Use await app.find({ name: "…" }), check the matches, then pass the intended node to the action.' });
+    }
+    if (p.tree !== undefined && p.action !== 'screenshot') {
+      return yield* fail('invalid', { message: 'tree is only available for screenshot' });
+    }
+    if (p.settled !== undefined && p.action !== 'read' && p.action !== 'screenshot') {
+      return yield* fail('invalid', { message: 'settled is only available for read and screenshot' });
     }
     if (p.whole !== undefined && p.action !== 'read') {
       return yield* fail('invalid', { message: 'whole is only available for read' });
     }
-    if (p.region !== undefined && p.action !== 'screenshot' && p.action !== 'ocr') {
-      return yield* fail('invalid', { message: 'region is only available for screenshot or ocr' });
+    if (p.region !== undefined && p.action !== 'screenshot') {
+      return yield* fail('invalid', { message: 'region is only available for screenshot' });
     }
     if (
       p.action === 'displays' ||
@@ -342,6 +368,13 @@ export function planCall(ctx: PlanContext, p: Params) {
     if (p.action === 'wait' && !p.app && !p.text && p.state === undefined && p.windowId === undefined) {
       return { app: undefined, steps: emptySteps };
     }
+    if (p.action === 'invoke_menu') {
+      if (!p.app || !p.path || p.ref !== undefined || p.point !== undefined ||
+          (p.surface && !['menubar', 'menu'].includes(p.surface)) || (p.surface !== 'menu' && p.path.length < 2)) {
+        return yield* fail('invalid', { message: 'Specify an app and a menu path, or use surface "menu" for an open menu.' });
+      }
+      return { app: yield* ctx.resolveApp(p.app, false), steps: emptySteps };
+    }
     if (p.action === 'read_text') {
       if (!p.ref) return yield* fail('unknown-ref', { ref: '' });
       const hit = yield* scopedRef(ctx, p.ref, p.windowId, undefined, p.app);
@@ -354,11 +387,11 @@ export function planCall(ctx: PlanContext, p: Params) {
     }
     if (
       p.action === 'open' ||
+      p.action === 'dialog' || p.action === 'upload' || p.action === 'downloads' || p.action === 'watch_downloads' ||
       p.action === 'windows' ||
       p.action === 'read' ||
       p.action === 'wait' ||
       p.action === 'screenshot' ||
-      p.action === 'ocr' ||
       p.action === 'foreground'
     ) {
       return { app: yield* ctx.resolveApp(p.app, p.action === 'open'), steps: emptySteps };
@@ -368,18 +401,22 @@ export function planCall(ctx: PlanContext, p: Params) {
     let app: AppInfo | undefined;
     const steps: Planned[] = [];
     for (const s of raw) {
+      if (isWindowControl(s.action) && (p.action === 'batch' || s.ref !== undefined || p.expect !== undefined || !p.app)) {
+        return yield* fail('invalid', { message: 'Run window controls individually on a named app, without ref or expect.' });
+      }
       const res = yield* planSingleStep(ctx, app, p.app, s, p.windowId);
       if (p.expect !== undefined && readWindowId(res.planned.read?.windowId) === undefined) {
         return yield* fail('invalid', { message: 'Read the intended window before using expect' });
       }
       if (
         p.windowId !== undefined &&
-        !(p.action === 'set_frame' && !res.planned.read) &&
+        !((isWindowControl(p.action) || p.action === 'set_frame') && !res.planned.read) &&
         readWindowId(res.planned.read?.windowId) !== readWindowId(p.windowId)
       ) {
-        return yield* fail('invalid', {
-          message: 'The action ref or screenshot does not belong to the specified window. Read that window again.',
-        });
+        return yield* Effect.fail<Refusal>({ code: 'invalid', inspectWindow: true, params: {
+          message: res.planned.read ? `The action ref or screenshot does not belong to the specified window (${p.windowId}).`
+            : `Inspect the window first with await app.read("window", { windowId: ${JSON.stringify(p.windowId)} }).`,
+        } });
       }
       app = res.app;
       steps.push(res.planned);

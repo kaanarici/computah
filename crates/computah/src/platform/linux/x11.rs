@@ -15,7 +15,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_long, c_short, c_uchar, c_uint, c
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr::{self, NonNull};
 use std::sync::{Arc, Condvar, Mutex};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -282,6 +282,18 @@ impl Drop for ImageGuard {
             if let Some(destroy) = self.0.as_ref().funcs.destroy_image {
                 destroy(self.0.as_ptr());
             }
+        }
+    }
+}
+
+pub(crate) struct ServerFreeze<'a>(&'a XConn);
+
+impl Drop for ServerFreeze<'_> {
+    fn drop(&mut self) {
+        if !self.0.is_dead() {
+            // SAFETY: live Display; pairs with the grab in `freeze`.
+            unsafe { (self.0.x().ungrab_server)(self.0.d()) };
+            self.0.flush();
         }
     }
 }
@@ -911,6 +923,130 @@ impl XConn {
         self.longs(check, self.atoms.wm_check, XA_WINDOW).first() == Some(&check)
     }
 
+    /// Name the running window manager gives itself, None when there is none.
+    pub(crate) fn window_manager(&self) -> Option<String> {
+        self.has_wm().then(|| {
+            let check = self.longs(self.root, self.atoms.wm_check, XA_WINDOW).first().copied().unwrap_or_default();
+            self.title(check)
+        })
+    }
+
+    /// Whether this server can add a pointer whose input is separate from the user's.
+    pub(crate) fn spare_pointers(&self) -> bool {
+        self.xi_opcode.is_some() && self.xtest().is_some()
+    }
+
+    fn xi(&self) -> Option<&'static XInput2Api> {
+        self.libs.xi2.as_ref().filter(|_| self.xi_opcode.is_some() && !self.is_dead())
+    }
+
+    pub(super) fn xi_devices<T>(&self, which: c_int, map: impl Fn(&XIDeviceInfo, &str) -> T) -> Vec<T> {
+        let Some(xi) = self.xi() else { return Vec::new() };
+        let mut count = 0;
+        // SAFETY: live Display; the array of `count` entries is only read here and freed below.
+        let list = unsafe { (xi.query_device)(self.d(), which, &mut count) };
+        if list.is_null() {
+            return Vec::new();
+        }
+        let out = (0..usize::try_from(count).unwrap_or(0)).map(|i| {
+            // SAFETY: `i` is inside the returned array; names are NUL-terminated or null.
+            let info = unsafe { &*list.add(i) };
+            let name = if info.name.is_null() { String::new() } else {
+                // SAFETY: non-null C string owned by the array.
+                unsafe { CStr::from_ptr(info.name) }.to_string_lossy().into_owned()
+            };
+            map(info, &name)
+        }).collect();
+        // SAFETY: allocated by XIQueryDevice and not used again.
+        unsafe { (xi.free_device_info)(list) };
+        out
+    }
+
+    pub(super) fn xi_change(&self, change: &mut XIHierarchyChange) -> bool {
+        // SAFETY: live Display and one initialised change whose name outlives the call.
+        self.xi().is_some_and(|xi| self.trapped(|| unsafe { (xi.change_hierarchy)(self.d(), change, 1); }))
+    }
+
+    /// Give keyboard `id` an invisible window of ours as its focus. Its keys then reach a program that grabbed them from
+    /// the desktop, as a drag does with Escape, and otherwise nobody. Destroy the window with `destroy_helper_window_raw`.
+    pub(super) fn xi_focus_own(&self, id: c_int) -> Option<Window> {
+        let xi = self.xi()?;
+        let window = self.create_helper_window_raw()?;
+        let mut attributes = XSetWindowAttributes { override_redirect: 1, ..XSetWindowAttributes::default() };
+        // SAFETY: live Display and our own window, unmanaged by the window manager; only the masked field is read.
+        let ok = self.trapped(|| unsafe {
+            (self.x().change_window_attributes)(self.d(), window, CW_OVERRIDE_REDIRECT, &mut attributes);
+            (self.x().map_window)(self.d(), window);
+            (xi.set_focus)(self.d(), id, window, 0);
+        });
+        if !ok {
+            self.destroy_helper_window_raw(window);
+        }
+        ok.then_some(window)
+    }
+
+    pub(super) fn xi_focus_nothing(&self, id: c_int) {
+        if let Some(xi) = self.xi() {
+            // SAFETY: live Display; `None` (0) is a valid focus.
+            self.trapped(|| unsafe { (xi.set_focus)(self.d(), id, 0, 0); });
+        }
+    }
+
+    pub(super) fn xi_warp(&self, id: c_int, x: i32, y: i32) -> bool {
+        // SAFETY: live Display; a pointer that went away is trapped.
+        self.xi().is_some_and(|xi| self.trapped(|| unsafe {
+            (xi.warp_pointer)(self.d(), id, 0, self.root, 0.0, 0.0, 0, 0, f64::from(x), f64::from(y));
+        }))
+    }
+
+    /// Whether pointer `id` is exactly at `at`.
+    pub(super) fn xi_at(&self, id: c_int, at: (i32, i32)) -> bool {
+        let Some(xi) = self.xi() else { return false };
+        let (mut root, mut child, mut rx, mut ry, mut wx, mut wy) = (0, 0, 0.0, 0.0, 0.0, 0.0);
+        let mut buttons = XIButtonState { mask_len: 0, mask: std::ptr::null_mut() };
+        let (mut mods, mut group) = ([0; 4], [0; 4]);
+        let mut same = 0;
+        // SAFETY: out-params are live locals; the Display is live.
+        let ok = self.trapped(|| unsafe {
+            same = (xi.query_pointer)(self.d(), id, self.root, &mut root, &mut child, &mut rx, &mut ry, &mut wx, &mut wy, &mut buttons, &mut mods, &mut group);
+        });
+        if !buttons.mask.is_null() {
+            // SAFETY: allocated by XIQueryPointer and not used again.
+            unsafe { (self.x().free)(buttons.mask.cast()) };
+        }
+        ok && same != 0 && (rx as i32, ry as i32) == at
+    }
+
+    /// Open device `id` for test input. Null when it is gone. Close with `xi_close`.
+    pub(super) fn xi_open(&self, id: c_int) -> *mut XDevice {
+        let Some(xi) = self.xi() else { return std::ptr::null_mut() };
+        let mut device = std::ptr::null_mut();
+        // SAFETY: live Display; a missing device is trapped and yields null.
+        self.trapped(|| unsafe { device = (xi.open_device)(self.d(), c_ulong::from(id.unsigned_abs())); });
+        device
+    }
+
+    pub(super) fn xi_close(&self, device: *mut XDevice) {
+        if let Some(xi) = self.xi().filter(|_| !device.is_null()) {
+            // SAFETY: opened by `xi_open` on this Display and not used again.
+            self.trapped(|| unsafe { (xi.close_device)(self.d(), device); });
+        }
+    }
+
+    pub(super) fn xi_button(&self, device: *mut XDevice, press: bool) -> bool {
+        // SAFETY: `device` was opened on this live Display; no axes are passed.
+        !device.is_null() && self.xtest().is_some_and(|t| self.trapped(|| unsafe {
+            (t.fake_device_button)(self.d(), device, 1, c_int::from(press), std::ptr::null_mut(), 0, 0);
+        }))
+    }
+
+    pub(super) fn xi_key(&self, device: *mut XDevice, code: c_uint, press: bool) -> bool {
+        // SAFETY: `device` was opened on this live Display; no axes are passed.
+        !device.is_null() && self.xtest().is_some_and(|t| self.trapped(|| unsafe {
+            (t.fake_device_key)(self.d(), device, code, c_int::from(press), std::ptr::null_mut(), 0, 0);
+        }))
+    }
+
     /// Root child under the pointer (0 when none), root coordinates and key-button mask.
     fn query_pointer(&self) -> Option<(Window, i32, i32, c_uint)> {
         if self.is_dead() {
@@ -1134,6 +1270,22 @@ impl XConn {
         clients
     }
 
+    /// Whether window `w` itself is what a drag at this root point meets. Once `carrying`, the app's own drag icon rides
+    /// under the pointer and hides whatever is there, so look at the window below it instead.
+    pub(crate) fn drag_meets(&self, w: u64, pid: u32, (x, y): (i32, i32), carrying: bool) -> bool {
+        let Some(top) = self.top_level(w) else { return false };
+        let Some((_, windows)) = self.tree(self.root) else { return false };
+        let at_point = windows.into_iter().rev().filter_map(|c| {
+            let a = self.attributes(c).filter(|a| a.map_state == IS_VIEWABLE && a.class == INPUT_OUTPUT)?;
+            let g = self.geometry(c)?;
+            let edge = f64::from(2 * a.border_width);
+            let b = Rect { width: g.bounds.width + edge, height: g.bounds.height + edge, ..g.bounds };
+            b.contains(f64::from(x), f64::from(y)).then_some((c, a.override_redirect != 0))
+        });
+        let mut below = at_point.skip_while(|&(c, popup)| carrying && c != top && popup && self.window_pid(c) == Some(pid));
+        below.next().is_some_and(|(c, _)| c == top)
+    }
+
     /// Viewable InputOutput root children stacked above `w`'s top-level that intersect `rect`.
     pub(crate) fn occluders(&self, w: u64, rect: Rect) -> Option<Vec<Rect>> {
         let top = self.top_level(w)?;
@@ -1253,7 +1405,125 @@ impl XConn {
         })
     }
 
-    fn client_message(&self, w: Window, message_type: Atom, data: [c_long; 5]) -> bool {
+    pub(super) fn destroyed(&self, w: Window) -> bool {
+        self.attributes(w).is_none() && !self.is_dead()
+    }
+
+    pub(super) fn request_close(&self, w: Window, pid: u32) -> bool {
+        // Only send the app's advertised, vetoable protocol. A WM-level close
+        // may forcibly disconnect clients which don't implement WM_DELETE_WINDOW.
+        let protocols = self.intern_atom("WM_PROTOCOLS");
+        let delete = self.intern_atom("WM_DELETE_WINDOW");
+        self.evict_pid(w);
+        self.window_pid(w) == Some(pid)
+            && self.longs(w, protocols, XA_ATOM).contains(&delete)
+            && self.client_message(w, protocols, [delete as c_long, 0, 0, 0, 0], true)
+    }
+
+    /// Hear the answers to `caught_up` on the root window until the guard drops.
+    pub(super) fn hear_answers(&self) -> Answers<'_> {
+        self.select_input(self.root, SUBSTRUCTURE_NOTIFY_MASK);
+        self.sync();
+        Answers { c: self }
+    }
+
+    fn drain(&self, mut each: impl FnMut(&XEvent)) {
+        // SAFETY: live Display and a live 192-byte buffer.
+        while !self.is_dead() && unsafe { (self.x().pending)(self.d()) } > 0 {
+            let mut event = XEvent { words: [0; 24] };
+            // SAFETY: as above; one event is queued.
+            unsafe { (self.x().next_event)(self.d(), &mut event) };
+            each(&event);
+        }
+    }
+}
+
+/// While this lives, the connection receives what clients send to the root window.
+pub(super) struct Answers<'a> {
+    c: &'a XConn,
+}
+
+impl Drop for Answers<'_> {
+    fn drop(&mut self) {
+        self.c.select_input(self.c.root, 0);
+        self.c.sync();
+        self.c.drain(|_| {});
+    }
+}
+
+impl Answers<'_> {
+    /// Whether the client of `w` has read every event sent to it so far. It answers `_NET_WM_PING` in turn, from the
+    /// queue its input arrives on. `None` when it does not speak that protocol.
+    pub(super) fn caught_up(&self, w: Window, by: Instant) -> Option<bool> {
+        static TOKEN: AtomicU32 = AtomicU32::new(0x436f_6d70);
+        let c = self.c;
+        let (protocols, ping) = (c.intern_atom("WM_PROTOCOLS"), c.intern_atom("_NET_WM_PING"));
+        if !c.longs(w, protocols, XA_ATOM).contains(&ping) {
+            return None;
+        }
+        let token = c_long::from(TOKEN.fetch_add(1, Ordering::Relaxed));
+        if !c.client_message(w, protocols, [ping as c_long, token, w as c_long, 0, 0], true) {
+            return Some(false);
+        }
+        c.flush();
+        let mut answered = false;
+        loop {
+            c.drain(|event| {
+                // SAFETY: the buffer is 8-aligned, starts with the event type and is larger than a client message.
+                let msg = unsafe { &*event.words.as_ptr().cast::<XClientMessageEvent>() };
+                answered |= msg.kind == CLIENT_MESSAGE && msg.message_type == protocols && msg.data[..2] == [ping as c_long, token];
+            });
+            let left = by.saturating_duration_since(Instant::now());
+            if answered || left.is_zero() || c.is_dead() {
+                return Some(answered);
+            }
+            c.wait_readable(c_int::try_from(left.as_millis()).unwrap_or(c_int::MAX).clamp(1, 50));
+        }
+    }
+}
+
+impl XConn {
+    fn maximize_atoms(&self) -> [Atom; 2] {
+        [self.intern_atom("_NET_WM_STATE_MAXIMIZED_HORZ"), self.intern_atom("_NET_WM_STATE_MAXIMIZED_VERT")]
+    }
+
+    pub(super) fn request_maximize(&self, w: Window) -> bool {
+        let [x, y] = self.maximize_atoms();
+        self.client_message(w, self.atoms.net_state, [1, x as c_long, y as c_long, 2, 0], false)
+    }
+
+    pub(super) fn maximized(&self, w: Window) -> bool {
+        let state = self.longs(w, self.atoms.net_state, XA_ATOM);
+        self.maximize_atoms().iter().all(|a| state.contains(a))
+    }
+
+    /// Address the client directly. No propagation, XTest or pointer warp on a shared display.
+    pub(super) fn post_motion(&self, w: Window, pid: u32, bounds: Rect, pt: (f64, f64)) -> bool {
+        if !self.viewable_by(w, pid) || self.geometry(w).is_none_or(|g| g.bounds != bounds)
+            || bounds.contained_point(pt).is_none()
+        {
+            return false;
+        }
+        const MOTION_NOTIFY: c_int = 6;
+        const POINTER_MOTION_MASK: c_long = 1 << 6;
+        let motion = XMotionEvent {
+            kind: MOTION_NOTIFY, serial: 0, send_event: 1, display: self.d(), window: w,
+            root: self.root, subwindow: 0, time: 0,
+            x: (pt.0 - bounds.x).floor() as i32, y: (pt.1 - bounds.y).floor() as i32,
+            x_root: pt.0.floor() as i32, y_root: pt.1.floor() as i32,
+            state: 0, is_hint: 0, same_screen: 1,
+        };
+        let mut event = XEvent { words: [0; 24] };
+        // SAFETY: XMotionEvent is a member of the XEvent union, aligned to a C long.
+        unsafe { ptr::write(event.words.as_mut_ptr().cast::<XMotionEvent>(), motion) };
+        let mut sent = 0;
+        self.trapped(|| {
+            // SAFETY: initialized MotionNotify on the verified client and live display.
+            sent = unsafe { (self.x().send_event)(self.d(), w, 0, POINTER_MOTION_MASK, &mut event) };
+        }) && sent != 0
+    }
+
+    fn client_message(&self, w: Window, message_type: Atom, data: [c_long; 5], direct: bool) -> bool {
         let msg = XClientMessageEvent {
             kind: CLIENT_MESSAGE,
             serial: 0,
@@ -1267,15 +1537,17 @@ impl XConn {
         let mut event = XEvent { words: [0; 24] };
         // SAFETY: `XEvent` is 8-aligned and 192 bytes, larger than `XClientMessageEvent` (96 bytes).
         unsafe { ptr::write(event.words.as_mut_ptr().cast::<XClientMessageEvent>(), msg) };
+        let (dest, mask) = if direct { (w, 0) } else { (self.root, SUBSTRUCTURE_MASKS) };
+        let mut sent = 0;
         self.trapped(|| {
             // SAFETY: `event` is a fully initialized ClientMessage; the Display is live.
-            unsafe { (self.x().send_event)(self.d(), self.root, 0, SUBSTRUCTURE_MASKS, &mut event) };
-        })
+            sent = unsafe { (self.x().send_event)(self.d(), dest, 0, mask, &mut event) };
+        }) && sent != 0
     }
 
     /// EWMH `_NET_ACTIVE_WINDOW` request (source indication 2 = pager/automation).
     pub(crate) fn request_active(&self, w: u64) -> bool {
-        self.client_message(w, self.atoms.active, [2, 0, 0, 0, 0])
+        self.client_message(w, self.atoms.active, [2, 0, 0, 0, 0], false)
     }
 
     pub(crate) fn raise(&self, w: u64) -> bool {
@@ -1467,6 +1739,16 @@ impl XConn {
         self.xtest().is_some_and(
             |t| unsafe { (t.fake_button)(self.d(), button, c_int::from(press), 0) } != 0 && !self.io_failed(),
         )
+    }
+
+    /// Hold off every other X client until the guard drops, so the keyboard focus read inside it still stands when a key
+    /// sent inside it lands. Only quick requests on this connection belong inside.
+    pub(crate) fn freeze(&self) -> ServerFreeze<'_> {
+        if !self.is_dead() {
+            // SAFETY: live Display; released on drop, or by the server if this connection dies.
+            unsafe { (self.x().grab_server)(self.d()) };
+        }
+        ServerFreeze(self)
     }
 
     pub(crate) fn fake_key(&self, keycode: u8, press: bool) -> bool {

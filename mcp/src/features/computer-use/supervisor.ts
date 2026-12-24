@@ -141,9 +141,12 @@ function rpcDeliveryError(method: HelperMethod, message: string): DriverError {
 
 function isDataLaneMethod(method: HelperMethod): boolean {
   return (
+    method === 'desktop' ||
+    method === 'clipboard_read' ||
     method === 'displays' ||
     method === 'apps' ||
     method === 'windows' ||
+    method === 'settle' ||
     method === 'start' ||
     method === 'observe' ||
     method === 'act' ||
@@ -876,6 +879,22 @@ export class HelperSupervisor {
     }
   }
 
+  async settle(sessionKey: string, windowId: WindowId | undefined, timeoutMs: number): Promise<boolean> {
+    return this.#sessionMutex(sessionKey).run(async () => {
+      const lease = this.#findLease(sessionKey);
+      if (!lease) return false;
+      try {
+        return (await this.#sendRaw('settle', {
+          lease_id: lease.leaseId, timeout_ms: timeoutMs,
+          ...(windowId !== undefined ? { window_id: windowId } : {}),
+        })) === true;
+      } catch (error) {
+        if (error instanceof DriverError && error.code === 'unknown_method') return false;
+        throw error;
+      }
+    });
+  }
+
   async windows(options: LeaseOptions): Promise<readonly AppWindow[]> {
     return this.#sessionMutex(options.sessionKey).run(async () => {
       let lease = (await this.#authorizedLeaseLocked(options, true))!;
@@ -899,7 +918,6 @@ export class HelperSupervisor {
     readonly disableDiffing?: boolean;
     readonly whole?: boolean;
     readonly includeScreenshot?: boolean;
-    readonly includeOcr?: boolean;
     readonly region?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
     readonly windowId?: WindowId;
     readonly ensureLease?: boolean;
@@ -924,7 +942,6 @@ export class HelperSupervisor {
           ...(forceFull ? { disable_diffing: true } : {}),
           ...(options.whole ? { whole: true } : {}),
           ...(options.includeScreenshot ? { include_screenshot: true } : {}),
-          ...(options.includeOcr ? { include_ocr: true } : {}),
           ...(options.region
             ? {
                 screenshot_region: {

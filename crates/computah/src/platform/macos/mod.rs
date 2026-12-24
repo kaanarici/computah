@@ -9,6 +9,7 @@ mod ax_actions;
 mod ax_filters;
 mod ax_security;
 pub mod capture;
+mod desktop;
 mod cf_helpers;
 pub mod cursor_overlay;
 pub mod disclaim;
@@ -19,23 +20,26 @@ pub mod focus_tap;
 pub mod foreground;
 mod indicator;
 pub mod input;
+mod batch;
+pub(crate) use batch::emergency_release;
 mod keyboard;
+mod menu;
 mod objc_rt;
 mod observer;
-pub mod ocr;
 pub mod paste;
 mod pointer;
 mod sck;
+mod settings;
 mod surface;
 pub mod tap_list;
 mod verify;
 pub mod virtual_display;
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -43,7 +47,7 @@ use crate::driver::{ActionContext, DriverError, FOREGROUND_KEPT, SurfaceDriver};
 use crate::platform::StartupEnv;
 use crate::platform::foreground_lease::{CrossAgentForegroundLease, ForegroundLeaseConfig};
 use crate::protocol::{
-    ActionKind, AppInfo, CapturedImage, DeliveryMode, DisplayInfo, OBSERVE_JPEG_QUALITY, ObserveSurface, OcrBox,
+    ActionKind, AppInfo, CapturedImage, DeliveryMode, DisplayInfo, OBSERVE_JPEG_QUALITY, ObserveSurface,
     PermissionStatus, PlatformCapabilities, Rect, WindowInfo,
 };
 use crate::receipt::{ActionEffect, RefusalCode};
@@ -80,14 +84,16 @@ pub fn is_self_responsible() -> bool {
 }
 
 /// `open -g` does not stop an app from activating itself once it finishes launching (TextEdit
-/// does) or raising a layer-0 window above the user when opening a document (Chrome does). For a
-/// few seconds, put the user's app back in front whenever the launched app takes frontmost or jumps
-/// above `user_pid` at layer 0, unless the user touched input or an agent holds a foreground lease.
-fn return_focus_after_launch(user_pid: u32, bundle_id: String, since_ms: u64) {
+/// does) or raising a layer-0 window above the user when opening a document (Chrome does). Until
+/// 10 s after `open` returns, or 3 s after the app first took the front, put the user's app back
+/// whenever the launched app takes frontmost or jumps above `user_pid` at layer 0, unless the user
+/// switched apps or an agent holds a foreground lease. `opening` is dropped when `open` returns:
+/// on a busy Mac a launch alone can take many seconds.
+fn return_focus_after_launch(user_pid: u32, bundle_id: String, since_ms: u64, opening: Weak<()>) {
     let watch = move || {
         let start = Instant::now();
         let fast_until = start + Duration::from_millis(600);
-        let deadline = start + Duration::from_secs(3);
+        let mut deadline = None;
         let pid_matches_bundle = |pid: u32| {
             process_path(pid)
                 .as_deref()
@@ -95,10 +101,16 @@ fn return_focus_after_launch(user_pid: u32, bundle_id: String, since_ms: u64) {
                 .and_then(|root| bundle_identifier_for_path(&root))
                 .is_some_and(|id| id.eq_ignore_ascii_case(&bundle_id))
         };
-        while Instant::now() < deadline {
+        loop {
+            if deadline.is_none() && opening.strong_count() == 0 {
+                deadline = Some(Instant::now() + Duration::from_secs(10));
+            }
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return;
+            }
             let step = if Instant::now() < fast_until { Duration::from_millis(10) } else { Duration::from_millis(50) };
             thread::sleep(step);
-            if FOREGROUND_HELD.load(Ordering::Acquire) || foreground::hid_interacted_since(since_ms, None) {
+            if FOREGROUND_HELD.load(Ordering::Acquire) || foreground::user_switched_app_since(since_ms) {
                 return;
             }
             let Some(front) = frontmost_application_pid() else {
@@ -114,9 +126,61 @@ fn return_focus_after_launch(user_pid: u32, bundle_id: String, since_ms: u64) {
                 return;
             }
             focus::restore_user_z_order_if_jumped(user_pid, front, 0);
+            if opening.strong_count() == 0 {
+                let settled = Instant::now() + Duration::from_secs(3);
+                deadline = Some(deadline.map_or(settled, |end| end.min(settled)));
+            }
         }
     };
     drop(thread::Builder::new().name("computah-launch-focus".to_string()).spawn(watch));
+}
+
+#[derive(Clone, Copy)]
+struct FrontWatch {
+    user_pid: u32,
+    since_ms: u64,
+    until: Instant,
+}
+
+const FRONT_WATCH: Duration = Duration::from_millis(2500);
+static FRONT_WATCHES: Mutex<BTreeMap<u32, FrontWatch>> = Mutex::new(BTreeMap::new());
+
+/// A background action can make an app activate itself some 40-250 ms later (TextEdit does when closing a window opens
+/// its save prompt), which macOS allows while the user's front app is an accessory such as a launcher or dictation
+/// panel. For a moment after each action, hand the front back unless the user switched apps or an agent holds the
+/// foreground. One thread per target app; a newer action extends its watch.
+fn keep_user_in_front(user_pid: u32, target_pid: u32) {
+    let watch = FrontWatch {
+        user_pid,
+        since_ms: crate::lease::now_epoch_ms(),
+        until: Instant::now() + FRONT_WATCH,
+    };
+    let Ok(mut watches) = FRONT_WATCHES.lock() else { return };
+    if watches.insert(target_pid, watch).is_some() {
+        return;
+    }
+    let guard = move || {
+        loop {
+            thread::sleep(Duration::from_millis(15));
+            let Ok(mut watches) = FRONT_WATCHES.lock() else { return };
+            let Some(watch) = watches.get(&target_pid).copied() else { return };
+            let stolen = frontmost_application_pid() == Some(target_pid);
+            if Instant::now() >= watch.until
+                || FOREGROUND_HELD.load(Ordering::Acquire)
+                || (stolen && foreground::user_switched_app_since(watch.since_ms))
+            {
+                watches.remove(&target_pid);
+                return;
+            }
+            drop(watches);
+            if stolen {
+                focus::restore_user_z_order_if_jumped(watch.user_pid, target_pid, 0);
+            }
+        }
+    };
+    if thread::Builder::new().name("computah-keep-front".to_string()).spawn(guard).is_err() {
+        watches.remove(&target_pid);
+    }
 }
 
 const MAX_KNOWN_BUNDLE_PATHS: usize = 256;
@@ -169,8 +233,9 @@ fn run_open_background(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|err| DriverError::new(format!("failed to run /usr/bin/open: {err}")))?;
+    let opening = Arc::new(());
     if let Some(user_pid) = user_pid {
-        return_focus_after_launch(user_pid, focus_bundle_id.to_string(), since_ms);
+        return_focus_after_launch(user_pid, focus_bundle_id.to_string(), since_ms, Arc::downgrade(&opening));
     }
     loop {
         match child.try_wait() {
@@ -239,7 +304,7 @@ fn action_is_navigation(kind: &ActionKind) -> bool {
                         | "space"
                 )
             }),
-        ActionKind::SelectOption { .. } | ActionKind::SecondaryAction { .. } | ActionKind::WindowOp { .. } => true,
+        ActionKind::InvokeMenu { .. } | ActionKind::SelectOption { .. } | ActionKind::SecondaryAction { .. } | ActionKind::WindowOp { .. } => true,
         _ => false,
     }
 }
@@ -251,6 +316,8 @@ fn is_helper_service_path(exec_path: &str) -> bool {
 /// Set while any foreground reservation holds the native lock, so the post-launch focus watcher
 /// never fights an activation the agent asked for.
 static FOREGROUND_HELD: AtomicBool = AtomicBool::new(false);
+/// The lock file all agents on this desktop share for the foreground.
+static FOREGROUND_LOCK: OnceLock<PathBuf> = OnceLock::new();
 
 /// The app the user had frontmost when a foreground reservation began, and the app it activated.
 struct ReturnFocus {
@@ -291,7 +358,7 @@ struct RetainedSnapshot {
 
 /// Atomic per-PID cleanup and lifecycle state shared between `observe_surface_tree`,
 /// `on_lease_started`, `on_lease_stopped`, and `on_app_unleased` so a late `observe` finishing
-/// after stop/revocation can never re-insert ID tables or leave Chromium AX attributes enabled.
+/// after stop/revocation can never re-insert ID tables or leave web AX attributes enabled.
 #[derive(Default)]
 struct PidCleanupState {
     unlease_epochs: HashMap<u32, u64>,
@@ -342,9 +409,9 @@ impl PidCleanupState {
             && self.unlease_epochs.get(&pid).copied().unwrap_or(0) == start_epoch
     }
 
-    /// Record a Chromium AX attribute toggled on by `observe`, or return `true` when the caller
+    /// Record a web AX attribute toggled on by `observe`, or return `true` when the caller
     /// must immediately revert it because the PID was already unleased or the fence was revoked.
-    fn record_chromium_ax_or_need_revert(&mut self, pid: u32, fence_revoked: bool, attr: &'static str) -> bool {
+    fn record_web_ax_or_need_revert(&mut self, pid: u32, fence_revoked: bool, attr: &'static str) -> bool {
         if fence_revoked || self.unleased_pids.contains(&pid) {
             return true;
         }
@@ -392,11 +459,11 @@ pub struct MacOsDriver {
     os_major: u32,
     os_version: String,
     foreground_lease_cfg: ForegroundLeaseConfig,
-    ocr_timeout: Duration,
     retained_snapshots: Mutex<HashMap<String, RetainedSnapshot>>,
     known_bundle_paths: Mutex<HashMap<String, String>>,
     pid_state: Mutex<PidCleanupState>,
     last_self_input: Mutex<Option<Instant>>,
+    alternate_ui: Mutex<HashMap<String, ffi::CfRef>>,
     make_key: MakeKeyState,
     observers: observer::AxObserverRegistry,
     foreground: Mutex<ForegroundSlot>,
@@ -411,11 +478,12 @@ impl MacOsDriver {
     #[must_use]
     pub fn new(env: &StartupEnv) -> Self {
         let (os_major, os_version) = macos_product_version();
+        let _ = FOREGROUND_LOCK.set(env.foreground_lease_config().lock_path);
         Self {
             os_major,
             os_version,
             foreground_lease_cfg: env.foreground_lease_config(),
-            ocr_timeout: Duration::from_millis(env.ocr_timeout_ms.unwrap_or(ocr::DEFAULT_OCR_TIMEOUT_MS)),
+            alternate_ui: Mutex::default(),
             retained_snapshots: Mutex::new(HashMap::new()),
             known_bundle_paths: Mutex::new(HashMap::new()),
             pid_state: Mutex::new(PidCleanupState::default()),
@@ -608,6 +676,20 @@ impl SurfaceDriver for MacOsDriver {
         query_session_security()
     }
 
+    fn read_clipboard(&self) -> Result<Vec<crate::ClipboardItem>, DriverError> {
+        let pid = frontmost_application_pid().ok_or_else(|| DriverError::new("no active app"))?;
+        let path = process_path(pid).ok_or_else(|| DriverError::new("unknown active app"))?;
+        let id = bundle_root_from_exec(&path).as_deref().and_then(bundle_identifier_for_path);
+        if id.as_deref().and_then(crate::policy::blocked_app_reason).is_some() {
+            return Err(DriverError::refused(RefusalCode::BlockedApp, "active app is protected"));
+        }
+        let items = paste::read_clipboard()?;
+        if frontmost_application_pid() != Some(pid) {
+            return Err(DriverError::refused(RefusalCode::UserActive, "active app changed during clipboard read"));
+        }
+        Ok(items)
+    }
+
     fn list_apps(&self) -> Result<Vec<AppInfo>, DriverError> {
         let windows = capture::list_windows(None)?;
         let mut by_pid: HashMap<u32, (bool, bool)> = HashMap::new();
@@ -661,6 +743,13 @@ impl SurfaceDriver for MacOsDriver {
         Ok(apps)
     }
 
+    fn desktop(&self, apps: &[AppInfo], screenshot: bool, target: Option<(&crate::desktop::Item, &crate::RevocationFence)>) -> Result<crate::desktop::Desktop, DriverError> {
+        if screenshot && !self.permissions().screen_recording_trusted {
+            return Err(DriverError::refused(RefusalCode::PermissionDenied, "Screen Recording permission required"));
+        }
+        desktop::observe(apps, screenshot, target)
+    }
+
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, DriverError> {
         capture::list_displays()
     }
@@ -683,11 +772,25 @@ impl SurfaceDriver for MacOsDriver {
         self.virtual_displays.remove_all();
     }
 
+    fn settle(&self, lease: &crate::lease::LeaseRecord, window_id: Option<u64>, timeout_ms: u64) -> bool {
+        self.observers.settle_after_input(lease, window_id, timeout_ms)
+    }
+
     fn list_windows(&self, pid: Option<u32>) -> Result<Vec<WindowInfo>, DriverError> {
         let mut windows = capture::list_windows(pid)?;
         if let Some(target_pid) = pid {
             ax::classify_offscreen_windows(target_pid, &mut windows);
-            capture::mark_focused_window(&mut windows, ax::ax_focused_window_id(target_pid));
+            let focus = ax::ax_focused_window_id(target_pid);
+            // A compact window can still be a real dialog. Prove that before filtering notices.
+            let top = windows.iter().find(|w| w.on_screen && w.selectable && w.layer == 0).map(|w| w.window_id);
+            let preferred = capture::preferred_focused_window(&windows, focus);
+            for w in windows.iter_mut().filter(|w| w.on_screen && (Some(w.window_id) == preferred ||
+                (capture::is_untitled_helper(w) && [focus, top].contains(&Some(w.window_id))))) {
+                if let Some(el) = ax::find_ax_window(target_pid, w.window_id) {
+                    w.dialog = ax::is_dialog(el.as_ptr());
+                }
+            }
+            capture::mark_focused_window(&mut windows, focus);
         }
         windows.sort_by(|a, b| {
             b.on_screen
@@ -724,6 +827,10 @@ impl SurfaceDriver for MacOsDriver {
 
     fn window_bounds(&self, pid: u32, window_id: u64) -> Result<Option<Rect>, DriverError> {
         Ok(capture::find_nonnegative_layer_window_by_id(pid, window_id)?.map(|w| w.bounds))
+    }
+
+    fn has_unmapped_window(&self, pid: u32, window_id: u64) -> bool {
+        ax::find_ax_window(pid, window_id).is_some()
     }
 
     fn verify_app_identity(&self, app: &AppInfo) -> Result<(), RefusalCode> {
@@ -796,18 +903,17 @@ impl SurfaceDriver for MacOsDriver {
         snapshot_slot: &str,
         query: Option<&str>,
     ) -> Result<AxTree, DriverError> {
-        let start_epoch = self
-            .pid_state
-            .lock()
-            .map_err(|_| DriverError::new("internal pid cleanup lock poisoned"))?
-            .begin_observe(pid, check_fence().is_err())?;
+        let (start_epoch, enabled_attrs) = {
+            let state = self.pid_state.lock().map_err(|_| DriverError::new("internal pid cleanup lock poisoned"))?;
+            let epoch = state.begin_observe(pid, check_fence().is_err())?;
+            (epoch, state.enhanced_ax_attrs.get(&pid).cloned().unwrap_or_default())
+        };
 
         let is_live = || {
             let fence_revoked = check_fence().is_err();
             self.pid_state.lock().ok().is_some_and(|state| state.is_observe_live(pid, start_epoch, fence_revoked))
         };
 
-        self.observers.settle_after_input(pid);
         let check_open_menu = frontmost_application_pid() == Some(pid) || self.observers.is_menu_open(pid);
 
         let outcome =
@@ -844,13 +950,14 @@ impl SurfaceDriver for MacOsDriver {
                         .map_err(|_| DriverError::new("internal pid cleanup lock poisoned"))?
                         .put_id_table(key, start_epoch, check_fence().is_err(), table)
                 },
+                &enabled_attrs,
                 |attr| {
                     let should_revert = match self.pid_state.lock() {
-                        Ok(mut state) => state.record_chromium_ax_or_need_revert(pid, check_fence().is_err(), attr),
+                        Ok(mut state) => state.record_web_ax_or_need_revert(pid, check_fence().is_err(), attr),
                         Err(_) => true,
                     };
                     if should_revert {
-                        ax::revert_chromium_ax(pid, &[attr]);
+                        ax::revert_web_ax(pid, &[attr]);
                     }
                 },
             )?;
@@ -874,14 +981,12 @@ impl SurfaceDriver for MacOsDriver {
     }
 
     fn preflight_action(&self, ctx: &ActionContext<'_>) -> Result<(), DriverError> {
-        // Never touch the shared system NSPasteboard in background mode (even snapshot+restore
-        // mutates changeCount and briefly replaces the user's clipboard); refuse before dispatch
-        // so callers use `type_text` or explicitly take `foreground()`.
-        if ctx.delivery_mode == DeliveryMode::Background && matches!(ctx.kind, ActionKind::Paste { .. }) {
-            return Err(DriverError::refused(
-                RefusalCode::BackgroundUnavailable,
-                "background paste is refused so the user's clipboard is never touched; use type_text or call foreground() first",
-            ));
+        if ctx.delivery_mode == DeliveryMode::Background && matches!(ctx.kind, ActionKind::Paste { .. })
+            && !ctx.resolved_element.is_some_and(|el| self.retained_snapshots.lock().ok().is_some_and(|slots| {
+                slots.get(&ctx.snapshot.snapshot_id).is_some_and(|snap| snap.elements.contains_key(&el.element_id))
+            }))
+        {
+            return Err(DriverError::refused(RefusalCode::BackgroundUnavailable, "background paste requires a retained field ref"));
         }
         // Targeted keyboard/paste actions whose retained AX handle is gone cannot be pinned:
         // refuse before dispatch or touching the pasteboard.
@@ -944,21 +1049,19 @@ impl SurfaceDriver for MacOsDriver {
         window_id: u64,
         max_side: u32,
         jpeg_quality: f64,
-        include_ocr: bool,
         region: Option<Rect>,
-    ) -> Result<(CapturedImage, Vec<OcrBox>, Option<Rect>), DriverError> {
-        capture::capture_window_with_options(
-            pid,
-            window_id,
-            max_side,
-            jpeg_quality,
-            include_ocr,
-            region,
-            self.ocr_timeout,
-        )
+    ) -> Result<(CapturedImage, Option<Rect>), DriverError> {
+        capture::capture_window_with_options(pid, window_id, max_side, jpeg_quality, region)
     }
 
     fn perform_action(&self, ctx: &ActionContext<'_>) -> ActionEffect {
+        // These shell owners can host permission prompts. Only the desktop path can
+        // dispatch a narrowly classified semantic action, even under foreground control.
+        if matches!(ctx.lease.app.app_id.to_ascii_lowercase().as_str(),
+            "com.apple.notificationcenterui" | "com.apple.dock" | "com.apple.controlcenter" |
+            "com.apple.systemuiserver" | "com.apple.coreservices.uiagent" | "com.apple.usernotificationcenter") {
+            return ActionEffect::refused(RefusalCode::InvalidAction, "Use desktop refs for shell actions. System dialogs are read-only.");
+        }
         // A foreground fence is armed on its reservation's native lock so Escape trips it from the
         // tap thread; with no matching lock installed, nothing may be posted at all.
         if let Some(fg_id) = ctx.fence.foreground_id() {
@@ -972,12 +1075,6 @@ impl SurfaceDriver for MacOsDriver {
             if !attached {
                 ctx.fence.revoke();
             }
-        }
-        if ctx.delivery_mode == DeliveryMode::Background && matches!(ctx.kind, ActionKind::Paste { .. }) {
-            return ActionEffect::refused(
-                RefusalCode::BackgroundUnavailable,
-                "background paste is refused so the user's clipboard is never touched; use type_text or call foreground() first",
-            );
         }
         let (retained_el, secondary_el) = {
             let slots = self.retained_snapshots.lock().ok();
@@ -1023,15 +1120,40 @@ impl SurfaceDriver for MacOsDriver {
             }
         }
         let is_nav = action_is_navigation(ctx.kind);
-        self.observers.note_input(ctx.lease.app.pid, is_nav);
-        let effect = input::dispatch_action(ctx, retained_el.as_ref(), secondary_el.as_ref(), &self.last_self_input, &self.make_key);
-        self.observers.note_input_finished(ctx.lease.app.pid, !matches!(effect, ActionEffect::Refused { .. }));
+        let pending = self.observers.arm(ctx.lease, ctx.snapshot.window_id, is_nav, ctx.fence);
+        let target_pid = ctx.lease.app.pid;
+        let user_pid = (ctx.delivery_mode == DeliveryMode::Background)
+            .then(frontmost_application_pid)
+            .flatten()
+            .filter(|&p| p != target_pid && p != std::process::id());
+        // Handing the front back raises the user's window, which mid-drag can cover the drop point. A drag guards the
+        // front itself, in an order that keeps its window where it was, so the watch starts once it is over.
+        let dragging = matches!(ctx.kind, ActionKind::Drag { .. });
+        if let Some(user_pid) = user_pid.filter(|_| !dragging) {
+            keep_user_in_front(user_pid, target_pid);
+        }
+        let effect = input::dispatch_action(self, ctx, retained_el.as_ref(), secondary_el.as_ref());
+        if let Some(user_pid) = user_pid.filter(|_| dragging) {
+            keep_user_in_front(user_pid, target_pid);
+        }
+        if let Ok(mut watches) = FRONT_WATCHES.lock()
+            && let Some(watch) = watches.get_mut(&target_pid)
+        {
+            watch.until = Instant::now() + FRONT_WATCH;
+        }
+        if !matches!(effect, ActionEffect::Refused { .. }) {
+            self.observers.finish(ctx.lease, pending);
+        }
         if matches!(ctx.kind, ActionKind::Drag { .. })
             && let Some(end_pt) = ctx.secondary_point
         {
             self.cursor_overlay.emit_action(&ctx.lease.lease_id, "drag_end", end_pt, true);
         }
         effect
+    }
+
+    fn foreground_wait(&self) -> Duration {
+        self.foreground_lease_cfg.wait_duration()
     }
 
     fn enter_foreground(&self, foreground_id: &str, _reason: &str) -> Result<(), DriverError> {
@@ -1097,7 +1219,7 @@ impl SurfaceDriver for MacOsDriver {
             && user_pid != target
             && frontmost_application_pid() == Some(target)
         {
-            focus::restore_user_z_order_if_jumped(user_pid, target, 0);
+            focus::give_front_back(user_pid, target, 0);
         }
     }
 
@@ -1122,6 +1244,8 @@ impl SurfaceDriver for MacOsDriver {
         if let Ok(mut state) = self.pid_state.lock() {
             state.on_lease_stopped(lease_id);
         }
+        input::end_hover(self, lease_id);
+        self.observers.cancel(lease_id);
         self.indicator.stop_lease(lease_id);
         self.cursor_overlay.hide(lease_id);
     }
@@ -1138,7 +1262,7 @@ impl SurfaceDriver for MacOsDriver {
             None
         };
         if let Some(attrs) = attrs {
-            ax::revert_chromium_ax(pid, &attrs);
+            ax::revert_web_ax(pid, &attrs);
         }
         self.observers.stop_pid(pid);
         focus::stop_session_for_pid(pid);
@@ -1193,7 +1317,7 @@ mod tests {
     }
 
     #[test]
-    fn late_observe_after_unlease_cannot_reinsert_id_table_or_chromium_ax() -> Result<(), String> {
+    fn late_observe_after_unlease_cannot_reinsert_id_table_or_web_ax() -> Result<(), String> {
         let mut state = PidCleanupState::default();
         let pid = 4242;
         let key = (pid, 100);
@@ -1201,7 +1325,7 @@ mod tests {
         state.on_lease_started("lease-1", pid);
         let epoch = state.begin_observe(pid, false).map_err(|e| e.message)?;
         let table = state.take_id_table(key, epoch, false).map_err(|e| e.message)?;
-        assert!(!state.record_chromium_ax_or_need_revert(pid, false, "AXEnhancedUserInterface"));
+        assert!(!state.record_web_ax_or_need_revert(pid, false, "AXEnhancedUserInterface"));
 
         // Lease stops and app is unleased while observe is still in flight.
         state.on_lease_stopped("lease-1");
@@ -1217,8 +1341,8 @@ mod tests {
         assert!(!state.element_id_tables.contains_key(&key));
 
         assert!(
-            state.record_chromium_ax_or_need_revert(pid, false, "AXManualAccessibility"),
-            "late Chromium AX toggle after unlease must request immediate revert"
+            state.record_web_ax_or_need_revert(pid, false, "AXManualAccessibility"),
+            "late web AX toggle after unlease must request immediate revert"
         );
         assert!(!state.enhanced_ax_attrs.contains_key(&pid));
 
@@ -1241,7 +1365,7 @@ mod tests {
             state.put_id_table(key, new_epoch, true, taken).err().and_then(|e| e.refusal),
             Some(RefusalCode::LeaseRevoked)
         );
-        assert!(state.record_chromium_ax_or_need_revert(pid, true, "AXEnhancedUserInterface"));
+        assert!(state.record_web_ax_or_need_revert(pid, true, "AXEnhancedUserInterface"));
         Ok(())
     }
 
@@ -1291,57 +1415,48 @@ mod tests {
 
         disambiguate_macos_apps(&mut apps, &titles);
         let by_pid: HashMap<u32, &AppInfo> = apps.iter().map(|a| (a.pid, a)).collect();
-
-        // Single-instance generic runtimes take their window title while preserving app_id.
-        assert_eq!(by_pid[&101].name, "Local Python Fixture");
-        assert_eq!(by_pid[&101].app_id, "org.python.python");
-        assert_eq!(by_pid[&102].name, "Diagram Studio");
-        assert_eq!(by_pid[&102].app_id, "java");
-        assert_eq!(by_pid[&103].name, "python3.14");
-
-        // Multi-instance generic runtimes get distinct `#<pid>` app_ids and distinct window-title names.
-        assert_eq!(by_pid[&201].name, "Mail Workspace");
-        assert_eq!(by_pid[&201].app_id, "com.github.Electron#201");
-        assert_eq!(by_pid[&202].name, "Chat Workspace");
-        assert_eq!(by_pid[&202].app_id, "com.github.Electron#202");
-
-        // Normal `.app` bundles keep their exact bundle name & bundle ID.
-        assert_eq!(by_pid[&301].name, "Visual Studio Code");
-        assert_eq!(by_pid[&301].app_id, "com.microsoft.VSCode");
-        assert_eq!(by_pid[&302].name, "Notes");
-        assert_eq!(by_pid[&302].app_id, "com.apple.Notes");
+        for (pid, name, app_id) in [
+            // Single-instance generic runtimes take their window title while preserving app_id.
+            (101, "Local Python Fixture", "org.python.python"),
+            (102, "Diagram Studio", "java"),
+            (103, "python3.14", "python3.14"),
+            // Multi-instance generic runtimes get distinct `#<pid>` app_ids and distinct window-title names.
+            (201, "Mail Workspace", "com.github.Electron#201"),
+            (202, "Chat Workspace", "com.github.Electron#202"),
+            // Normal `.app` bundles keep their exact bundle name & bundle ID.
+            (301, "Visual Studio Code", "com.microsoft.VSCode"),
+            (302, "Notes", "com.apple.Notes"),
+        ] {
+            assert_eq!((by_pid[&pid].name.as_str(), by_pid[&pid].app_id.as_str()), (name, app_id));
+        }
 
         // Blocked apps remain blocked.
         assert!(blocked_app_info_reason(by_pid[&303]).is_some());
 
         // Representative window title selection prefers on-screen standard windows, then floating panels.
-        let wins = vec![
-            WindowInfo {
-                window_id: 1,
-                pid: 400,
-                title: "Offscreen Doc".into(),
-                bounds: Rect { x: 0.0, y: 0.0, width: 900.0, height: 700.0 },
-                focused: false,
-                selectable: true,
-                minimized: true,
-                off_space: false,
-                on_screen: false,
-                layer: 0,
-            },
-            WindowInfo {
-                window_id: 2,
-                pid: 400,
-                title: "Floating Inspector".into(),
-                bounds: Rect { x: 50.0, y: 50.0, width: 260.0, height: 140.0 },
-                focused: false,
-                selectable: true,
-                minimized: false,
-                off_space: false,
-                on_screen: true,
-                layer: 3,
-            },
-        ];
-        assert_eq!(representative_window_title(&wins, 400).as_deref(), Some("Floating Inspector"));
+        let offscreen = WindowInfo {
+            dialog: false,
+            window_id: 1,
+            pid: 400,
+            title: "Offscreen Doc".into(),
+            bounds: Rect { x: 0.0, y: 0.0, width: 900.0, height: 700.0 },
+            focused: false,
+            selectable: true,
+            minimized: true,
+            off_space: false,
+            on_screen: false,
+            layer: 0,
+        };
+        let panel = WindowInfo {
+            window_id: 2,
+            title: "Floating Inspector".into(),
+            bounds: Rect { x: 50.0, y: 50.0, width: 260.0, height: 140.0 },
+            minimized: false,
+            on_screen: true,
+            layer: 3,
+            ..offscreen.clone()
+        };
+        assert_eq!(representative_window_title(&[offscreen, panel], 400).as_deref(), Some("Floating Inspector"));
     }
 
     #[test]

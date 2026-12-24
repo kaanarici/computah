@@ -172,7 +172,7 @@ async function run(coverage) {
       await act(`click({x:152,y:${top}})`);
     }
     await act('drag({x:80,y:46},{x:95,y:46})', null, /foreground/);
-    await act(`click({x:80,y:46},{windowId:${wrong}})`, null, /calibrated screenshot/);
+    await act(`click({x:80,y:46},{windowId:${wrong}})`, null, /come from a screenshot/);
     await act(`screenshot({windowId:${wrong}})`, null, /surface_identity_unproven/);
     for (const [row, top] of [['forms', 100], ['native', 190]]) {
       const click = left => `click((await app.find({role:'button',label:'Count'})).find(node=>node.bounds.x===${left} && node.bounds.y===${top}))`;

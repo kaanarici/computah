@@ -122,8 +122,12 @@ pub(super) fn validate_action_targets<'a>(
             }
         }
         ActionKind::Paste { text, target } => {
-            if text.len() > 262_144 {
+            let (format, data) = text.parts();
+            if data.len() > 262_144 {
                 return Err(LeaseViolation::new(RefusalCode::InvalidAction, "paste payload exceeds 262144-byte limit"));
+            }
+            if format.bytes(data).is_none() {
+                return Err(LeaseViolation::new(RefusalCode::InvalidAction, "invalid clipboard data"));
             }
             if let Some(t) = target {
                 let el = guard.validate_element(snapshot, t.element_id, &t.element_token)?;
@@ -141,12 +145,37 @@ pub(super) fn validate_action_targets<'a>(
                 out.element = Some(el);
             }
         }
+        ActionKind::Input { events } => {
+            if mode != DeliveryMode::Foreground || snapshot.root_kind == RootKind::Menu {
+                return Err(LeaseViolation::new(RefusalCode::BackgroundUnavailable, "input needs foreground() and a window snapshot"));
+            }
+            out.point = crate::input_batch::plan(snapshot, events)?.into_iter().find_map(|(_, event)| match event {
+                crate::input_batch::Event::Move(p) => Some(p),
+                _ => None,
+            });
+        }
         ActionKind::Drag { from, to } => {
             resolve_target(guard, snapshot, from, mode, has_top_left_traffic_lights, &mut out)?;
             let mut dest = ResolvedTargets::default();
             resolve_target(guard, snapshot, to, mode, has_top_left_traffic_lights, &mut dest)?;
             out.secondary_element = dest.element;
             out.secondary_point = dest.point;
+        }
+        ActionKind::InvokeMenu { target, path } => {
+            use crate::protocol::ObserveSurface;
+            let root = guard.validate_element(snapshot, target.element_id, &target.element_token)?;
+            let valid_root = match snapshot.surface {
+                ObserveSurface::Menubar => matches!(root.role.as_str(), "AXMenuBar" | "menu_bar" | "menu bar") && path.len() >= 2,
+                ObserveSurface::Menu => matches!(root.role.as_str(), "AXMenu" | "menu" | "popup menu"),
+                _ => false,
+            };
+            if snapshot.root_kind != RootKind::Menu || root.depth != 0 || !valid_root
+                || !(1..=16).contains(&path.len()) || path.iter().any(|s| s.trim().is_empty() || s.len() > 1200)
+            {
+                return Err(LeaseViolation::new(RefusalCode::InvalidAction, "expected a menu root and a complete menu path"));
+            }
+            check_element_security(root, mode)?;
+            out.element = Some(root);
         }
         ActionKind::WindowOp { .. } => {}
     }

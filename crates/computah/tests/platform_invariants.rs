@@ -6,66 +6,32 @@
 
 mod common;
 
-use std::sync::Arc;
-
 use computah::platform::planner::{
     LinuxDispatchPlan, LinuxEnvSnapshot, LinuxSurfaceIdentity, WindowOverlayRecord, WindowsDispatchPlan,
     WindowsTargetMeta, classify_linux_backend, classify_spinner_occlusion, collect_composited_window_ids,
     is_sharing_indicator_children, plan_linux_action, plan_windows_action,
 };
-use computah::{
-    ActionKind, AsyncEvent, ComputerEngine, DeliveryMode, ElementTarget, Rect, RefusalCode, StartRequest, SurfaceDriver,
-};
+use computah::{ActionKind, AsyncEvent, DeliveryMode, ElementTarget, Rect, RefusalCode};
 
-use common::{HarnessDriver, start_and_observe};
+use common::{HarnessDriver, engine, refusal, set_value, start_and_observe, start_req, win_meta};
 
 #[test]
 fn skylight_compositing_includes_only_same_pid_layer_gt_zero_intersecting_overlays() {
-    let target_bounds = Rect { x: 100.0, y: 100.0, width: 600.0, height: 400.0 };
-    let above = vec![
-        // Included: same PID, layer > 0, intersects (e.g. popup menu)
-        WindowOverlayRecord {
-            window_id: 201,
-            owner_pid: 42,
-            layer: 101,
-            bounds: Rect { x: 150.0, y: 150.0, width: 120.0, height: 80.0 },
-        },
-        // Excluded: same PID, layer == 0 (ordinary sibling window)
-        WindowOverlayRecord {
-            window_id: 202,
-            owner_pid: 42,
-            layer: 0,
-            bounds: Rect { x: 120.0, y: 120.0, width: 300.0, height: 300.0 },
-        },
-        // Excluded: different PID, layer > 0
-        WindowOverlayRecord {
-            window_id: 203,
-            owner_pid: 99,
-            layer: 101,
-            bounds: Rect { x: 150.0, y: 150.0, width: 120.0, height: 80.0 },
-        },
-        // Excluded: same PID, layer > 0, does NOT intersect target_bounds
-        WindowOverlayRecord {
-            window_id: 204,
-            owner_pid: 42,
-            layer: 25,
-            bounds: Rect { x: 900.0, y: 900.0, width: 100.0, height: 50.0 },
-        },
-        // Included: same PID, layer > 0, partial edge intersection (e.g. sheet/tooltip)
-        WindowOverlayRecord {
-            window_id: 205,
-            owner_pid: 42,
-            layer: 3,
-            bounds: Rect { x: 650.0, y: 200.0, width: 100.0, height: 60.0 },
-        },
-        // Excluded: duplicate of target_wid itself
-        WindowOverlayRecord { window_id: 100, owner_pid: 42, layer: 5, bounds: target_bounds },
-        // Excluded: same PID, negative desktop layer
-        WindowOverlayRecord { window_id: 206, owner_pid: 42, layer: -1, bounds: target_bounds },
-    ];
+    let target = Rect { x: 100.0, y: 100.0, width: 600.0, height: 400.0 };
+    let inside = Rect { x: 150.0, y: 150.0, width: 120.0, height: 80.0 };
+    let above = [
+        (201, 42, 101, inside), // popup menu
+        (202, 42, 0, inside),   // ordinary sibling window: excluded
+        (203, 99, 101, inside), // another process: excluded
+        (204, 42, 25, Rect { x: 900.0, y: 900.0, width: 100.0, height: 50.0 }), // does not intersect: excluded
+        (205, 42, 3, Rect { x: 650.0, y: 200.0, width: 100.0, height: 60.0 }),  // sheet or tooltip over the edge
+        (100, 42, 5, target),   // the target itself: not repeated
+        (206, 42, -1, target),  // desktop layer: excluded
+    ]
+    .map(|(window_id, owner_pid, layer, bounds)| WindowOverlayRecord { window_id, owner_pid, layer, bounds });
 
-    let ids = collect_composited_window_ids(100, 42, target_bounds, &above);
-    assert_eq!(ids, vec![201, 205, 100], "overlays must be prepended front-to-back ahead of target_wid");
+    let ids = collect_composited_window_ids(100, 42, target, &above);
+    assert_eq!(ids, vec![201, 205, 100], "overlays must be prepended front-to-back ahead of the target");
 }
 
 #[test]
@@ -93,28 +59,15 @@ fn occluded_spinner_and_sharing_indicator_filters_match_ground_truth() {
 #[test]
 fn paste_planners_refuse_background_paste_and_keep_set_value_routing() {
     // Windows planner: background Paste/TypeText never fall back to whole-field UIA SetValue.
-    let paste_act = ActionKind::Paste {
-        text: "payload".to_string(),
-        target: Some(ElementTarget { element_id: 9, element_token: "tok".to_string() }),
-    };
-    let set_act = ActionKind::SetValue {
-        target: ElementTarget { element_id: 9, element_token: "tok".to_string() },
-        value: "payload".to_string(),
-    };
+    let target = ElementTarget { element_id: 9, element_token: "tok".to_string() };
+    let set_act = set_value(&target, "payload");
+    let paste_act = ActionKind::Paste { text: "payload".into(), target: Some(target) };
     let win_meta = WindowsTargetMeta {
-        pid: 100,
-        hwnd: 0x44,
-        window_bounds: Rect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 },
-        is_minimized: false,
         is_occluded: true,
         is_uwp_or_winui3: true,
-        local_drag_only: false,
-        is_password: false,
         element_id: Some(9),
-        supports_invoke: false,
         supports_value: true,
-        supports_toggle: false,
-        supports_scroll: false,
+        ..win_meta(Rect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 })
     };
     assert!(matches!(
         plan_windows_action(&win_meta, DeliveryMode::Background, &paste_act, None),
@@ -151,13 +104,11 @@ fn paste_planners_refuse_background_paste_and_keep_set_value_routing() {
 #[test]
 fn os_sharing_stopped_callback_revokes_lease_and_emits_sharing_stopped_event() -> Result<(), String> {
     let driver = HarnessDriver::new();
-    let engine = ComputerEngine::new(Arc::clone(&driver) as Arc<dyn SurfaceDriver>);
+    let engine = engine(&driver);
     let (lease_id, _, _, _) = start_and_observe(&engine)?;
 
-    // Simulate SCStreamError.userStopped (-3817) firing from macOS's native Stop Sharing pill.
-    let cb =
-        driver.sharing_cb.lock().ok().and_then(|g| g.clone()).ok_or_else(|| "missing sharing callback".to_string())?;
-    cb(lease_id.clone(), "sharing_stopped".to_string());
+    // SCStreamError.userStopped (-3817) fired by macOS's native Stop Sharing pill.
+    driver.fire_sharing_stopped(lease_id.clone());
 
     assert_eq!(engine.active_lease_count(), 0);
     let events = engine.drain_events();
@@ -167,17 +118,7 @@ fn os_sharing_stopped_callback_revokes_lease_and_emits_sharing_stopped_event() -
     )));
 
     // User-initiated stop blocks immediate restart without `reset_user_stop: true`.
-    let restart = engine.start(&StartRequest {
-        session_id: "sess-1".to_string(),
-        app_id: Some("com.example.notes".to_string()),
-        pid: None,
-        window_id: Some(42),
-        permission_fingerprint: "fp-v1".to_string(),
-        delivery_mode: DeliveryMode::Background,
-        reset_user_stop: false,
-        launch_if_closed: false,
-        open_paths: Vec::new(),
-    });
-    assert_eq!(restart.err().and_then(|e| e.refusal), Some(RefusalCode::LeaseRevoked));
+    let restart = engine.start(&start_req("sess-1", "com.example.notes", Some(42), "fp-v1"));
+    assert_eq!(refusal(restart), Some(RefusalCode::LeaseRevoked));
     Ok(())
 }

@@ -8,6 +8,7 @@ import { renderTree } from './render.ts';
 export type Read = {
   readonly app: AppInfo;
   readonly bare: boolean;
+  readonly complete: boolean;
   readonly surface: Surface;
   readonly nodes: ReadonlyMap<string, Node>;
   readonly snapshotPin?: SnapshotPin;
@@ -59,6 +60,31 @@ export function windowGeometry(read: Read | undefined, allowUncalibrated = false
   };
 }
 
+/** The nodes above `node`, outermost first, by role and name. */
+function trail(read: Read, node: Node): string {
+  const up: string[] = [], nodes = [...read.nodes.values()];
+  let depth = node.depth;
+  for (const n of nodes.slice(0, nodes.indexOf(node)).reverse()) {
+    if (n.depth < depth) { up.push(`${n.role}\0${n.label}`); depth = n.depth; }
+  }
+  return up.join('\n');
+}
+
+const state = (node: Node) => (node.flags ?? []).filter(f => /^(?:un)?checked$|^selected$|^expanded$|^collapsed$/.test(f)).join();
+
+/**
+ * A page that redraws replaces its elements, so an older ref is dead although the item is still there.
+ * Follow it only to the one item with the same specific name, state and place. "OK" or "Delete" names nothing in particular.
+ */
+function redrawn(read: Read, node: Node, latest: Read): Node | undefined {
+  const label = node.label.trim();
+  if (label.length < 12 || !label.includes(' ') || !read.complete || !latest.complete) return;
+  const named = (r: Read) => [...r.nodes.values()].filter(n => n.role === node.role && n.label === node.label);
+  const [twin, ...more] = named(latest);
+  if (!twin || more.length || named(read).length !== 1) return;
+  return state(twin) === state(node) && trail(latest, twin) === trail(read, node) ? twin : undefined;
+}
+
 function matchesReadApp(read: Read, appName: string): boolean {
   const norm = normalizeAppId(appName);
   return normalizeAppId(read.app.id) === norm || normalizeAppId(read.app.name) === norm;
@@ -105,8 +131,11 @@ function geometry(tree: Tree, previous?: Read) {
 
 export class ObservationHistory {
   readonly #reads = new Map<string, Read>();
+  readonly #emittedReads = new WeakSet<Read>();
   readonly #emittedBaselines = new Set<string>();
   readonly #guidedApps = new Set<string>();
+  readonly #used = new WeakMap<Read, number>();
+  #order = 0;
   #seq = 0;
   readonly #scrub: (value: string) => string;
 
@@ -114,11 +143,7 @@ export class ObservationHistory {
     this.#scrub = scrub;
   }
 
-  resolve(
-    rawRef: string | undefined,
-    preferredApp?: string,
-    preferredWindowId?: WindowId,
-  ) {
+  resolve(rawRef: string | undefined, preferredApp?: string, preferredWindowId?: WindowId) {
     const m = /^@([0-9a-f]+):(e\d+)$/.exec(rawRef ?? '');
     if (m) {
       const read = this.#reads.get(m[1]!);
@@ -126,56 +151,59 @@ export class ObservationHistory {
       if (!read || !node) return undefined;
       return { read, node };
     }
-    if (!/^e\d+$/.test(rawRef ?? '')) return undefined;
-    const bareId = rawRef!;
-    const candidates = [...this.#reads.values()].filter(read => !preferredApp || matchesReadApp(read, preferredApp));
-    if (!preferredApp && new Set(candidates.map(r => normalizeAppId(r.app.id))).size !== 1) return;
-    const resolved = (read?: Read) => read && { read, node: read.nodes.get(bareId)! };
-    if (preferredApp && preferredWindowId !== undefined) {
-      const hit = candidates.findLast(read => sameWindowId(read.windowId, preferredWindowId) && read.nodes.has(bareId));
-      if (hit) return resolved(hit);
+    if (!rawRef || !/^e\d+$/.test(rawRef)) return undefined;
+    // eN is a display position. Filtering and list edits can reuse it for another control.
+    const reads = [...this.#reads.values()].filter(r => (!preferredApp || matchesReadApp(r, preferredApp)) &&
+      (!preferredApp || preferredWindowId === undefined || sameWindowId(r.windowId, preferredWindowId)));
+    const read = reads.at(-1), node = read?.nodes.get(rawRef);
+    if (!read || !node) return;
+    for (const prior of reads) {
+      const old = prior.nodes.get(rawRef);
+      if (prior.app.id !== read.app.id || (old && (!sameWindowId(prior.windowId, read.windowId) ||
+        prior.surface !== read.surface || old.id !== node.id || old.role !== node.role || old.label !== node.label ||
+        old.pin?.leaseId !== node.pin?.leaseId || old.pin?.generation !== node.pin?.generation ||
+        old.pin?.elementToken !== node.pin?.elementToken))) return;
     }
-    const windows = new Map<string, { latest: Read; full?: Read }>();
-    for (const read of candidates) {
-      const key = `${normalizeAppId(read.app.id)}:${readWindowId(read.windowId) ?? 'default'}`;
-      const full = read.outputMode === 'query_projection' ? windows.get(key)?.full : read;
-      windows.set(key, { latest: read, full });
-    }
-    let match: Read | undefined;
-    for (const { latest, full } of windows.values()) {
-      const candidate = latest.nodes.has(bareId) ? latest : full;
-      if (!candidate?.nodes.has(bareId)) continue;
-      if (match) return;
-      match = candidate;
-    }
-    return resolved(match ?? (windows.size === 1 ? candidates.findLast(read => read.nodes.has(bareId)) : undefined));
+    return { read, node };
   }
 
-  latest(
-    appId: string,
-    windowId?: WindowId,
-  ): Read | undefined {
+  latest(appId: string, windowId?: WindowId, surface: Surface = 'window'): Read | undefined {
     const norm = normalizeAppId(appId);
-    return [...this.#reads.values()].findLast(read => read.surface === 'window' &&
+    return [...this.#reads.values()].findLast(read => read.surface === surface &&
       normalizeAppId(read.app.id) === norm && (windowId === undefined || sameWindowId(read.windowId, windowId)));
+  }
+
+  markUsed(read: Read) {
+    if (read.surface !== 'window' || read.windowId === undefined) return;
+    const current = this.latest(read.app.id, read.windowId);
+    if (current) this.#used.set(current, ++this.#order);
+  }
+
+  // Keep ref order intact. A successful action on a prior window changes keyboard intent only.
+  keyboardTarget(latest: Read, skip: (id: WindowId) => boolean): Read | undefined {
+    let best: Read | undefined;
+    for (const read of this.#reads.values()) {
+      if (read.surface !== 'window' || read.windowId === undefined || read.app.id !== latest.app.id ||
+        read.snapshotPin?.leaseId !== latest.snapshotPin?.leaseId ||
+        read.snapshotPin?.generation !== latest.snapshotPin?.generation || skip(read.windowId)) continue;
+      if (!best || this.#used.get(read)! > this.#used.get(best)!) best = read;
+    }
+    return best;
   }
 
   /**
    * Rebind only within the same live snapshot lineage. A query may omit a matching element, but a full
    * read's omission or a changed identity in any newer read must not rebind through older evidence.
    */
-  rebind(read: Read, node: Node, action: Step['verb']) {
+  rebind(read: Read, node: Node, action: Node['verbs'][number]) {
     const { pin } = node;
     if (!read.snapshotPin || !pin) return { read, node };
     const app = normalizeAppId(read.app.id);
+    let rebound = { read, node };
     for (const latest of [...this.#reads.values()].reverse()) {
-      if (latest === read) break;
-      if (
-        latest.surface !== read.surface ||
-        normalizeAppId(latest.app.id) !== app ||
-        !sameWindowId(latest.windowId, read.windowId)
-      )
-        continue;
+      if (latest === read) return rebound;
+      if (latest.surface !== read.surface || normalizeAppId(latest.app.id) !== app ||
+        !sameWindowId(latest.windowId, read.windowId)) continue;
       if (
         latest.snapshotPin?.leaseId !== read.snapshotPin.leaseId ||
         latest.snapshotPin.generation !== read.snapshotPin.generation ||
@@ -183,10 +211,12 @@ export class ObservationHistory {
       )
         break;
 
-      const candidate = [...latest.nodes.values()].find((n) => n.pin?.elementId === pin.elementId);
-      if (!candidate && latest.outputMode === 'query_projection') continue;
+      const same = [...latest.nodes.values()].find((n) => n.pin?.elementId === pin.elementId);
+      if (!same && latest.outputMode === 'query_projection') continue;
+      const kept = same?.pin?.elementToken === pin.elementToken;
+      const candidate = kept || action !== 'click' ? same : redrawn(read, node, latest);
       if (
-        candidate?.pin?.elementToken !== pin.elementToken ||
+        !candidate?.pin || (!kept && candidate === same) ||
         candidate.role !== node.role ||
         candidate.label !== node.label ||
         ((action === 'type' || action === 'select' || action === 'drag') && candidate.value !== node.value) ||
@@ -196,11 +226,12 @@ export class ObservationHistory {
           node.bounds &&
           candidate.bounds &&
           !boundsWithinTolerance(node.bounds, candidate.bounds, 1.0)) ||
-        !(candidate.verbs.includes(action) || (action === 'paste' && candidate.verbs.includes('type')))
+        // Any visible element can be dragged, whether or not it says so.
+        !(candidate.verbs.includes(action) || action === 'drag' || (action === 'paste' && candidate.verbs.includes('type')))
       )
         break;
 
-      return { read: latest, node: candidate };
+      if (rebound.read === read) rebound = { read: latest, node: candidate };
     }
     return { read, node };
   }
@@ -216,6 +247,8 @@ export class ObservationHistory {
   }
 
   markEmittedBaseline(appId: string, windowId?: WindowId): void {
+    const read = this.latest(appId, windowId);
+    if (read) this.#emittedReads.add(read);
     this.#emittedBaselines.add(this.#baselineKey(appId, windowId));
   }
 
@@ -238,7 +271,7 @@ export class ObservationHistory {
     }
   }
 
-  record(app: AppInfo, tree: Tree, surface: Surface = 'window') {
+  record(app: AppInfo, tree: Tree, surface: Surface = 'window', recovery?: { read?: Read; node?: Node; step: Step }) {
     const id = String(++this.#seq);
     const nodes = new Map<string, Node>(tree.nodes.map((node, index) => [`e${index + 1}`, node]));
     const { leaseId, snapshotId, generation, windowId, outputMode } = tree;
@@ -249,10 +282,22 @@ export class ObservationHistory {
     const partial = !tree.bounds || tree.traversalComplete === false || outputMode === 'query_projection'
       || outputMode === 'diff' || outputMode === 'unchanged';
     const bare = surface === 'window' && windowId !== undefined && (partial ? !!prior?.bare : isBareWindowTree(tree));
-    const read = { app, surface, nodes, snapshotPin, windowId, outputMode, bare, ...geometry(tree, prior) };
-    this.#reads.set(id, read);
+    const complete = tree.traversalComplete === true && !tree.truncated && tree.rootKind !== 'menu' &&
+      (outputMode === undefined || outputMode === 'full' || outputMode === 'full_fallback') &&
+      (tree.shownNodes ?? nodes.size) === nodes.size && (tree.totalNodes ?? nodes.size) === nodes.size;
+    // An error may have exposed only a subset of this tree. The next visible
+    // read must re-establish its own baseline, even if the helper sees no diff.
+    if (recovery) this.#emittedBaselines.delete(this.#baselineKey(app.id, windowId));
+    const target = recovery?.node;
+    const previous = complete && prior?.complete && recovery?.read === prior && target && surface === 'window'
+      ? { nodes: this.#emittedReads.has(prior) ? prior.nodes : undefined, target, verb: recovery.step.verb }
+      : undefined;
+    const result = renderTree(id, app, surface, tree, nodes, this.#scrub, previous);
+    this.#reads.set(id, { app, surface, nodes, snapshotPin, windowId, outputMode, bare, ...geometry(tree, prior),
+      complete: complete && !result.details.truncated });
+    this.#used.set(this.#reads.get(id)!, ++this.#order);
     this.#trim(normalizeAppId(app.id), windowId);
-    return renderTree(id, app, surface, tree, nodes, this.#scrub);
+    return result;
   }
 
   #trim(appId: string, windowId?: WindowId) {

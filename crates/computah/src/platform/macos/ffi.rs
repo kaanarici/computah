@@ -67,6 +67,7 @@ pub const K_SLS_HW_CAPTURE_OPTIONS: u32 = 0x0800;
 pub const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION: i32 = 0;
 pub const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM: i32 = 1;
 pub const K_CG_HID_EVENT_TAP: u32 = 0;
+pub const K_CG_EVENT_TAP_OPTION_LISTEN_ONLY: u32 = 1;
 pub const K_CG_ANNOTATED_SESSION_EVENT_TAP: u32 = 2;
 pub const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
 pub const K_CG_TAIL_APPEND_EVENT_TAP: u32 = 1;
@@ -406,9 +407,11 @@ unsafe extern "C" {
     pub fn CGEventGetFlags(event: CGEventRef) -> u64;
     pub fn CGEventSetFlags(event: CGEventRef, flags: u64);
     pub fn CGEventSetLocation(event: CGEventRef, location: CGPoint);
+    pub fn CGEventSetDoubleValueField(event: CGEventRef, field: u32, value: f64);
     pub fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
     pub fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
     pub fn CGEventPost(tap: u32, event: CGEventRef);
+    pub fn CGEventGetType(event: CGEventRef) -> u32;
     pub fn CGEventPostToPid(pid: i32, event: CGEventRef);
 
     pub fn CGEventTapCreate(

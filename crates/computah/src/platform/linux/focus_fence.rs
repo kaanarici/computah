@@ -10,7 +10,7 @@
 //! before the fence's first restamp, or in the same millisecond, takes the focus until the backstop gives it back.
 //!
 //! The user's own focus changes win. A window created while the focus is in the app itself (the user pressed Ctrl+O
-//! there) is left alone. Clicks, modified shortcuts and keyboard grabs on the root suppress restamps for `QUIET`
+//! there) is left alone, unless the app only got the focus after the action began and without the user's input. Clicks, modified shortcuts and keyboard grabs on the root suppress restamps for `QUIET`
 //! and cancel the backstop for windows already created. A grab catches window manager bindings even when the user
 //! already released the modifier or the binding has none. Held buttons and shortcut modifiers also block restamps.
 //! Plain typing does not count. The backstop requires XInput2.
@@ -101,6 +101,13 @@ impl Notices {
 }
 
 impl Arm {
+    /// On a busy machine the window manager can map and focus the app's new window before the fence hears of its
+    /// creation. The focus is then already in the app, but the user did not put it there: another app was active when
+    /// the action began, and there has been no click or shortcut since.
+    fn taken_by_new_window(&self, pid: u32, active: Option<(u64, u32)>, inputs: u64) -> bool {
+        self.prior.0 != 0 && self.prior.1 != pid && self.inputs == inputs && active.is_some_and(|a| a.1 == pid)
+    }
+
     fn exclude_map_raise(&self, w: u64, user: (u64, u32), inputs: u64, above: &mut Vec<u64>) -> bool {
         // xfwm4 can finish mapping the dialog and raising its parents before we handle CreateNotify.
         // Only undo a parent raise proven by the pre-action order for the same uninterrupted user.
@@ -252,16 +259,22 @@ fn run(conn: &XConn, wake: &OwnedFd, shared: &Mutex<Shared>, shared_inputs: &Ato
                     let Some(pid) = conn.window_pid(w) else { continue };
                     let candidate = shared.lock().ok().and_then(|arms| arms.get(&pid).cloned());
                     let Some(arm) = candidate.filter(|arm| arm.until > Instant::now()) else { continue };
-                    if conn.focus_outside(pid, quiet) != Some(true) {
+                    let outside = conn.focus_outside(pid, quiet);
+                    let active = conn.active_client_window();
+                    let took = outside == Some(false) && arm.taken_by_new_window(pid, active, inputs);
+                    if outside != Some(true) && !took {
                         continue;
                     }
-                    let before = conn.active_client_window().filter(|a| a.1 != pid);
+                    let before = if took { Some(arm.prior) } else { active.filter(|a| a.1 != pid) };
                     conn.select_input(w, PROPERTY_CHANGE_MASK | STRUCTURE_NOTIFY_MASK);
                     let mut above = before.map_or_else(Vec::new, |(user, _)| stacked_over(conn, user));
                     let mapped = before.is_some_and(|user| arm.exclude_map_raise(w, user, inputs, &mut above));
                     let (created, ours) = (Instant::now(), vec![w]);
-                    let (stacked, handled, back, below) = (false, false, None, None);
+                    let (stacked, handled, back, below) = (false, took, None, None);
                     let mut window = NewWindow { pid, arm, before, above, inputs, created, ours, mapped, stacked, handled, back, below };
+                    if took {
+                        give_back(conn, w, &mut window, notices);
+                    }
                     if mapped {
                         lower_raised(conn, &mut window);
                     }
@@ -484,6 +497,19 @@ mod tests {
         let mut early = vec![20, 22];
         assert!(!arm.exclude_map_raise(21, user, 7, &mut early));
         assert_eq!(early, [20, 22]);
+    }
+
+    #[test]
+    fn focus_already_in_the_app_is_a_theft_only_when_the_user_did_nothing() {
+        let arm = |prior| Arm {
+            session: String::new(), action: String::new(), until: Instant::now(), prior, inputs: 7, below: vec![], recheck: None,
+        };
+        let (user, app) = (arm((10, 11)), 20);
+        assert!(user.taken_by_new_window(app, Some((21, app)), 7));
+        assert!(!user.taken_by_new_window(app, Some((21, app)), 8), "the user clicked or pressed a shortcut");
+        assert!(!user.taken_by_new_window(app, Some((10, 11)), 7), "the user's window is still active");
+        assert!(!arm((22, app)).taken_by_new_window(app, Some((21, app)), 7), "the user was in the app already");
+        assert!(!arm((0, 0)).taken_by_new_window(app, Some((21, app)), 7), "nothing to give the focus back to");
     }
 
     #[test]
